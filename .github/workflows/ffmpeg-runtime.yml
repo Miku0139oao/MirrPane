@@ -101,12 +101,14 @@ jobs:
           License: LGPL version 2.1 or later (see COPYING)
           Toolchain: MSYS2 MINGW64 (mingw-w64-x86_64-gcc, nasm), built $([DateTime]::UtcNow.ToString('yyyy-MM-dd'))
           "@
-          Set-Content -LiteralPath (Join-Path $stage 'BUILDINFO.txt') -Value $info -Encoding utf8
+          # Write with LF (Set-Content emits CRLF on Windows) so sha256sum -c
+          # and other POSIX tools accept the published checksum file.
+          [IO.File]::WriteAllText((Join-Path $stage 'BUILDINFO.txt'), ($info -replace "`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
           $files = @(Get-ChildItem -LiteralPath $stage -File | Sort-Object Name)
           $lines = foreach ($f in $files) {
             '{0}  {1}' -f (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $f.Name
           }
-          Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS') -Value $lines -Encoding ascii
+          [IO.File]::WriteAllText((Join-Path $stage 'SHA256SUMS'), ($lines -join "`n") + "`n", [Text.ASCIIEncoding]::new())
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $env:ASSET_NAME -CompressionLevel Optimal
           $hash = (Get-FileHash -LiteralPath $env:ASSET_NAME -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  $env:ASSET_NAME" | Set-Content -LiteralPath "$env:ASSET_NAME.sha256" -Encoding ascii

@@ -33,7 +33,7 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 ### 2.2 Portable builds (no installation)
 
 - **Full** `MirrPane-<version>-win64.zip`: bundles the FFmpeg runtime; extract and run offline.
-- **Lite** `MirrPane-<version>-win64-lite.zip`: no FFmpeg (about 10 MB). The **first launch needs a network connection**; it downloads and SHA-256-verifies the pinned runtime.
+- **Lite** `MirrPane-<version>-win64-lite.zip`: no FFmpeg (about 8 MB). The **first launch needs a network connection**; it downloads and SHA-256-verifies the pinned runtime.
 
 Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs and screenshots stay in that folder; no registry keys are written.
 
@@ -319,7 +319,7 @@ One receiver per logon session; launching again brings the existing window to th
 
 ### The lite build takes a long time on first launch
 
-It downloads the FFmpeg runtime (about 129 MB) and verifies its SHA-256; a network connection is required once. Interrupted downloads resume on the next launch.
+It downloads the FFmpeg runtime (about 2 MB) and verifies its SHA-256; a network connection is required once. Interrupted downloads resume on the next launch.
 
 ---
 

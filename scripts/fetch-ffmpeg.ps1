@@ -1,4 +1,5 @@
-# Detect the local shared runtime, or download and verify the pinned BtbN build.
+# Detect the local shared runtime, or download and verify the pinned minimal
+# build published by this repository's ffmpeg-runtime workflow.
 # Only runtime DLLs are needed; no headers, import libraries, or MinGW.
 param([switch]$Force, [switch]$PassThru, [switch]$Pinned)
 $ErrorActionPreference = 'Stop'
