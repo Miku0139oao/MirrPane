@@ -57,6 +57,37 @@ func TestRailCurrentSourceIsStatusNotButton(t *testing.T) {
 	}
 }
 
+// The endpoint appears once: the rail owns it at wide sizes, the card keeps it
+// only when the rail is absent, and both offer the copy button.
+func TestEndpointAppearsOnce(t *testing.T) {
+	const addr = "192.168.1.42:7000"
+	count := func(view *ui.Tester) int {
+		n := 0
+		for _, s := range view.Texts() {
+			if s == addr {
+				n++
+			}
+		}
+		return n
+	}
+
+	wide := railWaiting(t, 1000, 700)
+	if got := count(wide); got != 1 {
+		t.Fatalf("wide waiting screen shows %s %d times: %v", addr, got, wide.Texts())
+	}
+	if _, ok := wide.AccessByRole(ui.RoleButton, "複製位址"); !ok {
+		t.Fatalf("the rail's endpoint has no copy button: %v", wide.Texts())
+	}
+
+	narrow := railWaiting(t, 900, 620)
+	if got := count(narrow); got != 1 {
+		t.Fatalf("narrow waiting screen shows %s %d times: %v", addr, got, narrow.Texts())
+	}
+	if _, ok := narrow.AccessByRole(ui.RoleButton, "複製位址"); !ok {
+		t.Fatalf("the compact card's endpoint has no copy button: %v", narrow.Texts())
+	}
+}
+
 func androidLiveApp(t *testing.T) *mirrpaneApp {
 	t.Helper()
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)

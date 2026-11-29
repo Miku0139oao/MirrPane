@@ -238,6 +238,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	} else {
 		a.sidecar.Start()
 	}
+	applyDarkTitleBar()
 }
 
 func (a *mirrpaneApp) shutdown() {
@@ -954,14 +955,16 @@ func (a *mirrpaneApp) idleShell(c *ui.Context, statusColor ui.Color, endpoint *R
 			stage.Children(func() {
 				a.idleChrome(c)
 				stageW := availW - 248
-				padR, padL := float32(48), float32(56)
+				pad := float32(48)
 				if stageW < 920 {
-					padR, padL = 32, 32
+					pad = 32
 				}
+				// The rail anchors the left edge; the stage's column centers in
+				// what is left so a wide window does not read as left-heavy.
 				ui.Scroll(c).Fill().Children(func() {
-					ui.Column(c).FillWidth().MinHeight(availH).Padding(24, padR, 40, padL).
-						Justify(ui.Center).Children(func() {
-						buildStage(availW, stageW-padL-padR)
+					ui.Column(c).FillWidth().MinHeight(availH).Padding(24, pad, 40, pad).
+						Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+						buildStage(availW, stageW-pad*2)
 					})
 				})
 			})
@@ -983,7 +986,9 @@ func (a *mirrpaneApp) idleShell(c *ui.Context, statusColor ui.Color, endpoint *R
 	})
 }
 
-// consoleRail is the 248px full-height left navigation and status rail.
+// consoleRail is the 248px full-height left navigation and status rail. It owns
+// the endpoint summary — address, canvas size and the copy button — so the
+// stage never repeats them.
 func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *ReceiverState, availH float32) {
 	ui.Scroll(c).Width(248).FillHeight().Shrink(0).Background(colGround).
 		BorderWidth(0, 1, 0, 0).BorderColor(colHairline).Children(func() {
@@ -992,9 +997,7 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Box(c).Padding(0, 8, 4, 8).Children(func() { sectionLabel(c, "輸入訊號") })
-				railItem(c, "rail-airplay", icons.display, "AirPlay 無線鏡像", !a.androidActive(), true, func() {
-					statusDot(c, statusColor, 7)
-				}, nil)
+				railItem(c, "rail-airplay", icons.display, "AirPlay 無線鏡像", !a.androidActive(), true, nil, nil)
 				railItem(c, "rail-android", icons.phone, "Android 裝置", a.androidActive(), true, func() {
 					ui.Text(c, "ADB").Font(fontMono).FontSize(10).TextColor(colFaint)
 				}, a.openAndroid)
@@ -1005,9 +1008,17 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 				well(c).FillWidth().Padding(13, 14).Gap(5).Children(func() {
 					if st != nil && (a.snap.Phase == PhaseWaiting || a.snap.Phase == PhaseConnecting) {
 						addr := fmt.Sprintf("%s:%d", nonEmpty(st.IP, "127.0.0.1"), st.Port)
-						ui.Text(c, "區域網路位址").FontSize(10.5).TextColor(colFaint)
-						ui.Text(c, addr).Font(fontMono).FontSize(13.5).FontWeight(600).
-							TextColor(colInk).FontFeatures("tnum").SingleLine()
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+							ui.Column(c).Grow(1).Gap(2).Children(func() {
+								ui.Text(c, "區域網路位址").FontSize(10.5).TextColor(colFaint)
+								ui.Text(c, addr).Font(fontMono).FontSize(13.5).FontWeight(600).
+									TextColor(colInk).FontFeatures("tnum").SingleLine()
+							})
+							if iconButtonSized(c, "rail-copy-addr", icons.copy, "複製位址", false, false, 5).Clicked() {
+								c.WriteClipboard(addr)
+								c.Toast("已複製 " + addr)
+							}
+						})
 						ui.Textf(c, "%d × %d · %d fps", st.TargetWidth, st.TargetHeight, st.MaxFPS).
 							Font(fontMono).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
 					} else {
@@ -1028,19 +1039,20 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 				})
 			})
 
-			ui.Spacer(c)
-
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Box(c).FillWidth().Height(1).Background(colHairline).Margin(0, 0, 8, 0)
 				railItem(c, "rail-rebroadcast", icons.refresh, "重新廣播", false, false, nil, func() {
 					a.restartReceiver(nil, "接收器已重新啟動")
 				})
 				railItem(c, "rail-screenshots", icons.folder, "開啟截圖資料夾", false, false, nil, a.openScreenshots)
-				ui.Row(c).FillWidth().Padding(6, 10, 0, 10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, "MirrPane").Font(fontMono).FontSize(10.5).TextColor(colFaint)
-					ui.Spacer(c)
-					ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
-				})
+			})
+
+			ui.Spacer(c)
+
+			ui.Row(c).FillWidth().Padding(6, 10, 0, 10).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, "MirrPane").Font(fontMono).FontSize(10.5).TextColor(colFaint)
+				ui.Spacer(c)
+				ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
 			})
 		})
 	})
@@ -1092,10 +1104,10 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 				a.buildApprovalCard(c, p, min(float32(500), stackW))
 				return
 			}
-			statusPill(c, "等待手機或平板連線", colOK)
 			a.buildConnectCard(c, st, availW, stackW)
 			// Wide windows keep these actions in the rail; the compact layout
-			// has no rail, so the row appears under the card instead.
+			// has no rail, so the row appears under the card instead. The
+			// endpoint likewise lives in the rail when there is one.
 			if availW < 920 {
 				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 					softButton(c, "wait-android", icons.phone, "Android 裝置", false, a.openAndroid)
@@ -1105,33 +1117,13 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 					softButton(c, "wait-shots", icons.folder, "截圖資料夾", false, a.openScreenshots)
 				})
 			}
-			if availW >= 920 {
-				a.buildGuideStrip(c, nonEmpty(st.Name, "鏡屏"))
-			}
 		})
 	})
 }
 
-// buildGuideStrip is the waiting screen's horizontal 3-step onboarding strip.
-func (a *mirrpaneApp) buildGuideStrip(c *ui.Context, name string) {
-	ui.Column(c).FillWidth().Margin(10, 0, 0, 0).Gap(14).Children(func() {
-		ui.Box(c).FillWidth().Height(1).Background(colHairline)
-		ui.Row(c).FillWidth().Padding(8, 0, 0, 0).AlignItems(ui.Center).Children(func() {
-			sectionLabel(c, "連線方式")
-			ui.Spacer(c)
-			ui.Text(c, "iPhone 與此電腦需在同一個 Wi-Fi 網路。").FontSize(11.5).TextColor(colFaint)
-		})
-		ui.Row(c).FillWidth().AlignItems(ui.Stretch).Gap(1).Dividers(1, colHairline).
-			Border(1, colHairline).Radius(radiusMenu).Background(colGuideBg).Clip().Children(func() {
-			guideCell(c, "1", "開啟 iPhone 或 iPad 的\n「控制中心」")
-			guideCell(c, "2", "點一下「螢幕鏡像輸出」")
-			guideCell(c, "3", "選擇「"+name+"」")
-		})
-	})
-}
-
+// guideCell is one unframed step of the wait card's 連線方式 row.
 func guideCell(c *ui.Context, n, text string) {
-	ui.Row(c).Grow(1).Padding(14).Gap(10).AlignItems(ui.Start).Children(func() {
+	ui.Row(c).Grow(1).Gap(10).AlignItems(ui.Start).Children(func() {
 		ui.Box(c).Width(22).Height(22).Radius(radiusBadge).Background(colAccent.Alpha(0.11)).
 			Border(1, colAccent.Alpha(0.25)).Center().Shrink(0).Children(func() {
 			ui.Text(c, n).Font(fontMono).FontSize(11).FontWeight(600).TextColor(colAccent).FontFeatures("tnum")
@@ -1140,8 +1132,10 @@ func guideCell(c *ui.Context, n, text string) {
 	})
 }
 
-// buildConnectCard is the waiting screen's core: the broadcast name to look
-// for on the sender, the address to check, and the compact one-line fallback.
+// buildConnectCard is the waiting screen's single focal card: the state, the
+// broadcast name to look for on the sender, and — in the wide rail layout —
+// the three connection steps. The endpoint (address, canvas, copy) lives once,
+// in the rail summary; the compact layout has no rail and keeps it here.
 func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW, cardW float32) {
 	name := nonEmpty(st.Name, "鏡屏")
 	compact := availW < 920
@@ -1154,6 +1148,7 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 		el.Padding(18, 20).Gap(14)
 	}
 	el.Children(func() {
+		statusLine(c, "等待手機或平板連線", colOK)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
 			ui.Box(c).Width(3).Height(barH).Radius(2).Background(colAccent).Shrink(0)
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
@@ -1162,30 +1157,37 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 				ui.Text(c, name).Font(fontDisplay).FontSize(titleSize).Bold().
 					TextColor(colInk).SingleLine()
 			})
-			ui.Textf(c, "%d × %d · %d fps", st.TargetWidth, st.TargetHeight, st.MaxFPS).
-				Font(fontMono).FontSize(12.5).TextColor(colMuted).FontFeatures("tnum").
-				Padding(6, 11).Radius(radiusIcon).Background(colStageWell).
-				Border(1, colHairline).SingleLine()
-		})
-
-		addr := fmt.Sprintf("%s:%d", nonEmpty(st.IP, "127.0.0.1"), st.Port)
-		well(c).Row().FillWidth().Padding(12, 16).AlignItems(ui.Center).Gap(16).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "區域網路位址").FontSize(11).TextColor(colFaint)
-				ui.Text(c, addr).Font(fontMono).FontSize(addrSize).FontWeight(600).
-					TextColor(colInk).FontFeatures("tnum").SingleLine()
-			})
-			if softButton(c, "copy-addr", icons.copy, "複製位址", false, func() {
-				c.WriteClipboard(addr)
-				c.Toast("已複製 " + addr)
-			}) {
-			}
 		})
 
 		if compact {
+			addr := fmt.Sprintf("%s:%d", nonEmpty(st.IP, "127.0.0.1"), st.Port)
+			well(c).Row().FillWidth().Padding(12, 16).AlignItems(ui.Center).Gap(16).Children(func() {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, "區域網路位址").FontSize(11).TextColor(colFaint)
+					ui.Text(c, addr).Font(fontMono).FontSize(addrSize).FontWeight(600).
+						TextColor(colInk).FontFeatures("tnum").SingleLine()
+				})
+				softButton(c, "copy-addr", icons.copy, "複製位址", false, func() {
+					c.WriteClipboard(addr)
+					c.Toast("已複製 " + addr)
+				})
+			})
 			ui.Text(c, "在 iPhone 控制中心 → 螢幕鏡像輸出 → 選擇「"+name+"」").
 				FontSize(12).TextColor(colMuted)
+			return
 		}
+
+		ui.Box(c).FillWidth().Height(1).Background(colHairline)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			sectionLabel(c, "連線方式")
+			ui.Spacer(c)
+			ui.Text(c, "iPhone 與此電腦需在同一個 Wi-Fi 網路。").FontSize(11.5).TextColor(colFaint)
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(26).Children(func() {
+			guideCell(c, "1", "開啟 iPhone 或 iPad 的\n「控制中心」")
+			guideCell(c, "2", "點一下「螢幕鏡像輸出」")
+			guideCell(c, "3", "選擇「"+name+"」")
+		})
 	})
 }
 
