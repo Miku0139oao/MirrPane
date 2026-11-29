@@ -4,10 +4,9 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// MirrPane's desktop colour palette: four warm luminance tiers, one amber
-// accent — the colours of the app's mark. Parameters name the role, not the
-// shade: ground is the chassis, surface the panels, SurfaceHi the raised
-// instruments.
+// MirrPane's palette is one cool family: a deep navy chassis, translucent
+// glass panels, a single cyan accent — the colour of the app's mark — and
+// semantic status lamps. Parameters name the role, not the shade.
 var (
 	colGround    = ui.Hex("#070B14")
 	colWell      = ui.Hex("#0A101E")
@@ -118,19 +117,18 @@ var brandMark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" 
 
 // ---------- shared building blocks ----------
 
-// heroRoot is the full-window ground of the idle screens: a warm glow from
-// the top fading into the charcoal.
+// heroRoot is the full-window ground of the idle screens: soft cool light
+// falling through the navy from the top-left, and deep shade at the edges.
+// The blobs stay behind everything the screen adds after this.
 func heroRoot(c *ui.Context) ui.Element {
 	root := ui.Column(c).Fill().Background(colGround)
-	// Aurora: solid rounded blobs blurred into soft light, as the mockup's
-	// radial glows. They stay behind everything the screen adds after this.
 	root.Children(func() {
-		ui.Box(c).Absolute().Left(80).Top(-340).Width(1120).Height(780).Radius(540).
-			Background(ui.RGBA(14, 116, 144, 0.32)).Blur(90).PassThrough()
-		ui.Box(c).Absolute().Right(-280).Bottom(-360).Width(920).Height(780).Radius(460).
-			Background(ui.RGBA(79, 70, 229, 0.28)).Blur(90).PassThrough()
-		ui.Box(c).Absolute().Left(-280).Bottom(-320).Width(800).Height(660).Radius(400).
-			Background(ui.RGBA(56, 189, 248, 0.16)).Blur(80).PassThrough()
+		ui.Box(c).Absolute().Left(-180).Top(-380).Width(1080).Height(760).Radius(520).
+			Background(ui.RGBA(14, 116, 144, 0.30)).Blur(90).PassThrough()
+		ui.Box(c).Absolute().Right(-320).Top(120).Width(860).Height(700).Radius(420).
+			Background(ui.RGBA(30, 64, 175, 0.22)).Blur(90).PassThrough()
+		ui.Box(c).Absolute().Left(180).Bottom(-380).Width(900).Height(620).Radius(400).
+			Background(ui.RGBA(56, 189, 248, 0.10)).Blur(80).PassThrough()
 	})
 	return root
 }
@@ -168,9 +166,20 @@ func statusPill(c *ui.Context, text string, accent ui.Color) {
 	})
 }
 
+// A quiet radius scale runs through the app: 8 for icon controls, 10 for
+// buttons and inputs, 12 for menus, 18 for cards. Pills (999) are reserved
+// for status chips and the live toolbar capsule, which are shapes, not
+// decorations.
+const (
+	radiusControl = 10
+	radiusIcon    = 8
+	radiusMenu    = 12
+	radiusCard    = 18
+)
+
 // softButton is a secondary action with a quiet face.
 func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, onClick func()) bool {
-	b := ui.ButtonBase(c.Key(key)).Padding(8, 15).Radius(999).Gap(7)
+	b := ui.ButtonBase(c.Key(key)).Padding(8, 15).Radius(radiusControl).Gap(7)
 	fg := colInk
 	if danger {
 		fg = colDanger
@@ -197,8 +206,8 @@ func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, o
 
 // primaryButton is the one accented action of a screen.
 func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick func()) bool {
-	// A cyan-to-blue pill, the one accented action of a screen.
-	b := ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(999)
+	// A cyan-to-blue button, the one accented action of a screen.
+	b := ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(radiusControl)
 	from, to := colAccent, colAccentHov
 	if b.Pressed() {
 		from, to = colAccentPrs, colAccent
@@ -226,7 +235,7 @@ func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick fun
 // look is drawn here, because the theme's button face would cover the video
 // with a slab on every frame.
 func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger bool) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Padding(7).Radius(999)
+	b := ui.ButtonBase(c.Key(key)).Padding(7).Radius(radiusIcon)
 	switch {
 	case active:
 		b.Background(colAccent.Alpha(0.16)).TextColor(colAccent)
@@ -285,7 +294,7 @@ func vrule(c *ui.Context) {
 
 // menuPanel styles a popover menu's panel.
 func menuPanel(panel ui.Element) {
-	panel.Padding(6).Gap(2).Radius(14).Background(colMenuBg).
+	panel.Padding(6).Gap(2).Radius(radiusMenu).Background(colMenuBg).
 		Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
 		Shadow(0, 20, 50, 0, ui.RGBA(0, 0, 0, 0.55))
 }
@@ -320,15 +329,36 @@ func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, d
 	return clicked
 }
 
-// heroHeader draws the shared identity of an idle screen: the mark, the
-// name, and a one-line subtitle.
-func heroHeader(c *ui.Context, title, subtitle string) {
-	ui.Column(c).Gap(12).AlignItems(ui.Center).Children(func() {
-		brandTile(c, 72)
-		ui.Column(c).Gap(5).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, title).Font("Segoe UI Variable Display").FontSize(34).Bold().TextColor(colInk).LetterSpacing(1.2)
-			ui.Text(c, subtitle).FontSize(11.5).TextColor(colMuted).LetterSpacing(1.6)
+// masthead anchors the app's identity at an idle screen's top-left: the mark
+// in a small glass tile beside the wordmark and its overline. It is a corner
+// signature, not a centred hero.
+func masthead(c *ui.Context, subtitle string) {
+	ui.Row(c).Gap(11).AlignItems(ui.Center).Children(func() {
+		brandTile(c, 40)
+		ui.Column(c).Gap(2).Children(func() {
+			ui.Text(c, "鏡屏").Font("Segoe UI Variable Display").FontSize(20).Bold().
+				TextColor(colInk).LetterSpacing(0.4)
+			ui.Text(c, subtitle).FontSize(10).TextColor(colFaint).LetterSpacing(1.5)
 		})
+	})
+}
+
+// statusLine marks a screen's state inline, at the start of its content block.
+func statusLine(c *ui.Context, text string, accent ui.Color) {
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+		statusDot(c, accent, 7)
+		ui.Text(c, text).FontSize(12.5).Bold().TextColor(accent)
+	})
+}
+
+// guideStep is one numbered step of the connection guide.
+func guideStep(c *ui.Context, n, text string) {
+	ui.Row(c).Gap(10).AlignItems(ui.Start).Children(func() {
+		ui.Box(c).Width(20).Height(20).Radius(6).Background(colAccent.Alpha(0.1)).
+			Border(1, colAccent.Alpha(0.25)).Center().Children(func() {
+			ui.Text(c, n).Font("Cascadia Mono").FontSize(10.5).TextColor(colAccent)
+		})
+		ui.Text(c, text).FontSize(12.5).TextColor(colMuted).Grow(1)
 	})
 }
 
@@ -339,7 +369,7 @@ func sectionLabel(c *ui.Context, text string) {
 
 // card is the surface card used by the hero screens.
 func card(c *ui.Context, width float32) ui.Element {
-	return ui.Column(c).Width(width).Padding(24).Gap(16).Radius(22).
+	return ui.Column(c).Width(width).Padding(24).Gap(16).Radius(radiusCard).
 		Background(colSurface).Border(1, colBorder).
 		InsetShadow(0, 1, 0, 0, colRim).
 		Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.55))

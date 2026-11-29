@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -149,6 +150,7 @@ func TestRenderUIPreviews(t *testing.T) {
 		st := liveState()
 		st.Source = "android"
 		st.Sender = "Pixel 9"
+		st.Width, st.Height = 1920, 1080
 		st.Decoder = "ADB"
 		st.Android = &AndroidState{
 			Phase: "live", Serial: "R58M12345", Device: "Pixel 9", Width: 1920, Height: 1080,
@@ -161,11 +163,28 @@ func TestRenderUIPreviews(t *testing.T) {
 		a.showAndroid = true
 		a.androidErr = "找不到 adb.exe：請安裝 Android Platform Tools"
 	})
+	render("17-display-menu", 1280, 800, func(a *mirrpaneApp) {
+		st := liveState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+		a.displayMenuOpen = true
+	})
+	render("18-toast", 1280, 800, func(a *mirrpaneApp) {
+		st := liveState()
+		a.pendingToast = "已複製 192.168.1.42:7000"
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+	render("19-waiting-compact", 640, 420, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+	})
 }
 
 // savePreview renders one screen to <dir>/<name>.png.
 func savePreview(t *testing.T, a *mirrpaneApp, name string, w, h int) {
 	t.Helper()
+	// The live toolbar hides itself after a few seconds without pointer
+	// activity; a preview frame is always "now", so it is on screen.
+	a.barLastMove = time.Now()
 	img := ui.Render(a.view, w, h, 1)
 	if img == nil {
 		t.Fatalf("%s: Render returned nil", name)
