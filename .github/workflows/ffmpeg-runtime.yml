@@ -150,7 +150,11 @@ jobs:
 
           The app pins this asset by SHA-256 in backend/internal/ffmpeg/runtime.go and verifies it again on every download.
           "@
-            $release = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:GITHUB_SHA" -f "name=FFmpeg runtime $tag" -F make_latest=false -F draft=true -f "body=$body" | ConvertFrom-Json
+            # make_latest is a string enum ("true"/"false"/"legacy"): pass it
+            # with -f, not -F, or the API rejects the boolean (HTTP 422).
+            $created = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:GITHUB_SHA" -f "name=FFmpeg runtime $tag" -f make_latest=false -F draft=true -f "body=$body"
+            if ($LASTEXITCODE -ne 0 -or -not $created) { throw "creating the draft release for $tag failed" }
+            $release = $created | ConvertFrom-Json
             if (-not $release.draft -or $release.tag_name -cne $tag) { throw "expected an unpublished draft for $tag" }
           }
           $releaseApi = "$repoApi/releases/$($release.id)"
@@ -158,6 +162,7 @@ jobs:
           $shaPath = Join-Path (Get-Location) "$($env:ASSET_NAME).sha256"
           $expected = 'sha256:' + (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
           gh release upload $tag $assetPath $shaPath --clobber
+          if ($LASTEXITCODE -ne 0) { throw "uploading $env:ASSET_NAME failed" }
           $release = gh api $releaseApi | ConvertFrom-Json
           $asset = @($release.assets | Where-Object { $_.name -ceq $env:ASSET_NAME })
           if ($asset.Count -ne 1) { throw "expected one $env:ASSET_NAME on the draft" }
@@ -175,5 +180,7 @@ jobs:
           if ($digest -cne $expected) { throw "draft asset differs from this build: $digest vs $expected" }
           # make_latest=false keeps the repository's "Latest" pointer on the
           # app releases; the docs send users to /releases/latest for MirrPane.
-          $published = gh api -X PATCH $releaseApi -F draft=false -F make_latest=false | ConvertFrom-Json
+          $patched = gh api -X PATCH $releaseApi -F draft=false -f make_latest=false
+          if ($LASTEXITCODE -ne 0 -or -not $patched) { throw "publishing release $tag failed" }
+          $published = $patched | ConvertFrom-Json
           if ($published.draft -or $published.tag_name -cne $tag) { throw "release $tag was not published" }
