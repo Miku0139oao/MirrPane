@@ -332,7 +332,8 @@ MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
     $hash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
     $zipSize = (Get-Item -LiteralPath $tempZip).Length / 1MB
     $tempSha = Join-Path $stagingParent ("MirrPane-$Version-win64-{0}.sha256" -f [guid]::NewGuid().ToString('N'))
-    "$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath $tempSha -Encoding ascii
+    # LF (not Set-Content's CRLF) so sha256sum -c accepts the sidecar as-is.
+    [IO.File]::WriteAllText($tempSha, "$hash  $(Split-Path -Leaf $zip)`n", [Text.ASCIIEncoding]::new())
 
     # --- publish one complete, verified output set ---------------------------
 

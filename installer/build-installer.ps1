@@ -46,7 +46,8 @@ if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed with exit code $LAS
 $setup = Join-Path $outDir "MirrPane-$Version-setup.exe"
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "installer missing at $setup" }
 $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-"$hash  MirrPane-$Version-setup.exe" | Set-Content -LiteralPath "$setup.sha256" -Encoding ascii
+# LF (not Set-Content's CRLF) so sha256sum -c accepts the sidecar as-is.
+[IO.File]::WriteAllText("$setup.sha256", "$hash  MirrPane-$Version-setup.exe`n", [Text.ASCIIEncoding]::new())
 $size = (Get-Item -LiteralPath $setup).Length / 1MB
 Write-Host ("wrote {0} ({1:N0} MB)" -f $setup, $size)
 Write-Host ("SHA256 {0}  MirrPane-{1}-setup.exe" -f $hash, $Version)
