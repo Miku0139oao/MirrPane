@@ -1,0 +1,3 @@
+# gofmt writes LF; check out Go sources the same way so formatting checks
+# and diffs are not drowned in line-ending noise on Windows.
+*.go text eol=lf

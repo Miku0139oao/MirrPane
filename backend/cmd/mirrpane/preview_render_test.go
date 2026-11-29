@@ -177,6 +177,30 @@ func TestRenderUIPreviews(t *testing.T) {
 		st := waitingState()
 		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
 	})
+	render("20-waiting-mid", 960, 640, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+	})
+	render("21-live-compact", 640, 420, func(a *mirrpaneApp) {
+		st := liveState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+	renderBlank("22-android-compact-live", 640, 420, func(a *mirrpaneApp) {
+		st := liveState()
+		st.Source = "android"
+		st.Sender = "Pixel 9"
+		st.Width, st.Height = 1920, 1080
+		st.Decoder = "ADB"
+		st.Android = &AndroidState{
+			Phase: "live", Serial: "R58M12345", Device: "Pixel 9", Width: 1920, Height: 1080,
+		}
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+		a.moreMenuOpen = true
+	})
+	render("23-live-mid", 960, 640, func(a *mirrpaneApp) {
+		st := liveState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
 }
 
 // savePreview renders one screen to <dir>/<name>.png.
@@ -185,7 +209,13 @@ func savePreview(t *testing.T, a *mirrpaneApp, name string, w, h int) {
 	// The live toolbar hides itself after a few seconds without pointer
 	// activity; a preview frame is always "now", so it is on screen.
 	a.barLastMove = time.Now()
-	img := ui.Render(a.view, w, h, 1)
+	view := ui.NewTester(a.view, w, h)
+	// The first frame flushes one-shot overlays (toasts) into the view; the
+	// clock then moves on so their fade-in finishes before the captured frame.
+	view.Frame()
+	view.Advance(300 * time.Millisecond)
+	view.Frame()
+	img := view.Image()
 	if img == nil {
 		t.Fatalf("%s: Render returned nil", name)
 	}

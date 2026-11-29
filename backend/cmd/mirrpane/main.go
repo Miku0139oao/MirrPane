@@ -31,13 +31,21 @@ func main() {
 	shmFlag := flag.String("shm", fmt.Sprintf(`Local\MirrPaneFrames-%d`, os.Getpid()), "shared-memory section for this receiver and its viewer")
 	demoFlag := flag.Bool("demo", false, "render a synthetic test picture instead of the receiver's frames (no sidecar)")
 	demoAndroid := flag.Bool("demo-android", false, "with -demo, present an Android (scrcpy) session for UI testing")
+	demoWaiting := flag.Bool("demo-waiting", false, "with -demo, start on the waiting screen instead of a live one (UI testing)")
+	demoDevices := flag.Bool("demo-devices", false, "with -demo, open the Android device dialog over the waiting screen (UI testing)")
 	demoSettings := flag.Bool("demo-settings", false, "open the settings dialog at startup (UI testing)")
 	flag.Parse()
 
 	// One receiver per logon session: a second launch focuses the running
 	// window instead of starting another sidecar that would fight over the
-	// AirPlay port and advertise a duplicate name.
-	releaseInstance, ok := acquireSingleInstance()
+	// AirPlay port and advertise a duplicate name. Demo mode is a UI-test
+	// harness that starts no sidecar, so it may run beside a live receiver
+	// instead of focusing it.
+	releaseInstance := func() {}
+	ok := true
+	if !*demoFlag {
+		releaseInstance, ok = acquireSingleInstance()
+	}
 	if !ok {
 		return
 	}
@@ -52,6 +60,8 @@ func main() {
 	}
 	app := newMirrPaneApp(installDir, frameSrc, *demoFlag)
 	app.demoAndroid = *demoAndroid && *demoFlag
+	app.demoWaiting = *demoWaiting && *demoFlag
+	app.demoDevices = *demoDevices && *demoFlag
 	app.sidecar.mapping = *shmFlag
 	if *demoSettings {
 		app.openSettings()

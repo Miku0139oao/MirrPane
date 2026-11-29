@@ -434,15 +434,23 @@ func sectionLabel(c *ui.Context, text string) {
 }
 
 // railItem builds one item inside the left Console Rail or Settings Rail:
-// 8px radius, optional 3px accent left bar when selected, never a pill.
+// 8px radius, optional 3px accent left bar when selected, never a pill. An
+// item without an action is drawn as a plain selected row, not a button, so
+// the current source is a status, not a dead control.
 func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, activeTint bool, trailing func(), onClick func()) {
-	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip()
+	interactive := onClick != nil
+	var row ui.Element
+	if interactive {
+		row = ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip()
+	} else {
+		row = ui.Row(c).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip()
+	}
 	switch {
 	case selected && activeTint:
 		row.Background(colAccent.Alpha(0.11)).Border(1, colAccent.Alpha(0.20)).TextColor(colInk)
 	case selected:
 		row.Background(colAccent.Alpha(0.12)).TextColor(colAccent)
-	case row.Hovered():
+	case interactive && row.Hovered():
 		row.Background(colHover).TextColor(colInk)
 	default:
 		row.TextColor(colMuted)
@@ -465,7 +473,7 @@ func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, active
 			trailing()
 		}
 	})
-	if row.Clicked() && onClick != nil {
+	if interactive && row.Clicked() {
 		onClick()
 	}
 }
