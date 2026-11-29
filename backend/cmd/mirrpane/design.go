@@ -4,44 +4,69 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// MirrPane's palette is one cool family: a deep navy chassis, translucent
-// glass panels, a single cyan accent — the colour of the app's mark — and
-// semantic status lamps. Parameters name the role, not the shade.
+// MirrPane's Console Rail palette: deep slate-navy ground for persistent rails,
+// slightly lifted stage with cool cyan glows, translucent navy cards, recessed
+// #050810 wells, single #38BDF8 cyan accent, and semantic status lamps.
 var (
-	colGround    = ui.Hex("#070B14")
-	colWell      = ui.Hex("#0A101E")
-	colSurface   = ui.RGBA(18, 27, 48, 0.78)
-	colPanel     = ui.Hex("#121A2E")
-	colSurfaceHi = ui.RGBA(30, 44, 76, 0.88)
-	colSurfacePr = ui.RGBA(38, 54, 92, 0.92)
-	colBorder    = ui.RGBA(148, 163, 184, 0.22)
-	colHairline  = ui.RGBA(148, 163, 184, 0.13)
-	colRim       = ui.RGBA(186, 230, 253, 0.22)
-	colInk       = ui.Hex("#F8FAFC")
-	colMuted     = ui.Hex("#94A3B8")
-	colFaint     = ui.Hex("#8A9AAE")
-	colAccent    = ui.Hex("#38BDF8")
-	colAccentHov = ui.Hex("#60A5FA")
-	colAccentPrs = ui.Hex("#0EA5E9")
-	colAccentInk = ui.Hex("#041625")
-	colOK        = ui.Hex("#34D399")
-	colDanger    = ui.Hex("#FB7185")
-	colWarn      = ui.Hex("#FBBF24")
-	colGlass     = ui.RGBA(10, 16, 30, 0.55)
-	colOverlayBg = ui.RGBA(8, 13, 26, 0.8)
-	colHudBg     = ui.RGBA(8, 13, 26, 0.72)
-	colCardBg    = ui.RGBA(255, 255, 255, 0.055)
-	colHover     = ui.RGBA(255, 255, 255, 0.08)
-	colMenuBg    = ui.Hex("#0F1728")
+	colGround       = ui.Hex("#060A12")
+	colStage        = ui.Hex("#090F1D")
+	colWell         = ui.Hex("#050810")
+	colSurface      = ui.RGBA(15, 24, 43, 0.88)
+	colSurfaceSolid = ui.Hex("#0F182B")
+	colPanel        = ui.Hex("#0D1526")
+	colSurfaceHi    = ui.Hex("#172540")
+	colSurfacePr    = ui.Hex("#1E2E4F")
+	colBorder       = ui.RGBA(148, 163, 184, 0.18)
+	colModalBorder  = ui.RGBA(148, 163, 184, 0.22)
+	colHairline     = ui.RGBA(148, 163, 184, 0.11)
+	colRim          = ui.RGBA(186, 230, 253, 0.16)
+	colInk          = ui.Hex("#F8FAFC")
+	colSecondary    = ui.Hex("#CBD5E1")
+	colMuted        = ui.Hex("#8B9BB4")
+	colFaint        = ui.Hex("#64748B")
+	colAccent       = ui.Hex("#38BDF8")
+	colAccentHov    = ui.Hex("#60A5FA")
+	colAccentPrs    = ui.Hex("#0EA5E9")
+	colAccentInk    = ui.Hex("#041625")
+	colOK           = ui.Hex("#34D399")
+	colDanger       = ui.Hex("#FB7185")
+	colWarn         = ui.Hex("#FBBF24")
+	colGlass        = ui.RGBA(8, 13, 24, 0.88)
+	colHudBg        = ui.RGBA(8, 13, 24, 0.86)
+	colOverlayBg    = ui.RGBA(13, 21, 38, 0.92)
+	colStageWell    = ui.RGBA(6, 10, 18, 0.55)
+	colGuideBg      = ui.RGBA(6, 10, 18, 0.45)
+	colCardBg       = ui.RGBA(255, 255, 255, 0.05)
+	colHover        = ui.RGBA(255, 255, 255, 0.07)
+	colMenuBg       = ui.Hex("#0D1526")
+)
+
+const (
+	fontDisplay = "Segoe UI Variable Display, Microsoft JhengHei UI"
+	fontText    = "Segoe UI Variable Text, Microsoft JhengHei UI"
+	fontMono    = "Cascadia Mono, Consolas"
+)
+
+// Direction A radius scale: 6 for step badges, 8 for icon buttons and rail items,
+// 10 for buttons/inputs/rows, 12 for wells/step groups/menus, 18 for cards,
+// 20 for modals. Pills (999) are strictly reserved for status chips and the
+// live toolbar capsule.
+const (
+	radiusBadge   = 6
+	radiusIcon    = 8
+	radiusControl = 10
+	radiusMenu    = 12
+	radiusCard    = 18
+	radiusModal   = 20
 )
 
 func mirrpaneTheme() *ui.Theme {
 	t := ui.DarkTheme()
 	t.Background = colGround
-	// Controls sit in the well colour, inset into the glass panels.
+	// Controls sit in the well colour, inset into the surface panels.
 	t.Surface = colWell
-	t.SurfaceHover = ui.Hex("#16203A")
-	t.SurfacePressed = ui.Hex("#1E2C4C")
+	t.SurfaceHover = colSurfaceHi
+	t.SurfacePressed = colSurfacePr
 	t.Border = colBorder
 	t.Text = colInk
 	t.TextMuted = colMuted
@@ -49,13 +74,15 @@ func mirrpaneTheme() *ui.Theme {
 	t.AccentHover = colAccentHov
 	t.AccentPressed = colAccentPrs
 	t.AccentText = colAccentInk
+	t.InactiveAccent = colAccent
 	t.Danger = colDanger
 	t.Warning = colWarn
 	t.Success = colOK
 	t.Focus = ui.RGBA(56, 189, 248, 0.7)
-	t.Radius = 10
+	t.Radius = radiusControl
 	t.Spacing = 4
-	t.Inverse = ui.Hex("#16203A")
+	t.Font = fontText
+	t.Inverse = colSurfaceHi
 	t.InverseText = colInk
 	t.Scrollbar = ui.RGBA(148, 163, 184, 0.22)
 	t.ScrollbarStyle = ui.ScrollbarStyle{ThumbWidth: 5, Thumb: ui.RGBA(148, 163, 184, 0.26), Hover: ui.RGBA(148, 163, 184, 0.4)}
@@ -107,8 +134,7 @@ var icons = struct {
 	androidNav: svgIcon(`<rect x="3.5" y="6" width="17" height="13" rx="2.6"/><path d="M8 2.8 10 6M16 2.8 14 6"/><circle cx="9" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="0.9" fill="currentColor" stroke="none"/>`),
 }
 
-// brandMark is the app's logo, drawn in its own colours: the amber monitor
-// with the cream phone in front, as assets/logo.png has them.
+// brandMark is the app's logo: cyan monitor with crisp white phone in front.
 var brandMark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
 <rect x="18" y="10" width="40" height="28" rx="7" fill="none" stroke="#38BDF8" stroke-width="4.5"/>
 <rect x="6" y="23" width="18" height="31" rx="5.5" fill="#0A101E" stroke="#E8F1FF" stroke-width="4.5"/>
@@ -117,85 +143,106 @@ var brandMark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" 
 
 // ---------- shared building blocks ----------
 
-// heroRoot is the full-window ground of the idle screens: soft cool light
-// falling through the navy from the top-left, and deep shade at the edges.
-// The blobs stay behind everything the screen adds after this.
-func heroRoot(c *ui.Context) ui.Element {
-	root := ui.Column(c).Fill().Background(colGround)
-	root.Children(func() {
-		ui.Box(c).Absolute().Left(-180).Top(-380).Width(1080).Height(760).Radius(520).
-			Background(ui.RGBA(14, 116, 144, 0.30)).Blur(90).PassThrough()
-		ui.Box(c).Absolute().Right(-320).Top(120).Width(860).Height(700).Radius(420).
-			Background(ui.RGBA(30, 64, 175, 0.22)).Blur(90).PassThrough()
-		ui.Box(c).Absolute().Left(180).Bottom(-380).Width(900).Height(620).Radius(400).
-			Background(ui.RGBA(56, 189, 248, 0.10)).Blur(80).PassThrough()
+// stageGlowLayer paints the two cool cyan radial glows over colStage, sitting
+// behind all flow siblings via ZIndex(-1) without offscreen blur overhead.
+func stageGlowLayer(c *ui.Context) {
+	ui.Box(c).Absolute().Fill().PassThrough().ZIndex(-1).Children(func() {
+		ui.Box(c).Absolute().Fill().PassThrough().RadialGradient(ui.RadialGradient{
+			Center: ui.Point{X: 0.26, Y: 0.10},
+			Radius: 560,
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(14, 116, 144, 0.20), At: 0},
+				{Color: ui.Transparent, At: 0.70},
+			},
+		})
+		ui.Box(c).Absolute().Fill().PassThrough().RadialGradient(ui.RadialGradient{
+			Center: ui.Point{X: 0.88, Y: 0.82},
+			Radius: 520,
+			Stops: []ui.GradientStop{
+				{Color: ui.RGBA(2, 132, 199, 0.11), At: 0},
+				{Color: ui.Transparent, At: 0.72},
+			},
+		})
 	})
+}
+
+// heroRoot is the full-window stage canvas for compact idle screens.
+func heroRoot(c *ui.Context) ui.Element {
+	root := ui.Column(c).Fill().Background(colStage)
+	root.Children(func() { stageGlowLayer(c) })
 	return root
 }
 
-// brandTile shows the logo in a floating glass tile, the anchor of every idle
-// screen.
+// stageSurface is the right-hand main canvas beside the Console Rail.
+func stageSurface(c *ui.Context) ui.Element {
+	stage := ui.Box(c).Grow(1).FillHeight().Background(colStage).Clip()
+	stage.Children(func() { stageGlowLayer(c) })
+	return stage
+}
+
+// brandTile shows the logo in a solid-navy crisp-rimmed tile.
 func brandTile(c *ui.Context, size float32) {
-	ui.Box(c).Width(size).Height(size).Radius(size*0.28).Background(colSurface).
+	ui.Box(c).Width(size).Height(size).Radius(size*0.275).Background(colSurfaceSolid).
 		Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
-		Shadow(0, 18, 44, 0, ui.RGBA(0, 0, 0, 0.55)).Center().
+		Shadow(0, 10, 24, 0, ui.RGBA(0, 0, 0, 0.45)).Center().Shrink(0).
 		Children(func() {
-			ui.Image(c, brandMark).Width(size * 0.58).Height(size * 0.58)
+			ui.Image(c, brandMark).Width(size * 0.6).Height(size * 0.6)
 		})
 }
 
 // statusDot is the small coloured lamp that marks a screen's state.
 func statusDot(c *ui.Context, col ui.Color, size float32) ui.Element {
-	return ui.Box(c).Width(size).Height(size).Radius(size/2).Background(col).
-		Shadow(0, 0, 9, 2, col.Alpha(0.5))
+	return ui.Box(c).Width(size).Height(size).Radius(size/2).Background(col).Shrink(0).
+		Shadow(0, 0, 8, 1, col.Alpha(0.5))
 }
 
 // pill is a rounded status chip.
 func pill(c *ui.Context, text string, accent ui.Color) {
-	ui.Text(c, text).FontSize(11.5).Bold().TextColor(accent).
-		Padding(3.5, 10).Radius(999).Background(accent.Alpha(0.14)).
-		Border(1, accent.Alpha(0.3)).SingleLine()
+	ui.Text(c, text).FontSize(11.5).FontWeight(600).TextColor(accent).
+		Padding(3, 10).Radius(999).Background(accent.Alpha(0.12)).
+		Border(1, accent.Alpha(0.28)).SingleLine()
 }
 
-// statusPill is a pill with a lamp inside, for the hero screens.
+// statusPill is a pill with a lamp inside, for stage status readouts.
 func statusPill(c *ui.Context, text string, accent ui.Color) {
-	ui.Row(c).Gap(7).AlignItems(ui.Center).Padding(5, 11).Radius(999).
-		Background(accent.Alpha(0.1)).Border(1, accent.Alpha(0.26)).Children(func() {
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(5, 12).Radius(999).
+		Background(accent.Alpha(0.10)).Border(1, accent.Alpha(0.26)).Children(func() {
 		statusDot(c, accent, 7)
-		ui.Text(c, text).FontSize(12).Bold().TextColor(accent)
+		ui.Text(c, text).FontSize(12).FontWeight(600).TextColor(accent).SingleLine()
 	})
 }
-
-// A quiet radius scale runs through the app: 8 for icon controls, 10 for
-// buttons and inputs, 12 for menus, 18 for cards. Pills (999) are reserved
-// for status chips and the live toolbar capsule, which are shapes, not
-// decorations.
-const (
-	radiusControl = 10
-	radiusIcon    = 8
-	radiusMenu    = 12
-	radiusCard    = 18
-)
 
 // softButton is a secondary action with a quiet face.
 func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, onClick func()) bool {
 	b := ui.ButtonBase(c.Key(key)).Padding(8, 15).Radius(radiusControl).Gap(7)
 	fg := colInk
+	bg := colCardBg
+	border := colBorder
 	if danger {
 		fg = colDanger
+		bg = colDanger.Alpha(0.06)
+		border = colDanger.Alpha(0.28)
 	}
-	b.Background(colCardBg).Border(1, colBorder).TextColor(fg)
+	b.Background(bg).Border(1, border).TextColor(fg)
 	if b.Hovered() {
-		b.Background(ui.RGBA(255, 255, 255, 0.085))
+		if danger {
+			b.Background(colDanger.Alpha(0.12))
+		} else {
+			b.Background(ui.RGBA(255, 255, 255, 0.085))
+		}
 	}
 	if b.Pressed() {
-		b.Background(ui.RGBA(255, 255, 255, 0.12))
+		if danger {
+			b.Background(colDanger.Alpha(0.18))
+		} else {
+			b.Background(ui.RGBA(255, 255, 255, 0.12))
+		}
 	}
 	b.Children(func() {
 		if ic != nil {
 			ui.Icon(c, ic).Width(15).Height(15)
 		}
-		ui.Text(c, label).FontSize(12.5)
+		ui.Text(c, label).FontSize(12.5).FontWeight(500).SingleLine()
 	})
 	clicked := b.Clicked()
 	if clicked && onClick != nil {
@@ -206,7 +253,6 @@ func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, o
 
 // primaryButton is the one accented action of a screen.
 func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick func()) bool {
-	// A cyan-to-blue button, the one accented action of a screen.
 	b := ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(radiusControl)
 	from, to := colAccent, colAccentHov
 	if b.Pressed() {
@@ -221,7 +267,7 @@ func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick fun
 			if ic != nil {
 				ui.Icon(c, ic).Width(15).Height(15)
 			}
-			ui.Text(c, label).FontSize(12.5).Bold()
+			ui.Text(c, label).FontSize(12.5).Bold().SingleLine()
 		})
 	})
 	clicked := b.Clicked()
@@ -231,14 +277,12 @@ func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick fun
 	return clicked
 }
 
-// iconButton is a bare icon control for the live bar and window chrome. Its
-// look is drawn here, because the theme's button face would cover the video
-// with a slab on every frame.
-func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger bool) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Padding(7).Radius(radiusIcon)
+// iconButtonSized builds a bare icon control with custom padding.
+func iconButtonSized(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger bool, pad float32) ui.Element {
+	b := ui.ButtonBase(c.Key(key)).Padding(pad).Radius(radiusIcon)
 	switch {
 	case active:
-		b.Background(colAccent.Alpha(0.16)).TextColor(colAccent)
+		b.Background(colAccent.Alpha(0.15)).TextColor(colAccent)
 		if b.Hovered() {
 			b.Background(colAccent.Alpha(0.24))
 		}
@@ -248,7 +292,7 @@ func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger b
 			b.Background(colDanger.Alpha(0.14))
 		}
 		if b.Pressed() {
-			b.Background(colDanger.Alpha(0.2))
+			b.Background(colDanger.Alpha(0.20))
 		}
 	default:
 		b.TextColor(colMuted)
@@ -268,10 +312,45 @@ func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger b
 	return b
 }
 
-// idleChrome is the floating window-control cluster shared by all idle
-// screens, so a hero screen has no heavy title bar.
+// iconButton is a bare icon control for the live capsule and window chrome.
+func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger bool) ui.Element {
+	return iconButtonSized(c, key, ic, tip, active, danger, 7)
+}
+
+// iconCaretButton is an icon button with a trailing mini chevron caret, used for
+// the display-adjustment popover trigger on the live capsule.
+func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool, pad float32) ui.Element {
+	b := ui.ButtonBase(c.Key(key)).Padding(pad, pad, pad, pad+1).Gap(3).Radius(radiusIcon)
+	if active {
+		b.Background(colAccent.Alpha(0.15)).TextColor(colAccent)
+		if b.Hovered() {
+			b.Background(colAccent.Alpha(0.24))
+		}
+	} else {
+		b.TextColor(colMuted)
+		if b.Hovered() {
+			b.Background(colHover)
+			b.TextColor(colInk)
+		}
+		if b.Pressed() {
+			b.Background(ui.RGBA(255, 255, 255, 0.12))
+		}
+	}
+	if tip != "" {
+		b.Tooltip(tip)
+		b.Label(tip)
+	}
+	b.Children(func() {
+		ui.Icon(c, ic).Width(17).Height(17)
+		ui.Icon(c, icons.chevron).Width(11).Height(11).TextColor(colorIf(active, colAccent, colFaint))
+	})
+	return b
+}
+
+// idleChrome is the top-right window-control cluster shared by all idle screens.
 func (a *mirrpaneApp) idleChrome(c *ui.Context) {
-	ui.Row(c).Absolute().Top(14).Right(16).Gap(2).ZIndex(80).Children(func() {
+	ui.Row(c).Absolute().Top(16).Right(18).Padding(4).Gap(4).Radius(radiusControl).
+		Background(colStageWell).Border(1, colHairline).ZIndex(80).Children(func() {
 		if iconButton(c, "chrome-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).Clicked() {
 			a.toggleAlwaysOnTop()
 		}
@@ -287,21 +366,21 @@ func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 	})
 }
 
-// vrule separates groups of controls in the live bar.
+// vrule separates groups of controls in the live capsule.
 func vrule(c *ui.Context) {
-	ui.Box(c).Width(1).Height(18).Background(ui.RGBA(148, 163, 184, 0.2)).MarginX(3)
+	ui.Box(c).Width(1).Height(18).Background(ui.RGBA(148, 163, 184, 0.20)).MarginX(3)
 }
 
 // menuPanel styles a popover menu's panel.
 func menuPanel(panel ui.Element) {
 	panel.Padding(6).Gap(2).Radius(radiusMenu).Background(colMenuBg).
-		Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
+		Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim).
 		Shadow(0, 20, 50, 0, ui.RGBA(0, 0, 0, 0.55))
 }
 
 // menuItem is one row of a popover menu.
 func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, danger bool, action func()) bool {
-	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(7, 9).Radius(8).Gap(9)
+	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(7, 9).Radius(radiusIcon).Gap(9)
 	fg := colInk
 	if danger {
 		fg = colDanger
@@ -316,7 +395,7 @@ func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, d
 		}
 		ui.Text(c, label).FontSize(13).Grow(1).SingleLine()
 		if hint != "" {
-			ui.Text(c, hint).FontSize(11).TextColor(colFaint)
+			ui.Text(c, hint).Font(fontMono).FontSize(11).TextColor(colFaint)
 		}
 		if checked {
 			ui.Icon(c, icons.check).Width(14).Height(14).TextColor(colAccent)
@@ -329,16 +408,14 @@ func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, d
 	return clicked
 }
 
-// masthead anchors the app's identity at an idle screen's top-left: the mark
-// in a small glass tile beside the wordmark and its overline. It is a corner
-// signature, not a centred hero.
+// masthead anchors the app's identity in the console rail or compact top-left.
 func masthead(c *ui.Context, subtitle string) {
 	ui.Row(c).Gap(11).AlignItems(ui.Center).Children(func() {
 		brandTile(c, 40)
 		ui.Column(c).Gap(2).Children(func() {
-			ui.Text(c, "鏡屏").Font("Segoe UI Variable Display").FontSize(20).Bold().
-				TextColor(colInk).LetterSpacing(0.4)
-			ui.Text(c, subtitle).FontSize(10).TextColor(colFaint).LetterSpacing(1.5)
+			ui.Text(c, "鏡屏").Font(fontDisplay).FontSize(19).Bold().
+				TextColor(colInk).LetterSpacing(0.4).SingleLine()
+			ui.Text(c, subtitle).FontSize(10).TextColor(colFaint).LetterSpacing(1.4).SingleLine()
 		})
 	})
 }
@@ -351,33 +428,59 @@ func statusLine(c *ui.Context, text string, accent ui.Color) {
 	})
 }
 
-// guideStep is one numbered step of the connection guide.
-func guideStep(c *ui.Context, n, text string) {
-	ui.Row(c).Gap(10).AlignItems(ui.Start).Children(func() {
-		ui.Box(c).Width(20).Height(20).Radius(6).Background(colAccent.Alpha(0.1)).
-			Border(1, colAccent.Alpha(0.25)).Center().Children(func() {
-			ui.Text(c, n).Font("Cascadia Mono").FontSize(10.5).TextColor(colAccent)
-		})
-		ui.Text(c, text).FontSize(12.5).TextColor(colMuted).Grow(1)
-	})
-}
-
-// sectionLabel is the small muted heading of a settings section.
+// sectionLabel is the small muted overline heading of a section.
 func sectionLabel(c *ui.Context, text string) {
-	ui.Text(c, text).FontSize(11).Bold().TextColor(colFaint).LetterSpacing(1.4)
+	ui.Text(c, text).FontSize(10.5).Bold().TextColor(colFaint).LetterSpacing(1.4)
 }
 
-// card is the surface card used by the hero screens.
+// railItem builds one item inside the left Console Rail or Settings Rail:
+// 8px radius, optional 3px accent left bar when selected, never a pill.
+func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, activeTint bool, trailing func(), onClick func()) {
+	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip()
+	switch {
+	case selected && activeTint:
+		row.Background(colAccent.Alpha(0.11)).Border(1, colAccent.Alpha(0.20)).TextColor(colInk)
+	case selected:
+		row.Background(colAccent.Alpha(0.12)).TextColor(colAccent)
+	case row.Hovered():
+		row.Background(colHover).TextColor(colInk)
+	default:
+		row.TextColor(colMuted)
+	}
+	row.Children(func() {
+		if selected {
+			ui.Box(c).Absolute().Left(0).Top(7).Bottom(7).Width(3).
+				Radius(0, 3, 3, 0).Background(colAccent)
+		}
+		if ic != nil {
+			ui.Icon(c, ic).Width(16).Height(16)
+		}
+		txt := ui.Text(c, label).FontSize(13).Grow(1).SingleLine()
+		if selected && !activeTint {
+			txt.FontWeight(600)
+		} else {
+			txt.FontWeight(500)
+		}
+		if trailing != nil {
+			trailing()
+		}
+	})
+	if row.Clicked() && onClick != nil {
+		onClick()
+	}
+}
+
+// card is the surface card used by the stage screens.
 func card(c *ui.Context, width float32) ui.Element {
-	return ui.Column(c).Width(width).Padding(24).Gap(16).Radius(radiusCard).
+	return ui.Column(c).Width(width).Padding(26, 28).Gap(20).Radius(radiusCard).
 		Background(colSurface).Border(1, colBorder).
 		InsetShadow(0, 1, 0, 0, colRim).
-		Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.55))
+		Shadow(0, 24, 60, 0, ui.RGBA(0, 0, 0, 0.50))
 }
 
-// well is a recessed container: the chassis colour inside a panel.
+// well is a recessed container: #050810 inside a surface panel.
 func well(c *ui.Context) ui.Element {
-	return ui.Column(c).Background(colWell).Border(1, colHairline).Radius(12)
+	return ui.Column(c).Background(colWell).Border(1, colHairline).Radius(radiusMenu)
 }
 
 // colorIf picks one of two colours.
