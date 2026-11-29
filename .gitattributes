@@ -1,3 +1,7 @@
 # gofmt writes LF; check out Go sources the same way so formatting checks
 # and diffs are not drowned in line-ending noise on Windows.
 *.go text eol=lf
+
+# The FFmpeg runtime build script runs under MSYS2 bash; a CRLF checkout
+# would break it.
+*.sh text eol=lf

@@ -1,0 +1,179 @@
+name: FFmpeg runtime
+
+# Builds and publishes the pinned minimal FFmpeg shared runtime that MirrPane
+# loads (H.264 + AAC decode, D3D11VA, swscale, swresample). A published runtime
+# release is immutable: changing FFMPEG_COMMIT, BUILD_ID, RUNTIME_TAG or
+# ASSET_NAME means a new tag, and backend/internal/ffmpeg/runtime.go must be
+# updated in a pull request before the app can use it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FFMPEG_COMMIT: ae9f4540cb6a549118aacef8361dc2f8da9d5f4a
+  BUILD_ID: N-129166-gae9f4540cb-20261130
+  RUNTIME_TAG: ffmpeg-runtime-ae9f4540cb-20261130
+  # The archive root is the runtime directory the app installs as-is: the
+  # four DLLs plus LICENSE.txt and COPYING at the top level, exactly how
+  # runtime.go's extract() expects a shared build.
+  ASSET_NAME: MirrPane-ffmpeg-N-129166-gae9f4540cb-20261130-win64.zip
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            git
+            make
+            sed
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-nasm
+
+      - name: Build the minimal FFmpeg runtime
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          export OUT_DIR="$(cygpath -u "$GITHUB_WORKSPACE")/out"
+          bash scripts/ffmpeg-runtime/build.sh
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Check the DLL names match the app pin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manager = Get-Content -LiteralPath 'backend/internal/ffmpeg/runtime.go' -Raw
+          if ($manager -notmatch 'var DLLs = \[\.\.\.\]string\{([^}]*)\}') { throw 'cannot read the DLLs list from runtime.go' }
+          $expected = @($Matches[1] -split ',' | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+          $actual = @(Get-ChildItem -LiteralPath 'out/bin' -Filter '*.dll' | ForEach-Object Name)
+          $diff = Compare-Object $expected $actual
+          if ($diff) {
+            $diff | Format-Table | Out-String | Write-Host
+            throw 'built DLLs do not match backend/internal/ffmpeg/runtime.go'
+          }
+
+      - name: Verify the decoders against this runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MIRRPANE_FFMPEG_DIR = Join-Path $env:GITHUB_WORKSPACE 'out\bin'
+          Push-Location backend
+          go test ./internal/decode/ ./internal/audio/
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+      - name: Assemble the release asset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Stage a flat runtime directory: the archive root is exactly what
+          # the app installs beside its executable, so the zip also works when
+          # unpacked by hand into a MIRRPANE_FFMPEG_DIR directory.
+          $stage = Join-Path $env:GITHUB_WORKSPACE 'asset'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item -Path 'out\bin\*.dll' -Destination $stage
+          # extract() renames LICENSE.txt to COPYING; ship both names so the
+          # unpacked zip satisfies the app's installed-runtime check as-is.
+          Copy-Item -LiteralPath 'out\LICENSE.txt' -Destination (Join-Path $stage 'LICENSE.txt')
+          Copy-Item -LiteralPath 'out\LICENSE.txt' -Destination (Join-Path $stage 'COPYING')
+          $info = @"
+          MirrPane minimal FFmpeg shared runtime
+          Build ID: $env:BUILD_ID
+          FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/$env:FFMPEG_COMMIT
+          Built by: https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/.github/workflows/ffmpeg-runtime.yml
+          Build script: https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/scripts/ffmpeg-runtime/build.sh
+          Configure: --arch=x86_64 --target-os=mingw32 --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect --disable-avdevice --disable-avfilter --disable-avformat --enable-d3d11va --enable-decoder=h264 --enable-decoder=aac --enable-parser=h264 --enable-hwaccel=h264_d3d11va --enable-hwaccel=h264_d3d11va2 --enable-shared --disable-static --enable-w32threads --extra-ldflags=-static-libgcc
+          Components: H.264 decoder and parser (D3D11VA and software), AAC decoder, swscale, swresample
+          License: LGPL version 2.1 or later (see COPYING)
+          Toolchain: MSYS2 MINGW64 (mingw-w64-x86_64-gcc, nasm), built $([DateTime]::UtcNow.ToString('yyyy-MM-dd'))
+          "@
+          Set-Content -LiteralPath (Join-Path $stage 'BUILDINFO.txt') -Value $info -Encoding utf8
+          $files = @(Get-ChildItem -LiteralPath $stage -File | Sort-Object Name)
+          $lines = foreach ($f in $files) {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $f.Name
+          }
+          Set-Content -LiteralPath (Join-Path $stage 'SHA256SUMS') -Value $lines -Encoding ascii
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $env:ASSET_NAME -CompressionLevel Optimal
+          $hash = (Get-FileHash -LiteralPath $env:ASSET_NAME -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:ASSET_NAME" | Set-Content -LiteralPath "$env:ASSET_NAME.sha256" -Encoding ascii
+          "Asset SHA256: $hash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Publish the runtime release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = $env:RUNTIME_TAG
+          $repoApi = "repos/$env:GITHUB_REPOSITORY"
+          $probe = & gh api "$repoApi/releases/tags/$tag" 2>&1
+          $release = $null
+          if ($LASTEXITCODE -eq 0) {
+            $existing = ($probe | Out-String) | ConvertFrom-Json
+            if (-not $existing.draft) {
+              $names = @($existing.assets | ForEach-Object { $_.name }) -join ', '
+              throw "release $tag is already published (assets: $names). Published runtimes are immutable; bump BUILD_ID/RUNTIME_TAG and update backend/internal/ffmpeg/runtime.go in a pull request."
+            }
+            # A failed earlier run left a draft (a later step may verify or
+            # publish it); reuse it instead of refusing to run. The draft is
+            # still made of this run's rebuilt asset, so re-upload below
+            # replaces any stale names.
+            $release = $existing
+            Write-Host "reusing draft release $($release.id) for $tag"
+          } elseif (($probe | Out-String) -notmatch 'HTTP 404') {
+            throw "could not query release $tag`: $probe"
+          }
+          if (-not $release) {
+            # Runtime releases must not capture the repository's "Latest"
+            # pointer; the docs send users to /releases/latest for the app.
+            $body = @"
+          Pinned minimal FFmpeg shared runtime for MirrPane.
+
+          - FFmpeg source: FFmpeg/FFmpeg@$env:FFMPEG_COMMIT (LGPL version 2.1 or later)
+          - Components: H.264 decoder and parser (D3D11VA and software), AAC decoder, swscale, swresample
+          - Built by .github/workflows/ffmpeg-runtime.yml; published assets are immutable.
+
+          The app pins this asset by SHA-256 in backend/internal/ffmpeg/runtime.go and verifies it again on every download.
+          "@
+            $release = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:GITHUB_SHA" -f "name=FFmpeg runtime $tag" -F make_latest=false -F draft=true -f "body=$body" | ConvertFrom-Json
+            if (-not $release.draft -or $release.tag_name -cne $tag) { throw "expected an unpublished draft for $tag" }
+          }
+          $releaseApi = "$repoApi/releases/$($release.id)"
+          $assetPath = Join-Path (Get-Location) $env:ASSET_NAME
+          $shaPath = Join-Path (Get-Location) "$($env:ASSET_NAME).sha256"
+          $expected = 'sha256:' + (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          gh release upload $tag $assetPath $shaPath --clobber
+          $release = gh api $releaseApi | ConvertFrom-Json
+          $asset = @($release.assets | Where-Object { $_.name -ceq $env:ASSET_NAME })
+          if ($asset.Count -ne 1) { throw "expected one $env:ASSET_NAME on the draft" }
+          $digest = $asset[0].digest
+          if (-not $digest) {
+            $downloadDir = [IO.Directory]::CreateTempSubdirectory('MirrPane-verify').FullName
+            try {
+              gh release download $tag --pattern $env:ASSET_NAME --dir $downloadDir
+              $digest = 'sha256:' + (Get-FileHash -LiteralPath (Join-Path $downloadDir $env:ASSET_NAME)).Hash.ToLowerInvariant()
+            } finally {
+              [IO.File]::Delete((Join-Path $downloadDir $env:ASSET_NAME))
+              [IO.Directory]::Delete($downloadDir)
+            }
+          }
+          if ($digest -cne $expected) { throw "draft asset differs from this build: $digest vs $expected" }
+          # make_latest=false keeps the repository's "Latest" pointer on the
+          # app releases; the docs send users to /releases/latest for MirrPane.
+          $published = gh api -X PATCH $releaseApi -F draft=false -F make_latest=false | ConvertFrom-Json
+          if ($published.draft -or $published.tag_name -cne $tag) { throw "release $tag was not published" }

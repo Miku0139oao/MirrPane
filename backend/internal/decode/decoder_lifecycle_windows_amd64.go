@@ -78,7 +78,7 @@ func (d *Decoder) attachHardware(codec uintptr) string {
 	for i := int32(0); ; i++ {
 		config := f.getHWConfig(codec, i)
 		if config == nil {
-			return "the FFmpeg H.264 decoder offers no D3D11VA configuration"
+			return "the FFmpeg build has no D3D11VA configuration the app can use (rebuild it with h264_d3d11va2)"
 		}
 		if config.Methods&hwDeviceContext == 0 || config.DeviceType != deviceD3D11VA {
 			continue
