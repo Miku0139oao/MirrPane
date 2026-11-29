@@ -88,7 +88,10 @@ MirrPane/
 │   ├── go.mod
 │   └── go.sum
 ├── assets/                     # 專案標誌、Windows 圖示與系統架構圖
+├── design/
+│   └── console-rail/           # 0.7.0 採用的 UI 設計記錄：三方向原型與 Token／mygo 對應規格
 ├── scripts/
+│   ├── capture-docs.ps1        # 以 -demo 模式從真實視窗重拍 docs/images 的五張文件截圖
 │   ├── fetch-ffmpeg.ps1        # 偵測或下載固定版本 Windows x64 FFmpeg shared build (SHA256)
 │   ├── generate-app-icon.ps1   # 從 assets/logo.png 產生多尺寸 ICO 與執行檔圖示資源
 │   ├── generate-ffmpeg-abi.ps1 # 產生 FFmpeg ABI 綁定相關定義
@@ -155,6 +158,19 @@ MirrPane/
    ```powershell
    .\package.ps1
    ```
+
+4. **更新文件截圖**（選用，於專案根目錄執行）：
+
+   ```powershell
+   cd backend
+   $version = (Get-Content ..\VERSION -Raw).Trim()
+   go build -ldflags "-X main.appVersion=$version" -o ..\dist\MirrPane-demo\MirrPane.exe ./cmd/mirrpane
+   cd ..
+   .\scripts\capture-docs.ps1
+   ```
+
+   Demo 模式不啟動接收器，可與執行中的鏡屏並存；腳本會以真實視窗重拍 `docs\images` 的五張圖（等待、鏡像中、設定、Android 裝置、Android 鏡像）。
+
 
    版本預設讀取 `VERSION`；`-Version 0.0.0-test1` 可產生獨立測試版。輸出為 `dist\鏡屏-<version>\`（可直接執行）與 `dist\MirrPane-<version>-win64.zip`、`.sha256`。每次打包都在獨立的 `dist\.staging` 資料夾中重新建置（Go 建置快取會依內容跳過未變更的工作），不會覆寫共用的建置輸出；`-SkipBuild` 僅為相容舊命令列而接受，仍會執行快取建置。打包不會覆寫正在執行的資料夾；重新打包既有資料夾時，會保留其 `config\`、`logs\`、`screenshots\` 與其他未知使用者檔案（包含舊版 `backend\` 內新增的檔案），並將舊安裝移至 `dist\.staging\previous-*` 備份。加上 `-Lite` 可另產不含 FFmpeg 的精簡包（`MirrPane-<version>-win64-lite.zip`，首次啟動自動下載 runtime 到 `ffmpeg\`）；`installer\build-installer.ps1 -Version <version>` 以 Inno Setup 6 產生 `MirrPane-<version>-setup.exe`（需要 `winget install --id JRSoftware.InnoSetup -e` 或 CI 的 Chocolatey 安裝）。
 

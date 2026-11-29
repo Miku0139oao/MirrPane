@@ -89,7 +89,10 @@ MirrPane/
 │   ├── go.mod
 │   └── go.sum
 ├── assets/                     # Project logo, Windows icon, and system architecture diagrams
+├── design/
+│   └── console-rail/           # UI design record for 0.7.0: the three direction prototypes plus token and mygo mapping specs
 ├── scripts/
+│   ├── capture-docs.ps1        # Retake the five docs/images screenshots from the real window in -demo mode
 │   ├── fetch-ffmpeg.ps1        # Detect or download the pinned Windows x64 shared build (SHA256)
 │   ├── generate-app-icon.ps1   # Generate the Windows ICO and executable icon resource from assets/logo.png
 │   ├── generate-ffmpeg-abi.ps1 # Generate FFmpeg ABI definitions
@@ -158,6 +161,19 @@ MirrPane/
    ```
 
    The version defaults to `VERSION`; `-Version 0.0.0-test1` produces a separate test build. Output is the runnable folder `dist\鏡屏-<version>\` plus `dist\MirrPane-<version>-win64.zip` and its `.sha256`. Every package builds inside a unique `dist\.staging` folder (Go's content-addressed build cache skips unchanged work), so shared build outputs are never overwritten. `-SkipBuild` is accepted for compatibility with older command lines but still runs the cached builds. Packaging never replaces a folder that is currently running; re-packaging an existing install preserves its `config\`, `logs\`, `screenshots\`, and unknown user files (including additions under a legacy `backend\` folder), and keeps the old install as a `dist\.staging\previous-*` backup. Add `-Lite` for a package without FFmpeg (`MirrPane-<version>-win64-lite.zip`; the runtime downloads into `ffmpeg\` on first launch). `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with Inno Setup 6 (install it with `winget install --id JRSoftware.InnoSetup -e`, or let CI install it via Chocolatey).
+
+4. **Refresh the documentation screenshots** (optional, from the repository root):
+
+   ```powershell
+   cd backend
+   $version = (Get-Content ..\VERSION -Raw).Trim()
+   go build -ldflags "-X main.appVersion=$version" -o ..\dist\MirrPane-demo\MirrPane.exe ./cmd/mirrpane
+   cd ..
+   .\scripts\capture-docs.ps1
+   ```
+
+   Demo mode starts no receiver, so it can run beside a live MirrPane; the script retakes the five `docs\images` screenshots (waiting, live, settings, Android devices, Android mirroring) from the real window.
+
 
 ### Validation
 
