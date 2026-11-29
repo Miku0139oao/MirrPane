@@ -57,6 +57,34 @@ func openSharedTestTexture(t testing.TB, d *comObject, handle uintptr) *comObjec
 	return texture
 }
 
+// TestD3D11VAConfigurationPresent requires the loaded FFmpeg build to offer the
+// h264_d3d11va2 hardware configuration. The D3D11 zero-copy path needs the
+// AV_PIX_FMT_D3D11 layout (HW_DEVICE_CTX, device type D3D11VA); a build that
+// only ships the legacy h264_d3d11va (AV_PIX_FMT_D3D11VA_VLD) silently forces
+// every frame through software decoding. The GPU test below skips when no
+// adapter is usable, so without this check a decoder-less build would report
+// success.
+func TestD3D11VAConfigurationPresent(t *testing.T) {
+	f, err := loadFFmpeg()
+	if err != nil {
+		t.Fatalf("load FFmpeg: %v", err)
+	}
+	codec := f.findDecoder(codecH264)
+	if codec == 0 {
+		t.Fatal("h264 decoder unavailable")
+	}
+	for i := int32(0); ; i++ {
+		config := f.getHWConfig(codec, i)
+		if config == nil {
+			break
+		}
+		if config.Methods&hwDeviceContext != 0 && config.DeviceType == deviceD3D11VA {
+			return
+		}
+	}
+	t.Fatal("the FFmpeg build offers no D3D11VA (AV_PIX_FMT_D3D11) hwaccel; the runtime was built without h264_d3d11va2")
+}
+
 // TestDecoderD3D11ZeroCopyAndCrossDeviceImport exercises the full real-GPU
 // D3D11VA -> ID3D11VideoProcessor -> DXGI shared handle -> cross-device
 // OpenSharedResource + ReadbackSlotGPU path.
