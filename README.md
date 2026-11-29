@@ -88,8 +88,6 @@ MirrPane/
 │   ├── go.mod
 │   └── go.sum
 ├── assets/                     # 專案標誌、Windows 圖示與系統架構圖
-├── design/
-│   └── console-rail/           # 0.7.0 採用的 UI 設計記錄：三方向原型與 Token／mygo 對應規格
 ├── scripts/
 │   ├── capture-docs.ps1        # 以 -demo 模式從真實視窗重拍 docs/images 的五張文件截圖
 │   ├── fetch-ffmpeg.ps1        # 偵測或下載固定版本 Windows x64 FFmpeg shared build (SHA256)

@@ -89,8 +89,6 @@ MirrPane/
 │   ├── go.mod
 │   └── go.sum
 ├── assets/                     # Project logo, Windows icon, and system architecture diagrams
-├── design/
-│   └── console-rail/           # UI design record for 0.7.0: the three direction prototypes plus token and mygo mapping specs
 ├── scripts/
 │   ├── capture-docs.ps1        # Retake the five docs/images screenshots from the real window in -demo mode
 │   ├── fetch-ffmpeg.ps1        # Detect or download the pinned Windows x64 shared build (SHA256)
