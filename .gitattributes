@@ -5,3 +5,7 @@
 # The FFmpeg runtime build script runs under MSYS2 bash; a CRLF checkout
 # would break it.
 *.sh text eol=lf
+
+# The pinned runtime manifest ships verbatim as ffmpeg/SHA256SUMS in every
+# package; keep its checksum lines LF so POSIX tools accept them.
+backend/internal/ffmpeg/pinned-files.sha256 text eol=lf

@@ -8,7 +8,7 @@
 
 - **授權條款**：[GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **專案儲存庫**：[Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **v0.7.1 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
+- **v0.8.0 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
 - **完整使用教學**：[安裝、AirPlay、Android、設定與排錯](docs/guide.md)
 
 ---
@@ -22,10 +22,10 @@
 - **直寫共享記憶體與閒置節流**：色彩轉換（swscale）直接寫入已取得的共享記憶體 slot，免去每幀一次整幀複製；當 UI 最小化或停止取幀超過一秒時，暫停下載、轉換與發佈（仍持續解碼參考幀），並以每秒一次的探測幀保留喚醒能力。
 - **低延遲同步音訊**：解碼 AAC-ELD 音訊串流並透過 Windows 原生 `winmm waveOut` 驅動播放，支援即時音量調整、靜音與三檔延遲／抗抖動設定（低延遲、平衡、穩定），並以較大的環形緩衝吸收 Wi-Fi 爆量；環形緩衝會在高水位時平滑追上目標延遲，避免突發壅塞永久墊高延遲。
 - **即時管線量測**：`/api/state` 提供 fps、解碼／GPU 下載／色彩轉換／發佈的均值與 p95、UI 端採用進度與音訊緩衝指標，便於定位延遲與掉幀。
-- **自動化 FFmpeg 管理**：固定上游建置版本（含 SHA256 驗證與 ABI 檢查），首次啟動可自動偵測、續傳下載並安裝；DLL 只從明確的信任位置載入，不搜尋 `PATH` 或工作目錄。
+- **自動化 FFmpeg 管理**：固定上游 FFmpeg 原始碼修訂、以專案內建建置流程產出的最小共享 runtime（含 SHA-256 驗證與 ABI 檢查），首次啟動可自動偵測、續傳下載並安裝；DLL 只從明確的信任位置載入，不搜尋 `PATH` 或工作目錄。
 - 鏡像與音訊串流使用配對裝置的身分，並綁定傳送端；裝置完成配對後第一次連線就自動加入信任名單，不必再到電腦上按允許。需要逐台確認時，可在設定開啟「首次連線需人工核准」。本機管理 API 檢查 `Host` 與 `Origin`，防護細節見[安全性](#安全性)。
 - **綠色免安裝**：便攜版的設定檔（`config.json`）、UI 偏好與配對金鑰皆儲存於程式資料夾，不寫入 Windows 登錄檔，也不需要系統管理員權限；安裝版安裝於 `%LOCALAPPDATA%\Programs\MirrPane`，僅新增標準的使用者層級解除安裝項目。唯一例外是 MyGo 於首次啟動在 `%LOCALAPPDATA%\MyGo\ShaderCache` 建立的著色器快取。
-- **單一實例與精簡包**：同一登入工作階段只允許一個接收器，重複啟動會把既有視窗帶回前景，避免兩個實例搶用 AirPlay 連接埠並重複廣播名稱；另提供不含 FFmpeg 的精簡包（約 10 MB），首次啟動自動下載並以 SHA-256 驗證固定版 runtime。
+- **單一實例與精簡包**：同一登入工作階段只允許一個接收器，重複啟動會把既有視窗帶回前景，避免兩個實例搶用 AirPlay 連接埠並重複廣播名稱；另提供不含 FFmpeg 的精簡包（約 8 MB），首次啟動自動下載並以 SHA-256 驗證固定版 runtime。
 - **Android 鏡像（ADB／scrcpy）**：接上開啟 USB 偵錯的 Android 手機，或已配對的無線偵錯裝置，即可在 MirrPane 中鏡像 Android 畫面，並用滑鼠、滾輪與鍵盤直接操作裝置（返回、主畫面、最近應用、旋轉與方向鍵）；Android 11 以上的裝置音訊會以 48 kHz 立體聲一併播放，沿用同一組音量、靜音與抗抖動緩衝。需要系統中的 `adb`（Android Platform Tools）；內嵌固定版 [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1（Apache-2.0），不需另外安裝 scrcpy。
 
 ---
@@ -258,9 +258,9 @@ Windows 透過 DPAPI 保護接收器的配對金鑰種子，並以檔案權限�
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.7.1
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.7.1
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.0
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.8.0

@@ -32,14 +32,17 @@ var DLLs = [...]string{"avutil-61.dll", "swresample-7.dll", "swscale-10.dll", "a
 var pinnedFiles []byte
 
 const (
-	// The asset filename omits the date. Packaging cross-checks this dated ABI
-	// build ID against assetName and releaseTag. Update with the decode layouts.
-	buildID     = "N-129166-gae9f4540cb-20261121"
-	releaseTag  = "autobuild-2026-11-21-12-37"
-	releaseURL  = "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/" + releaseTag
-	assetName   = "ffmpeg-N-129166-gae9f4540cb-win64-gpl-shared.zip"
-	assetURL    = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/" + releaseTag + "/" + assetName
-	assetSHA256 = "20b19e93d8597a42f91b73adaf852034403668542311a422e77ff9d323c6b744"
+	// The runtime is built from FFmpeg/FFmpeg@ae9f4540cb by
+	// .github/workflows/ffmpeg-runtime.yml (scripts/ffmpeg-runtime/build.sh) and
+	// published as an immutable release in this repository. Packaging
+	// cross-checks the dated ABI build ID against assetName and releaseTag.
+	// Update with the decode layouts.
+	buildID     = "N-129166-gae9f4540cb-20261130"
+	releaseTag  = "ffmpeg-runtime-ae9f4540cb-20261130"
+	releaseURL  = "https://api.github.com/repos/Miku0139oao/MirrPane/releases/tags/" + releaseTag
+	assetName   = "MirrPane-ffmpeg-N-129166-gae9f4540cb-20261130-win64.zip"
+	assetURL    = "https://github.com/Miku0139oao/MirrPane/releases/download/" + releaseTag + "/" + assetName
+	assetSHA256 = "156f211ad8198ef89be12678868ad2446ee128fefe2b2e5966ff2dc8b1bdbb3d"
 	maxArchive  = 512 << 20
 
 	// manifestName records the SHA-256 of every extracted file. A cache entry
@@ -622,7 +625,8 @@ func extract(archivePath, destination string) error {
 	var total uint64
 	for _, entry := range z.File {
 		name := path.Base(entry.Name)
-		// BtbN calls its GPLv3 COPYING text LICENSE.txt in this pinned zip.
+		// The pinned runtime ships its LGPL text as LICENSE.txt (plus a COPYING
+		// copy for manual installs); installs keep the app's COPYING name.
 		wanted := name == "LICENSE.txt"
 		if wanted {
 			name = "COPYING"
@@ -660,7 +664,7 @@ func extract(archivePath, destination string) error {
 		return fmt.Errorf("pinned FFmpeg shared build has an unsupported ABI (requires %s)", strings.Join(DLLs[:], ", "))
 	}
 	if !files["COPYING"] {
-		return errors.New("FFmpeg archive is missing its GPL COPYING/LICENSE.txt")
+		return errors.New("FFmpeg archive is missing its LGPL COPYING/LICENSE.txt")
 	}
 	// Write the manifest last: the directory is only publishable once every
 	// file it records is on disk and hashed.

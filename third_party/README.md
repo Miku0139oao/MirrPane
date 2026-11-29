@@ -10,7 +10,8 @@ and the Windows x64 ABI. The native MyGo UI and the receiver both build with
 `scripts/fetch-ffmpeg.ps1 -Pinned` verifies the four DLLs and their licence
 against the [pinned file hashes](../backend/internal/ffmpeg/pinned-files.sha256).
 When the cache needs repair, the Go `cmd/ffmpeg-setup` helper downloads the
-pinned Windows x64 GPL shared archive and checks its size and SHA-256 before
+pinned Windows x64 runtime archive built by this repository's
+`ffmpeg-runtime` workflow and checks its size and SHA-256 before
 installing the runtime. Use `-Force` to fetch the pinned build again and
 `-PassThru` to return the DLL directory to a build script.
 
@@ -34,8 +35,9 @@ Existing installations are reused without an automatic update on each launch.
 | libswscale | `swscale-10.dll` | 10.6.100 |
 | libswresample | `swresample-7.dll` | 7.7.100 |
 
-The checked-in layouts were generated from BtbN's
-`N-129166-gae9f4540cb-20261121` headers. Matching major versions are required and
+The checked-in layouts were generated from the FFmpeg `ae9f4540cb` headers the
+pinned runtime (`N-129166-gae9f4540cb-20261130`) was built from. Matching major
+versions are required and
 older minor versions are rejected before any native structure is accessed.
 Missing exports and incompatible runtimes return ordinary Go errors. DLLs are
 loaded with absolute paths and scoped dependency lookup; no global PATH or
@@ -49,8 +51,8 @@ FFmpeg's public API is documented in the upstream
 
 This is an optional maintenance operation, not part of a normal build:
 
-1. Obtain the matching FFmpeg shared development headers from
-   [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases).
+1. Obtain the FFmpeg source matching the runtime's pinned commit (the
+   `FFMPEG_COMMIT` in `.github/workflows/ffmpeg-runtime.yml`) and its headers.
 2. Run `scripts/generate-ffmpeg-abi.ps1 -Headers <include-directory> -Compiler <gcc.exe>`.
    The generator compiles a temporary layout probe and emits Go structure padding,
    constants, and compile-time assertions for every accessed offset and structure size.
@@ -60,5 +62,8 @@ This is an optional maintenance operation, not part of a normal build:
 4. Keep rejecting newer unsupported ABIs; downloading a newer release must not
    bypass the structure-layout checks.
 
-MirrPane and the downloaded GPL FFmpeg build are distributed under GPLv3; see the
-repository's LICENSE and the upstream build's licensing information.
+MirrPane is distributed under GPLv3; see the repository's LICENSE. The FFmpeg
+shared runtime it loads is built from upstream FFmpeg under the GNU LGPL
+version 2.1 or later (`scripts/ffmpeg-runtime/build.sh`); the corresponding
+source, build scripts and asset hashes are referenced in each release's
+SOURCE.txt.

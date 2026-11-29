@@ -8,7 +8,7 @@
 
 - **License**: [GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **Repository**: [Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **Stable release v0.7.1** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
+- **Stable release v0.8.0** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
 - **Full user guide**: [install, AirPlay, Android, settings and troubleshooting](docs/guide.en.md)
 
 ---
@@ -22,10 +22,10 @@
 - **Direct-to-slot conversion with idle gating**: `sws_scale` writes straight into the claimed shared-memory slot (no full-frame copy per picture). When the UI is minimised or stops adopting frames for a second, the download, conversion and publish are skipped while decoding continues (reference frames), with a 1 Hz probe so the UI can re-adopt instantly on restore.
 - **Low-latency audio playback**: AAC-ELD audio is decoded and played through Windows `winmm waveOut`. Supports live volume control, mute, and three latency/jitter profiles (low, balanced, stable) backed by a larger ring that absorbs Wi-Fi bursts. The ring gently catches up when a burst raises occupancy, so latency does not stay elevated for the rest of the session.
 - **Live pipeline telemetry**: `/api/state` reports fps, mean/p95 for decode, GPU download, colour conversion and publish, consumer adoption progress, and audio buffer metrics.
-- **Automatic FFmpeg management**: Pins a dated upstream build (SHA256 and ABI checked), detects existing runtimes, and supports resumable first-run downloads. DLLs are resolved only from explicit trusted locations — never `PATH` or the working directory.
+- **Automatic FFmpeg management**: Pins an upstream FFmpeg source revision and ships a minimal shared runtime built by this repository's workflow (SHA256 and ABI checked), detects existing runtimes, and supports resumable first-run downloads. DLLs are resolved only from explicit trusted locations — never `PATH` or the working directory.
 - Mirroring and audio streams use the paired device’s identity and are bound to the sender. A verified device is trusted on first use, so its first connection starts without a trip to the PC; enable **首次連線需人工核准** (Require manual approval) in Settings to gate each new device. The local management API validates `Host` and `Origin`. See [Security](#security).
 - **Portable distribution**: In the portable builds, settings (`config.json`), UI preferences, and pairing keys stay in the application directory. The app does not write to the Windows registry and needs no administrator rights. The installer places the app under `%LOCALAPPDATA%\Programs\MirrPane` and adds only the standard per-user uninstall entry. The one exception is the MyGo shader cache that the UI creates under `%LOCALAPPDATA%\MyGo\ShaderCache` on first launch.
-- **Single instance and a lite package**: One receiver per logon session; launching again brings the running window to the front instead of starting a second receiver that would fight over the AirPlay port and advertise a duplicate name. A lite archive without FFmpeg is available too (about 10 MB); it downloads and SHA-256-verifies the pinned runtime on first launch.
+- **Single instance and a lite package**: One receiver per logon session; launching again brings the running window to the front instead of starting a second receiver that would fight over the AirPlay port and advertise a duplicate name. A lite archive without FFmpeg is available too (about 8 MB); it downloads and SHA-256-verifies the pinned runtime on first launch.
 - **Android mirroring (ADB / scrcpy)**: Connect an Android phone with USB debugging enabled, or a paired wireless-debugging device, and MirrPane mirrors its screen while your mouse, wheel and keyboard operate the device (Back, Home, Recents, Rotate, arrow keys). Audio from Android 11 and later plays as 48 kHz stereo through the same volume, mute and anti-jitter buffering. It uses the system's `adb` (Android Platform Tools) and embeds the pinned [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1 (Apache-2.0), so scrcpy itself does not need to be installed.
 
 ---
@@ -259,9 +259,9 @@ This project draws from and benefits from the following open-source projects:
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.7.1
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.1/MirrPane-0.7.1-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.7.1
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.0
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.0/MirrPane-0.8.0-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.8.0
