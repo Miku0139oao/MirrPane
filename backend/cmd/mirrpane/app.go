@@ -915,31 +915,122 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 	a.buildAndroidModal(c)
 }
 
-func (a *mirrpaneApp) buildBootingScreen(c *ui.Context) {
-	_, availH := c.Size()
+// idleShell lays out every non-streaming screen: at >= 920 DIPs wide the 248px
+// Console Rail anchors the left edge beside the glow-lit main stage; narrower
+// windows collapse the rail into the top masthead row.
+func (a *mirrpaneApp) idleShell(c *ui.Context, statusColor ui.Color, endpoint *ReceiverState, buildStage func(availW, innerW float32)) {
+	availW, availH := c.Size()
+	if availW >= 920 {
+		ui.Row(c).Fill().Children(func() {
+			a.consoleRail(c, statusColor, endpoint, availH)
+			stage := stageSurface(c)
+			stage.Children(func() {
+				a.idleChrome(c)
+				stageW := availW - 248
+				padR, padL := float32(48), float32(56)
+				if stageW < 920 {
+					padR, padL = 32, 32
+				}
+				ui.Scroll(c).Fill().Children(func() {
+					ui.Column(c).FillWidth().MinHeight(availH).Padding(24, padR, 40, padL).
+						Justify(ui.Center).Children(func() {
+						buildStage(availW, stageW-padL-padR)
+					})
+				})
+			})
+		})
+		return
+	}
+
 	root := heroRoot(c)
 	root.Children(func() {
 		a.idleChrome(c)
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().MinHeight(availH).Padding(24, 32).Children(func() {
+			ui.Column(c).FillWidth().MinHeight(availH).Padding(20, 24).Children(func() {
 				masthead(c, "AIRPLAY 螢幕鏡像接收器")
-				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(24, 0).Children(func() {
-					ui.Column(c).MaxWidth(560).Gap(14).Children(func() {
-						statusLine(c, "正在啟動接收器", colWarn)
-						ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
-							ui.Spinner(c)
-							msg := a.snap.Message
-							if msg == "" {
-								msg = "正在初始化…"
-							}
-							ui.Text(c, msg).FontSize(13).TextColor(colMuted)
-						})
-						ui.Row(c).Gap(10).Children(func() {
-							softButton(c, "boot-logs", icons.logs, "查看日誌", false, a.openLogs)
-							softButton(c, "boot-restart", icons.refresh, "重新啟動", false, func() {
-								a.restartReceiver(nil, "")
-							})
-						})
+				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(16, 0).Children(func() {
+					buildStage(availW, availW-48)
+				})
+			})
+		})
+	})
+}
+
+// consoleRail is the 248px full-height left navigation and status rail.
+func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *ReceiverState, availH float32) {
+	ui.Scroll(c).Width(248).FillHeight().Shrink(0).Background(colGround).
+		BorderWidth(0, 1, 0, 0).BorderColor(colHairline).Children(func() {
+		ui.Column(c).FillWidth().MinHeight(availH).Padding(22, 16, 20, 16).Gap(20).Children(func() {
+			masthead(c, "AIRPLAY 螢幕鏡像接收器")
+
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.Box(c).Padding(0, 8, 4, 8).Children(func() { sectionLabel(c, "輸入訊號") })
+				railItem(c, "rail-airplay", icons.display, "AirPlay 無線鏡像", !a.androidActive(), true, func() {
+					statusDot(c, statusColor, 7)
+				}, nil)
+				railItem(c, "rail-android", icons.phone, "Android 裝置", a.androidActive(), true, func() {
+					ui.Text(c, "ADB").Font(fontMono).FontSize(10).TextColor(colFaint)
+				}, a.openAndroid)
+			})
+
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.Box(c).Padding(0, 8, 4, 8).Children(func() { sectionLabel(c, "端點摘要") })
+				well(c).FillWidth().Padding(13, 14).Gap(5).Children(func() {
+					if st != nil && (a.snap.Phase == PhaseWaiting || a.snap.Phase == PhaseConnecting) {
+						addr := fmt.Sprintf("%s:%d", nonEmpty(st.IP, "127.0.0.1"), st.Port)
+						ui.Text(c, "區域網路位址").FontSize(10.5).TextColor(colFaint)
+						ui.Text(c, addr).Font(fontMono).FontSize(13.5).FontWeight(600).
+							TextColor(colInk).FontFeatures("tnum").SingleLine()
+						ui.Textf(c, "%d × %d · %d fps", st.TargetWidth, st.TargetHeight, st.MaxFPS).
+							Font(fontMono).FontSize(11).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+					} else {
+						stateLabel := "正在啟動…"
+						if a.snap.Phase == PhaseFailed {
+							stateLabel = "啟動失敗"
+						}
+						ui.Text(c, "接收器狀態").FontSize(10.5).TextColor(colFaint)
+						ui.Text(c, stateLabel).FontSize(13).FontWeight(600).TextColor(statusColor).SingleLine()
+						ui.Text(c, "Port 7000 · mDNS").Font(fontMono).FontSize(11).TextColor(colMuted).SingleLine()
+					}
+				})
+			})
+
+			ui.Spacer(c)
+
+			ui.Column(c).FillWidth().Gap(6).Children(func() {
+				ui.Box(c).FillWidth().Height(1).Background(colHairline).Margin(0, 0, 8, 0)
+				railItem(c, "rail-rebroadcast", icons.refresh, "重新廣播", false, false, nil, func() {
+					a.restartReceiver(nil, "接收器已重新啟動")
+				})
+				railItem(c, "rail-screenshots", icons.folder, "開啟截圖資料夾", false, false, nil, a.openScreenshots)
+				ui.Row(c).FillWidth().Padding(6, 10, 0, 10).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "MirrPane").Font(fontMono).FontSize(10.5).TextColor(colFaint)
+					ui.Spacer(c)
+					ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
+				})
+			})
+		})
+	})
+}
+
+func (a *mirrpaneApp) buildBootingScreen(c *ui.Context) {
+	a.idleShell(c, colWarn, nil, func(availW, innerW float32) {
+		stackW := min(float32(560), innerW)
+		ui.Column(c).Width(stackW).Gap(18).AlignItems(ui.Start).Children(func() {
+			statusPill(c, "正在啟動接收器", colWarn)
+			card(c, stackW).Children(func() {
+				ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+					ui.Spinner(c)
+					msg := a.snap.Message
+					if msg == "" {
+						msg = "正在初始化…"
+					}
+					ui.Text(c, msg).FontSize(13.5).TextColor(colSecondary).Grow(1)
+				})
+				ui.Row(c).Gap(10).Children(func() {
+					softButton(c, "boot-logs", icons.logs, "查看日誌", false, a.openLogs)
+					softButton(c, "boot-restart", icons.refresh, "重新啟動", false, func() {
+						a.restartReceiver(nil, "")
 					})
 				})
 			})
@@ -953,85 +1044,99 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 		s := defaultReceiverState()
 		st = &s
 	}
-	availW, availH := c.Size()
+	statusCol := colOK
+	if st.PendingSender != nil {
+		statusCol = colWarn
+	}
 
-	root := heroRoot(c)
-	root.Children(func() {
-		a.idleChrome(c)
-		// Scroll-safe stage: 640×420 and 150% DPI windows scroll instead of
-		// clipping the mark or the action row.
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().MinHeight(availH).Padding(24, 32).Children(func() {
-				masthead(c, "AIRPLAY 螢幕鏡像接收器")
-				// The content sits left, under the masthead; the right side
-				// keeps the aurora as negative space with the connect guide.
-				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(24, 0).Children(func() {
-					ui.Row(c).FillWidth().Gap(44).AlignItems(ui.Start).Children(func() {
-						ui.Column(c).Grow(1).MaxWidth(560).Gap(16).Children(func() {
-							// A device waiting for manual approval is the one action
-							// that matters: it replaces the connect card until it is
-							// answered.
-							if p := st.PendingSender; p != nil {
-								statusLine(c, "等待核准連線", colWarn)
-								a.buildApprovalCard(c, p, availW)
-								return
-							}
-							statusLine(c, "等待手機或平板連線", colOK)
-							a.buildConnectCard(c, st, availW)
-							ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-								softButton(c, "wait-android", icons.phone, "Android 裝置", false, a.openAndroid)
-								softButton(c, "wait-rescan", icons.refresh, "重新廣播", false, func() {
-									a.restartReceiver(nil, "接收器已重新啟動")
-								})
-								softButton(c, "wait-shots", icons.folder, "截圖資料夾", false, a.openScreenshots)
-							})
-						})
-						if availW >= 920 && st.PendingSender == nil {
-							a.buildGuideColumn(c, nonEmpty(st.Name, "鏡屏"))
-						}
-					})
+	a.idleShell(c, statusCol, st, func(availW, innerW float32) {
+		stackW := min(float32(780), innerW)
+		ui.Column(c).Width(stackW).Gap(18).AlignItems(ui.Start).Children(func() {
+			// A device waiting for manual approval is the one action that
+			// matters: it replaces the connect card until it is answered.
+			if p := st.PendingSender; p != nil {
+				statusPill(c, "等待核准連線", colWarn)
+				a.buildApprovalCard(c, p, min(float32(500), stackW))
+				return
+			}
+			statusPill(c, "等待手機或平板連線", colOK)
+			a.buildConnectCard(c, st, availW, stackW)
+			ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+				softButton(c, "wait-android", icons.phone, "Android 裝置", false, a.openAndroid)
+				softButton(c, "wait-rescan", icons.refresh, "重新廣播", false, func() {
+					a.restartReceiver(nil, "接收器已重新啟動")
 				})
+				softButton(c, "wait-shots", icons.folder, "截圖資料夾", false, a.openScreenshots)
 			})
+			if availW >= 920 {
+				a.buildGuideStrip(c, nonEmpty(st.Name, "鏡屏"))
+			}
 		})
 	})
 }
 
-// buildGuideColumn is the waiting screen's right-hand onboarding: the three
-// steps a sender takes, set as a quiet numbered guide instead of a sentence.
-func (a *mirrpaneApp) buildGuideColumn(c *ui.Context, name string) {
-	ui.Column(c).Width(280).Gap(14).Padding(2, 0).Children(func() {
-		sectionLabel(c, "連線方式")
-		guideStep(c, "1", "開啟 iPhone 或 iPad 的「控制中心」")
-		guideStep(c, "2", "點一下「螢幕鏡像輸出」")
-		guideStep(c, "3", "選擇「"+name+"」")
-		ui.Text(c, "iPhone 與此電腦需在同一個 Wi-Fi 網路。").
-			FontSize(11).TextColor(colFaint)
+// buildGuideStrip is the waiting screen's horizontal 3-step onboarding strip.
+func (a *mirrpaneApp) buildGuideStrip(c *ui.Context, name string) {
+	ui.Column(c).FillWidth().Margin(10, 0, 0, 0).Gap(14).Children(func() {
+		ui.Box(c).FillWidth().Height(1).Background(colHairline)
+		ui.Row(c).FillWidth().Padding(8, 0, 0, 0).AlignItems(ui.Center).Children(func() {
+			sectionLabel(c, "連線方式")
+			ui.Spacer(c)
+			ui.Text(c, "iPhone 與此電腦需在同一個 Wi-Fi 網路。").FontSize(11.5).TextColor(colFaint)
+		})
+		ui.Row(c).FillWidth().AlignItems(ui.Stretch).Gap(1).Dividers(1, colHairline).
+			Border(1, colHairline).Radius(radiusMenu).Background(colGuideBg).Clip().Children(func() {
+			guideCell(c, "1", "開啟 iPhone 或 iPad 的\n「控制中心」")
+			guideCell(c, "2", "點一下「螢幕鏡像輸出」")
+			guideCell(c, "3", "選擇「"+name+"」")
+		})
+	})
+}
+
+func guideCell(c *ui.Context, n, text string) {
+	ui.Row(c).Grow(1).Padding(14).Gap(10).AlignItems(ui.Start).Children(func() {
+		ui.Box(c).Width(22).Height(22).Radius(radiusBadge).Background(colAccent.Alpha(0.11)).
+			Border(1, colAccent.Alpha(0.25)).Center().Shrink(0).Children(func() {
+			ui.Text(c, n).Font(fontMono).FontSize(11).FontWeight(600).TextColor(colAccent).FontFeatures("tnum")
+		})
+		ui.Text(c, text).FontSize(12.5).TextColor(colSecondary).Grow(1)
 	})
 }
 
 // buildConnectCard is the waiting screen's core: the broadcast name to look
-// for on the sender, the address to check, and the steps that connect.
-func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW float32) {
+// for on the sender, the address to check, and the compact one-line fallback.
+func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW, cardW float32) {
 	name := nonEmpty(st.Name, "鏡屏")
-	card(c, min(560, availW-40)).Children(func() {
-		// The broadcast name is what the sender's list shows, so it leads;
-		// resolution and decoder are reference data beside it.
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(12).Children(func() {
-			ui.Box(c).Width(3).Height(40).Radius(2).Background(colAccent)
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "AIRPLAY 接收名稱").FontSize(10.5).TextColor(colFaint).LetterSpacing(1.4)
-				ui.Text(c, name).FontSize(28).Bold().TextColor(colInk).SingleLine()
+	compact := availW < 920
+	titleSize, barH, addrSize := float32(40), float32(48), float32(16.5)
+	if compact {
+		titleSize, barH, addrSize = 28, 36, 15
+	}
+	el := card(c, cardW)
+	if compact {
+		el.Padding(18, 20).Gap(14)
+	}
+	el.Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
+			ui.Box(c).Width(3).Height(barH).Radius(2).Background(colAccent).Shrink(0)
+			ui.Column(c).Grow(1).Gap(3).Children(func() {
+				ui.Text(c, "AIRPLAY 接收名稱").FontSize(10.5).FontWeight(600).
+					TextColor(colFaint).LetterSpacing(1.5)
+				ui.Text(c, name).Font(fontDisplay).FontSize(titleSize).Bold().
+					TextColor(colInk).SingleLine()
 			})
 			ui.Textf(c, "%d × %d · %d fps", st.TargetWidth, st.TargetHeight, st.MaxFPS).
-				Font("Cascadia Mono").FontSize(12).TextColor(colMuted).FontFeatures("tnum")
+				Font(fontMono).FontSize(12.5).TextColor(colMuted).FontFeatures("tnum").
+				Padding(6, 11).Radius(radiusIcon).Background(colStageWell).
+				Border(1, colHairline).SingleLine()
 		})
 
 		addr := fmt.Sprintf("%s:%d", nonEmpty(st.IP, "127.0.0.1"), st.Port)
-		ui.Row(c).FillWidth().Padding(10, 14).Radius(radiusControl).Background(colWell).
-			Border(1, colHairline).AlignItems(ui.Center).Gap(12).Children(func() {
-			ui.Column(c).Grow(1).Gap(1).Children(func() {
+		well(c).Row().FillWidth().Padding(12, 16).AlignItems(ui.Center).Gap(16).Children(func() {
+			ui.Column(c).Grow(1).Gap(2).Children(func() {
 				ui.Text(c, "區域網路位址").FontSize(11).TextColor(colFaint)
-				ui.Text(c, addr).Font("Cascadia Mono").FontSize(15).TextColor(colInk).FontFeatures("tnum")
+				ui.Text(c, addr).Font(fontMono).FontSize(addrSize).FontWeight(600).
+					TextColor(colInk).FontFeatures("tnum").SingleLine()
 			})
 			if softButton(c, "copy-addr", icons.copy, "複製位址", false, func() {
 				c.WriteClipboard(addr)
@@ -1040,9 +1145,7 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW 
 			}
 		})
 
-		// With the guide column on screen the steps are already spelled out;
-		// the one-line version is for narrow windows that cannot show it.
-		if availW < 920 {
+		if compact {
 			ui.Text(c, "在 iPhone 控制中心 → 螢幕鏡像輸出 → 選擇「"+name+"」").
 				FontSize(12).TextColor(colMuted)
 		}
@@ -1050,23 +1153,24 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW 
 }
 
 // buildApprovalCard answers a sender that waits for manual approval.
-func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, availW float32) {
-	card(c, min(480, availW-40)).Border(1, colAccent.Alpha(0.5)).
-		InsetShadow(0, 1, 0, 0, colAccent.Alpha(0.18)).Children(func() {
+func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, cardW float32) {
+	card(c, cardW).Border(1, colAccent.Alpha(0.45)).
+		InsetShadow(0, 1, 0, 0, colRim).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "新裝置配對請求").FontSize(11.5).Bold().TextColor(colAccent).LetterSpacing(0.6)
 			ui.Spacer(c)
-			ui.Textf(c, "%d 秒前", p.AgeSeconds).Font("Cascadia Mono").FontSize(11.5).
+			ui.Textf(c, "%d 秒前", p.AgeSeconds).Font(fontMono).FontSize(11.5).
 				TextColor(colFaint).FontFeatures("tnum")
 		})
 		ui.Column(c).Gap(3).Children(func() {
-			ui.Text(c, nonEmpty(p.Label, nonEmpty(p.Remote, "未知裝置"))).FontSize(24).Bold().TextColor(colInk)
+			ui.Text(c, nonEmpty(p.Label, nonEmpty(p.Remote, "未知裝置"))).
+				Font(fontDisplay).FontSize(24).Bold().TextColor(colInk)
 			ui.Textf(c, "來源 %s", nonEmpty(p.Remote, "-")).FontSize(12).TextColor(colMuted)
 		})
-		ui.Row(c).FillWidth().Padding(8, 12).Background(colGround).Border(1, colHairline).
-			Radius(8).AlignItems(ui.Center).Gap(8).Children(func() {
+		well(c).Row().FillWidth().Padding(10, 12).Radius(radiusControl).
+			AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, "指紋").FontSize(11).TextColor(colFaint)
-			ui.Text(c, shortFingerprint(p.Fingerprint)).Font("Cascadia Mono").FontSize(12).
+			ui.Text(c, shortFingerprint(p.Fingerprint)).Font(fontMono).FontSize(12).
 				TextColor(colMuted).FontFeatures("tnum").Grow(1).SingleLine()
 		})
 		fp := p.Fingerprint
@@ -1095,35 +1199,21 @@ func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, availW 
 
 func (a *mirrpaneApp) buildConnectingScreen(c *ui.Context) {
 	st := a.snap.State
-	availW, availH := c.Size()
-	root := heroRoot(c)
-	root.Children(func() {
-		a.idleChrome(c)
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().MinHeight(availH).Padding(24, 32).Children(func() {
-				masthead(c, "AIRPLAY 螢幕鏡像接收器")
-				// The connecting device owns the stage; the receiver's own identity
-				// stays out of the way until the session starts.
-				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(24, 0).Children(func() {
-					card(c, min(440, availW-40)).AlignItems(ui.Center).Gap(14).Children(func() {
-						ui.Box(c).Width(48).Height(48).Radius(14).Background(colSurfaceHi).
-							Border(1, colBorder).Center().Children(func() {
-							ui.Image(c, brandMark).Width(30).Height(30)
-						})
-						statusPill(c, "正在建立鏡像串流", colAccent)
-						device := "AirPlay 裝置"
-						if st != nil && st.Sender != "" {
-							device = st.Sender
-						}
-						ui.Text(c, device).FontSize(24).Bold().TextColor(colInk).TextAlign(ui.Center)
-						if st != nil && st.Reason != "" {
-							ui.Text(c, st.Reason).FontSize(13).TextColor(colMuted).TextAlign(ui.Center)
-						}
-						ui.Progress(c, -1).Width(200).Height(3)
-						softButton(c, "cancel-connect", icons.power, "中斷連線", true, a.disconnect)
-					})
-				})
-			})
+	a.idleShell(c, colAccent, st, func(availW, innerW float32) {
+		cardW := min(float32(460), innerW)
+		card(c, cardW).AlignItems(ui.Center).Gap(14).Children(func() {
+			brandTile(c, 48)
+			statusPill(c, "正在建立鏡像串流", colAccent)
+			device := "AirPlay 裝置"
+			if st != nil && st.Sender != "" {
+				device = st.Sender
+			}
+			ui.Text(c, device).Font(fontDisplay).FontSize(26).Bold().TextColor(colInk).TextAlign(ui.Center)
+			if st != nil && st.Reason != "" {
+				ui.Text(c, st.Reason).FontSize(13).TextColor(colMuted).TextAlign(ui.Center)
+			}
+			ui.Progress(c, -1).Width(210).Height(3)
+			softButton(c, "cancel-connect", icons.power, "中斷連線", true, a.disconnect)
 		})
 	})
 }
@@ -1187,7 +1277,8 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 			a.barHovered, a.barFocused = false, false
 		}
 		if showBar {
-			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Padding(12, 14).ZIndex(60).Children(func() {
+			ui.Column(c).Absolute().Top(14).Left(14).Right(14).AlignItems(ui.Center).
+				ZIndex(60).PassThrough().Children(func() {
 				a.buildLiveTopBar(c, st, interrupted)
 			})
 		}
@@ -1197,16 +1288,18 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		if !interrupted && audioOnly(st) {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().
 				Children(func() {
-					ui.Column(c).Width(400).Padding(26).Gap(12).Radius(16).Background(colOverlayBg).
-						Border(1, colBorder).Shadow(0, 22, 60, 0, ui.RGBA(0, 0, 0, 0.5)).
+					ui.Column(c).Width(400).Padding(26).Gap(12).Radius(radiusCard).
+						Background(colOverlayBg).Border(1, colModalBorder).
+						InsetShadow(0, 1, 0, 0, colRim).
+						Shadow(0, 22, 60, 0, ui.RGBA(0, 0, 0, 0.55)).
 						AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Width(52).Height(52).Radius(14).Background(colAccent.Alpha(0.12)).
-							Border(1, colAccent.Alpha(0.3)).Center().Children(func() {
+							Border(1, colAccent.Alpha(0.30)).Center().Children(func() {
 							ui.Icon(c, icons.music).Width(24).Height(24).TextColor(colAccent)
 						})
 						pill(c, "僅音訊", colAccent)
 						ui.Textf(c, "來源裝置：%s", nonEmpty(st.Sender, "AirPlay")).
-							FontSize(16).Bold().TextColor(colInk)
+							Font(fontDisplay).FontSize(16).Bold().TextColor(colInk)
 						ui.Text(c, "發送端正在播放音訊，沒有視訊畫面。").
 							FontSize(12.5).TextColor(colMuted).TextAlign(ui.Center)
 					})
@@ -1221,15 +1314,14 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		// Interrupted overlay card over the frozen last frame.
 		if interrupted {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
-				Background(ui.RGBA(0, 0, 0, 0.55)).ZIndex(70).Children(func() {
-				ui.Column(c).Width(430).Padding(26).Gap(14).Radius(16).Background(colSurface).
-					Border(1, colWarn.Alpha(0.55)).Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.55)).
+				Background(ui.RGBA(3, 6, 12, 0.64)).ZIndex(70).Children(func() {
+				ui.Column(c).Width(430).Padding(26).Gap(14).Radius(radiusCard).
+					Background(colOverlayBg).Border(1, colWarn.Alpha(0.45)).
+					InsetShadow(0, 1, 0, 0, colRim).
+					Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.60)).
 					AlignItems(ui.Center).Children(func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						statusDot(c, colWarn, 8)
-						ui.Text(c, "串流中斷").FontSize(11.5).Bold().TextColor(colWarn).LetterSpacing(1)
-					})
-					ui.Text(c, "畫面暫時中斷").FontSize(20).Bold().TextColor(colInk)
+					statusPill(c, "串流中斷", colWarn)
+					ui.Text(c, "畫面暫時中斷").Font(fontDisplay).FontSize(20).Bold().TextColor(colInk)
 					ui.Text(c, nonEmpty(st.Reason, "等待傳送端恢復串流或重新連線…")).
 						FontSize(12.5).TextColor(colMuted).TextAlign(ui.Center)
 					ui.Row(c).Gap(10).Children(func() {
@@ -1263,148 +1355,172 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	media := audioOnly(st)
 	android := a.androidLive()
 	compact := viewW < 720
-	medium := viewW < 920
+	narrowAndroid := android && !compact && viewW < 860
+	showMore := compact || narrowAndroid
 
-	bar := ui.Row(c).FillWidth().Padding(6, 10).Gap(2).AlignItems(ui.Center).Radius(14).
-		Background(colGlass).Material(glass.Blur{Radius: 20}).
-		Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
-		Shadow(0, 12, 36, 0, ui.RGBA(0, 0, 0, 0.5))
-	// Hovered and FocusWithin are read as the bar builds: mygo rebuilds when
-	// the pointer comes over it, leaves, or the keyboard focus changes, and
-	// while a control holds either the hide timer stays paused.
-	hovered, focused := bar.Hovered(), bar.FocusWithin()
-	a.barHovered, a.barFocused = hovered, focused
-	if hovered || focused {
-		a.barLastMove = time.Now()
+	// Material replaces Background in mygo, so wrap the tinted capsule inside
+	// a backdrop-blurred pill shell so dark glass stays legible over bright
+	// video.
+	maxBarW := min(float32(790), max(280, viewW-28))
+	shell := ui.Box(c).MaxWidth(maxBarW).Radius(999).
+		Material(glass.Blur{Radius: 20}).
+		Shadow(0, 14, 40, 0, ui.RGBA(0, 0, 0, 0.62))
+
+	iconPad := float32(7)
+	sliderW := float32(72)
+	if android && !showMore {
+		iconPad = 6
+		sliderW = 66
 	}
-	var dispBtn, moreBtn ui.Element
-	bar.Children(func() {
-		// Sender and stream quality.
-		lamp := colOK
-		if interrupted {
-			lamp = colWarn
-		}
-		ui.Box(c).MarginX(8).Children(func() { statusDot(c, lamp, 7) })
-		senderMax := float32(240)
-		if medium {
-			senderMax = 170
-		}
-		if compact {
-			senderMax = 130
-		}
-		ui.Text(c, nonEmpty(st.Sender, "AirPlay")).FontSize(13.5).Bold().TextColor(colInk).
-			SingleLine().MaxWidth(senderMax)
-		if !compact {
-			meta := fmt.Sprintf("%s · %.0f fps", resText, displayFPS)
-			textColor := colMuted
-			if media {
-				meta = "僅音訊 · AAC-ELD"
-				textColor = colAccent
-			}
-			if android {
-				meta += " · Android"
-				textColor = colAccent
-			}
-			ui.Text(c, meta).Font("Cascadia Mono").FontSize(11).TextColor(textColor).
-				FontFeatures("tnum").SingleLine().MaxWidth(viewW - 560).MarginStart(6)
-		}
-		ui.Spacer(c)
+	barBtn := func(key any, ic *ui.SVG, tip string, active, danger bool) ui.Element {
+		return iconButtonSized(c, key, ic, tip, active, danger, iconPad)
+	}
 
-		// Android navigation runs before the sound controls so the device's
-		// Back/Home/Recents are the first reachable actions.
-		if android && !compact {
-			if iconButton(c, "live-back", icons.backArrow, "返回鍵 (Esc)", false, false).Clicked() {
-				a.forwardInput(AndroidInput{Kind: "back"})
+	var dispBtn, moreBtn ui.Element
+	shell.Children(func() {
+		bar := ui.Row(c).Padding(6, 10, 6, 15).Gap(1).AlignItems(ui.Center).Radius(999).
+			Background(colGlass).Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim)
+		// Hovered and FocusWithin are read as the bar builds: mygo rebuilds when
+		// the pointer comes over it, leaves, or the keyboard focus changes, and
+		// while a control holds either the hide timer stays paused.
+		hovered, focused := bar.Hovered(), bar.FocusWithin()
+		a.barHovered, a.barFocused = hovered, focused
+		if hovered || focused {
+			a.barLastMove = time.Now()
+		}
+
+		bar.Children(func() {
+			// Sender and stream quality.
+			lamp := colOK
+			if interrupted {
+				lamp = colWarn
 			}
-			if iconButton(c, "live-home", icons.homeIcon, "主畫面", false, false).Clicked() {
-				a.forwardInput(AndroidInput{Kind: "home"})
+			ui.Box(c).MarginEnd(7).Children(func() { statusDot(c, lamp, 7) })
+			senderMax := float32(180)
+			if android {
+				senderMax = 120
 			}
-			if iconButton(c, "live-recents", icons.recents, "最近應用", false, false).Clicked() {
-				a.forwardInput(AndroidInput{Kind: "appswitch"})
+			if compact {
+				senderMax = 120
 			}
-			if iconButton(c, "live-android-rot", icons.rotate, "旋轉裝置", false, false).Clicked() {
-				a.forwardInput(AndroidInput{Kind: "rotate"})
+			ui.Text(c, nonEmpty(st.Sender, "AirPlay")).FontSize(13.5).FontWeight(600).
+				TextColor(colInk).SingleLine().MaxWidth(senderMax)
+			if !compact {
+				meta := fmt.Sprintf("%s · %.0f fps", resText, displayFPS)
+				textColor := colMuted
+				if media {
+					meta = "僅音訊 · AAC-ELD"
+					textColor = colAccent
+				}
+				if android {
+					meta += " · Android"
+					textColor = colAccent
+				}
+				metaMax := float32(230)
+				if android {
+					metaMax = 210
+				}
+				ui.Text(c, meta).Font(fontMono).FontSize(11).TextColor(textColor).
+					FontFeatures("tnum").SingleLine().MaxWidth(metaMax).MarginStart(6)
 			}
 			vrule(c)
-		}
 
-		// Sound: mute toggle and a slim volume slider.
-		muteIcon := icons.volume
-		muteTip := "靜音 (M)"
-		if a.prefs.Muted {
-			muteIcon, muteTip = icons.mute, "恢復聲音 (M)"
-		}
-		if iconButton(c, "live-mute", muteIcon, muteTip, a.prefs.Muted, false).Clicked() {
-			a.toggleMute()
-		}
-		vol := a.prefs.Volume
-		if a.prefs.Muted {
-			vol = 0
-		}
-		if ui.Slider(c.Key("live-vol"), &vol, 0, 1).Width(72).MarginX(3).Changed() {
-			next := a.prefs
-			next.Volume = vol
-			next.Muted = vol <= 0.001
-			a.savePrefs(next)
-		}
-		vrule(c)
-
-		// Picture: snapshot plus the display-adjustment menu. An audio-only
-		// session has no picture, so both are disabled rather than hidden.
-		if !compact {
-			snap := iconButton(c, "live-snap", icons.camera, "截圖 (Ctrl+S)", false, false)
-			snap.Disabled(media)
-			if snap.Clicked() {
-				a.takeSnapshot()
+			// Android navigation runs before the sound controls when capsule
+			// width allows; narrower windows move it into the More popover.
+			if android && !showMore {
+				if barBtn("live-back", icons.backArrow, "返回鍵 (Esc)", false, false).Clicked() {
+					a.forwardInput(AndroidInput{Kind: "back"})
+				}
+				if barBtn("live-home", icons.homeIcon, "主畫面", false, false).Clicked() {
+					a.forwardInput(AndroidInput{Kind: "home"})
+				}
+				if barBtn("live-recents", icons.recents, "最近應用", false, false).Clicked() {
+					a.forwardInput(AndroidInput{Kind: "appswitch"})
+				}
+				if barBtn("live-android-rot", icons.rotate, "旋轉裝置", false, false).Clicked() {
+					a.forwardInput(AndroidInput{Kind: "rotate"})
+				}
+				vrule(c)
 			}
-		}
-		transformed := a.quarterTurns%4 != 0 || a.prefs.FlipHorizontal ||
-			a.prefs.FillViewport || a.prefs.ShowHud
-		dispBtn = iconButton(c, "live-display", icons.display, "畫面調整", a.displayMenuOpen || transformed, false)
-		dispBtn.Disabled(media)
-		if dispBtn.Clicked() && !media {
-			a.displayMenuOpen = !a.displayMenuOpen
-			a.moreMenuOpen = false
-		}
-		vrule(c)
 
-		// Window: pin and full screen.
-		if !compact {
-			if iconButton(c, "live-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).Clicked() {
-				a.toggleAlwaysOnTop()
-				if a.alwaysOnTop {
-					a.pendingToast = "視窗已置頂"
-				} else {
-					a.pendingToast = "已取消視窗置頂"
+			// Sound: mute toggle and a slim volume slider.
+			muteIcon := icons.volume
+			muteTip := "靜音 (M)"
+			if a.prefs.Muted {
+				muteIcon, muteTip = icons.mute, "恢復聲音 (M)"
+			}
+			if barBtn("live-mute", muteIcon, muteTip, a.prefs.Muted, false).Clicked() {
+				a.toggleMute()
+			}
+			vol := a.prefs.Volume
+			if a.prefs.Muted {
+				vol = 0
+			}
+			if ui.Slider(c.Key("live-vol"), &vol, 0, 1).Width(sliderW).MarginX(2).Changed() {
+				next := a.prefs
+				next.Volume = vol
+				next.Muted = vol <= 0.001
+				a.savePrefs(next)
+			}
+			vrule(c)
+
+			// Picture: snapshot plus the display-adjustment menu. An audio-only
+			// session has no picture, so both are disabled rather than hidden.
+			if !compact {
+				snap := barBtn("live-snap", icons.camera, "截圖 (Ctrl+S)", false, false)
+				snap.Disabled(media)
+				if snap.Clicked() {
+					a.takeSnapshot()
 				}
 			}
-		}
-		if iconButton(c, "live-fs", icons.fullscreen, fullscreenLabel(a.fullscreen), a.fullscreen, false).Clicked() {
-			a.toggleFullScreen()
-		}
-		vrule(c)
+			transformed := a.quarterTurns%4 != 0 || a.prefs.FlipHorizontal ||
+				a.prefs.FillViewport || a.prefs.ShowHud
+			dispBtn = iconCaretButton(c, "live-display", icons.display, "畫面調整", a.displayMenuOpen || transformed, iconPad)
+			dispBtn.Disabled(media)
+			if dispBtn.Clicked() && !media {
+				a.displayMenuOpen = !a.displayMenuOpen
+				a.moreMenuOpen = false
+			}
+			vrule(c)
 
-		if !compact {
-			if iconButton(c, "live-logs", icons.logs, "日誌 (Ctrl+L)", false, false).Clicked() {
-				a.openLogs()
+			// Window: pin and full screen.
+			if !compact {
+				if barBtn("live-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).Clicked() {
+					a.toggleAlwaysOnTop()
+					if a.alwaysOnTop {
+						a.pendingToast = "視窗已置頂"
+					} else {
+						a.pendingToast = "已取消視窗置頂"
+					}
+				}
 			}
-		}
-		if iconButton(c, "live-settings", icons.settings, "設定 (Ctrl+K)", false, false).Clicked() {
-			a.openSettings()
-		}
-		if compact {
-			moreBtn = iconButton(c, "live-more", icons.more, "更多", a.moreMenuOpen, false)
-			if moreBtn.Clicked() {
-				a.moreMenuOpen = !a.moreMenuOpen
-				a.displayMenuOpen = false
+			if barBtn("live-fs", icons.fullscreen, fullscreenLabel(a.fullscreen), a.fullscreen, false).Clicked() {
+				a.toggleFullScreen()
 			}
-		}
-		if iconButton(c, "live-disc", icons.power, "中斷連線", false, true).Clicked() {
-			a.disconnect()
-		}
+			vrule(c)
+
+			if !compact {
+				if barBtn("live-logs", icons.logs, "日誌 (Ctrl+L)", false, false).Clicked() {
+					a.openLogs()
+				}
+			}
+			if barBtn("live-settings", icons.settings, "設定 (Ctrl+K)", false, false).Clicked() {
+				a.openSettings()
+			}
+			if showMore {
+				moreBtn = barBtn("live-more", icons.more, "更多", a.moreMenuOpen, false)
+				if moreBtn.Clicked() {
+					a.moreMenuOpen = !a.moreMenuOpen
+					a.displayMenuOpen = false
+				}
+			}
+			if barBtn("live-disc", icons.power, "中斷連線", false, true).Clicked() {
+				a.disconnect()
+			}
+		})
 	})
 
-	// The display menu: what the old three-row bar spread over two rows.
+	// The display menu: rotation, flip, fill, and HUD toggle.
 	ui.PopoverBase(c, dispBtn, &a.displayMenuOpen, func(panel ui.Element) {
 		menuPanel(panel)
 		panel.Width(232).ZIndex(240)
@@ -1421,7 +1537,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				a.displayMenuOpen = false
 				a.toggleFill()
 			})
-			ui.Box(c).FillWidth().Height(1).Background(colBorder).MarginY(4)
+			ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(4)
 			menuItem(c, "menu-hud", icons.hud, "效能 HUD", "Tab", a.prefs.ShowHud, false, func() {
 				a.displayMenuOpen = false
 				a.toggleHud()
@@ -1429,7 +1545,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		})
 	})
 
-	// Below 720 DIPs the bar trades three direct buttons for one menu.
+	// Compact / narrow-Android overflow menu keeps every control reachable.
 	ui.PopoverBase(c, moreBtn, &a.moreMenuOpen, func(panel ui.Element) {
 		menuPanel(panel)
 		panel.Width(216).ZIndex(240)
@@ -1451,22 +1567,26 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					a.moreMenuOpen = false
 					a.forwardInput(AndroidInput{Kind: "rotate"})
 				})
-				ui.Box(c).FillWidth().Height(1).Background(colBorder).MarginY(4)
-			}
-			menuItem(c, "more-snap", icons.camera, "截圖", "Ctrl+S", false, media, func() {
-				a.moreMenuOpen = false
-				if !media {
-					a.takeSnapshot()
+				if compact {
+					ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(4)
 				}
-			})
-			menuItem(c, "more-pin", icons.pin, pinLabel(a.alwaysOnTop), "", a.alwaysOnTop, false, func() {
-				a.moreMenuOpen = false
-				a.toggleAlwaysOnTop()
-			})
-			menuItem(c, "more-logs", icons.logs, "日誌", "Ctrl+L", false, false, func() {
-				a.moreMenuOpen = false
-				a.openLogs()
-			})
+			}
+			if compact {
+				menuItem(c, "more-snap", icons.camera, "截圖", "Ctrl+S", false, media, func() {
+					a.moreMenuOpen = false
+					if !media {
+						a.takeSnapshot()
+					}
+				})
+				menuItem(c, "more-pin", icons.pin, pinLabel(a.alwaysOnTop), "", a.alwaysOnTop, false, func() {
+					a.moreMenuOpen = false
+					a.toggleAlwaysOnTop()
+				})
+				menuItem(c, "more-logs", icons.logs, "日誌", "Ctrl+L", false, false, func() {
+					a.moreMenuOpen = false
+					a.openLogs()
+				})
+			}
 		})
 	})
 }
@@ -1478,7 +1598,7 @@ func hudMetric(c *ui.Context, label, text string, value, hi float64, levels *ui.
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, label).FontSize(10.5).TextColor(colMuted)
 			ui.Spacer(c)
-			ui.Text(c, text).Font("Cascadia Mono").FontSize(10.5).TextColor(colInk).FontFeatures("tnum")
+			ui.Text(c, text).Font(fontMono).FontSize(10.5).TextColor(colInk).FontFeatures("tnum")
 		})
 		ui.Meter(c, value, 0, hi, levels).FillWidth().Height(4.5).Background(colGround)
 	})
@@ -1507,7 +1627,7 @@ func (a *mirrpaneApp) buildHudOverlay(c *ui.Context, st *ReceiverState, showBar 
 		cardH = 96
 	}
 	_, viewH := c.Size()
-	topPad := float32(74) // clear the single-row toolbar
+	topPad := float32(74) // clear the centered capsule
 	if !showBar {
 		topPad = 14
 	}
@@ -1522,58 +1642,55 @@ func (a *mirrpaneApp) buildHudOverlay(c *ui.Context, st *ReceiverState, showBar 
 		top += 206
 	}
 
-	card := ui.Column(c).Absolute().Top(top).Width(288).PassThrough().
-		Padding(12, 14).Gap(8).Radius(18).Background(colHudBg).
-		Material(glass.Blur{Radius: 20}).Border(1, colBorder).
-		InsetShadow(0, 1, 0, 0, colRim).ZIndex(50)
+	shell := ui.Box(c).Absolute().Top(top).Width(288).PassThrough().
+		Radius(radiusCard).Material(glass.Blur{Radius: 20}).
+		Shadow(0, 14, 40, 0, ui.RGBA(0, 0, 0, 0.55)).ZIndex(50)
 	if a.prefs.HudCorner == "topRight" || a.prefs.HudCorner == "bottomRight" {
-		card.Right(14)
+		shell.Right(14)
 	} else {
-		card.Left(14)
+		shell.Left(14)
 	}
-	card.Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-			statusDot(c, colOK, 6)
-			ui.Text(c, "效能 HUD").FontSize(10).Bold().TextColor(colMuted).LetterSpacing(1.4)
-			ui.Spacer(c)
-			detail := fmt.Sprintf("%d × %d", w, h)
-			if media {
-				detail = "AAC-ELD 48kHz"
-			}
-			ui.Text(c, detail).Font("Cascadia Mono").FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
-		})
-		if !media {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
-				ui.Textf(c, "%.1f", fps).Font("Cascadia Mono").FontSize(26).Bold().TextColor(colInk).FontFeatures("tnum")
-				ui.Text(c, "fps").FontSize(11).TextColor(colMuted)
+	shell.Children(func() {
+		ui.Column(c).FillWidth().PassThrough().Padding(12, 14).Gap(8).Radius(radiusCard).
+			Background(colHudBg).Border(1, colModalBorder).
+			InsetShadow(0, 1, 0, 0, colRim).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				statusDot(c, colOK, 6)
+				ui.Text(c, "效能 HUD").FontSize(10).Bold().TextColor(colMuted).LetterSpacing(1.4)
 				ui.Spacer(c)
-				uiFPS := "UI —"
-				if a.uiFPS >= 0.5 {
-					uiFPS = fmt.Sprintf("UI %.0f", a.uiFPS)
+				detail := fmt.Sprintf("%d × %d", w, h)
+				if media {
+					detail = "AAC-ELD 48kHz"
 				}
-				ui.Text(c, uiFPS).Font("Cascadia Mono").FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
+				ui.Text(c, detail).Font(fontMono).FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
 			})
-			hudMetric(c, "解碼延遲",
-				fmt.Sprintf("%.1f / p95 %.1f ms", st.DecodeAvgMs, st.DecodeP95Ms),
-				st.DecodeP95Ms, 16.7, &ui.MeterLevels{Warning: 12, Critical: 16.7})
-		}
-		hudMetric(c, "音訊緩衝",
-			fmt.Sprintf("%.0f ms · 欠載 %d", st.AudioOccupancy, st.AudioUnderruns),
-			st.AudioOccupancy, 200, &ui.MeterLevels{Warning: 140, Critical: 180})
-		if !media {
-			ui.Textf(c, "LAG %d · DROP %d", st.LagFrames, st.Dropped).
-				Font("Cascadia Mono").FontSize(9.5).TextColor(colFaint).FontFeatures("tnum").SingleLine()
-		}
+			if !media {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Children(func() {
+					ui.Textf(c, "%.1f", fps).Font(fontMono).FontSize(26).Bold().TextColor(colInk).FontFeatures("tnum")
+					ui.Text(c, "fps").FontSize(11).TextColor(colMuted)
+					ui.Spacer(c)
+					uiFPS := "UI —"
+					if a.uiFPS >= 0.5 {
+						uiFPS = fmt.Sprintf("UI %.0f", a.uiFPS)
+					}
+					ui.Text(c, uiFPS).Font(fontMono).FontSize(10.5).TextColor(colFaint).FontFeatures("tnum")
+				})
+				hudMetric(c, "解碼延遲",
+					fmt.Sprintf("%.1f / p95 %.1f ms", st.DecodeAvgMs, st.DecodeP95Ms),
+					st.DecodeP95Ms, 16.7, &ui.MeterLevels{Warning: 12, Critical: 16.7})
+			}
+			hudMetric(c, "音訊緩衝",
+				fmt.Sprintf("%.0f ms · 欠載 %d", st.AudioOccupancy, st.AudioUnderruns),
+				st.AudioOccupancy, 200, &ui.MeterLevels{Warning: 140, Critical: 180})
+			if !media {
+				ui.Textf(c, "LAG %d · DROP %d", st.LagFrames, st.Dropped).
+					Font(fontMono).FontSize(9.5).TextColor(colFaint).FontFeatures("tnum").SingleLine()
+			}
+		})
 	})
 }
 
 func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
-	availW, availH := c.Size()
-	cardW := min(660, availW-40)
-	logH := float32(210)
-	if len(a.logLines) == 0 {
-		logH = 84
-	}
 	portHint := strings.Contains(a.snap.Error, "7000") || strings.Contains(a.snap.Error, "連接埠")
 	// The title already says the receiver failed to start; keep only the cause.
 	errText := strings.TrimPrefix(nonEmpty(a.snap.Error, "未知錯誤"), "無法啟動接收器：")
@@ -1581,69 +1698,61 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 		errText = "未收到錯誤細節"
 	}
 
-	root := heroRoot(c)
-	root.Children(func() {
-		a.idleChrome(c)
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().MinHeight(availH).Padding(24, 32).Children(func() {
-				masthead(c, "AIRPLAY 螢幕鏡像接收器")
-				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(24, 0).Children(func() {
-					ui.Column(c).MaxWidth(cardW).Gap(16).Children(func() {
-						ui.Row(c).Gap(14).AlignItems(ui.Center).Children(func() {
-							ui.Box(c).Width(52).Height(52).Radius(14).Background(colDanger.Alpha(0.1)).
-								Border(1, colDanger.Alpha(0.4)).InsetShadow(0, 1, 0, 0, colRim).
-								Center().Children(func() {
-								ui.Icon(c, icons.alert).Width(24).Height(24).TextColor(colDanger)
-							})
-							ui.Column(c).Gap(4).Children(func() {
-								ui.Text(c, "啟動失敗").FontSize(24).Bold().TextColor(colInk)
-								ui.Text(c, errText).FontSize(13).TextColor(colMuted).
-									MaxWidth(600)
-							})
-						})
-						if portHint {
-							ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(8, 12).Radius(9).
-								Background(colWarn.Alpha(0.1)).Border(1, colWarn.Alpha(0.28)).
-								MaxWidth(cardW).Children(func() {
-								statusDot(c, colWarn, 6)
-								ui.Text(c, "提示：請關閉其他 AirPlay 接收程式，或檢查防火牆的 7000 連接埠").
-									FontSize(11.5).TextColor(colWarn)
-							})
+	a.idleShell(c, colDanger, nil, func(availW, innerW float32) {
+		cardW := min(float32(660), innerW)
+		logH := float32(210)
+		if len(a.logLines) == 0 {
+			logH = 84
+		}
+		ui.Column(c).Width(cardW).Gap(16).AlignItems(ui.Start).Children(func() {
+			ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Width(52).Height(52).Radius(14).Background(colDanger.Alpha(0.10)).
+					Border(1, colDanger.Alpha(0.40)).InsetShadow(0, 1, 0, 0, colRim).
+					Center().Shrink(0).Children(func() {
+					ui.Icon(c, icons.alert).Width(24).Height(24).TextColor(colDanger)
+				})
+				ui.Column(c).Grow(1).Gap(4).Children(func() {
+					ui.Text(c, "啟動失敗").Font(fontDisplay).FontSize(24).Bold().TextColor(colInk)
+					ui.Text(c, errText).FontSize(13).TextColor(colMuted)
+				})
+			})
+			if portHint {
+				ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Padding(10, 13).Radius(radiusControl).
+					Background(colWarn.Alpha(0.10)).Border(1, colWarn.Alpha(0.30)).Children(func() {
+					ui.Icon(c, icons.alert).Width(16).Height(16).TextColor(colWarn)
+					ui.Text(c, "提示：請關閉其他 AirPlay 接收程式，或檢查防火牆的 7000 連接埠").
+						FontSize(12).TextColor(colWarn).Grow(1)
+				})
+			}
+
+			card(c, cardW).Padding(18).Gap(12).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Icon(c, icons.logs).Width(15).Height(15).TextColor(colMuted)
+					ui.Text(c, "airplayd.log 近期內容").FontSize(12).Bold().TextColor(colInk)
+					ui.Spacer(c)
+					if softButton(c, "fail-refresh-log", icons.refresh, "重新整理", false, func() {
+						a.logLines = a.sidecar.LogTail(24)
+					}) {
+					}
+				})
+				ui.Scroll(c).Height(logH).FillWidth().Padding(12).Radius(radiusMenu).
+					Background(colWell).Border(1, colHairline).Children(func() {
+					if len(a.logLines) == 0 {
+						ui.Text(c, "（尚無日誌內容）").Font(fontMono).FontSize(11.5).TextColor(colFaint)
+					} else {
+						for i, line := range a.logLines {
+							ui.Text(c.Key(i), line).Font(fontMono).FontSize(11).
+								TextColor(colMuted).SingleLine()
 						}
+					}
+				})
+			})
 
-						ui.Column(c).FillWidth().Padding(18).Gap(12).Radius(14).Background(colSurface).
-							Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
-							Shadow(0, 22, 56, 0, ui.RGBA(0, 0, 0, 0.48)).Children(func() {
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-								ui.Icon(c, icons.logs).Width(15).Height(15).TextColor(colMuted)
-								ui.Text(c, "airplayd.log 近期內容").FontSize(12).Bold().TextColor(colInk)
-								ui.Spacer(c)
-								if softButton(c, "fail-refresh-log", icons.refresh, "重新整理", false, func() {
-									a.logLines = a.sidecar.LogTail(24)
-								}) {
-								}
-							})
-							ui.Scroll(c).Height(logH).FillWidth().Padding(12).Radius(10).
-								Background(colGround).Border(1, colHairline).Children(func() {
-								if len(a.logLines) == 0 {
-									ui.Text(c, "（尚無日誌內容）").Font("Cascadia Mono").FontSize(11.5).TextColor(colFaint)
-								} else {
-									for i, line := range a.logLines {
-										ui.Text(c.Key(i), line).Font("Cascadia Mono").FontSize(11).
-											TextColor(colMuted).SingleLine()
-									}
-								}
-							})
-						})
-
-						ui.Row(c).Gap(10).Children(func() {
-							softButton(c, "fail-open-dir", icons.folder, "開啟程式資料夾", false, a.openInstallDir)
-							softButton(c, "fail-logs", icons.logs, "完整日誌", false, a.openLogs)
-							primaryButton(c, "fail-retry", icons.refresh, "重試", func() {
-								a.restartReceiver(nil, "")
-							})
-						})
-					})
+			ui.Row(c).Gap(10).Wrap().Children(func() {
+				softButton(c, "fail-open-dir", icons.folder, "開啟程式資料夾", false, a.openInstallDir)
+				softButton(c, "fail-logs", icons.logs, "完整日誌", false, a.openLogs)
+				primaryButton(c, "fail-retry", icons.refresh, "重試", func() {
+					a.restartReceiver(nil, "")
 				})
 			})
 		})
@@ -1794,13 +1903,13 @@ func (a *mirrpaneApp) androidScrollEvent(ev ui.InputEvent, c *ui.Context) {
 
 // buildAndroidModal lists adb devices and starts a scrcpy session.
 func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
-	a.panelOverlay(c.Key("android-panel"), &a.showAndroid, 640, 0, func() {
+	a.modalOverlay(c.Key("android-panel"), &a.showAndroid, 640, 0, 20, 13, false, func() {
 		st := a.androidState()
 		active := a.androidActive()
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Icon(c, icons.phone).Width(17).Height(17).TextColor(colAccent)
-			ui.Text(c, "Android 裝置").FontSize(17).Bold().TextColor(colInk)
-			ui.Text(c, "ADB").FontSize(11).TextColor(colFaint)
+			ui.Text(c, "Android 裝置").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
+			ui.Text(c, "ADB").Font(fontMono).FontSize(10.5).TextColor(colFaint)
 			ui.Spacer(c)
 			if !active {
 				if iconButton(c, "android-refresh", icons.refresh, "重新整理裝置", a.androidLoading, false).Clicked() {
@@ -1813,10 +1922,9 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 		})
 
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Gap(12).PaddingEnd(4).Children(func() {
+			ui.Column(c).FillWidth().Gap(13).Children(func() {
 				if active {
-					ui.Column(c).FillWidth().Padding(14).Gap(10).Radius(12).
-						Background(colWell).Border(1, colHairline).Children(func() {
+					well(c).FillWidth().Padding(14).Gap(10).Children(func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(9).Children(func() {
 							if st != nil && st.Phase == "live" {
 								statusDot(c, colOK, 8)
@@ -1827,7 +1935,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 							}
 							ui.Spacer(c)
 							if st != nil && st.Phase == "live" {
-								ui.Textf(c, "%d × %d", st.Width, st.Height).Font("Cascadia Mono").
+								ui.Textf(c, "%d × %d", st.Width, st.Height).Font(fontMono).
 									FontSize(11).TextColor(colFaint).FontFeatures("tnum")
 							}
 						})
@@ -1835,7 +1943,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 						if st != nil {
 							device = nonEmpty(st.Device, nonEmpty(st.Model, st.Serial))
 						}
-						ui.Text(c, nonEmpty(device, "Android 裝置")).FontSize(16).Bold().TextColor(colInk)
+						ui.Text(c, nonEmpty(device, "Android 裝置")).Font(fontDisplay).FontSize(16).Bold().TextColor(colInk)
 						ui.Text(c, "畫面會顯示在 MirrPane 視窗中；滑鼠與鍵盤會直接操作裝置。").
 							FontSize(11.5).TextColor(colMuted)
 						ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
@@ -1846,16 +1954,17 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 				}
 
 				if a.androidErr != "" {
-					ui.Row(c).FillWidth().Padding(10, 12).Radius(10).Gap(9).
-						Background(colWarn.Alpha(0.1)).Border(1, colWarn.Alpha(0.3)).Children(func() {
+					ui.Row(c).FillWidth().Padding(10, 13).Radius(radiusControl).Gap(9).
+						AlignItems(ui.Center).Background(colWarn.Alpha(0.10)).
+						Border(1, colWarn.Alpha(0.30)).Children(func() {
 						ui.Icon(c, icons.alert).Width(16).Height(16).TextColor(colWarn)
-						ui.Text(c, a.androidErr).FontSize(11.5).TextColor(colWarn).Grow(1)
+						ui.Text(c, a.androidErr).FontSize(12).TextColor(colWarn).Grow(1)
 					})
 				}
 
 				sectionLabel(c, "USB 裝置")
 				ui.Scroll(c).MaxHeight(220).FillWidth().Children(func() {
-					ui.Column(c).FillWidth().Gap(6).Children(func() {
+					ui.Column(c).FillWidth().Gap(7).Children(func() {
 						if len(a.androidDevices) == 0 {
 							ui.Text(c, "尚未偵測到裝置。請以 USB 連接手機，並在開發人員選項開啟「USB 偵錯」。").
 								FontSize(11.5).TextColor(colMuted)
@@ -1863,25 +1972,25 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 						for i, dev := range a.androidDevices {
 							dev := dev
 							label, color := androidDeviceLabel(dev.State)
-							ui.Row(c).FillWidth().Padding(9, 12).Radius(10).Gap(10).
+							ui.Row(c).FillWidth().Padding(10, 13).Radius(radiusControl).Gap(11).
 								Background(colWell).Border(1, colHairline).AlignItems(ui.Center).Children(func() {
 								ui.Icon(c, icons.phone).Width(16).Height(16).TextColor(colMuted)
 								ui.Column(c).Grow(1).Gap(1).Children(func() {
 									model := nonEmpty(dev.Model, dev.Serial)
-									ui.Text(c, model).FontSize(13).Bold().TextColor(colInk).SingleLine()
-									ui.Text(c, dev.Serial).Font("Cascadia Mono").FontSize(10.5).
-										TextColor(colFaint).SingleLine()
+									ui.Text(c, model).FontSize(13).FontWeight(600).TextColor(colInk).SingleLine()
+									ui.Text(c, dev.Serial).Font(fontMono).FontSize(10.5).
+										TextColor(colFaint).FontFeatures("tnum").SingleLine()
 								})
 								pill(c, label, color)
 								btn := ui.ButtonBase(c.Key(fmt.Sprintf("android-connect-%d", i))).
-									Padding(7, 13).Radius(9)
+									Padding(6, 13).Radius(radiusControl)
 								btn.Background(colCardBg).Border(1, colBorder).TextColor(colInk)
 								if btn.Hovered() && dev.State == "device" {
-									btn.Background(ui.RGBA(255, 244, 230, 0.085))
+									btn.Background(ui.RGBA(255, 255, 255, 0.085))
 								}
 								btn.Disabled(dev.State != "device")
 								btn.Children(func() {
-									ui.Text(c, "連線").FontSize(12.5)
+									ui.Text(c, "連線").FontSize(12.5).FontWeight(500)
 								})
 								if btn.Clicked() && dev.State == "device" {
 									a.connectAndroid(dev.Serial)
@@ -1895,52 +2004,58 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 					}
 				})
 
-				ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
-				sectionLabel(c, "無線偵錯")
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					ui.TextInput(c.Key("android-addr"), &a.androidAddress).Placeholder("192.168.1.50:5555").Grow(1)
-					ui.TextInput(c.Key("android-code"), &a.androidPairCode).Placeholder("配對碼").Width(110)
-				})
-				ui.Row(c).FillWidth().Gap(8).Children(func() {
-					if softButton(c, "android-pair", icons.check, "配對", false, a.pairAndroidWireless) {
-					}
-					if softButton(c, "android-wireless", icons.phone, "無線連線", false, a.connectAndroidWireless) {
-					}
-					ui.Spacer(c)
-					ui.Text(c, "Android 11+：無線偵錯 → 使用配對碼").
-						FontSize(10.5).TextColor(colFaint)
+				well(c).FillWidth().Padding(14).Gap(10).Children(func() {
+					sectionLabel(c, "無線偵錯")
+					ui.Row(c).FillWidth().Gap(8).Children(func() {
+						ui.TextInput(c.Key("android-addr"), &a.androidAddress).
+							Placeholder("192.168.1.50:5555").Font(fontMono).FontSize(12.5).Grow(1)
+						ui.TextInput(c.Key("android-code"), &a.androidPairCode).
+							Placeholder("配對碼").Width(116)
+					})
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+						if softButton(c, "android-pair", icons.check, "配對", false, a.pairAndroidWireless) {
+						}
+						if softButton(c, "android-wireless", icons.phone, "無線連線", false, a.connectAndroidWireless) {
+						}
+						ui.Spacer(c)
+						ui.Text(c, "Android 11+：無線偵錯 → 使用配對碼").
+							FontSize(11).TextColor(colFaint)
+					})
 				})
 			})
 		})
 	})
 }
 
-// panelOverlay draws a centred modal panel above the app and runs fn inside
+// modalOverlay draws a centred modal panel above the app and runs fn inside
 // it. Context.Size and element positions both use logical pixels. A height of
 // zero lets the panel size itself to its content, up to the window height.
-func (a *mirrpaneApp) panelOverlay(c *ui.Context, open *bool, width, height float32, fn func()) {
+func (a *mirrpaneApp) modalOverlay(c *ui.Context, open *bool, width, height, padding, gap float32, clip bool, fn func()) {
 	availW, availH := c.Size()
 	ui.DialogBase(c, open, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(0, 0, 0, 0.5))
+		back.Background(ui.RGBA(3, 6, 12, 0.64))
 		panel.Width(min(width, availW-32))
 		if height > 0 {
 			panel.Height(min(height, availH-32))
 		} else {
 			panel.MaxHeight(availH - 32)
 		}
-		panel.Padding(18).Gap(12).Radius(20).Background(colPanel).
-			Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
-			Shadow(0, 30, 80, 0, ui.RGBA(0, 0, 0, 0.6))
+		panel.Padding(padding).Gap(gap).Radius(radiusModal).Background(colPanel).
+			Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim).
+			Shadow(0, 32, 84, 0, ui.RGBA(0, 0, 0, 0.72))
+		if clip {
+			panel.Clip()
+		}
 		fn()
 	})
 }
 
 func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
-	a.panelOverlay(c.Key("logs-panel"), &a.showLogs, 860, 560, func() {
+	a.modalOverlay(c.Key("logs-panel"), &a.showLogs, 860, 560, 20, 13, false, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Icon(c, icons.logs).Width(17).Height(17).TextColor(colAccent)
-			ui.Text(c, "接收器日誌").FontSize(17).Bold().TextColor(colInk)
-			ui.Text(c, filepath.Base(a.sidecar.LogPath())).Font("Cascadia Mono").FontSize(11).
+			ui.Text(c, "接收器日誌").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
+			ui.Text(c, filepath.Base(a.sidecar.LogPath())).Font(fontMono).FontSize(11).
 				TextColor(colFaint).SingleLine().Tooltip(a.sidecar.LogPath())
 			ui.Spacer(c)
 			if softButton(c, "logs-copy", icons.copy, "複製全部", false, func() {
@@ -1955,14 +2070,14 @@ func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
 				a.showLogs = false
 			}
 		})
-		ui.Scroll(c).Grow(1).FillWidth().Padding(14).Radius(10).
-			Background(colGround).Border(1, colHairline).Children(func() {
+		ui.Scroll(c).Grow(1).FillWidth().Padding(14).Radius(radiusMenu).
+			Background(colWell).Border(1, colHairline).Children(func() {
 			ui.Column(c).Gap(2).Children(func() {
 				if len(a.logLines) == 0 {
-					ui.Text(c, "（目前沒有日誌記錄）").Font("Cascadia Mono").FontSize(11.5).TextColor(colFaint)
+					ui.Text(c, "（目前沒有日誌記錄）").Font(fontMono).FontSize(11.5).TextColor(colFaint)
 				} else {
 					for i, line := range a.logLines {
-						ui.Text(c.Key(i), line).Font("Cascadia Mono").FontSize(11).
+						ui.Text(c.Key(i), line).Font(fontMono).FontSize(11).
 							TextColor(colMuted).SingleLine()
 					}
 				}
@@ -1980,9 +2095,10 @@ func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
 			}) {
 			}
 			ui.Spacer(c)
-			ui.Text(c, a.sidecar.LogPath()).Font("Cascadia Mono").FontSize(10).
+			ui.Text(c, a.sidecar.LogPath()).Font(fontMono).FontSize(10).
 				TextColor(colFaint).SingleLine().MaxWidth(340)
-			ui.Textf(c, "%d 行", len(a.logLines)).Font("Cascadia Mono").FontSize(11).TextColor(colFaint)
+			ui.Textf(c, "%d 行", len(a.logLines)).Font(fontMono).FontSize(11).
+				TextColor(colFaint).FontFeatures("tnum")
 			softButton(c, "logs-done", nil, "關閉", false, func() { a.showLogs = false })
 		})
 	})
@@ -1991,6 +2107,8 @@ func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
 // settingsTabNames are the settings dialog's tabs, in order.
 var settingsTabNames = []string{"一般", "圖形與解碼", "畫面", "音訊"}
 
+var settingsTabHeadTitles = []string{"一般設定", "圖形與解碼", "畫面設定", "音訊設定"}
+
 var settingsTabIcons = []*ui.SVG{icons.settings, icons.display, icons.image, icons.volume}
 
 // settingsDirty reports whether the dialog holds restart-required edits.
@@ -1998,50 +2116,32 @@ func (a *mirrpaneApp) settingsDirty() bool {
 	return a.configDraft != a.initialConfig
 }
 
-// settingsNavItem is one row of the settings sidebar.
+// settingsNavItem is one row of the settings left rail: 8px radius with a 3px
+// accent left bar when selected (never a pill).
 func settingsNavItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, dirty bool, onClick func()) {
-	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(7, 11).Radius(999).Gap(8)
-	if selected {
-		row.Background(colAccent.Alpha(0.14)).TextColor(colAccent)
-	} else if row.Hovered() {
-		row.Background(colHover).TextColor(colInk)
-	} else {
-		row.TextColor(colMuted)
-	}
-	row.Children(func() {
-		ui.Icon(c, ic).Width(15).Height(15)
-		ui.Text(c, label).FontSize(12.5).Grow(1)
+	railItem(c, key, ic, label, selected, false, func() {
 		if dirty {
 			ui.Box(c).Width(6).Height(6).Radius(3).Background(colAccent)
 		}
-	})
-	if row.Clicked() && onClick != nil {
-		onClick()
-	}
+	}, onClick)
 }
 
 func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
-	a.panelOverlay(c.Key("settings-panel"), &a.showSettings, 760, 600, func() {
-		availW, _ := c.Size()
-		wide := availW >= 760
+	availW, _ := c.Size()
+	wide := availW >= 760
+	pad, gap := float32(16), float32(10)
+	if wide {
+		pad, gap = 0, 0
+	}
+
+	a.modalOverlay(c.Key("settings-panel"), &a.showSettings, 770, 590, pad, gap, wide, func() {
 		dirty := a.settingsDirty()
-
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccent)
-			ui.Text(c, "設定").FontSize(17).Bold().TextColor(colInk)
-			ui.Text(c, "v"+appVersion).FontSize(11).TextColor(colFaint)
-			ui.Spacer(c)
-			if iconButton(c, "set-close", icons.close, "關閉 (Esc)", false, false).Clicked() {
-				a.showSettings = false
-			}
-		})
-
 		if a.settingsTab < 0 || a.settingsTab >= len(settingsTabNames) {
 			a.settingsTab = 0
 		}
 
 		builder := func() {
-			ui.Column(c).FillWidth().Gap(10).Padding(2, 0).Children(func() {
+			ui.Column(c).FillWidth().Gap(11).Padding(2, 0).Children(func() {
 				switch a.settingsTab {
 				case 0:
 					a.buildSettingsGeneral(c)
@@ -2055,50 +2155,93 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 			})
 		}
 
-		if wide {
-			ui.Row(c).Grow(1).FillWidth().Gap(16).AlignItems(ui.Stretch).Children(func() {
-				// Left rail: a studio panel switcher with a dirty marker on
-				// the tabs that hold restart-required settings.
-				ui.Column(c).Width(158).Padding(6).Gap(3).Background(colWell).
-					Border(1, colHairline).Radius(12).Children(func() {
-					for i, name := range settingsTabNames {
-						idx := i
-						tabDirty := dirty && idx != 2
-						settingsNavItem(c, "set-nav-"+strconv.Itoa(i), settingsTabIcons[i], name,
-							a.settingsTab == i, tabDirty, func() { a.settingsTab = idx })
-					}
-					// A quiet footer keeps the rail from reading as empty space.
-					ui.Spacer(c)
-					ui.Column(c).Padding(10, 11).Gap(2).Children(func() {
-						ui.Text(c, "MirrPane").FontSize(10.5).TextColor(colMuted)
-						ui.Text(c, "v"+appVersion).Font("Cascadia Mono").FontSize(10).
-							TextColor(colFaint).FontFeatures("tnum")
+		renderFooter := func(wideFooter bool) {
+			row := ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10)
+			if wideFooter {
+				row.Padding(13, 24).Background(colStageWell)
+			}
+			row.Children(func() {
+				if dirty {
+					ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+						statusDot(c, colWarn, 6)
+						ui.Text(c, "已修改需重啟的設定").FontSize(11.5).TextColor(colWarn)
 					})
-				})
-				ui.Scroll(c).Grow(1).FillWidth().PaddingEnd(4).Children(builder)
+				} else {
+					ui.Text(c, "即時偏好已自動儲存").FontSize(11.5).TextColor(colFaint)
+				}
+				ui.Spacer(c)
+				if dirty {
+					softButton(c, "set-cancel", nil, "放棄變更", false, func() { a.showSettings = false })
+					primaryButton(c, "set-save", icons.check, "套用並重啟", a.saveConfigAndRestart)
+				} else {
+					primaryButton(c, "set-done", icons.check, "完成", func() { a.showSettings = false })
+				}
 			})
-		} else {
-			ui.Tabs(c.Key("set-tabs"), &a.settingsTab, settingsTabNames...)
-			ui.Scroll(c).Grow(1).FillWidth().PaddingEnd(4).Children(builder)
 		}
 
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			if dirty {
-				ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
-					statusDot(c, colWarn, 6)
-					ui.Text(c, "已修改需重啟的設定").FontSize(11.5).TextColor(colWarn)
+		if wide {
+			ui.Row(c).Fill().Children(func() {
+				// Full-height left rail anchored to colGround.
+				ui.Column(c).Width(184).FillHeight().Shrink(0).Background(colGround).
+					BorderWidth(0, 1, 0, 0).BorderColor(colHairline).
+					Padding(20, 12, 16, 12).Gap(14).Children(func() {
+					ui.Row(c).Padding(2, 8, 6, 8).Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccent)
+						ui.Text(c, "設定").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
+						ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint)
+					})
+					ui.Column(c).FillWidth().Gap(3).Children(func() {
+						for i, name := range settingsTabNames {
+							idx := i
+							tabDirty := dirty && idx != 2
+							settingsNavItem(c, "set-nav-"+strconv.Itoa(i), settingsTabIcons[i], name,
+								a.settingsTab == i, tabDirty, func() { a.settingsTab = idx })
+						}
+					})
+					ui.Spacer(c)
+					ui.Column(c).FillWidth().Gap(2).Children(func() {
+						ui.Box(c).FillWidth().Height(1).Background(colHairline).Margin(0, 0, 10, 0)
+						ui.Column(c).Padding(0, 10, 2, 10).Gap(2).Children(func() {
+							ui.Text(c, "MirrPane").FontSize(11).FontWeight(600).TextColor(colMuted)
+							ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).
+								TextColor(colFaint).FontFeatures("tnum")
+						})
+					})
 				})
-			} else {
-				ui.Text(c, "即時偏好已自動儲存").FontSize(11.5).TextColor(colFaint)
-			}
+
+				// Right body column: header, scrollable form, footer bar.
+				ui.Column(c).Grow(1).FillHeight().Children(func() {
+					ui.Row(c).FillWidth().Padding(16, 24, 12, 24).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, settingsTabHeadTitles[a.settingsTab]).Font(fontDisplay).
+							FontSize(15).FontWeight(600).TextColor(colInk)
+						ui.Spacer(c)
+						if iconButton(c, "set-close", icons.close, "關閉 (Esc)", false, false).Clicked() {
+							a.showSettings = false
+						}
+					})
+					ui.Box(c).FillWidth().Height(1).Background(colHairline)
+					ui.Scroll(c).Grow(1).FillWidth().Padding(18, 24).Children(builder)
+					ui.Box(c).FillWidth().Height(1).Background(colHairline)
+					renderFooter(true)
+				})
+			})
+			return
+		}
+
+		// Narrow / compact fallback (e.g. 640×420 @ 150%): top tabs keep
+		// controls reachable and the footer button visible without clipping.
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccent)
+			ui.Text(c, "設定").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
+			ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint)
 			ui.Spacer(c)
-			if dirty {
-				softButton(c, "set-cancel", nil, "放棄變更", false, func() { a.showSettings = false })
-				primaryButton(c, "set-save", icons.check, "套用並重啟", a.saveConfigAndRestart)
-			} else {
-				primaryButton(c, "set-done", icons.check, "完成", func() { a.showSettings = false })
+			if iconButton(c, "set-close", icons.close, "關閉 (Esc)", false, false).Clicked() {
+				a.showSettings = false
 			}
 		})
+		ui.Tabs(c.Key("set-tabs"), &a.settingsTab, settingsTabNames...)
+		ui.Scroll(c).Grow(1).FillWidth().PaddingEnd(4).Children(builder)
+		renderFooter(false)
 	})
 }
 
@@ -2169,7 +2312,7 @@ func indexOf(list []string, v string) int {
 func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	sectionLabel(c, "接收器")
 	settingRow(c, "接收名稱", "", func() {
-		ui.TextInput(c.Key("set-name-in"), &a.configDraft.name).Width(236)
+		ui.TextInput(c.Key("set-name-in"), &a.configDraft.name).Width(220)
 	})
 	if switchRow(c, "set-approval", "首次連線需人工核准",
 		"關閉時，已配對的裝置第一次連線就自動加入信任名單", &a.configDraft.requireApproval) {
@@ -2248,6 +2391,7 @@ func (a *mirrpaneApp) buildSettingsGraphics(c *ui.Context) {
 		}
 	}
 
+	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
 	sectionLabel(c, "解碼與色彩")
 	decIdx := indexOf(decoderModes, a.configDraft.decoderMode)
 	if segmentedField(c, "set-dec", "H.264 解碼", "",
@@ -2328,7 +2472,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 			ui.Row(c).FillWidth().Children(func() {
 				ui.Text(c, "亮度").FontSize(12.5).TextColor(colInk)
 				ui.Spacer(c)
-				ui.Textf(c, "%+.2f", brightness).Font("Cascadia Mono").FontSize(10.5).
+				ui.Textf(c, "%+.2f", brightness).Font(fontMono).FontSize(10.5).
 					TextColor(colFaint).FontFeatures("tnum")
 			})
 			if ui.Slider(c.Key("set-bri"), &brightness, -0.3, 0.3).FillWidth().Changed() {
@@ -2341,7 +2485,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 			ui.Row(c).FillWidth().Children(func() {
 				ui.Text(c, "對比").FontSize(12.5).TextColor(colInk)
 				ui.Spacer(c)
-				ui.Textf(c, "%.2f", contrast).Font("Cascadia Mono").FontSize(10.5).
+				ui.Textf(c, "%.2f", contrast).Font(fontMono).FontSize(10.5).
 					TextColor(colFaint).FontFeatures("tnum")
 			})
 			if ui.Slider(c.Key("set-con"), &contrast, 0.7, 1.4).FillWidth().Changed() {
@@ -2354,7 +2498,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 			ui.Row(c).FillWidth().Children(func() {
 				ui.Text(c, "飽和度").FontSize(12.5).TextColor(colInk)
 				ui.Spacer(c)
-				ui.Textf(c, "%.2f", saturation).Font("Cascadia Mono").FontSize(10.5).
+				ui.Textf(c, "%.2f", saturation).Font(fontMono).FontSize(10.5).
 					TextColor(colFaint).FontFeatures("tnum")
 			})
 			if ui.Slider(c.Key("set-sat"), &saturation, 0.5, 1.5).FillWidth().Changed() {
@@ -2393,6 +2537,7 @@ func (a *mirrpaneApp) buildSettingsAudio(c *ui.Context) {
 		a.savePrefs(next)
 	}
 
+	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
 	sectionLabel(c, "延遲與緩衝")
 	bufIdx := indexOf(audioBuffers, a.configDraft.audioBuffer)
 	if segmentedField(c, "set-buf", "抗抖動緩衝", "重新啟動後生效",
@@ -2406,7 +2551,7 @@ func infoRow(c *ui.Context, label, value string) {
 	ui.Row(c).FillWidth().Children(func() {
 		ui.Text(c, label).FontSize(12.5).TextColor(colMuted)
 		ui.Spacer(c)
-		ui.Text(c, value).Font("Cascadia Mono").FontSize(12.5).TextColor(colInk)
+		ui.Text(c, value).Font(fontMono).FontSize(12.5).TextColor(colInk).FontFeatures("tnum")
 	})
 }
 
