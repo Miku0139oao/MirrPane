@@ -8,7 +8,7 @@
 
 - **授權條款**：[GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **專案儲存庫**：[Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **v0.6.0 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
+- **v0.7.0 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
 - **完整使用教學**：[安裝、AirPlay、Android、設定與排錯](docs/guide.md)
 
 ---
@@ -190,7 +190,10 @@ MirrPane/
 | :--- | :--- | :--- |
 | `-install-dir` | 執行檔所在資料夾 | 覆寫安裝根目錄（提供 `config\` 與 `logs\`）；以 `go run ./cmd/mirrpane` 開發時必須指定 |
 | `-shm` | `Local\MirrPaneFrames-<pid>` | 與接收器子行程共用的共享記憶體區段；UI 會把同一個名稱傳給子行程 |
-| `-demo` | `false` | 顯示合成測試畫面，不啟動 sidecar（UI 開發用） |
+| `-demo` | `false` | 顯示合成測試畫面，不啟動 sidecar（UI 開發用；此模式不佔用單一實例，可與執行中的接收器並存） |
+| `-demo-android` | `false` | 搭配 `-demo`，把模擬工作階段呈現為 Android（scrcpy）畫面（UI 測試用） |
+| `-demo-waiting` | `false` | 搭配 `-demo`，從待機畫面開始（UI 測試與文件截圖用） |
+| `-demo-devices` | `false` | 搭配 `-demo`，開啟 Android 裝置對話框並列出範例裝置（UI 測試與文件截圖用） |
 | `-demo-settings` | `false` | 啟動時直接開啟設定視窗（UI 測試用） |
 
 ---
@@ -241,9 +244,9 @@ Windows 透過 DPAPI 保護接收器的配對金鑰種子，並以檔案權限�
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.6.0
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.6.0
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.7.0
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.7.0

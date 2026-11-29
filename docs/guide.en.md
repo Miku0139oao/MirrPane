@@ -139,7 +139,7 @@ Any of these:
 | Toolbar “▣” | Recents |
 | Toolbar “↻” | Rotate the phone |
 
-- In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button.
+- In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys fold into the **More (⋯)** menu at the far right of the toolbar.
 - Android audio (Android 11+) plays as 48 kHz stereo through the default Windows output; volume, mute and the anti-jitter buffer are shared with AirPlay.
 - Android text input currently forwards only navigation keys (arrows, Enter, Backspace, Tab, Esc); **letters and IME typing are not supported yet**. Type directly on the phone when needed.
 - To end an Android session: the power button at the far right of the toolbar, or **Android 裝置 → Disconnect**.
@@ -155,20 +155,18 @@ Any of these:
 
 | Area | Meaning |
 | :--- | :--- |
+| Left rail | Input source (the AirPlay status row and the **Android devices** button), endpoint summary (IP:port and canvas size), Re-broadcast (after mDNS changes or when the phone cannot find the PC), and Open screenshots folder; on narrower windows the rail folds away into a button row under the card |
 | Receiver name | The name iPhone/iPad show under Screen Mirroring; editable in Settings |
 | Resolution · frame rate | Virtual display canvas and advertised frame rate (the phone is scaled into it) |
 | LAN address | The PC's IP and AirPlay port; **Copy address** puts it on the clipboard |
-| One-line guide | Control Center → Screen Mirroring → pick MirrPane |
-| Android devices | Opens the Android connection dialog |
-| Re-broadcast | Restarts the receiver (after mDNS changes or when the phone cannot find it) |
-| Screenshots folder | Opens `screenshots\` |
+| Connect guide | Three steps: Control Center → Screen Mirroring → pick MirrPane (a one-line hint under the card on narrow windows) |
 | Top-right icons | Always on top, fullscreen, logs, settings |
 
 ### 5.2 Live toolbar and HUD
 
 ![Live toolbar and HUD](images/live.png)
 
-The toolbar hides after 2 seconds without pointer movement; move the pointer to reveal it. From left to right:
+The toolbar hides after 2 seconds without pointer movement; move the pointer to reveal it. On narrower windows the camera, pin and logs fold into the **More (⋯)** menu at the far right; the Android navigation keys do the same. From left to right:
 
 | Control | Meaning |
 | :--- | :--- |
@@ -202,7 +200,7 @@ The HUD corner is configurable; when the HUD is off it takes no space.
 
 ![Settings](images/settings.png)
 
-Four sections in the sidebar. Settings that apply instantly take effect immediately; settings that need a restart collect in the footer as “changes need a restart”, and **Apply and restart** restarts the receiver (the current mirroring drops briefly).
+Four sections in the sidebar (the tabs move above the content on narrow windows). Settings that apply instantly take effect immediately; settings that need a restart collect in the footer as “changes need a restart”, and **Apply and restart** restarts the receiver (the current mirroring drops briefly).
 
 **General**
 

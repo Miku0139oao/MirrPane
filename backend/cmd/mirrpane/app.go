@@ -35,6 +35,11 @@ type mirrpaneApp struct {
 	// demoAndroid presents the demo session as an Android (scrcpy) session, so
 	// its toolbar and input states can be reviewed without a device.
 	demoAndroid bool
+	// demoWaiting starts the demo on the waiting screen instead of a live one,
+	// and demoDevices opens the Android device dialog over it with sample
+	// devices, for documentation captures.
+	demoWaiting bool
+	demoDevices bool
 
 	// Main-thread UI state (mutated inside view or win.Update / RunOnMain).
 	snap         Snapshot
@@ -189,25 +194,47 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	a.barLastMove = time.Now()
 
 	if a.demo {
-		// No sidecar: present a synthetic live session so the video surface and
-		// its overlays can be exercised without a phone.
+		// No sidecar: fabricate the screen being reviewed so every state can be
+		// exercised without a phone. -demo-waiting / -demo-devices show the idle
+		// screen for documentation captures; the default is a synthetic live
+		// session so the video surface and its overlays are exercised.
 		st := defaultReceiverState()
-		st.Status = "live"
-		st.Name = "鏡屏 (Demo 預覽)"
-		st.Sender = "Demo 訊號源"
-		st.Width, st.Height = 2560, 1178
-		st.Decoder = "synthetic"
-		if a.demoAndroid {
+		st.Name = "鏡屏"
+		switch {
+		case a.demoWaiting || a.demoDevices:
+			st.Status = "idle"
+			st.IP, st.Port = "192.168.1.42", 7000
+			st.TargetWidth, st.TargetHeight, st.MaxFPS = 2560, 1440, 60
+			st.Decoder = "D3D11VA"
+			st.Version = "220.68"
+			a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+			if a.demoDevices {
+				a.showAndroid = true
+				a.androidDevices = []AndroidDevice{
+					{Serial: "R58M12345", State: "device", Model: "Pixel 9"},
+					{Serial: "192.168.1.50:5555", State: "unauthorized", Model: "Galaxy S25"},
+					{Serial: "emulator-5554", State: "offline", Model: "Pixel_7_API_34"},
+				}
+			}
+		case a.demoAndroid:
+			st.Status = "live"
 			st.Source = "android"
-			st.Sender = "Pixel 9 (Demo)"
+			st.Sender = "Pixel 9"
 			st.Width, st.Height = 1920, 1080
 			st.Decoder = "ADB"
 			st.Android = &AndroidState{
-				Phase: "live", Serial: "DEMO-ADB", Device: "Pixel 9 (Demo)",
+				Phase: "live", Serial: "DEMO-ADB", Device: "Pixel 9",
 				Width: 1920, Height: 1080,
 			}
+			a.snap = Snapshot{Phase: PhaseLive, State: &st}
+		default:
+			st.Status = "live"
+			st.Name = "鏡屏 (Demo 預覽)"
+			st.Sender = "Demo 訊號源"
+			st.Width, st.Height = 2560, 1178
+			st.Decoder = "synthetic"
+			a.snap = Snapshot{Phase: PhaseLive, State: &st}
 		}
-		a.snap = Snapshot{Phase: PhaseLive, State: &st}
 	} else {
 		a.sidecar.Start()
 	}
@@ -988,9 +1015,15 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 						if a.snap.Phase == PhaseFailed {
 							stateLabel = "啟動失敗"
 						}
+						// Before the receiver reports the port it bound, name the
+						// AirPlay convention port it prefers.
+						port := 7000
+						if st != nil && st.Port != 0 {
+							port = st.Port
+						}
 						ui.Text(c, "接收器狀態").FontSize(10.5).TextColor(colFaint)
 						ui.Text(c, stateLabel).FontSize(13).FontWeight(600).TextColor(statusColor).SingleLine()
-						ui.Text(c, "Port 7000 · mDNS").Font(fontMono).FontSize(11).TextColor(colMuted).SingleLine()
+						ui.Textf(c, "Port %d · mDNS", port).Font(fontMono).FontSize(11).TextColor(colMuted).SingleLine()
 					}
 				})
 			})
@@ -1061,13 +1094,17 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 			}
 			statusPill(c, "等待手機或平板連線", colOK)
 			a.buildConnectCard(c, st, availW, stackW)
-			ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
-				softButton(c, "wait-android", icons.phone, "Android 裝置", false, a.openAndroid)
-				softButton(c, "wait-rescan", icons.refresh, "重新廣播", false, func() {
-					a.restartReceiver(nil, "接收器已重新啟動")
+			// Wide windows keep these actions in the rail; the compact layout
+			// has no rail, so the row appears under the card instead.
+			if availW < 920 {
+				ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+					softButton(c, "wait-android", icons.phone, "Android 裝置", false, a.openAndroid)
+					softButton(c, "wait-rescan", icons.refresh, "重新廣播", false, func() {
+						a.restartReceiver(nil, "接收器已重新啟動")
+					})
+					softButton(c, "wait-shots", icons.folder, "截圖資料夾", false, a.openScreenshots)
 				})
-				softButton(c, "wait-shots", icons.folder, "截圖資料夾", false, a.openScreenshots)
-			})
+			}
 			if availW >= 920 {
 				a.buildGuideStrip(c, nonEmpty(st.Name, "鏡屏"))
 			}
@@ -2188,7 +2225,6 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 					ui.Row(c).Padding(2, 8, 6, 8).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccent)
 						ui.Text(c, "設定").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
-						ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint)
 					})
 					ui.Column(c).FillWidth().Gap(3).Children(func() {
 						for i, name := range settingsTabNames {

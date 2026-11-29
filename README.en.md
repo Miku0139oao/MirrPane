@@ -8,7 +8,7 @@
 
 - **License**: [GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **Repository**: [Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **Stable release v0.6.0** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
+- **Stable release v0.7.0** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
 - **Full user guide**: [install, AirPlay, Android, settings and troubleshooting](docs/guide.en.md)
 
 ---
@@ -191,7 +191,10 @@ The UI starts the receiver by re-executing `MirrPane.exe --airplayd`, using the 
 | :--- | :--- | :--- |
 | `-install-dir` | The executable's directory | Override the installation root (provides `config\` and `logs\`). Required when running `go run ./cmd/mirrpane`. |
 | `-shm` | `Local\MirrPaneFrames-<pid>` | Shared-memory section shared with the receiver child; the UI passes the same name to its child. |
-| `-demo` | `false` | Show a synthetic test picture without starting the sidecar (UI development). |
+| `-demo` | `false` | Show a synthetic test picture without starting the sidecar (UI development; demo runs bypass the single-instance lock, so they can sit beside a live receiver). |
+| `-demo-android` | `false` | With `-demo`, present the fabricated session as an Android (scrcpy) one (UI testing). |
+| `-demo-waiting` | `false` | With `-demo`, start on the waiting screen (UI testing and documentation captures). |
+| `-demo-devices` | `false` | With `-demo`, open the Android device dialog with sample devices (UI testing and documentation captures). |
 | `-demo-settings` | `false` | Open the settings window at startup (UI testing). |
 
 ---
@@ -242,9 +245,9 @@ This project draws from and benefits from the following open-source projects:
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.6.0
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.6.0/MirrPane-0.6.0-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.6.0
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.7.0
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.7.0/MirrPane-0.7.0-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.7.0
