@@ -155,11 +155,9 @@ Any of these:
 
 | Area | Meaning |
 | :--- | :--- |
-| Left rail | Input source (the AirPlay status row and the **Android devices** button), endpoint summary (IP:port and canvas size), Re-broadcast (after mDNS changes or when the phone cannot find the PC), and Open screenshots folder; on narrower windows the rail folds away into a button row under the card |
+| Left rail | Input source (the AirPlay status row and the **Android devices** button), endpoint summary (IP:port, **Copy address**, canvas resolution · frame rate), Re-broadcast (after mDNS changes or when the phone cannot find the PC), and Open screenshots folder; on narrower windows the rail folds away — the address moves into the card and the maintenance buttons sit under it |
 | Receiver name | The name iPhone/iPad show under Screen Mirroring; editable in Settings |
-| Resolution · frame rate | Virtual display canvas and advertised frame rate (the phone is scaled into it) |
-| LAN address | The PC's IP and AirPlay port; **Copy address** puts it on the clipboard |
-| Connect guide | Three steps: Control Center → Screen Mirroring → pick MirrPane (a one-line hint under the card on narrow windows) |
+| Connect guide | Three steps inside the card: Control Center → Screen Mirroring → pick MirrPane (a one-line hint on narrow windows) |
 | Top-right icons | Always on top, fullscreen, logs, settings |
 
 ### 5.2 Live toolbar and HUD
