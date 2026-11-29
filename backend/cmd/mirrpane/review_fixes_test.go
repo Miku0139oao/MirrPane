@@ -224,7 +224,7 @@ func TestFailedScreenShowsReceiverError(t *testing.T) {
 	a.applySnapshot(Snapshot{Phase: PhaseFailed, Error: msg})
 	view := ui.NewTester(a.view, 820, 520)
 	view.Frame()
-	if !view.HasText(msg) || !view.HasText("接收器無法啟動") {
+	if !view.HasText(msg) || !view.HasText("啟動失敗") {
 		t.Fatalf("failed screen hid the reason: %v", view.Texts())
 	}
 }
