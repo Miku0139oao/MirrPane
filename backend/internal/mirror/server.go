@@ -647,28 +647,27 @@ func (st *streamState) handleVideo(payload []byte, ntp, duration uint64) {
 		st.haveSPS = false
 	}
 
-	var body []byte
+	prefixLen := len(st.spsPPS)
+	data := make([]byte, prefixLen+len(payload))
+	copy(data, st.spsPPS)
+	body := data[prefixLen:]
+
 	valid := true
 	switch {
 	case len(st.cands) == 0:
-		body = append([]byte(nil), payload...)
+		copy(body, payload)
 		valid = false
 	case st.active < 0:
 		// The first encrypted packet decides which key derivation this sender
 		// uses. A wrong key cannot produce well-formed length prefixes, so the
 		// test is reliable and costs one extra decrypt per candidate.
-		body, valid = st.chooseKey(payload)
+		valid = st.chooseKey(body, payload)
 	default:
-		body = make([]byte, len(payload))
 		// The keystream runs continuously across packets: packet boundaries do
 		// not reset the counter.
 		st.cands[st.active].XORKeyStream(body, payload)
 		valid = st.toAnnexB(body)
 	}
-
-	data := make([]byte, 0, len(st.spsPPS)+len(body))
-	data = append(data, st.spsPPS...)
-	data = append(data, body...)
 
 	frame := &Frame{Data: data, NTP: ntp, Duration: duration, Codec: st.codec, Valid: valid}
 	if st.haveSPS {
@@ -733,29 +732,36 @@ func (s *Server) deliver(st *streamState, frame *Frame, valid, connected bool) {
 }
 
 // chooseKey tries each key candidate against the first encrypted packet and
-// locks in the first that yields well-formed NAL framing. If none do, the
-// preferred candidate is kept so the stream continues with the protocol's
-// documented behaviour and the failure is visible in the log.
-func (st *streamState) chooseKey(payload []byte) (body []byte, valid bool) {
-	var first []byte
+// locks in the first that yields well-formed NAL framing. It writes the
+// decrypted output directly into dst (which must have length len(payload)). If
+// none do, the preferred candidate is kept in dst so the stream continues with
+// the protocol's documented behaviour and the failure is visible in the log.
+func (st *streamState) chooseKey(dst, payload []byte) bool {
+	var scratch []byte
 	for i, stream := range st.cands {
-		out := make([]byte, len(payload))
-		stream.XORKeyStream(out, payload)
-		if i == 0 {
-			first = out
+		out := dst
+		if i > 0 {
+			if scratch == nil {
+				scratch = make([]byte, len(payload))
+			}
+			out = scratch
 		}
+		stream.XORKeyStream(out, payload)
 		if len(out) >= 8 {
 			st.srv.logf("mirror: candidate %q decrypts to % x", st.names[i], out[:8])
 		}
 		if st.toAnnexB(out) {
+			if i > 0 {
+				copy(dst, out)
+			}
 			st.active = i
 			st.srv.logf("mirror: key candidate %q decoded the first frame", st.names[i])
-			return out, true
+			return true
 		}
 	}
 	st.active = 0
 	st.srv.logf("mirror: no key candidate produced valid framing (tried %v)", st.names)
-	return first, false
+	return false
 }
 
 // toAnnexB rewrites the length prefixes in place. It mirrors the validation in

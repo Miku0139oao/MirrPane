@@ -273,3 +273,98 @@ func TestVideoWithoutKeyIsInvalid(t *testing.T) {
 		t.Fatal("frame without a key must be marked invalid")
 	}
 }
+
+func TestVideoSingleAllocAssembleAndChooseKey(t *testing.T) {
+	nal1 := []byte{0x65, 0x11, 0x22, 0x33}
+	nal2 := []byte{0x41, 0x44, 0x55}
+	plain := make([]byte, 0, 4+len(nal1)+4+len(nal2))
+	plain = binary.BigEndian.AppendUint32(plain, uint32(len(nal1)))
+	plain = append(plain, nal1...)
+	plain = binary.BigEndian.AppendUint32(plain, uint32(len(nal2)))
+	plain = append(plain, nal2...)
+
+	wantAnnexB := make([]byte, 0, len(plain))
+	wantAnnexB = append(wantAnnexB, AnnexBStartCode...)
+	wantAnnexB = append(wantAnnexB, nal1...)
+	wantAnnexB = append(wantAnnexB, AnnexBStartCode...)
+	wantAnnexB = append(wantAnnexB, nal2...)
+
+	keyWrong := bytes.Repeat([]byte{0x01}, 16)
+	keyRight := bytes.Repeat([]byte{0x02}, 16)
+	iv := bytes.Repeat([]byte{0x03}, 16)
+
+	newCTR := func(k []byte) cipher.Stream {
+		b, err := aes.NewCipher(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cipher.NewCTR(b, iv)
+	}
+
+	// Candidate 1 matches after candidate 0 fails; parameter sets are prepended.
+	encrypted := make([]byte, len(plain))
+	newCTR(keyRight).XORKeyStream(encrypted, plain)
+
+	spsPPS := packParameterSets([]byte{0x67, 0x42}, []byte{0x68, 0xce})
+	var gotFrame *Frame
+	srv := &Server{handlers: Handlers{OnFrame: func(f *Frame) { gotFrame = f }}}
+	st := &streamState{
+		srv:     srv,
+		cands:   []cipher.Stream{newCTR(keyWrong), newCTR(keyRight)},
+		names:   []string{"wrong", "right"},
+		active:  -1,
+		spsPPS:  append([]byte(nil), spsPPS...),
+		haveSPS: true,
+		spsNTP:  10,
+	}
+	st.handleVideo(encrypted, 10, 16)
+	if gotFrame == nil || !gotFrame.Valid || st.active != 1 {
+		t.Fatalf("chooseKey fallback failed: frame=%+v active=%d", gotFrame, st.active)
+	}
+	want := append(append([]byte(nil), spsPPS...), wantAnnexB...)
+	if !bytes.Equal(gotFrame.Data, want) {
+		t.Fatalf("frame data = % x, want % x", gotFrame.Data, want)
+	}
+
+	// Steady-state frame with active cipher uses a single data allocation + Frame.
+	encrypted2 := make([]byte, len(plain))
+	sender := newCTR(keyRight)
+	sender.XORKeyStream(make([]byte, len(plain)), plain)
+	sender.XORKeyStream(encrypted2, plain)
+
+	st.handleVideo(encrypted2, 11, 16)
+	if gotFrame == nil || !gotFrame.Valid || !bytes.Equal(gotFrame.Data, wantAnnexB) {
+		t.Fatalf("steady-state frame = %+v", gotFrame)
+	}
+
+	allocs := testing.AllocsPerRun(20, func() {
+		// Re-encrypt in-place or use a fixed buffer; steady-state decrypt only
+		// depends on length and active stream.
+		st.handleVideo(encrypted2, 12, 16)
+	})
+	if allocs > 2 {
+		t.Fatalf("steady-state handleVideo allocated %.1f times, want <= 2", allocs)
+	}
+
+	// If all candidates fail, candidate 0's output must be retained (not overwritten by candidate 1).
+	badPayload := bytes.Repeat([]byte{0xff}, 16)
+	cand0Out := make([]byte, len(badPayload))
+	newCTR(keyWrong).XORKeyStream(cand0Out, badPayload)
+	(&streamState{}).toAnnexB(cand0Out)
+
+	var failedFrame *Frame
+	srvFail := &Server{handlers: Handlers{OnFrame: func(f *Frame) { failedFrame = f }}}
+	stFail := &streamState{
+		srv:    srvFail,
+		cands:  []cipher.Stream{newCTR(keyWrong), newCTR(keyRight)},
+		names:  []string{"c0", "c1"},
+		active: -1,
+	}
+	stFail.handleVideo(badPayload, 1, 0)
+	if failedFrame == nil || failedFrame.Valid || stFail.active != 0 {
+		t.Fatalf("expected invalid fallback to candidate 0: frame=%+v active=%d", failedFrame, stFail.active)
+	}
+	if !bytes.Equal(failedFrame.Data, cand0Out) {
+		t.Fatalf("failed fallback data = % x, want candidate 0 output % x", failedFrame.Data, cand0Out)
+	}
+}

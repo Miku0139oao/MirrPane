@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/audio"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
@@ -233,5 +234,58 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 				t.Fatal("403 response had empty body")
 			}
 		})
+	}
+}
+
+func TestLocalIPCacheTTLAndRefresh(t *testing.T) {
+	now := time.Unix(1000, 0)
+	var lookups int
+	currentIP := "192.168.1.10"
+
+	c := newLocalIPCache(30*time.Second, func() string {
+		lookups++
+		return currentIP
+	})
+	c.mu.Lock()
+	c.now = func() time.Time { return now }
+	c.expires = now.Add(30 * time.Second)
+	c.mu.Unlock()
+
+	if lookups != 1 {
+		t.Fatalf("startup lookups = %d, want 1", lookups)
+	}
+	for range 5 {
+		if got := c.get(); got != "192.168.1.10" {
+			t.Fatalf("cached ip = %q, want 192.168.1.10", got)
+		}
+	}
+	if lookups != 1 {
+		t.Fatalf("lookups before TTL = %d, want 1", lookups)
+	}
+
+	// Advance past TTL: cache refreshes and returns the updated IP.
+	currentIP = "192.168.1.25"
+	now = now.Add(30 * time.Second)
+	if got := c.get(); got != "192.168.1.25" {
+		t.Fatalf("refreshed ip = %q, want 192.168.1.25", got)
+	}
+	if lookups != 2 {
+		t.Fatalf("lookups after TTL = %d, want 2", lookups)
+	}
+
+	// Empty lookup uses the shorter retry TTL.
+	currentIP = ""
+	now = now.Add(30 * time.Second)
+	if got := c.get(); got != "" {
+		t.Fatalf("offline ip = %q, want empty", got)
+	}
+	now = now.Add(4 * time.Second)
+	currentIP = "192.168.1.30"
+	if got := c.get(); got != "" {
+		t.Fatalf("ip before empty retry TTL = %q, want empty", got)
+	}
+	now = now.Add(1 * time.Second)
+	if got := c.get(); got != "192.168.1.30" {
+		t.Fatalf("ip after empty retry TTL = %q, want 192.168.1.30", got)
 	}
 }

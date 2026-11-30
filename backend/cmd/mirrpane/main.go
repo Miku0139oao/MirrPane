@@ -66,6 +66,11 @@ func main() {
 	if *demoSettings {
 		app.openSettings()
 	}
+	if !*demoFlag {
+		// Launch the sidecar before UI runtime/window initialization so its
+		// boot (FFmpeg check, mDNS, HTTP API) overlaps window creation.
+		app.sidecar.Start()
+	}
 
 	mygo.App.SetName("鏡屏 MirrPane")
 	mygo.App.OnWindowAllClosed(func() {

@@ -214,3 +214,148 @@ func TestSyntheticFrameSourceAndLogTail(t *testing.T) {
 		t.Fatalf("expected double-buffered second frame, ok=%v same=%v", ok, img1 == img2)
 	}
 }
+
+func TestSnapshotDiffSkipsUnchangedUIState(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), nil, false)
+	defer a.shutdown()
+
+	base := defaultReceiverState()
+	base.Status = "idle"
+	base.Name = "鏡屏"
+	base.IP = "192.168.1.42"
+	base.Port = 7000
+	base.UptimeSeconds = 1.0
+
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &base}) {
+		t.Fatal("first snapshot must be accepted")
+	}
+
+	// Inherently ticking fields that the UI does not display must be skipped.
+	ticked := base
+	ticked.UptimeSeconds = 9.4
+	ticked.VideoFrames = 123
+	ticked.AudioFrames = 456
+	ticked.Pictures = 120
+	ticked.ConsumerAgeMs = 42.5
+	ticked.ConsumerAdopted = 99
+	ticked.DownloadAvgMs = 0.8
+	ticked.ConvertAvgMs = 0.4
+	ticked.PublishAvgMs = 0.2
+	ticked.AudioHighWater = 60
+	ticked.AudioTrims = 2
+	ticked.AudioLateDrop = 3
+	ticked.Muted = true
+	ticked.Volume = 0.25
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ticked}) {
+		t.Fatal("unchanged UI state with ticking counters should be skipped")
+	}
+
+	// Visible waiting-screen change must be accepted.
+	ipChanged := ticked
+	ipChanged.IP = "192.168.1.99"
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ipChanged}) {
+		t.Fatal("IP change must trigger UI update")
+	}
+
+	// PendingSender approval card ticks AgeSeconds once per second and must update.
+	withPending := ipChanged
+	withPending.PendingSender = &PendingSender{Fingerprint: "fp1", Remote: "192.168.1.50", AgeSeconds: 1}
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseConnecting, State: &withPending}) {
+		t.Fatal("pending sender must trigger UI update")
+	}
+	withPending2 := withPending
+	withPending2.PendingSender = &PendingSender{Fingerprint: "fp1", Remote: "192.168.1.50", AgeSeconds: 2}
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseConnecting, State: &withPending2}) {
+		t.Fatal("pending sender AgeSeconds tick must trigger UI update")
+	}
+
+	// Live phase with HUD hidden: sub-integer FPS jitter and HUD-only metrics are skipped.
+	live := ipChanged
+	live.Status = "live"
+	live.Sender = "iPhone"
+	live.Width, live.Height = 1920, 1080
+	live.FPS = 60.02
+	live.DecodeAvgMs = 2.1
+	live.AudioOccupancy = 40
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &live}) {
+		t.Fatal("transition to live must trigger UI update")
+	}
+	liveJitter := live
+	liveJitter.FPS = 59.98
+	liveJitter.DecodeAvgMs = 3.4
+	liveJitter.AudioOccupancy = 55
+	liveJitter.LagFrames = 2
+	liveJitter.Dropped = 1
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &liveJitter}) {
+		t.Fatal("hidden HUD telemetry and sub-fps jitter should be skipped when HUD is off")
+	}
+
+	// When HUD is visible, HUD metrics must trigger updates while hidden counters still skip.
+	a.hudVisible.Store(true)
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &liveJitter}) {
+		t.Fatal("HUD telemetry change must trigger UI update when HUD is visible")
+	}
+	liveCountersOnly := liveJitter
+	liveCountersOnly.UptimeSeconds = 55.5
+	liveCountersOnly.Pictures = 9999
+	liveCountersOnly.ConsumerAgeMs = 1.5
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &liveCountersOnly}) {
+		t.Fatal("non-HUD counters must still be skipped when HUD is visible")
+	}
+
+	// A raw value crossing a meter threshold inside one rounding bucket must
+	// still update: the HUD meter colour is read from the raw value, while the
+	// text rounds (app.go meterBand). 139.7 -> 140.3 ms rounds to the same
+	// whole millisecond but turns the audio meter from normal to warning.
+	belowWarning := liveCountersOnly
+	belowWarning.AudioOccupancy = 139.7
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &belowWarning}) {
+		t.Fatal("first snapshot below the warning line must be accepted")
+	}
+	aboveWarning := belowWarning
+	aboveWarning.AudioOccupancy = 140.3
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &aboveWarning}) {
+		t.Fatal("crossing a meter warning threshold inside one rounding bucket must trigger a UI update")
+	}
+	inBand := aboveWarning
+	inBand.AudioOccupancy = 140.4
+	inBand.DecodeP95Ms = aboveWarning.DecodeP95Ms
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &inBand}) {
+		t.Fatal("same meter band and same rounded value should still skip")
+	}
+	belowCritical := inBand
+	belowCritical.AudioOccupancy = 179.6
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &belowCritical}) {
+		t.Fatal("second threshold crossing from the same bucket must be accepted")
+	}
+	atCritical := belowCritical
+	atCritical.AudioOccupancy = 180.4
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &atCritical}) {
+		t.Fatal("crossing the critical threshold inside one rounding bucket must trigger a UI update")
+	}
+}
+
+func TestEarlySidecarSnapshotsBufferedUntilAttach(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), nil, false)
+	defer a.shutdown()
+
+	// Sidecar starts before attachWindow; early snapshots must be retained so
+	// fast boot transitions or terminal failures are never dropped.
+	a.onSidecarSnapshot(Snapshot{Phase: PhaseBooting, Message: "正在偵測 FFmpeg…"})
+	a.onSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ReceiverState{Status: "idle", Name: "鏡屏", IP: "192.168.1.42", Port: 7000}})
+
+	snap, ok := a.attachPendingWindow(nil)
+	if !ok {
+		t.Fatal("expected buffered early snapshot on attach")
+	}
+	if snap.Phase != PhaseWaiting || snap.State == nil || snap.State.IP != "192.168.1.42" {
+		t.Fatalf("unexpected buffered snapshot: %+v", snap)
+	}
+	if _, ok := a.attachPendingWindow(nil); ok {
+		t.Fatal("pending snapshot should be cleared after drain")
+	}
+	// Duplicate of the drained snapshot should be skipped.
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ReceiverState{Status: "idle", Name: "鏡屏", IP: "192.168.1.42", Port: 7000, UptimeSeconds: 5}}) {
+		t.Fatal("duplicate after draining buffered snapshot should be skipped")
+	}
+}

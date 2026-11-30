@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +93,13 @@ type mirrpaneApp struct {
 	prefChanges chan prefChange
 	workers     sync.WaitGroup
 	closed      atomic.Bool
+
+	snapMu             sync.Mutex
+	attachedWin        *mygo.Window
+	pendingSnap        *Snapshot
+	lastSidecarSnap    Snapshot
+	hasLastSidecarSnap bool
+	hudVisible         atomic.Bool
 }
 
 type prefChange struct {
@@ -143,6 +151,7 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 		prefChanges: make(chan prefChange, 1),
 	}
 	a.sidecar = NewSidecar(installDir, a.onSidecarSnapshot)
+	a.hudVisible.Store(prefs.ShowHud)
 	a.inputCh = make(chan AndroidInput, 128)
 	a.workers.Add(2)
 	go a.writePreferences()
@@ -236,7 +245,13 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 			a.snap = Snapshot{Phase: PhaseLive, State: &st}
 		}
 	} else {
-		a.sidecar.Start()
+		if pending, ok := a.attachPendingWindow(win); ok {
+			a.applySnapshot(pending)
+			win.Invalidate()
+		}
+	}
+	if a.demo {
+		a.attachPendingWindow(win)
 	}
 	applyDarkTitleBar()
 }
@@ -255,12 +270,153 @@ func (a *mirrpaneApp) shutdown() {
 	}
 }
 
+func (a *mirrpaneApp) uiWindow() *mygo.Window {
+	a.snapMu.Lock()
+	win := a.attachedWin
+	a.snapMu.Unlock()
+	if win != nil {
+		return win
+	}
+	return a.win
+}
+
+func (a *mirrpaneApp) attachPendingWindow(win *mygo.Window) (Snapshot, bool) {
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	a.attachedWin = win
+	pending := a.pendingSnap
+	a.pendingSnap = nil
+	if pending == nil {
+		return Snapshot{}, false
+	}
+	if a.hasLastSidecarSnap && !snapshotUIChanged(a.lastSidecarSnap, *pending, a.hudVisible.Load()) {
+		return Snapshot{}, false
+	}
+	a.lastSidecarSnap = *pending
+	a.hasLastSidecarSnap = true
+	return *pending, true
+}
+
 func (a *mirrpaneApp) onSidecarSnapshot(snap Snapshot) {
-	win := a.win
-	if win == nil || win.IsDestroyed() {
+	a.snapMu.Lock()
+	win := a.attachedWin
+	if win == nil {
+		cp := snap
+		a.pendingSnap = &cp
+		a.snapMu.Unlock()
+		return
+	}
+	a.snapMu.Unlock()
+	if win.IsDestroyed() {
+		return
+	}
+	if !a.acceptSidecarSnapshot(snap) {
 		return
 	}
 	win.Update(func() { a.applySnapshot(snap) })
+}
+
+func (a *mirrpaneApp) acceptSidecarSnapshot(snap Snapshot) bool {
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	if a.hasLastSidecarSnap && !snapshotUIChanged(a.lastSidecarSnap, snap, a.hudVisible.Load()) {
+		return false
+	}
+	a.lastSidecarSnap = snap
+	a.hasLastSidecarSnap = true
+	return true
+}
+
+// snapshotUIChanged reports whether next alters any state read by the UI or
+// applySnapshot compared to prev. Inherently ticking fields (uptime, packet and
+// frame counters, consumer age, and hidden HUD metrics) are ignored so steady
+// 350ms polling does not trigger window rebuilds when nothing visible changed.
+func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
+	if prev.Phase != next.Phase || prev.Error != next.Error || prev.Message != next.Message {
+		return true
+	}
+	if (prev.State == nil) != (next.State == nil) {
+		return true
+	}
+	if prev.State == nil {
+		return false
+	}
+	a, b := prev.State, next.State
+	if a.Status != b.Status ||
+		a.Reason != b.Reason ||
+		a.Source != b.Source ||
+		a.Name != b.Name ||
+		a.IP != b.IP ||
+		a.Port != b.Port ||
+		a.Sender != b.Sender ||
+		a.Width != b.Width ||
+		a.Height != b.Height ||
+		a.Decoder != b.Decoder ||
+		a.Version != b.Version ||
+		a.TargetWidth != b.TargetWidth ||
+		a.TargetHeight != b.TargetHeight ||
+		a.MaxFPS != b.MaxFPS ||
+		a.DecoderMode != b.DecoderMode ||
+		a.ColorRange != b.ColorRange ||
+		a.ScaleFilter != b.ScaleFilter ||
+		a.AudioBuffer != b.AudioBuffer ||
+		a.RequireApproval != b.RequireApproval ||
+		!equalPendingSender(a.PendingSender, b.PendingSender) ||
+		!equalAndroidState(a.Android, b.Android) {
+		return true
+	}
+	if next.Phase != PhaseLive && next.Phase != PhaseInterrupted {
+		return false
+	}
+	if (a.FPS > 0) != (b.FPS > 0) {
+		return true
+	}
+	if hudVisible {
+		return roundTenths(a.FPS) != roundTenths(b.FPS) ||
+			roundTenths(a.DecodeAvgMs) != roundTenths(b.DecodeAvgMs) ||
+			roundTenths(a.DecodeP95Ms) != roundTenths(b.DecodeP95Ms) ||
+			meterBand(a.DecodeP95Ms, 12, 16.7) != meterBand(b.DecodeP95Ms, 12, 16.7) ||
+			roundWhole(a.AudioOccupancy) != roundWhole(b.AudioOccupancy) ||
+			meterBand(a.AudioOccupancy, 140, 180) != meterBand(b.AudioOccupancy, 140, 180) ||
+			a.AudioUnderruns != b.AudioUnderruns ||
+			a.LagFrames != b.LagFrames ||
+			a.Dropped != b.Dropped
+	}
+	return roundWhole(a.FPS) != roundWhole(b.FPS)
+}
+
+func equalPendingSender(a, b *PendingSender) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalAndroidState(a, b *AndroidState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func roundWhole(v float64) int64  { return int64(math.Round(v)) }
+func roundTenths(v float64) int64 { return int64(math.Round(v * 10)) }
+
+// meterBand classifies v against a HUD meter's warning/critical levels the way
+// ui.Meter colors its fill: 0 normal, 1 warning, 2 critical. snapshotUIChanged
+// compares rounded display values, but a raw value can cross a threshold inside
+// one rounding bucket (139.7 -> 140.3 ms), and only the meter's colour shows
+// that. Comparing the band too keeps the colour current without rebuilding on
+// every poll.
+func meterBand(v, warning, critical float64) int {
+	switch {
+	case v >= critical:
+		return 2
+	case v >= warning:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
@@ -363,8 +519,13 @@ func (a *mirrpaneApp) savePrefs(next UIPrefs) {
 	if next == a.prefs {
 		return
 	}
+	prevHud := a.prefs.ShowHud
 	audio := next.Muted != a.prefs.Muted || next.Volume != a.prefs.Volume
 	a.prefs = next
+	a.hudVisible.Store(next.ShowHud)
+	if !prevHud && next.ShowHud && !a.demo {
+		a.sidecar.triggerPoll()
+	}
 	a.queuePrefs(prefChange{prefs: next, save: true, audio: audio})
 }
 
@@ -675,7 +836,7 @@ func (a *mirrpaneApp) takeSnapshot() {
 }
 
 func (a *mirrpaneApp) toastActionAsync(msg, label, folder string) {
-	win := a.win
+	win := a.uiWindow()
 	if win == nil || win.IsDestroyed() {
 		return
 	}
@@ -806,7 +967,7 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 		}
 		if !a.closed.Load() {
 			a.sidecar.Start()
-			win := a.win
+			win := a.uiWindow()
 			if win == nil || win.IsDestroyed() {
 				a.restarting = false
 				a.pendingToast = message
@@ -2597,7 +2758,7 @@ func infoRow(c *ui.Context, label, value string) {
 // without a window (tests, or the moment after teardown). Inside the window it
 // goes through Update so UI state is never mutated from a worker goroutine.
 func (a *mirrpaneApp) dispatchUI(fn func()) {
-	win := a.win
+	win := a.uiWindow()
 	if win == nil || win.IsDestroyed() {
 		fn()
 		return
