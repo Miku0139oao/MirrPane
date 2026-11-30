@@ -2,6 +2,7 @@ package main
 
 import (
 	"image"
+	"image/color"
 	"testing"
 	"time"
 
@@ -268,5 +269,165 @@ func TestVideoSurfaceSamplesSharpAndSmoothWithoutRestart(t *testing.T) {
 	view.Frame()
 	if got := grays(); got != 0 {
 		t.Fatalf("sharp sampling after an idle switch shows %d blended pixels", got)
+	}
+}
+
+type queuedFrameSource struct {
+	frames []*image.RGBA
+	calls  int
+}
+
+func (q *queuedFrameSource) Latest() (*image.RGBA, bool) {
+	q.calls++
+	if len(q.frames) == 0 {
+		return nil, false
+	}
+	img := q.frames[0]
+	q.frames = q.frames[1:]
+	return img, true
+}
+
+func (*queuedFrameSource) Close() error { return nil }
+
+func rgbFrame(w, h int, r, g, b byte) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = r, g, b, 255
+	}
+	return img
+}
+
+// TestLiveRepaintDoesNotRebuildView verifies that live video frames pace via
+// Painter.AnimationFrame (repaints only, zero view rebuilds) including across
+// mid-stream aspect/resolution changes, and stops pacing when interrupted or
+// audio-only.
+func TestLiveRepaintDoesNotRebuildView(t *testing.T) {
+	src := &queuedFrameSource{
+		frames: []*image.RGBA{
+			rgbFrame(160, 90, 180, 40, 40),
+		},
+	}
+	a := newMirrPaneApp(t.TempDir(), src, true)
+	defer a.shutdown()
+	a.prefs.BarHideSeconds = 0
+	a.applySnapshot(Snapshot{
+		Phase: PhaseLive,
+		State: &ReceiverState{Status: "live", Sender: "Test", FPS: 60},
+	})
+
+	builds := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		builds++
+		a.view(c)
+	}, 900, 540)
+
+	// NewTester.settle() runs runFrame() while FramePending() is true; once
+	// settled, surface refreshes driven by Advance must use repaintFrame().
+	baseBuilds := builds
+	if !view.FramePending() {
+		t.Fatal("live video surface did not request next repaint frame")
+	}
+	if got := view.Image().RGBAAt(450, 270); got != (color.RGBA{180, 40, 40, 255}) {
+		t.Fatalf("initial frame center = %v, want {180 40 40 255}", got)
+	}
+
+	// Queue subsequent frames (including a mid-stream portrait resolution
+	// change) and advance through multiple 60 Hz display refreshes.
+	src.calls = 0
+	src.frames = append(src.frames,
+		rgbFrame(160, 90, 40, 180, 40),
+		rgbFrame(90, 160, 40, 80, 200),
+	)
+	view.Advance(100 * time.Millisecond)
+	if builds != baseBuilds {
+		t.Fatalf("view rebuilt during live video playback: builds = %d, want %d", builds, baseBuilds)
+	}
+	if src.calls < 4 {
+		t.Fatalf("Latest called %d times over 100ms, expected >= 4 repaint polls", src.calls)
+	}
+	if !view.FramePending() {
+		t.Fatal("live video surface stopped requesting repaint frames")
+	}
+	img := view.Image()
+	if got := img.RGBAAt(450, 270); got != (color.RGBA{40, 80, 200, 255}) {
+		t.Fatalf("portrait frame center = %v, want {40 80 200 255}", got)
+	}
+	// Portrait 9:16 in 900x540 leaves black pillarbox bars on the left/right.
+	if got := img.RGBAAt(50, 270); got != (color.RGBA{0, 0, 0, 255}) {
+		t.Fatalf("portrait pillarbox = %v, want pure black", got)
+	}
+
+	// Interrupted phase freezes the picture and stops Painter.AnimationFrame.
+	a.applySnapshot(Snapshot{Phase: PhaseInterrupted, State: &ReceiverState{Status: "interrupted", FPS: 60}})
+	view.Frame()
+	if builds != baseBuilds+1 {
+		t.Fatalf("builds after PhaseInterrupted = %d, want %d", builds, baseBuilds+1)
+	}
+	if view.FramePending() {
+		t.Fatal("interrupted screen still requests animation repaints")
+	}
+
+	// Audio-only live phase also stops video repaint pacing.
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &ReceiverState{Status: "live", Reason: "audio", Sender: "Phone", FPS: 60}})
+	view.Frame()
+	if builds != baseBuilds+2 {
+		t.Fatalf("builds after audio-only PhaseLive = %d, want %d", builds, baseBuilds+2)
+	}
+	if view.FramePending() {
+		t.Fatal("audio-only live screen still requests animation repaints")
+	}
+}
+
+// TestVideoColorEffectKeepsLetterboxBlackAndTransforms verifies that color
+// adjustments leave letterbox bars pure black, preserve rotation + flip
+// geometry, and still avoid view rebuilds across frames.
+func TestVideoColorEffectKeepsLetterboxBlackAndTransforms(t *testing.T) {
+	// 4x2 picture with distinct left (red) and right (blue) halves.
+	pic := image.NewRGBA(image.Rect(0, 0, 4, 2))
+	for y := 0; y < 2; y++ {
+		for x := 0; x < 4; x++ {
+			i := y*pic.Stride + x*4
+			if x < 2 {
+				pic.Pix[i], pic.Pix[i+1], pic.Pix[i+2], pic.Pix[i+3] = 180, 40, 40, 255
+			} else {
+				pic.Pix[i], pic.Pix[i+1], pic.Pix[i+2], pic.Pix[i+3] = 40, 40, 180, 255
+			}
+		}
+	}
+	a := newMirrPaneApp(t.TempDir(), &oneShotSource{pic}, true)
+	defer a.shutdown()
+	a.prefs.BarHideSeconds = 0
+	a.prefs.FilterQuality = "none"
+	a.prefs.Brightness = 0.2
+	a.prefs.Contrast = 1.2
+	a.prefs.Saturation = 0.8
+	a.prefs.FlipHorizontal = true
+	a.quarterTurns = 1 // 90 deg CW: flipped-X places original red (left->right) at bottom
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &ReceiverState{Status: "live", FPS: 60}})
+
+	builds := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		builds++
+		a.view(c)
+	}, 800, 800)
+
+	baseBuilds := builds
+	view.Advance(50 * time.Millisecond)
+	if builds != baseBuilds {
+		t.Fatalf("view rebuilt with color effect active: builds = %d, want %d", builds, baseBuilds)
+	}
+	img := view.Image()
+	// 2:1 rotated 90 deg becomes 1:2 (400x800 centered in 800x800), leaving black bars at x=50 and x=750.
+	if got := img.RGBAAt(50, 400); got != (color.RGBA{0, 0, 0, 255}) {
+		t.Fatalf("left letterbox with color effect = %v, want pure black", got)
+	}
+	if got := img.RGBAAt(750, 400); got != (color.RGBA{0, 0, 0, 255}) {
+		t.Fatalf("right letterbox with color effect = %v, want pure black", got)
+	}
+	// Top half (y=200) should be blueish (B > R), bottom half (y=600) reddish (R > B) after flip+90CW.
+	top := img.RGBAAt(400, 200)
+	bot := img.RGBAAt(400, 600)
+	if top.B <= top.R || bot.R <= bot.B {
+		t.Fatalf("unexpected rotated+flipped color halves: top=%v bot=%v", top, bot)
 	}
 }
