@@ -108,6 +108,10 @@ type mirrpaneApp struct {
 	// updateCheckOn mirrors prefs.CheckUpdates for the background checker,
 	// which cannot read the UI thread's copy.
 	updateCheckOn atomic.Bool
+	// updateSeq orders overlapping checks: only the most recently started
+	// check may apply its result, so a slow failure cannot clobber a newer
+	// success (and vice versa).
+	updateSeq atomic.Int64
 
 	// Update-check results, written and read on the UI thread only (the
 	// background checker hands them over through dispatchUI).
@@ -2577,9 +2581,15 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	auto := a.prefs.CheckUpdates
 	if switchRow(c, "set-update-auto", "自動檢查更新",
 		"啟動時與之後每 12 小時向 GitHub Releases 檢查一次", &auto) {
+		was := a.prefs.CheckUpdates
 		next := a.prefs
 		next.CheckUpdates = auto
 		a.savePrefs(next)
+		if auto && !was {
+			// The startup tick already passed without fetching, so re-enabling
+			// should not wait for the next 12 h tick.
+			a.runUpdateCheck(false)
+		}
 	}
 	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
 		if v := a.updateOffer(); v != "" {
@@ -2883,10 +2893,12 @@ func (a *mirrpaneApp) startUpdateChecks() {
 // runUpdateCheck fetches the latest release and applies the result on the UI
 // thread. A manual run (the settings button) ignores the check toggle; the
 // skipped version only hides the announcement, it never blocks the fetch.
+// When checks overlap, only the most recently started one applies its result.
 func (a *mirrpaneApp) runUpdateCheck(manual bool) {
 	if a.closed.Load() || a.demo {
 		return
 	}
+	seq := a.updateSeq.Add(1)
 	go func() {
 		if !manual && !a.updateCheckOn.Load() {
 			return
@@ -2895,20 +2907,21 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) {
 		defer cancel()
 		rel, err := updatecheck.Fetch(ctx, updateHTTPClient, updatecheck.LatestURL, "MirrPane/"+appVersion)
 		a.dispatchUI(func() {
-			if a.closed.Load() {
+			if a.closed.Load() || a.updateSeq.Load() != seq {
 				return
 			}
 			a.updateCheckedAt = time.Now()
 			a.updateErr = err != nil
 			if err != nil {
-				a.updateLatest, a.updateURL = "", ""
+				// Keep the last known release: a failed refresh only means
+				// the app could not confirm it, not that it is gone.
 				if manual {
 					a.pendingToast = "檢查更新失敗：" + err.Error()
 				}
 				return
 			}
 			if rel.Draft || rel.Prerelease {
-				a.updateLatest, a.updateURL = "", ""
+				// releases/latest never serves these; ignore if it ever does.
 				return
 			}
 			latest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
@@ -2951,10 +2964,16 @@ func (a *mirrpaneApp) updateOffer() string {
 
 // updateStatusText names the state of the check for the settings tab.
 func (a *mirrpaneApp) updateStatusText() string {
+	if appVersion == "dev" {
+		return "開發版本，不檢查更新"
+	}
 	if a.updateCheckedAt.IsZero() {
 		return "尚未檢查更新"
 	}
 	if a.updateErr {
+		if !a.updateCheckOn.Load() {
+			return "上次檢查失敗（自動檢查已關閉）"
+		}
 		return "上次檢查失敗，稍後會再試"
 	}
 	if a.updateLatest == "" {
@@ -2963,7 +2982,7 @@ func (a *mirrpaneApp) updateStatusText() string {
 	cmp, ok := updatecheck.Compare(appVersion, a.updateLatest)
 	switch {
 	case !ok:
-		return "開發版本，不檢查更新"
+		return "版本標籤無法辨識（v" + a.updateLatest + "）"
 	case cmp >= 0:
 		return "已是最新版本"
 	default:

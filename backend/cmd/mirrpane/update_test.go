@@ -36,10 +36,30 @@ func TestUpdateStatusText(t *testing.T) {
 	a := newMirrPaneApp(t.TempDir(), nil, false)
 	defer a.shutdown()
 
+	// The test binary runs as the "dev" build: the status says so in every
+	// state, and a real tag parses but is never offered as an update.
+	a.updateLatest, a.updateURL = "0.8.2", "https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.2"
+	a.updateCheckedAt = time.Now()
+	if got := a.updateStatusText(); got != "開發版本，不檢查更新" {
+		t.Fatalf("dev-build status = %q", got)
+	}
+	if got := a.updateOffer(); got != "" {
+		t.Fatalf("dev build offered update %q", got)
+	}
+
+	// Pretend to be a release build for the remaining states.
+	prev := appVersion
+	appVersion = "0.8.1"
+	t.Cleanup(func() { appVersion = prev })
+	a.updateCheckedAt = time.Time{}
+	a.updateLatest, a.updateURL = "", ""
+	a.updateErr = false
+
 	if got := a.updateStatusText(); got != "尚未檢查更新" {
 		t.Fatalf("fresh status = %q, want 尚未檢查更新", got)
 	}
 	a.updateCheckedAt = time.Now()
+	a.updateLatest = "0.8.1"
 	if got := a.updateStatusText(); got != "已是最新版本" {
 		t.Fatalf("up-to-date status = %q, want 已是最新版本", got)
 	}
@@ -47,15 +67,27 @@ func TestUpdateStatusText(t *testing.T) {
 	if got := a.updateStatusText(); got != "上次檢查失敗，稍後會再試" {
 		t.Fatalf("failed status = %q", got)
 	}
-	a.updateErr = false
-	// The test binary runs as the "dev" build: a real tag parses, but the
-	// running version cannot be compared, so no update is ever offered.
-	a.updateLatest, a.updateURL = "0.8.2", "https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.2"
-	if got := a.updateStatusText(); got != "開發版本，不檢查更新" {
-		t.Fatalf("dev-build status = %q", got)
+	// With automatic checks off, no retry is scheduled; the text must not
+	// promise one.
+	a.updateCheckOn.Store(false)
+	if got := a.updateStatusText(); got != "上次檢查失敗（自動檢查已關閉）" {
+		t.Fatalf("failed-with-auto-off status = %q", got)
 	}
+	a.updateCheckOn.Store(true)
+	a.updateErr = false
+	a.updateLatest = "0.9.0"
+	a.prefs.SkippedUpdate = "0.9.0"
 	if got := a.updateOffer(); got != "" {
-		t.Fatalf("dev build offered update %q", got)
+		t.Fatalf("skipped update still offered as %q", got)
+	}
+	if got := a.updateStatusText(); got != "已略過 v0.9.0" {
+		t.Fatalf("skipped status = %q", got)
+	}
+	// A manually created release with a non-semver tag cannot be compared;
+	// report the tag instead of claiming this is a development build.
+	a.updateLatest = "0.9"
+	if got := a.updateStatusText(); got != "版本標籤無法辨識（v0.9）" {
+		t.Fatalf("unparseable-tag status = %q", got)
 	}
 }
 
