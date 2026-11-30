@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"image"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +20,8 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
 )
 
 type mirrpaneApp struct {
@@ -100,6 +105,20 @@ type mirrpaneApp struct {
 	lastSidecarSnap    Snapshot
 	hasLastSidecarSnap bool
 	hudVisible         atomic.Bool
+	// updateCheckOn mirrors prefs.CheckUpdates for the background checker,
+	// which cannot read the UI thread's copy.
+	updateCheckOn atomic.Bool
+	// updateSeq orders overlapping checks: only the most recently started
+	// check may apply its result, so a slow failure cannot clobber a newer
+	// success (and vice versa).
+	updateSeq atomic.Int64
+
+	// Update-check results, written and read on the UI thread only (the
+	// background checker hands them over through dispatchUI).
+	updateLatest    string // newest release version seen, without the v
+	updateURL       string // that release's page
+	updateCheckedAt time.Time
+	updateErr       bool
 }
 
 type prefChange struct {
@@ -152,6 +171,7 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 	}
 	a.sidecar = NewSidecar(installDir, a.onSidecarSnapshot)
 	a.hudVisible.Store(prefs.ShowHud)
+	a.updateCheckOn.Store(prefs.CheckUpdates)
 	a.inputCh = make(chan AndroidInput, 128)
 	a.workers.Add(2)
 	go a.writePreferences()
@@ -254,6 +274,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 		a.attachPendingWindow(win)
 	}
 	applyDarkTitleBar()
+	a.startUpdateChecks()
 }
 
 func (a *mirrpaneApp) shutdown() {
@@ -529,6 +550,7 @@ func (a *mirrpaneApp) savePrefs(next UIPrefs) {
 	audio := next.Muted != a.prefs.Muted || next.Volume != a.prefs.Volume
 	a.prefs = next
 	a.hudVisible.Store(next.ShowHud)
+	a.updateCheckOn.Store(next.CheckUpdates)
 	if !prevHud && next.ShowHud && !a.demo {
 		a.sidecar.triggerPoll()
 	}
@@ -2555,6 +2577,42 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	}
 
 	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	sectionLabel(c, "更新")
+	auto := a.prefs.CheckUpdates
+	if switchRow(c, "set-update-auto", "自動檢查更新",
+		"啟動時與之後每 12 小時向 GitHub Releases 檢查一次", &auto) {
+		was := a.prefs.CheckUpdates
+		next := a.prefs
+		next.CheckUpdates = auto
+		a.savePrefs(next)
+		if auto && !was {
+			// The startup tick already passed without fetching, so re-enabling
+			// should not wait for the next 12 h tick.
+			a.runUpdateCheck(false)
+		}
+	}
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
+		if v := a.updateOffer(); v != "" {
+			statusDot(c, colWarn, 6)
+			ui.Textf(c, "有新版本 v%s 可用", v).FontSize(12.5).TextColor(colInk)
+			ui.Spacer(c)
+			if softButton(c, "set-update-get", icons.external, "前往下載", false, a.openUpdatePage) {
+			}
+			if softButton(c, "set-update-skip", nil, "略過此版本", false, func() {
+				next := a.prefs
+				next.SkippedUpdate = v
+				a.savePrefs(next)
+			}) {
+			}
+		} else {
+			ui.Text(c, a.updateStatusText()).FontSize(12).TextColor(colMuted)
+			ui.Spacer(c)
+			if softButton(c, "set-update-now", icons.refresh, "立即檢查", false, func() { a.runUpdateCheck(true) }) {
+			}
+		}
+	})
+
+	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
 	sectionLabel(c, "維護")
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		if softButton(c, "set-open-shots", icons.image, "截圖資料夾", false, a.openScreenshots) {
@@ -2740,6 +2798,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 		softButton(c, "set-reset-prefs", icons.refresh, "重設畫面偏好", false, func() {
 			next := DefaultUIPrefs()
 			next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
+			next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
 			a.savePrefs(next)
 			c.Toast("已重設畫面偏好")
 		})
@@ -2801,6 +2860,146 @@ func (a *mirrpaneApp) toastAsync(msg string) {
 	a.dispatchUI(func() { a.pendingToast = msg })
 }
 
+// updateCheckDelay lets startup settle before the first background check, and
+// updateCheckInterval is the gap between checks after it.
+const (
+	updateCheckDelay    = 5 * time.Second
+	updateCheckInterval = 12 * time.Hour
+)
+
+// updateHTTPClient fetches the releases API with a bounded timeout; the
+// default transport keeps the environment's proxy settings.
+var updateHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
+// startUpdateChecks polls the newest published release in the background:
+// shortly after startup, then every updateCheckInterval. Development builds
+// never auto-check (no release version to compare), and demo mode has no
+// network traffic.
+func (a *mirrpaneApp) startUpdateChecks() {
+	if a.demo || appVersion == "dev" {
+		return
+	}
+	go func() {
+		timer := time.NewTimer(updateCheckDelay)
+		defer timer.Stop()
+		<-timer.C
+		for !a.closed.Load() {
+			a.runUpdateCheck(false)
+			time.Sleep(updateCheckInterval)
+		}
+	}()
+}
+
+// runUpdateCheck fetches the latest release and applies the result on the UI
+// thread. A manual run (the settings button) ignores the check toggle; the
+// skipped version only hides the announcement, it never blocks the fetch.
+// When checks overlap, only the most recently started one applies its result.
+func (a *mirrpaneApp) runUpdateCheck(manual bool) {
+	if a.closed.Load() || a.demo {
+		return
+	}
+	seq := a.updateSeq.Add(1)
+	go func() {
+		if !manual && !a.updateCheckOn.Load() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		rel, err := updatecheck.Fetch(ctx, updateHTTPClient, updatecheck.LatestURL, "MirrPane/"+appVersion)
+		a.dispatchUI(func() {
+			if a.closed.Load() || a.updateSeq.Load() != seq {
+				return
+			}
+			a.updateCheckedAt = time.Now()
+			a.updateErr = err != nil
+			if err != nil {
+				// Keep the last known release: a failed refresh only means
+				// the app could not confirm it, not that it is gone.
+				if manual {
+					a.pendingToast = "檢查更新失敗：" + err.Error()
+				}
+				return
+			}
+			if rel.Draft || rel.Prerelease {
+				// releases/latest never serves these; ignore if it ever does.
+				return
+			}
+			latest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
+			a.updateLatest = latest
+			if u, perr := url.Parse(rel.HTMLURL); perr == nil && u.Scheme == "https" && strings.EqualFold(u.Host, "github.com") {
+				a.updateURL = rel.HTMLURL
+			} else {
+				a.updateURL = ""
+			}
+			if manual {
+				if cmp, ok := updatecheck.Compare(appVersion, latest); ok && cmp >= 0 {
+					a.pendingToast = "已是最新版本（v" + strings.TrimPrefix(appVersion, "v") + "）"
+				}
+			}
+		})
+	}()
+}
+
+// updateAvailable reports whether latest is a newer release than current and
+// not the version the user chose to skip.
+func updateAvailable(current, latest, skipped string) bool {
+	if latest == "" {
+		return false
+	}
+	skip := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(skipped), "v"), "V")
+	if skip == latest {
+		return false
+	}
+	cmp, ok := updatecheck.Compare(current, latest)
+	return ok && cmp < 0
+}
+
+// updateOffer returns the newer version the settings tab should announce, or "".
+func (a *mirrpaneApp) updateOffer() string {
+	if updateAvailable(appVersion, a.updateLatest, a.prefs.SkippedUpdate) {
+		return a.updateLatest
+	}
+	return ""
+}
+
+// updateStatusText names the state of the check for the settings tab.
+func (a *mirrpaneApp) updateStatusText() string {
+	if appVersion == "dev" {
+		return "開發版本，不檢查更新"
+	}
+	if a.updateCheckedAt.IsZero() {
+		return "尚未檢查更新"
+	}
+	if a.updateErr {
+		if !a.updateCheckOn.Load() {
+			return "上次檢查失敗（自動檢查已關閉）"
+		}
+		return "上次檢查失敗，稍後會再試"
+	}
+	if a.updateLatest == "" {
+		return "已是最新版本"
+	}
+	cmp, ok := updatecheck.Compare(appVersion, a.updateLatest)
+	switch {
+	case !ok:
+		return "版本標籤無法辨識（v" + a.updateLatest + "）"
+	case cmp >= 0:
+		return "已是最新版本"
+	default:
+		return "已略過 v" + a.updateLatest
+	}
+}
+
+func (a *mirrpaneApp) openUpdatePage() {
+	if a.updateURL == "" {
+		a.pendingToast = "找不到版本頁面，請開啟 GitHub Releases"
+		return
+	}
+	if err := openURL(a.updateURL); err != nil {
+		a.pendingToast = "無法開啟瀏覽器：" + err.Error()
+	}
+}
+
 func pinLabel(pinned bool) string {
 	if pinned {
 		return "取消置頂"
@@ -2852,6 +3051,30 @@ func openFolder(dir string) error {
 		cmd = exec.Command("open", dir)
 	default:
 		cmd = exec.Command("xdg-open", dir)
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// openURL opens an https link in the user's browser. Only GitHub links are
+// expected (the release page the checker stored); anything else is refused so
+// a tampered response cannot launch arbitrary schemes.
+func openURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") {
+		return fmt.Errorf("refusing to open %q", raw)
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", raw)
+	case "darwin":
+		cmd = exec.Command("open", raw)
+	default:
+		cmd = exec.Command("xdg-open", raw)
 	}
 	if err := cmd.Start(); err != nil {
 		return err
