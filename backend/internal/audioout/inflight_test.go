@@ -100,3 +100,100 @@ func TestLowProfileDeepensAfterUnderruns(t *testing.T) {
 		t.Fatalf("balanced MaxInFlight = %d, want %d", got, bufCount)
 	}
 }
+
+func TestLowProfileDecaysAfterQuietPlayback(t *testing.T) {
+	dev := &fakeDevice{}
+	p := newTestPlayer("low", dev)
+	var phase float64
+
+	// Deepen to the full pool through two producer-side underruns.
+	p.Write(makeToneFrames(bufFrames*2, &phase))
+	p.pumpStep()
+	dev.advanceTo(startupCushion)
+	p.pumpStep()
+	for now := startupCushion + 3*time.Millisecond; now <= 100*time.Millisecond; now += 3 * time.Millisecond {
+		dev.advanceTo(now)
+		p.pumpStep()
+	}
+	p.Write(makeToneFrames(bufFrames*2, &phase))
+	p.pumpStep()
+	for now := 103 * time.Millisecond; now <= 200*time.Millisecond; now += 3 * time.Millisecond {
+		dev.advanceTo(now)
+		p.pumpStep()
+	}
+	if got := p.Stats().MaxInFlight; got != len(p.bufs) {
+		t.Fatalf("MaxInFlight = %d, want the full pool (%d)", got, len(p.bufs))
+	}
+
+	// Healthy playback: producer keeps up, headers return on time. The first
+	// rate window settles during the refill transient (no deepen possible at
+	// the full pool, no decay); each following window with an aged deepen
+	// relaxes one step.
+	nextPacket := 200 * time.Millisecond
+	runHealthy := func(from, to time.Duration) {
+		for now := from; now <= to; now += 3 * time.Millisecond {
+			dev.advanceTo(now)
+			for nextPacket <= now {
+				p.Write(makeToneFrames(bufFrames, &phase))
+				nextPacket += 10 * time.Millisecond
+			}
+			p.pumpStep()
+		}
+	}
+	runHealthy(200*time.Millisecond, 1600*time.Millisecond)
+
+	p.lastDeepen = p.clockNow().Add(-deepenDecayWindow - time.Second)
+	runHealthy(1600*time.Millisecond, 2800*time.Millisecond)
+	if got := p.Stats().MaxInFlight; got != len(p.bufs)-1 {
+		t.Fatalf("MaxInFlight after one quiet window = %d, want %d", got, len(p.bufs)-1)
+	}
+
+	p.lastDeepen = p.clockNow().Add(-deepenDecayWindow - time.Second)
+	runHealthy(2800*time.Millisecond, 4000*time.Millisecond)
+	st := p.Stats()
+	if st.MaxInFlight != lowStartInFlight {
+		t.Fatalf("MaxInFlight after decay = %d, want %d", st.MaxInFlight, lowStartInFlight)
+	}
+	if st.UnderrunCount != 2 {
+		t.Fatalf("UnderrunCount = %d, want 2 (no new gaps during decay)", st.UnderrunCount)
+	}
+}
+
+func TestFlushRestoresBaseInFlight(t *testing.T) {
+	dev := &fakeDevice{}
+	p := newTestPlayer("low", dev)
+	var phase float64
+
+	p.Write(makeToneFrames(bufFrames*2, &phase))
+	p.pumpStep()
+	dev.advanceTo(startupCushion)
+	p.pumpStep()
+	for now := startupCushion + 3*time.Millisecond; now <= 100*time.Millisecond; now += 3 * time.Millisecond {
+		dev.advanceTo(now)
+		p.pumpStep()
+	}
+	if got := p.Stats().MaxInFlight; got != lowStartInFlight+1 {
+		t.Fatalf("MaxInFlight after underrun = %d, want %d", got, lowStartInFlight+1)
+	}
+	p.Flush()
+	if got := p.Stats().MaxInFlight; got != lowStartInFlight {
+		t.Fatalf("MaxInFlight after Flush = %d, want %d", got, lowStartInFlight)
+	}
+}
+
+// TestNewPlayerInitializesShallowLowQueue pins the production constructor:
+// newTestPlayer mirrors this wiring by hand, so without this test a deleted
+// or mis-wired Store in newPlayer would silently restore the eager full-pool
+// fill.
+func TestNewPlayerInitializesShallowLowQueue(t *testing.T) {
+	p := newPlayer("low", false)
+	defer p.endTimerPeriod()
+	if got := p.Stats().MaxInFlight; got != lowStartInFlight {
+		t.Fatalf("newPlayer(low) MaxInFlight = %d, want %d", got, lowStartInFlight)
+	}
+	pb := newPlayer("balanced", false)
+	defer pb.endTimerPeriod()
+	if got := pb.Stats().MaxInFlight; got != bufCount {
+		t.Fatalf("newPlayer(balanced) MaxInFlight = %d, want %d", got, bufCount)
+	}
+}

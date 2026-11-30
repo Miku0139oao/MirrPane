@@ -112,15 +112,21 @@ func (p *Player) pumpStep() {
 	// turnaround under heavy GPU/CPU load, or a wedged driver) keeps the
 	// shallow queue permanently short of audio: playback gaps repeat and the
 	// ring grows without bound. Completions per second are wall-clock
-	// measurable, so settle a window and deepen one step when the device ran
-	// slower than realtime. Only capped profiles can deepen.
-	if p.playing && limit < len(p.bufs) {
+	// measurable, so settle a window, then deepen one step when the device
+	// ran slower than realtime, or step back down when playback has stayed
+	// clean for a full decay window. The estimator runs while the cap can
+	// still move in either direction.
+	if cap := int(p.maxInFlight.Load()); p.playing && p.baseInFlight > 0 && cap > 0 &&
+		(cap < len(p.bufs) || cap > p.baseInFlight) {
 		if p.rateStart.IsZero() {
 			p.rateStart = now
 			p.rateFrames = 0
 		} else if win := now.Sub(p.rateStart); win >= deviceRateWindow {
-			if rate := float64(p.rateFrames) / win.Seconds(); rate < float64(SampleRate)*deviceRateFloor {
-				p.deepenQueue()
+			if rate := float64(p.rateFrames) / win.Seconds(); rate < float64(SampleRate)*deviceRateFloor && cap < len(p.bufs) {
+				p.deepenQueue(now)
+			} else if cap > p.baseInFlight && now.Sub(p.lastDeepen) >= deepenDecayWindow {
+				p.maxInFlight.Store(int32(cap - 1))
+				p.lastDeepen = now
 			}
 			p.rateStart = now
 			p.rateFrames = 0
@@ -167,7 +173,7 @@ func (p *Player) pumpStep() {
 		if p.playing {
 			p.playing = false
 			p.underrunCount.Add(1)
-			p.deepenQueue()
+			p.deepenQueue(now)
 		}
 		return
 	}
@@ -338,12 +344,14 @@ func (p *Player) inFlightCap() int {
 	return len(p.bufs)
 }
 
-// deepenQueue grows the in-flight cap by one buffer after a genuine mid-play
-// underrun, up to the full pool. One step per gap keeps a single transient
-// blip from jumping straight back to full latency.
-func (p *Player) deepenQueue() {
+// deepenQueue grows the in-flight cap by one buffer after evidence that this
+// machine needs a deeper queue, up to the full pool. One step per event keeps
+// a single transient blip from jumping straight to full latency; the decay
+// window (and Flush) step it back down once playback is clean again.
+func (p *Player) deepenQueue(now time.Time) {
 	if n := int(p.maxInFlight.Load()); n > 0 && n < len(p.bufs) {
 		p.maxInFlight.Store(int32(n + 1))
+		p.lastDeepen = now
 	}
 }
 

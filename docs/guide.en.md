@@ -231,7 +231,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 **Audio**
 
 - Volume and mute (M)
-- Anti-jitter buffer (needs restart): low latency / balanced / stable. Low latency reacts fastest, keeping about 50 ms queued on the device; it deepens itself automatically (up to 70 ms) if playback underruns or the device responds slowly. Stable absorbs Wi-Fi bursts with a larger buffer.
+- Anti-jitter buffer (needs restart): low latency / balanced / stable. Low latency reacts fastest, keeping about 50 ms queued on the device; it deepens itself automatically (up to 70 ms) if playback underruns or the device responds slowly, and relaxes back to 50 ms once playback stays clean. Stable absorbs Wi-Fi bursts with a larger buffer.
 
 ---
 

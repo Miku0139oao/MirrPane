@@ -73,6 +73,10 @@ const (
 	// complete over one window, the low profile deepens its queue.
 	deviceRateWindow = time.Second
 	deviceRateFloor  = 0.95
+	// deepenDecayWindow is how long playback must stay clean before a
+	// deepened queue steps back down one buffer, so a one-off Wi-Fi gap or
+	// a temporary load spike cannot raise the latency for the whole session.
+	deepenDecayWindow = 10 * time.Minute
 )
 
 // buffer is one device buffer together with the header the driver reads.
@@ -98,9 +102,9 @@ type Stats struct {
 	// correction is counted separately, since it does not discard a queue.
 	TrimCount  uint64
 	DriftCount uint64
-	// MaxInFlight is the current device-queue cap in buffers (0 = pool size):
-	// each buffer is 10 ms of audio, so the audible queue is at most
-	// MaxInFlight × 10 ms.
+	// MaxInFlight is the resolved device-queue cap in buffers (never 0 for a
+	// live player): each buffer is 10 ms of audio, so the audible queue is at
+	// most MaxInFlight × 10 ms.
 	MaxInFlight int
 	// DeviceErrors counts detected endpoint failures: rejected writes, stalled
 	// headers, and default-endpoint changes. DeviceReopens counts successful
@@ -141,6 +145,10 @@ type Player struct {
 	// deepen the queue on machines whose header turnaround outruns it.
 	rateStart  time.Time
 	rateFrames int
+	// baseInFlight is the profile's starting cap; deepening grows above it
+	// and quiet playback (or a new session) steps back down to it.
+	baseInFlight int
+	lastDeepen   time.Time
 	// maxInFlight caps how many device buffers the pump keeps queued. The pump
 	// is the only writer; deepened one step at a time after genuine mid-play
 	// underruns so a machine that cannot sustain a shallow queue drifts back
@@ -279,7 +287,8 @@ func newPlayer(profile string, supervisor bool) *Player {
 		p.bufs[i].hdr.Data = uintptr(unsafe.Pointer(&p.bufs[i].data[0]))
 		p.bufs[i].hdr.BufferLength = uint32(len(p.bufs[i].data))
 	}
-	p.maxInFlight.Store(int32(initialInFlight(profile, count)))
+	p.baseInFlight = initialInFlight(profile, count)
+	p.maxInFlight.Store(int32(p.baseInFlight))
 	if procTimeBeginPeriod.Find() == nil {
 		if r, _, _ := procTimeBeginPeriod.Call(1); r == 0 {
 			p.timer1ms = true
@@ -580,6 +589,13 @@ func (p *Player) Flush() {
 	p.playing = false
 	p.primingUntil = time.Time{}
 	p.lastProgress = time.Time{}
+	// A new audio session starts from the profile's base depth: the previous
+	// session's starvation evidence (a Wi-Fi blip, a load spike) should not
+	// tax this one's latency, and a different sender may feed differently.
+	p.maxInFlight.Store(int32(p.baseInFlight))
+	p.rateStart = time.Time{}
+	p.rateFrames = 0
+	p.lastDeepen = time.Time{}
 	p.resetDeviceLocked()
 	p.generation.Add(1)
 	p.wakePump()
