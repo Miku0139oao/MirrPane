@@ -303,3 +303,28 @@ func TestSnapshotDiffSkipsUnchangedUIState(t *testing.T) {
 		t.Fatal("non-HUD counters must still be skipped when HUD is visible")
 	}
 }
+
+func TestEarlySidecarSnapshotsBufferedUntilAttach(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), nil, false)
+	defer a.shutdown()
+
+	// Sidecar starts before attachWindow; early snapshots must be retained so
+	// fast boot transitions or terminal failures are never dropped.
+	a.onSidecarSnapshot(Snapshot{Phase: PhaseBooting, Message: "正在偵測 FFmpeg…"})
+	a.onSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ReceiverState{Status: "idle", Name: "鏡屏", IP: "192.168.1.42", Port: 7000}})
+
+	snap, ok := a.attachPendingWindow(nil)
+	if !ok {
+		t.Fatal("expected buffered early snapshot on attach")
+	}
+	if snap.Phase != PhaseWaiting || snap.State == nil || snap.State.IP != "192.168.1.42" {
+		t.Fatalf("unexpected buffered snapshot: %+v", snap)
+	}
+	if _, ok := a.attachPendingWindow(nil); ok {
+		t.Fatal("pending snapshot should be cleared after drain")
+	}
+	// Duplicate of the drained snapshot should be skipped.
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ReceiverState{Status: "idle", Name: "鏡屏", IP: "192.168.1.42", Port: 7000, UptimeSeconds: 5}}) {
+		t.Fatal("duplicate after draining buffered snapshot should be skipped")
+	}
+}

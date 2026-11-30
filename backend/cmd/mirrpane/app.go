@@ -95,6 +95,8 @@ type mirrpaneApp struct {
 	closed      atomic.Bool
 
 	snapMu             sync.Mutex
+	attachedWin        *mygo.Window
+	pendingSnap        *Snapshot
 	lastSidecarSnap    Snapshot
 	hasLastSidecarSnap bool
 	hudVisible         atomic.Bool
@@ -243,7 +245,13 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 			a.snap = Snapshot{Phase: PhaseLive, State: &st}
 		}
 	} else {
-		a.sidecar.Start()
+		if pending, ok := a.attachPendingWindow(win); ok {
+			a.applySnapshot(pending)
+			win.Invalidate()
+		}
+	}
+	if a.demo {
+		a.attachPendingWindow(win)
 	}
 	applyDarkTitleBar()
 }
@@ -262,9 +270,44 @@ func (a *mirrpaneApp) shutdown() {
 	}
 }
 
+func (a *mirrpaneApp) uiWindow() *mygo.Window {
+	a.snapMu.Lock()
+	win := a.attachedWin
+	a.snapMu.Unlock()
+	if win != nil {
+		return win
+	}
+	return a.win
+}
+
+func (a *mirrpaneApp) attachPendingWindow(win *mygo.Window) (Snapshot, bool) {
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	a.attachedWin = win
+	pending := a.pendingSnap
+	a.pendingSnap = nil
+	if pending == nil {
+		return Snapshot{}, false
+	}
+	if a.hasLastSidecarSnap && !snapshotUIChanged(a.lastSidecarSnap, *pending, a.hudVisible.Load()) {
+		return Snapshot{}, false
+	}
+	a.lastSidecarSnap = *pending
+	a.hasLastSidecarSnap = true
+	return *pending, true
+}
+
 func (a *mirrpaneApp) onSidecarSnapshot(snap Snapshot) {
-	win := a.win
-	if win == nil || win.IsDestroyed() {
+	a.snapMu.Lock()
+	win := a.attachedWin
+	if win == nil {
+		cp := snap
+		a.pendingSnap = &cp
+		a.snapMu.Unlock()
+		return
+	}
+	a.snapMu.Unlock()
+	if win.IsDestroyed() {
 		return
 	}
 	if !a.acceptSidecarSnapshot(snap) {
@@ -774,7 +817,7 @@ func (a *mirrpaneApp) takeSnapshot() {
 }
 
 func (a *mirrpaneApp) toastActionAsync(msg, label, folder string) {
-	win := a.win
+	win := a.uiWindow()
 	if win == nil || win.IsDestroyed() {
 		return
 	}
@@ -905,7 +948,7 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 		}
 		if !a.closed.Load() {
 			a.sidecar.Start()
-			win := a.win
+			win := a.uiWindow()
 			if win == nil || win.IsDestroyed() {
 				a.restarting = false
 				a.pendingToast = message
@@ -2696,7 +2739,7 @@ func infoRow(c *ui.Context, label, value string) {
 // without a window (tests, or the moment after teardown). Inside the window it
 // goes through Update so UI state is never mutated from a worker goroutine.
 func (a *mirrpaneApp) dispatchUI(fn func()) {
-	win := a.win
+	win := a.uiWindow()
 	if win == nil || win.IsDestroyed() {
 		fn()
 		return
