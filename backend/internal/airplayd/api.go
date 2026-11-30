@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/audioout"
@@ -33,6 +34,53 @@ func decodeAPIJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// localIPCache caches the primary LAN IPv4 address so 350ms /api/state polling
+// does not enumerate OS adapters on every request.
+type localIPCache struct {
+	mu       sync.Mutex
+	ttl      time.Duration
+	emptyTTL time.Duration
+	now      func() time.Time
+	lookup   func() string
+	ip       string
+	expires  time.Time
+}
+
+func newLocalIPCache(ttl time.Duration, lookup func() string) *localIPCache {
+	emptyTTL := ttl
+	if emptyTTL > 5*time.Second {
+		emptyTTL = 5 * time.Second
+	}
+	c := &localIPCache{
+		ttl:      ttl,
+		emptyTTL: emptyTTL,
+		now:      time.Now,
+		lookup:   lookup,
+	}
+	c.refreshLocked(c.now())
+	return c
+}
+
+func (c *localIPCache) get() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if !c.expires.IsZero() && now.Before(c.expires) {
+		return c.ip
+	}
+	c.refreshLocked(now)
+	return c.ip
+}
+
+func (c *localIPCache) refreshLocked(now time.Time) {
+	c.ip = c.lookup()
+	ttl := c.ttl
+	if c.ip == "" {
+		ttl = c.emptyTTL
+	}
+	c.expires = now.Add(ttl)
+}
+
 // apiHandler serves the localhost endpoints the app polls and calls. It is
 // bound to 127.0.0.1 only.
 func apiHandler(
@@ -46,6 +94,7 @@ func apiHandler(
 	shotsDir string,
 	am *androidManager,
 ) http.Handler {
+	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -100,7 +149,7 @@ func apiHandler(
 			Reason:      reason,
 			Source:      source,
 			Name:        info.Name,
-			IP:          protocol.LocalIPv4(),
+			IP:          ipCache.get(),
 			Port:        port,
 			Sender:      sender,
 			Width:       width,

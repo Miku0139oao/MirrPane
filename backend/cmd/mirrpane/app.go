@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +93,11 @@ type mirrpaneApp struct {
 	prefChanges chan prefChange
 	workers     sync.WaitGroup
 	closed      atomic.Bool
+
+	snapMu             sync.Mutex
+	lastSidecarSnap    Snapshot
+	hasLastSidecarSnap bool
+	hudVisible         atomic.Bool
 }
 
 type prefChange struct {
@@ -143,6 +149,7 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 		prefChanges: make(chan prefChange, 1),
 	}
 	a.sidecar = NewSidecar(installDir, a.onSidecarSnapshot)
+	a.hudVisible.Store(prefs.ShowHud)
 	a.inputCh = make(chan AndroidInput, 128)
 	a.workers.Add(2)
 	go a.writePreferences()
@@ -260,8 +267,95 @@ func (a *mirrpaneApp) onSidecarSnapshot(snap Snapshot) {
 	if win == nil || win.IsDestroyed() {
 		return
 	}
+	if !a.acceptSidecarSnapshot(snap) {
+		return
+	}
 	win.Update(func() { a.applySnapshot(snap) })
 }
+
+func (a *mirrpaneApp) acceptSidecarSnapshot(snap Snapshot) bool {
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	if a.hasLastSidecarSnap && !snapshotUIChanged(a.lastSidecarSnap, snap, a.hudVisible.Load()) {
+		return false
+	}
+	a.lastSidecarSnap = snap
+	a.hasLastSidecarSnap = true
+	return true
+}
+
+// snapshotUIChanged reports whether next alters any state read by the UI or
+// applySnapshot compared to prev. Inherently ticking fields (uptime, packet and
+// frame counters, consumer age, and hidden HUD metrics) are ignored so steady
+// 350ms polling does not trigger window rebuilds when nothing visible changed.
+func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
+	if prev.Phase != next.Phase || prev.Error != next.Error || prev.Message != next.Message {
+		return true
+	}
+	if (prev.State == nil) != (next.State == nil) {
+		return true
+	}
+	if prev.State == nil {
+		return false
+	}
+	a, b := prev.State, next.State
+	if a.Status != b.Status ||
+		a.Reason != b.Reason ||
+		a.Source != b.Source ||
+		a.Name != b.Name ||
+		a.IP != b.IP ||
+		a.Port != b.Port ||
+		a.Sender != b.Sender ||
+		a.Width != b.Width ||
+		a.Height != b.Height ||
+		a.Decoder != b.Decoder ||
+		a.Version != b.Version ||
+		a.TargetWidth != b.TargetWidth ||
+		a.TargetHeight != b.TargetHeight ||
+		a.MaxFPS != b.MaxFPS ||
+		a.DecoderMode != b.DecoderMode ||
+		a.ColorRange != b.ColorRange ||
+		a.ScaleFilter != b.ScaleFilter ||
+		a.AudioBuffer != b.AudioBuffer ||
+		a.RequireApproval != b.RequireApproval ||
+		!equalPendingSender(a.PendingSender, b.PendingSender) ||
+		!equalAndroidState(a.Android, b.Android) {
+		return true
+	}
+	if next.Phase != PhaseLive && next.Phase != PhaseInterrupted {
+		return false
+	}
+	if (a.FPS > 0) != (b.FPS > 0) {
+		return true
+	}
+	if hudVisible {
+		return roundTenths(a.FPS) != roundTenths(b.FPS) ||
+			roundTenths(a.DecodeAvgMs) != roundTenths(b.DecodeAvgMs) ||
+			roundTenths(a.DecodeP95Ms) != roundTenths(b.DecodeP95Ms) ||
+			roundWhole(a.AudioOccupancy) != roundWhole(b.AudioOccupancy) ||
+			a.AudioUnderruns != b.AudioUnderruns ||
+			a.LagFrames != b.LagFrames ||
+			a.Dropped != b.Dropped
+	}
+	return roundWhole(a.FPS) != roundWhole(b.FPS)
+}
+
+func equalPendingSender(a, b *PendingSender) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func equalAndroidState(a, b *AndroidState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func roundWhole(v float64) int64  { return int64(math.Round(v)) }
+func roundTenths(v float64) int64 { return int64(math.Round(v * 10)) }
 
 func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	if a.closed.Load() {
@@ -363,8 +457,13 @@ func (a *mirrpaneApp) savePrefs(next UIPrefs) {
 	if next == a.prefs {
 		return
 	}
+	prevHud := a.prefs.ShowHud
 	audio := next.Muted != a.prefs.Muted || next.Volume != a.prefs.Volume
 	a.prefs = next
+	a.hudVisible.Store(next.ShowHud)
+	if !prevHud && next.ShowHud && !a.demo {
+		a.sidecar.triggerPoll()
+	}
 	a.queuePrefs(prefChange{prefs: next, save: true, audio: audio})
 }
 
