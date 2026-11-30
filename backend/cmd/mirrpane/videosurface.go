@@ -2,6 +2,7 @@ package main
 
 import (
 	"image"
+	"math"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/shader"
@@ -207,9 +208,32 @@ func (a *mirrpaneApp) paintVideoBitmap(p *ui.Painter, r ui.Rect) {
 			p.ImageRegion(a.bitmap, ui.Rect{}, imgRect, opts)
 			return
 		}
+		// The pre-Draw layout painted the rotated Image through a widget,
+		// whose op snapped its destination to device pixels before the
+		// element rotation applied (mygo's drawBitmap always snaps).
+		// ImageRegion deliberately skips snapping under a painter transform,
+		// so snap the rect here first: rotated video keeps exactly main's
+		// pixel grid at fractional (aspect != window) fits instead of
+		// drifting by a sub-pixel phase in sharp mode.
+		if s := p.Scale(); s > 0 {
+			x0 := roundDevice(imgRect.X * s)
+			y0 := roundDevice(imgRect.Y * s)
+			x1 := roundDevice((imgRect.X + imgRect.W) * s)
+			y1 := roundDevice((imgRect.Y + imgRect.H) * s)
+			imgRect = ui.Rect{
+				X: x0 / s,
+				Y: y0 / s,
+				W: (x1 - x0) / s,
+				H: (y1 - y0) / s,
+			}
+		}
 		cx, cy := r.X+r.W/2, r.Y+r.H/2
 		p.Transform(ui.Rotation(float32(turn)*90), cx, cy, func() {
 			p.ImageRegion(a.bitmap, ui.Rect{}, imgRect, opts)
 		})
 	})
 }
+
+// roundDevice snaps a DIP coordinate, scaled to device pixels, to the grid the
+// way ui.Painter snaps untransformed image destinations.
+func roundDevice(v float32) float32 { return float32(math.Round(float64(v))) }
