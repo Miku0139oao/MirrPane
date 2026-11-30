@@ -67,6 +67,12 @@ const (
 	reopenMaxDelay = 2 * time.Second
 	// pumpTick is both the wait timeout and the fallback polling cadence.
 	pumpTick = 3 * time.Millisecond
+	// deviceRateWindow and deviceRateFloor detect a device that consumes
+	// audio slower than realtime (long WHDR_DONE turnaround starving the
+	// queue, or a wedged driver): when fewer than floor × SampleRate frames
+	// complete over one window, the low profile deepens its queue.
+	deviceRateWindow = time.Second
+	deviceRateFloor  = 0.95
 )
 
 // buffer is one device buffer together with the header the driver reads.
@@ -92,6 +98,10 @@ type Stats struct {
 	// correction is counted separately, since it does not discard a queue.
 	TrimCount  uint64
 	DriftCount uint64
+	// MaxInFlight is the current device-queue cap in buffers (0 = pool size):
+	// each buffer is 10 ms of audio, so the audible queue is at most
+	// MaxInFlight × 10 ms.
+	MaxInFlight int
 	// DeviceErrors counts detected endpoint failures: rejected writes, stalled
 	// headers, and default-endpoint changes. DeviceReopens counts successful
 	// recoveries after the first open.
@@ -127,6 +137,15 @@ type Player struct {
 	trimActive  bool
 	trimCounted bool
 	playing     bool
+	// Device-consume rate estimate: frames reclaimed per window, used to
+	// deepen the queue on machines whose header turnaround outruns it.
+	rateStart  time.Time
+	rateFrames int
+	// maxInFlight caps how many device buffers the pump keeps queued. The pump
+	// is the only writer; deepened one step at a time after genuine mid-play
+	// underruns so a machine that cannot sustain a shallow queue drifts back
+	// to stutter-free depth. Zero means "no cap" (the full pool).
+	maxInFlight atomic.Int32
 	// driftPhase is the fractional read position carried across buffers while
 	// backlog drift is active, so resampling stays continuous at boundaries.
 	driftPhase          float64
@@ -194,6 +213,23 @@ func profileParams(profile string) (count, ring, trim int) {
 	}
 }
 
+// lowStartInFlight is how deep the low profile starts its device queue:
+// 5 × 10 ms instead of the full 7-buffer pool. Five is the measured floor
+// that still covers ~35 ms WHDR_DONE turnaround at idle (4 buffers starve);
+// the remaining two stay available for burst headroom and for deepenQueue,
+// which restores the full depth when this machine proves it needs the
+// ~55 ms turnaround coverage seen under live 2K load.
+const lowStartInFlight = 5
+
+// initialInFlight is the starting in-flight cap for a profile. A cap equal to
+// the buffer count preserves the historical eager-fill behaviour.
+func initialInFlight(profile string, count int) int {
+	if profile == "low" {
+		return lowStartInFlight
+	}
+	return count
+}
+
 func highWaterFramesFor(ringCap, trimTarget int) int {
 	// Correct backlog gently once the queue is more than ~40 ms above target;
 	// the rest of the capacity is burst headroom.
@@ -243,6 +279,7 @@ func newPlayer(profile string, supervisor bool) *Player {
 		p.bufs[i].hdr.Data = uintptr(unsafe.Pointer(&p.bufs[i].data[0]))
 		p.bufs[i].hdr.BufferLength = uint32(len(p.bufs[i].data))
 	}
+	p.maxInFlight.Store(int32(initialInFlight(profile, count)))
 	if procTimeBeginPeriod.Find() == nil {
 		if r, _, _ := procTimeBeginPeriod.Call(1); r == 0 {
 			p.timer1ms = true
@@ -388,6 +425,7 @@ func (p *Player) Stats() Stats {
 		UnderrunCount:   p.underrunCount.Load(),
 		TrimCount:       p.trimCount.Load(),
 		DriftCount:      p.driftCount.Load(),
+		MaxInFlight:     p.inFlightCap(),
 		DeviceErrors:    p.deviceErrors.Load(),
 		DeviceReopens:   p.deviceReopens.Load(),
 	}

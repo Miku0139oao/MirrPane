@@ -101,6 +101,7 @@ type apiState struct {
 	AudioHighWater     float64 `json:"audioHighWaterMs"`
 	AudioTrims         uint64  `json:"audioTrims"`
 	AudioLateDrop      uint64  `json:"audioLateDropped"`
+	AudioMaxInFlight   int     `json:"audioMaxInFlight"`
 	AudioDeviceErrors  uint64  `json:"audioDeviceErrors"`
 	AudioDeviceReopens uint64  `json:"audioDeviceReopens"`
 

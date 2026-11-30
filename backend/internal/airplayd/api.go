@@ -194,6 +194,7 @@ func apiHandler(
 			AudioUnderruns:     audioStats.UnderrunCount,
 			AudioHighWater:     audioStats.HighWaterMs,
 			AudioTrims:         audioStats.TrimCount,
+			AudioMaxInFlight:   audioStats.MaxInFlight,
 			AudioDeviceErrors:  audioStats.DeviceErrors,
 			AudioDeviceReopens: audioStats.DeviceReopens,
 		}
