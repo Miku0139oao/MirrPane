@@ -35,16 +35,33 @@ func TestPickConnectEndpoint(t *testing.T) {
 	if addr, ok := pickConnectEndpoint([]AndroidMdnsService{pairing, connectB, connectA}, "", "192.168.1.50:40001"); !ok || addr != "192.168.1.50:5555" {
 		t.Fatalf("same-host fallback: addr=%q ok=%v", addr, ok)
 	}
-	// A single connect endpoint wins even from another host.
-	if addr, ok := pickConnectEndpoint([]AndroidMdnsService{connectA}, "", "192.168.1.99:40001"); !ok || addr != "192.168.1.50:5555" {
-		t.Fatalf("single endpoint: addr=%q ok=%v", addr, ok)
+	// An endpoint on another host belongs to another phone: never guessed,
+	// even when it is the only one listed.
+	if _, ok := pickConnectEndpoint([]AndroidMdnsService{connectB}, "", "192.168.1.50:40001"); ok {
+		t.Fatal("cross-host single endpoint must not be guessed")
 	}
-	// Two candidates and no relationship to either: refuse to guess.
-	if _, ok := pickConnectEndpoint([]AndroidMdnsService{connectA, connectB}, "", "192.168.1.99:40001"); ok {
+	// Two candidates on the paired host are ambiguous too.
+	sibling := AndroidMdnsService{Name: "adb-C", Type: mdnsConnectType, Address: "192.168.1.50:5557"}
+	if _, ok := pickConnectEndpoint([]AndroidMdnsService{connectA, sibling}, "", "192.168.1.50:40001"); ok {
 		t.Fatal("ambiguous endpoints must not be guessed")
 	}
 	if _, ok := pickConnectEndpoint([]AndroidMdnsService{pairing}, "adb-A", "192.168.1.50:40001"); ok {
 		t.Fatal("a pairing service is not a connect endpoint")
+	}
+}
+
+func TestAndroidAddressManaged(t *testing.T) {
+	if !androidAddressManaged("", "") {
+		t.Fatal("an empty field is app-managed")
+	}
+	if !androidAddressManaged("192.168.1.50:37123", "192.168.1.50:37123") {
+		t.Fatal("an untouched app-filled value is app-managed")
+	}
+	if androidAddressManaged("192.168.1.50:5555", "192.168.1.50:37123") {
+		t.Fatal("a user-edited value must not be overwritten")
+	}
+	if androidAddressManaged("192.168.1.50:5555", "") {
+		t.Fatal("a user-typed value with no app write must not be overwritten")
 	}
 }
 

@@ -82,15 +82,21 @@ type mirrpaneApp struct {
 
 	// Android (scrcpy) session UI. The receiver owns the adb session; these
 	// fields only mirror its phase and the device list dialog.
-	showAndroid     bool
-	androidDevices  []AndroidDevice
-	androidErr      string
-	androidLoading  bool
-	androidAddress  string
-	androidPairCode string
-	androidMdns     []AndroidMdnsService
-	inputCh         chan AndroidInput
-	androidPointer  bool
+	showAndroid    bool
+	androidDevices []AndroidDevice
+	androidErr     string
+	androidLoading bool
+	androidAddress string
+	// androidAddressAuto is the last address the app itself wrote into
+	// androidAddress (auto-fill or auto-connect). While the field equals it
+	// the address is app-managed and may be refreshed to the current pairing
+	// service; once the user edits the field it no longer matches and the
+	// app stops overwriting it.
+	androidAddressAuto string
+	androidPairCode    string
+	androidMdns        []AndroidMdnsService
+	inputCh            chan AndroidInput
+	androidPointer     bool
 
 	// Pending async feedback to show as toasts on the next build pass.
 	pendingToast       string
@@ -656,37 +662,47 @@ func (a *mirrpaneApp) openAndroid() {
 	a.refreshAndroidDevices()
 }
 
+// refreshAndroidDevices reloads the device list and mDNS discovery on a
+// worker and publishes the result to the UI. The prologue runs through
+// dispatchUI so worker goroutines may call it too: androidLoading and
+// androidErr are UI-thread state.
 func (a *mirrpaneApp) refreshAndroidDevices() {
-	if a.demo {
-		a.androidErr = "預覽模式無法使用 ADB；請從正式版連接 Android 裝置"
-		return
-	}
-	if a.androidLoading {
-		return
-	}
-	a.androidLoading = true
-	a.androidErr = ""
-	go func() {
-		devices, err := a.sidecar.AndroidDevices()
-		// mDNS discovery feeds the wireless section; losing it only costs the
-		// auto-fill, so its error is not shown as the dialog's error.
-		services, _ := a.sidecar.AndroidMdns()
-		msg := ""
-		if err != nil {
-			msg = err.Error()
+	a.dispatchUI(func() {
+		if a.demo {
+			a.androidErr = "預覽模式無法使用 ADB；請從正式版連接 Android 裝置"
+			return
 		}
-		a.dispatchUI(func() {
-			a.androidLoading = false
-			a.androidDevices = devices
-			a.androidMdns = services
-			if a.androidAddress == "" {
-				if addr, ok := pickPairingAddress(services); ok {
-					a.androidAddress = addr
-				}
+		if a.androidLoading {
+			return
+		}
+		a.androidLoading = true
+		a.androidErr = ""
+		go func() {
+			devices, err := a.sidecar.AndroidDevices()
+			// mDNS discovery feeds the wireless section; losing it only costs
+			// the auto-fill, so its error is not shown as the dialog's error.
+			services, _ := a.sidecar.AndroidMdns()
+			msg := ""
+			if err != nil {
+				msg = err.Error()
 			}
-			a.androidErr = msg
-		})
-	}()
+			a.dispatchUI(func() {
+				a.androidLoading = false
+				a.androidDevices = devices
+				a.androidMdns = services
+				// Refresh the address to the current pairing service while it
+				// is app-managed: the pairing port changes every time its
+				// window opens, so a value kept from an earlier pairing would
+				// send the next code to a dead port.
+				if androidAddressManaged(a.androidAddress, a.androidAddressAuto) {
+					if addr, ok := pickPairingAddress(services); ok {
+						a.androidAddress, a.androidAddressAuto = addr, addr
+					}
+				}
+				a.androidErr = msg
+			})
+		}()
+	})
 }
 
 func (a *mirrpaneApp) connectAndroid(serial string) {
@@ -733,12 +749,13 @@ func (a *mirrpaneApp) pairAndroidWireless() {
 		}
 		// Pairing uses its own port. The connect service carries the same
 		// guid, so mDNS finds the wireless-debugging endpoint without asking
-		// the user to retype the port that changes on every toggle.
-		services := a.fetchMdnsServices()
+		// the user to retype the port that changes on every toggle. Another
+		// phone's record may already be listed, so poll until this device's
+		// endpoint appears; never fall back to an unrelated host.
+		services, ep, ok := a.waitConnectEndpoint(guid, address)
 		if len(services) > 0 {
 			a.dispatchUI(func() { a.androidMdns = services })
 		}
-		ep, ok := pickConnectEndpoint(services, guid, address)
 		if !ok {
 			a.toastAsync("配對成功，但沒有找到可自動連線的無線偵錯服務；請填入手機無線偵錯主頁顯示的 IP:連接埠，按「無線連線」")
 			a.refreshAndroidDevices()
@@ -750,25 +767,30 @@ func (a *mirrpaneApp) pairAndroidWireless() {
 			a.refreshAndroidDevices()
 			return
 		}
-		a.dispatchUI(func() { a.androidAddress = ep })
+		a.dispatchUI(func() { a.androidAddress, a.androidAddressAuto = ep, ep })
 		a.toastAsync("配對成功，已無線連線 " + ep)
 		a.refreshAndroidDevices()
 	}()
 }
 
-// fetchMdnsServices lists adb's mDNS view of wireless-debugging endpoints.
-// Right after pairing the connect service can trail the pairing dialog by a
-// moment, so an empty or failed first answer is retried once.
-func (a *mirrpaneApp) fetchMdnsServices() []AndroidMdnsService {
-	services, err := a.sidecar.AndroidMdns()
-	if err == nil && len(services) > 0 {
-		return services
+// waitConnectEndpoint polls adb's mDNS view after a successful pair until it
+// yields the endpoint of the device just paired: the connect record can
+// trail the pairing dialog by a moment, and another phone's record may
+// already be listed, so a non-empty answer alone is not enough.
+func (a *mirrpaneApp) waitConnectEndpoint(guid, pairedAddr string) ([]AndroidMdnsService, string, bool) {
+	var services []AndroidMdnsService
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(600 * time.Millisecond)
+		}
+		if latest, err := a.sidecar.AndroidMdns(); err == nil {
+			services = latest
+		}
+		if ep, ok := pickConnectEndpoint(services, guid, pairedAddr); ok {
+			return services, ep, true
+		}
 	}
-	time.Sleep(600 * time.Millisecond)
-	if again, retryErr := a.sidecar.AndroidMdns(); retryErr == nil {
-		return again
-	}
-	return services
+	return services, "", false
 }
 
 func (a *mirrpaneApp) connectAndroidWireless() {
@@ -828,14 +850,22 @@ func pickPairingAddress(services []AndroidMdnsService) (string, bool) {
 	return "", false
 }
 
+// androidAddressManaged reports whether the current address may be replaced
+// by a freshly discovered pairing service: the field is empty, or still holds
+// the value the app itself wrote and the user has not edited it.
+func androidAddressManaged(addr, auto string) bool {
+	return addr == "" || (auto != "" && addr == auto)
+}
+
 // pickConnectEndpoint chooses the _adb-tls-connect service belonging to the
-// device that was just paired. The pairing guid names the service exactly;
-// without a guid match it falls back to the only connect endpoint on the same
-// host, then to the only connect endpoint at all — with more than one
-// candidate it refuses to guess.
+// device that was just paired: the pairing guid names the service exactly,
+// and without a guid match only an unambiguous same-host endpoint counts.
+// Endpoints on other hosts never qualify — they belong to other phones — so
+// the caller reports "no connect service" instead of connecting to the wrong
+// device.
 func pickConnectEndpoint(services []AndroidMdnsService, guid, pairedAddr string) (string, bool) {
 	host, _, _ := strings.Cut(pairedAddr, ":")
-	var onHost, all []string
+	var onHost []string
 	for _, svc := range services {
 		if svc.Type != mdnsConnectType {
 			continue
@@ -843,16 +873,12 @@ func pickConnectEndpoint(services []AndroidMdnsService, guid, pairedAddr string)
 		if guid != "" && svc.Name == guid {
 			return svc.Address, true
 		}
-		all = append(all, svc.Address)
 		if h, _, _ := strings.Cut(svc.Address, ":"); host != "" && h == host {
 			onHost = append(onHost, svc.Address)
 		}
 	}
 	if len(onHost) == 1 {
 		return onHost[0], true
-	}
-	if len(all) == 1 {
-		return all[0], true
 	}
 	return "", false
 }
@@ -2436,7 +2462,10 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 									ui.Text(c, "填入").FontSize(11).TextColor(colAccent)
 								})
 								if row.Clicked() {
+									// An explicit pick is the user's choice; later
+									// refreshes must not overwrite it.
 									a.androidAddress = svc.Address
+									a.androidAddressAuto = ""
 								}
 							}
 						})
