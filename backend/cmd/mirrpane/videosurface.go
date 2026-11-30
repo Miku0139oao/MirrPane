@@ -16,13 +16,16 @@ var Contrast float
 var Saturation float
 
 func ColorEffect(pos vec2, color vec4) vec4 {
-	c := color.rgb
+	if color.a <= 0 {
+		return color
+	}
+	c := color.rgb / color.a
 	l := c.r*0.2126 + c.g*0.7152 + c.b*0.0722
 	s := vec3(l) + (c-vec3(l))*Saturation
 	s = (s-vec3(0.5))*Contrast + vec3(0.5) + vec3(Brightness)
 	lo := max(s, vec3(0))
 	hi := min(lo, vec3(1))
-	return vec4(hi, color.a)
+	return vec4(hi*color.a, color.a)
 }
 `)
 
@@ -134,16 +137,36 @@ func (a *mirrpaneApp) clearVideoPicture() {
 	a.videoSharp = false
 }
 
-// buildVideoSurface lays the mirrored picture out for the current rotation,
-// zoom mode and colour preferences. The fit (or cover) scale is computed here
-// because a quarter turn swaps the fitted width and height; mygo's own Fit
-// would fit the pre-rotation box. The picture is clipped to its display box.
-//
-// c.Size() is in DIPs, as the native layout is, so it is used as it is.
-func (a *mirrpaneApp) buildVideoSurface(c *ui.Context) {
-	a.applySamplingMode()
-	availW, availH := c.Size()
+// buildVideoSurface mounts the full-viewport video canvas and paints the current
+// bitmap inside Draw. When live is true, Draw calls Painter.AnimationFrame so
+// mygo repaints the video surface at display refresh without rebuilding or
+// re-laying-out the view tree (including the glass-blur top bar).
+func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) {
+	surf := ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
+		if live {
+			p.AnimationFrame()
+			a.presentFrame(p.Now())
+		}
+		a.applySamplingMode()
+		a.paintVideoBitmap(p, r)
+	})
+	if !a.prefs.IsColorDefault() {
+		surf.Effect(videoColorEffect.Effect(shader.Options{Uniforms: map[string]any{
+			"Brightness": a.prefs.Brightness,
+			"Contrast":   a.prefs.Contrast,
+			"Saturation": a.prefs.Saturation,
+		}}))
+	}
+}
 
+// paintVideoBitmap lays out and paints a.bitmap inside r for the current
+// rotation, zoom mode, and horizontal flip. Computing the fitted box inside
+// Draw keeps letterbox/aspect geometry accurate across mid-stream resolution
+// changes without requiring a view rebuild.
+func (a *mirrpaneApp) paintVideoBitmap(p *ui.Painter, r ui.Rect) {
+	if a.bitmap == nil || r.W <= 0 || r.H <= 0 {
+		return
+	}
 	rawW, rawH := a.bitmap.Size()
 	if rawW <= 0 || rawH <= 0 {
 		rawW, rawH = 16, 9
@@ -156,37 +179,37 @@ func (a *mirrpaneApp) buildVideoSurface(c *ui.Context) {
 
 	var fit float32
 	if a.prefs.FillViewport {
-		fit = max32(availW/effW, availH/effH)
+		fit = max32(r.W/effW, r.H/effH)
 	} else {
-		fit = min32(availW/effW, availH/effH)
+		fit = min32(r.W/effW, r.H/effH)
 	}
 	dispW, dispH := effW*fit, effH*fit
+	dispRect := ui.Rect{
+		X: r.X + (r.W-dispW)/2,
+		Y: r.Y + (r.H-dispH)/2,
+		W: dispW,
+		H: dispH,
+	}
 
-	// Place the picture with absolute insets: nested Fill/Center layouts did
-	// not centre reliably in this mygo version, while Top/Left do.
-	x := (availW - dispW) / 2
-	y := (availH - dispH) / 2
-	wrap := ui.Box(c).Absolute().Left(x).Top(y).Width(dispW).Height(dispH).Clip()
-	wrap.Children(func() {
-		imgW, imgH := dispW, dispH
-		if turn%2 == 1 {
-			imgW, imgH = dispH, dispW
+	imgW, imgH := dispW, dispH
+	if turn%2 == 1 {
+		imgW, imgH = dispH, dispW
+	}
+	imgRect := ui.Rect{
+		X: r.X + (r.W-imgW)/2,
+		Y: r.Y + (r.H-imgH)/2,
+		W: imgW,
+		H: imgH,
+	}
+	opts := ui.ImageOptions{FlipX: a.prefs.FlipHorizontal}
+	p.Clip(dispRect, 0, func() {
+		if turn == 0 {
+			p.ImageRegion(a.bitmap, ui.Rect{}, imgRect, opts)
+			return
 		}
-		img := ui.Image(c, a.bitmap).Absolute().
-			Left((dispW - imgW) / 2).Top((dispH - imgH) / 2).
-			Width(imgW).Height(imgH).Fit(ui.FillBox)
-		if a.prefs.FlipHorizontal {
-			img.Scale(-1, 1)
-		}
-		if turn != 0 {
-			img.Rotate(float32(turn) * 90)
-		}
-		if !a.prefs.IsColorDefault() {
-			img.Effect(videoColorEffect.Effect(shader.Options{Uniforms: map[string]any{
-				"Brightness": a.prefs.Brightness,
-				"Contrast":   a.prefs.Contrast,
-				"Saturation": a.prefs.Saturation,
-			}}))
-		}
+		cx, cy := r.X+r.W/2, r.Y+r.H/2
+		p.Transform(ui.Rotation(float32(turn)*90), cx, cy, func() {
+			p.ImageRegion(a.bitmap, ui.Rect{}, imgRect, opts)
+		})
 	})
 }

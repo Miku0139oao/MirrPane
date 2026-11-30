@@ -305,25 +305,31 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	}
 }
 
-// presentFrame runs on the renderer's thread at display refresh. The window
-// stops issuing animation frames when occluded, letting the producer idle.
-func (a *mirrpaneApp) presentFrame(c *ui.Context) {
-	c.AnimationFrame()
-	now := time.Now()
+// presentFrame polls the latest decoded frame on the UI thread and updates UI
+// presentation FPS. Called from the video surface's Draw callback so frame
+// pacing uses Painter.AnimationFrame without rebuilding the view tree.
+func (a *mirrpaneApp) presentFrame(now time.Time) {
+	if a.closed.Load() {
+		return
+	}
 	if a.fpsStart.IsZero() {
 		a.fpsStart = now
 	}
-	if img, ok := a.frameSrc.Latest(); ok && img != nil {
-		a.presentVideoFrame(img)
-		a.fpsFrames++
+	prevW, prevH := a.bitmap.Size()
+	if a.frameSrc != nil {
+		if img, ok := a.frameSrc.Latest(); ok && img != nil {
+			a.presentVideoFrame(img)
+			a.fpsFrames++
+		}
 	}
 	if elapsed := now.Sub(a.fpsStart); elapsed >= time.Second {
 		a.uiFPS = float64(a.fpsFrames) / elapsed.Seconds()
 		a.fpsFrames, a.fpsStart = 0, now
 	}
-	if a.prefs.BarHideSeconds > 0 && !a.barHovered && !a.barFocused && !a.displayMenuOpen && !a.moreMenuOpen &&
-		now.Sub(a.barLastMove) >= time.Duration(a.prefs.BarHideSeconds)*time.Second {
-		a.barVisible = false
+	if bw, bh := a.bitmap.Size(); (bw != prevW || bh != prevH) && a.win != nil && !a.win.IsDestroyed() {
+		if st := a.snap.State; st == nil || st.Width <= 0 || st.Height <= 0 {
+			a.win.Invalidate()
+		}
 	}
 }
 
@@ -929,7 +935,6 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 				a.buildConnectingScreen(c)
 			}
 		case PhaseLive:
-			a.presentFrame(c)
 			a.buildLiveScreen(c, false)
 		case PhaseInterrupted:
 			a.buildLiveScreen(c, true)
@@ -1307,7 +1312,17 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		return false // observing only: the press goes on as it would
 	})
 	box.Children(func() {
-		a.buildVideoSurface(c)
+		media := audioOnly(st)
+		a.buildVideoSurface(c, !interrupted && !media)
+
+		// Hide the toolbar once the pointer has rested outside it for
+		// BarHideSeconds; Context.After schedules the rebuild without 60 Hz
+		// view builds while video repaints.
+		if !interrupted && a.barVisible && a.prefs.BarHideSeconds > 0 &&
+			!a.barHovered && !a.barFocused && !a.displayMenuOpen && !a.moreMenuOpen &&
+			time.Since(a.barLastMove) >= time.Duration(a.prefs.BarHideSeconds)*time.Second {
+			a.barVisible = false
+		}
 
 		// Overlay top bar. ZIndex keeps the bar above the GPU-composited video
 		// picture, which this mygo version paints over later siblings otherwise.
@@ -1322,9 +1337,19 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 			})
 		}
 
+		if !interrupted && a.barVisible && a.prefs.BarHideSeconds > 0 &&
+			!a.barHovered && !a.barFocused && !a.displayMenuOpen && !a.moreMenuOpen {
+			hideDur := time.Duration(a.prefs.BarHideSeconds) * time.Second
+			if rem := hideDur - time.Since(a.barLastMove); rem > 0 {
+				c.After(rem + time.Millisecond)
+			} else {
+				c.After(time.Millisecond)
+			}
+		}
+
 		// Audio-only sessions have no picture; name the sender on the empty
 		// surface so a live audio stream does not look like a missing video.
-		if !interrupted && audioOnly(st) {
+		if !interrupted && media {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().
 				Children(func() {
 					ui.Column(c).Width(400).Padding(26).Gap(12).Radius(radiusCard).
@@ -1348,6 +1373,9 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		// Telemetry HUD overlay.
 		if a.prefs.ShowHud {
 			a.buildHudOverlay(c, st, showBar)
+		}
+		if !interrupted && !media && (a.prefs.ShowHud || (showBar && st.FPS <= 0)) {
+			c.After(time.Second)
 		}
 
 		// Interrupted overlay card over the frozen last frame.
