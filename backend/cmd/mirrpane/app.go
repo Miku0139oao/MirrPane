@@ -2788,6 +2788,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 		softButton(c, "set-reset-prefs", icons.refresh, "重設畫面偏好", false, func() {
 			next := DefaultUIPrefs()
 			next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
+			next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
 			a.savePrefs(next)
 			c.Toast("已重設畫面偏好")
 		})
