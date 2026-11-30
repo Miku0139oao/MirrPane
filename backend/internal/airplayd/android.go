@@ -117,17 +117,28 @@ func (m *androidManager) Wireless(ctx context.Context, address string) error {
 	return client.Connect(ctx, address)
 }
 
-// Pair performs adb wireless-debugging pairing with a code from the device.
-func (m *androidManager) Pair(ctx context.Context, address, code string) error {
+// MdnsServices lists the wireless-debugging endpoints adb discovered over
+// mDNS; the UI uses them to find the connect port after pairing.
+func (m *androidManager) MdnsServices(ctx context.Context) ([]adb.MdnsService, error) {
+	client, err := m.androidClient()
+	if err != nil {
+		return nil, err
+	}
+	return client.MdnsServices(ctx)
+}
+
+// Pair performs adb wireless-debugging pairing with a code from the device
+// and returns the pairing guid (the mDNS instance name) when adb reports it.
+func (m *androidManager) Pair(ctx context.Context, address, code string) (string, error) {
 	if err := validAndroidAddress(address); err != nil {
-		return err
+		return "", err
 	}
 	if !regexp.MustCompile(`^[0-9]{6}$`).MatchString(code) {
-		return errors.New("配對碼必須是 6 位數字")
+		return "", errors.New("配對碼必須是 6 位數字")
 	}
 	client, err := m.androidClient()
 	if err != nil {
-		return err
+		return "", err
 	}
 	return client.Pair(ctx, address, code)
 }

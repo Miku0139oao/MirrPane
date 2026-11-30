@@ -132,6 +132,15 @@ type AndroidDevice struct {
 	Model  string `json:"model"`
 }
 
+// AndroidMdnsService is one wireless-debugging endpoint adb discovered over
+// mDNS: the pairing service behind the code dialog or the connect service
+// behind the wireless-debugging switch.
+type AndroidMdnsService struct {
+	Name    string `json:"name"`
+	Type    string `json:"type"`
+	Address string `json:"address"`
+}
+
 // AndroidInput is one pointer, key or navigation message forwarded to the
 // Android device.
 type AndroidInput struct {
@@ -847,13 +856,38 @@ func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int) er
 	return err
 }
 
-// AndroidPair performs wireless-debugging pairing with the device's code.
-func (s *Sidecar) AndroidPair(address, code string) error {
+// AndroidPair performs wireless-debugging pairing with the device's code and
+// returns the pairing guid (the device's mDNS instance name) when adb reports
+// one; the guid matches the _adb-tls-connect service so the caller can
+// auto-connect the device it just paired.
+func (s *Sidecar) AndroidPair(address, code string) (string, error) {
+	var resp struct {
+		GUID string `json:"guid"`
+	}
 	err := s.requestJSON(http.MethodPost, "/api/android/pair", map[string]any{
 		"address": address, "code": code,
-	}, nil, 25*time.Second)
+	}, &resp, 25*time.Second)
 	s.triggerPoll()
-	return err
+	return resp.GUID, err
+}
+
+// AndroidMdns lists the wireless-debugging endpoints adb discovered over
+// mDNS. A missing discovery backend is reported as an error the dialog can
+// show while keeping the manual entry usable.
+func (s *Sidecar) AndroidMdns() ([]AndroidMdnsService, error) {
+	var resp struct {
+		Services []AndroidMdnsService `json:"services"`
+		Error    string               `json:"error"`
+	}
+	err := s.requestJSON(http.MethodGet, "/api/android/mdns", nil, &resp, 12*time.Second)
+	s.triggerPoll()
+	if err != nil {
+		return nil, err
+	}
+	if resp.Error != "" {
+		return resp.Services, errors.New(resp.Error)
+	}
+	return resp.Services, nil
 }
 
 // AndroidWireless connects to a device already paired over TCP.

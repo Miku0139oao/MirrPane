@@ -227,30 +227,125 @@ func (c *Client) Connect(ctx context.Context, address string) error {
 	return formatCmdError("adb connect "+address, nil, stdout, stderr)
 }
 
-// Pair pairs with an Android wireless debugging endpoint using the pairing code.
-func (c *Client) Pair(ctx context.Context, address, code string) error {
+// Pair pairs with an Android wireless debugging endpoint using the pairing
+// code and returns the device's pairing guid when adb reports one
+// ("Successfully paired to host:port [guid=adb-XXXX-YYYY]").
+//
+// Pairing and connecting use different ports on the device: the code comes
+// from the "Pair device with pairing code" dialog, while adb connect needs
+// the _adb-tls-connect endpoint that MdnsServices advertises. The guid ties
+// the two services together so a caller can auto-connect the device it just
+// paired.
+func (c *Client) Pair(ctx context.Context, address, code string) (guid string, err error) {
 	address = strings.TrimSpace(address)
 	code = strings.TrimSpace(code)
 	if address == "" {
-		return errors.New("adb pair: empty address")
+		return "", errors.New("adb pair: empty address")
 	}
 	if code == "" {
-		return errors.New("adb pair: empty pairing code")
+		return "", errors.New("adb pair: empty pairing code")
 	}
 
 	stdout, stderr, err := c.run(ctx, "pair", address, code)
 	if err != nil {
-		return formatCmdError("adb pair "+address, err, stdout, stderr)
+		return "", formatCmdError("adb pair "+address, err, stdout, stderr)
 	}
 
 	combined := strings.ToLower(stdout + "\n" + stderr)
 	if strings.Contains(combined, "successfully paired") {
-		return nil
+		return parsePairGuid(stdout + "\n" + stderr), nil
 	}
 	if strings.Contains(combined, "failed") || strings.Contains(combined, "error:") || strings.TrimSpace(stderr) != "" {
-		return formatCmdError("adb pair "+address, nil, stdout, stderr)
+		return "", formatCmdError("adb pair "+address, nil, stdout, stderr)
 	}
-	return nil
+	return parsePairGuid(stdout + "\n" + stderr), nil
+}
+
+var pairGuidPattern = regexp.MustCompile(`\[guid=([A-Za-z0-9._:-]+)\]`)
+
+// parsePairGuid extracts the "[guid=adb-...]" the adb pair success line
+// carries. The guid equals the mDNS service instance name of the device's
+// _adb-tls-connect endpoint.
+func parsePairGuid(output string) string {
+	if m := pairGuidPattern.FindStringSubmatch(output); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// MdnsService is one service instance that adb's mDNS discovery sees. Modern
+// phones advertise their wireless-debugging endpoints as _adb-tls-pairing
+// and _adb-tls-connect services.
+type MdnsService struct {
+	// Name is the service instance name, e.g. "adb-XXXX-YYYY"; it matches the
+	// guid adb pair prints.
+	Name string
+	// Type is the service type, e.g. "_adb-tls-connect._tcp".
+	Type string
+	// Address is the host:port to pair or connect with.
+	Address string
+}
+
+// MdnsServices runs `adb mdns services` and parses the wireless-debugging
+// endpoints adb has discovered on the local network.
+func (c *Client) MdnsServices(ctx context.Context) ([]MdnsService, error) {
+	stdout, stderr, err := c.run(ctx, "mdns", "services")
+	if err != nil {
+		return nil, formatCmdError("adb mdns services", err, stdout, stderr)
+	}
+	services, err := ParseMdnsServicesOutput(stdout)
+	if err != nil {
+		if msg := strings.TrimSpace(stderr); msg != "" {
+			return nil, fmt.Errorf("%w (stderr: %s)", err, msg)
+		}
+		return nil, err
+	}
+	return services, nil
+}
+
+// ParseMdnsServicesOutput parses "adb mdns services" output:
+//
+//	List of discovered mdns services
+//	adb-XXXX-YYYY	_adb-tls-pairing._tcp	192.168.1.50:37123
+//	adb-XXXX-YYYY	_adb-tls-connect._tcp	192.168.1.50:5555
+func ParseMdnsServicesOutput(output string) ([]MdnsService, error) {
+	normalized := strings.ReplaceAll(output, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	headerFound := false
+	var services []MdnsService
+	for _, rawLine := range lines {
+		line := strings.TrimRight(rawLine, "\r \t")
+		if !headerFound {
+			if strings.HasPrefix(line, "List of discovered mdns services") {
+				headerFound = true
+			}
+			continue
+		}
+		fields := strings.Fields(line)
+		// The service type always starts with "_"; everything before it is
+		// the (rarely space-containing) instance name, and the address follows.
+		typeIdx := -1
+		for i, f := range fields {
+			if strings.HasPrefix(f, "_") {
+				typeIdx = i
+				break
+			}
+		}
+		if typeIdx <= 0 || typeIdx >= len(fields)-1 {
+			continue
+		}
+		services = append(services, MdnsService{
+			Name:    strings.Join(fields[:typeIdx], " "),
+			Type:    fields[typeIdx],
+			Address: fields[typeIdx+1],
+		})
+	}
+
+	if !headerFound {
+		return nil, errors.New("adb mdns services: missing 'List of discovered mdns services' header")
+	}
+	return services, nil
 }
 
 // Disconnect disconnects a wireless/TCP ADB endpoint.
