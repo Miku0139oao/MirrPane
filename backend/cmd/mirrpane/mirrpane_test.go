@@ -302,6 +302,37 @@ func TestSnapshotDiffSkipsUnchangedUIState(t *testing.T) {
 	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &liveCountersOnly}) {
 		t.Fatal("non-HUD counters must still be skipped when HUD is visible")
 	}
+
+	// A raw value crossing a meter threshold inside one rounding bucket must
+	// still update: the HUD meter colour is read from the raw value, while the
+	// text rounds (app.go meterBand). 139.7 -> 140.3 ms rounds to the same
+	// whole millisecond but turns the audio meter from normal to warning.
+	belowWarning := liveCountersOnly
+	belowWarning.AudioOccupancy = 139.7
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &belowWarning}) {
+		t.Fatal("first snapshot below the warning line must be accepted")
+	}
+	aboveWarning := belowWarning
+	aboveWarning.AudioOccupancy = 140.3
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &aboveWarning}) {
+		t.Fatal("crossing a meter warning threshold inside one rounding bucket must trigger a UI update")
+	}
+	inBand := aboveWarning
+	inBand.AudioOccupancy = 140.4
+	inBand.DecodeP95Ms = aboveWarning.DecodeP95Ms
+	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &inBand}) {
+		t.Fatal("same meter band and same rounded value should still skip")
+	}
+	belowCritical := inBand
+	belowCritical.AudioOccupancy = 179.6
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &belowCritical}) {
+		t.Fatal("second threshold crossing from the same bucket must be accepted")
+	}
+	atCritical := belowCritical
+	atCritical.AudioOccupancy = 180.4
+	if !a.acceptSidecarSnapshot(Snapshot{Phase: PhaseLive, State: &atCritical}) {
+		t.Fatal("crossing the critical threshold inside one rounding bucket must trigger a UI update")
+	}
 }
 
 func TestEarlySidecarSnapshotsBufferedUntilAttach(t *testing.T) {

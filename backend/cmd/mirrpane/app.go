@@ -375,7 +375,9 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		return roundTenths(a.FPS) != roundTenths(b.FPS) ||
 			roundTenths(a.DecodeAvgMs) != roundTenths(b.DecodeAvgMs) ||
 			roundTenths(a.DecodeP95Ms) != roundTenths(b.DecodeP95Ms) ||
+			meterBand(a.DecodeP95Ms, 12, 16.7) != meterBand(b.DecodeP95Ms, 12, 16.7) ||
 			roundWhole(a.AudioOccupancy) != roundWhole(b.AudioOccupancy) ||
+			meterBand(a.AudioOccupancy, 140, 180) != meterBand(b.AudioOccupancy, 140, 180) ||
 			a.AudioUnderruns != b.AudioUnderruns ||
 			a.LagFrames != b.LagFrames ||
 			a.Dropped != b.Dropped
@@ -399,6 +401,23 @@ func equalAndroidState(a, b *AndroidState) bool {
 
 func roundWhole(v float64) int64  { return int64(math.Round(v)) }
 func roundTenths(v float64) int64 { return int64(math.Round(v * 10)) }
+
+// meterBand classifies v against a HUD meter's warning/critical levels the way
+// ui.Meter colors its fill: 0 normal, 1 warning, 2 critical. snapshotUIChanged
+// compares rounded display values, but a raw value can cross a threshold inside
+// one rounding bucket (139.7 -> 140.3 ms), and only the meter's colour shows
+// that. Comparing the band too keeps the colour current without rebuilding on
+// every poll.
+func meterBand(v, warning, critical float64) int {
+	switch {
+	case v >= critical:
+		return 2
+	case v >= warning:
+		return 1
+	default:
+		return 0
+	}
+}
 
 func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	if a.closed.Load() {
