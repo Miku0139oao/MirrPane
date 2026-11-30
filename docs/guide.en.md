@@ -205,6 +205,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 - Receiver name (needs restart).
 - Require manual approval for the first connection (see section 3).
 - Connection info: LAN address, current decoder, AirPlay version.
+- Updates: automatic new-version checks (can be turned off), get or skip a new version, check now (see section 9).
 - Maintenance: open screenshots folder, open program folder, clear trusted devices, reset pairing identity (every phone pairs again on its next connection).
 
 **Graphics & decoding** (need restart)
@@ -325,7 +326,22 @@ It downloads the FFmpeg runtime (about 2 MB) and verifies its SHA-256; a network
 
 ## 9. Updating and uninstalling
 
+### Automatic update checks
+
+MirrPane checks for new releases shortly after launch and every 12 hours after that (turn it off under Settings → General → Updates). When a newer version exists, that section shows "a newer version vX.Y.Z is available":
+
+- **Get it**: opens the release page. With the installer, download the new `MirrPane-<version>-setup.exe` and install it over the current version — settings and trusted devices are kept. Portable users extract the new zip over the old folder.
+- **Skip this version**: hides the announcement for that version only; later releases still show.
+- **Check now**: one manual query.
+
+The check reads only GitHub's public release metadata and uploads nothing local; without a network it fails silently and retries next round. Every download ships a `.sha256` sidecar you can verify with `sha256sum -c`.
+
+### Updating manually
+
 - **Update**: run the newer installer over the old one (settings in `config\` are kept). For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`).
+
+### Uninstalling
+
 - **Uninstall (installer)**: Settings → Apps → Installed apps → MirrPane → Uninstall; you can remove settings and logs with it.
 - **Portable**: delete the folder; back up `config\` first if you want to keep settings.
 

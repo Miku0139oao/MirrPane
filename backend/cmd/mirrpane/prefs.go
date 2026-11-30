@@ -26,6 +26,8 @@ type UIPrefs struct {
 	BarHideSeconds int     `json:"barHideSeconds"`
 	Muted          bool    `json:"muted"`
 	Volume         float64 `json:"volume"`
+	CheckUpdates   bool    `json:"checkUpdates"`
+	SkippedUpdate  string  `json:"skippedUpdate"`
 }
 
 var (
@@ -48,6 +50,7 @@ func DefaultUIPrefs() UIPrefs {
 		BarHideSeconds: 2,
 		Muted:          false,
 		Volume:         1.0,
+		CheckUpdates:   true,
 	}
 }
 
@@ -66,6 +69,10 @@ func (p UIPrefs) Sanitize() UIPrefs {
 	p.Contrast = round3(clampFloat(p.Contrast, 0.7, 1.4))
 	p.Saturation = round3(clampFloat(p.Saturation, 0.5, 1.5))
 	p.Volume = round3(clampFloat(p.Volume, 0.0, 1.0))
+	p.SkippedUpdate = strings.TrimSpace(p.SkippedUpdate)
+	if len(p.SkippedUpdate) > 64 {
+		p.SkippedUpdate = ""
+	}
 	return p
 }
 
@@ -138,6 +145,12 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := asFloat(raw["volume"]); ok {
 		p.Volume = clampFloat(v, 0.0, 1.0)
+	}
+	if v, ok := raw["checkUpdates"].(bool); ok {
+		p.CheckUpdates = v
+	}
+	if v, ok := raw["skippedUpdate"].(string); ok {
+		p.SkippedUpdate = v
 	}
 	return p.Sanitize()
 }
