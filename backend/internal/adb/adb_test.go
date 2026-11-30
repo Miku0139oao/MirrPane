@@ -206,6 +206,44 @@ func TestParseDevicesOutputEmptyAndErrors(t *testing.T) {
 	}
 }
 
+func TestParseMdnsServicesOutput(t *testing.T) {
+	out := "List of discovered mdns services\r\n" +
+		"adb-AAAA-BBBB\t_adb-tls-pairing._tcp\t192.168.1.50:37123\r\n" +
+		"adb-AAAA-BBBB\t_adb-tls-connect._tcp\t192.168.1.50:5555\r\n"
+	services, err := ParseMdnsServicesOutput(out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(services) != 2 || services[0].Name != "adb-AAAA-BBBB" ||
+		services[0].Type != "_adb-tls-pairing._tcp" || services[1].Address != "192.168.1.50:5555" {
+		t.Fatalf("unexpected services: %+v", services)
+	}
+
+	// An instance name with spaces keeps everything before the type column.
+	spaced := "List of discovered mdns services\nmy phone\t_adb._tcp\t10.0.0.2:5555\n"
+	services, err = ParseMdnsServicesOutput(spaced)
+	if err != nil || len(services) != 1 || services[0].Name != "my phone" || services[0].Address != "10.0.0.2:5555" {
+		t.Fatalf("spaced name parse: %+v, %v", services, err)
+	}
+
+	if services, err := ParseMdnsServicesOutput("List of discovered mdns services\n\n"); err != nil || len(services) != 0 {
+		t.Fatalf("empty list: %+v, %v", services, err)
+	}
+
+	if _, err := ParseMdnsServicesOutput("garbage without header\n"); err == nil {
+		t.Fatal("expected error when header is missing")
+	}
+}
+
+func TestParsePairGuid(t *testing.T) {
+	if got := parsePairGuid("Successfully paired to 192.168.1.50:37123 [guid=adb-2C1A-3Q9F]\n"); got != "adb-2C1A-3Q9F" {
+		t.Fatalf("guid = %q, want adb-2C1A-3Q9F", got)
+	}
+	if got := parsePairGuid("Already paired to this device.\n"); got != "" {
+		t.Fatalf("guid = %q, want empty", got)
+	}
+}
+
 func buildFakeADBBinary(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -254,6 +292,14 @@ func main() {
 			os.Exit(1)
 		}
 		os.Stdout.WriteString("Successfully paired to " + args[1] + " [guid=adb-123]\n")
+	case joined == "mdns services":
+		if mode == "mdns_fail" {
+			os.Stderr.WriteString("adb: mdns services unavailable\n")
+			os.Exit(1)
+		}
+		os.Stdout.WriteString("List of discovered mdns services\n")
+		os.Stdout.WriteString("adb-123\t_adb-tls-pairing._tcp\t192.168.1.50:37123\n")
+		os.Stdout.WriteString("adb-123\t_adb-tls-connect._tcp\t192.168.1.50:5555\n")
 	case len(args) >= 2 && args[0] == "disconnect":
 		if mode == "disconnect_fail" {
 			os.Stderr.WriteString("error: no such device '" + args[1] + "'\n")
@@ -335,23 +381,49 @@ func TestClientWithFakeADB(t *testing.T) {
 		}
 	})
 
-	t.Run("Pair and Disconnect", func(t *testing.T) {
+	t.Run("Pair returns the guid and Disconnect", func(t *testing.T) {
 		t.Setenv("FAKE_ADB_MODE", "")
-		if err := client.Pair(ctx, "192.168.1.10:37123", "123456"); err != nil {
+		guid, err := client.Pair(ctx, "192.168.1.10:37123", "123456")
+		if err != nil {
 			t.Fatalf("Pair: %v", err)
+		}
+		if guid != "adb-123" {
+			t.Fatalf("Pair guid = %q, want adb-123", guid)
 		}
 		if err := client.Disconnect(ctx, "192.168.1.10:5555"); err != nil {
 			t.Fatalf("Disconnect: %v", err)
 		}
 
 		t.Setenv("FAKE_ADB_MODE", "pair_fail")
-		if err := client.Pair(ctx, "192.168.1.10:37123", "000000"); err == nil || !strings.Contains(err.Error(), "Wrong pairing code") {
-			t.Fatalf("expected pair stderr error, got: %v", err)
+		if guid, err := client.Pair(ctx, "192.168.1.10:37123", "000000"); err == nil || guid != "" || !strings.Contains(err.Error(), "Wrong pairing code") {
+			t.Fatalf("expected pair stderr error with empty guid, got guid=%q err=%v", guid, err)
 		}
 
 		t.Setenv("FAKE_ADB_MODE", "disconnect_fail")
 		if err := client.Disconnect(ctx, "192.168.1.10:5555"); err == nil || !strings.Contains(err.Error(), "no such device") {
 			t.Fatalf("expected disconnect stderr error, got: %v", err)
+		}
+	})
+
+	t.Run("MdnsServices", func(t *testing.T) {
+		t.Setenv("FAKE_ADB_MODE", "")
+		services, err := client.MdnsServices(ctx)
+		if err != nil {
+			t.Fatalf("MdnsServices: %v", err)
+		}
+		if len(services) != 2 {
+			t.Fatalf("got %d services, want 2: %+v", len(services), services)
+		}
+		if services[0].Name != "adb-123" || services[0].Type != "_adb-tls-pairing._tcp" || services[0].Address != "192.168.1.50:37123" {
+			t.Fatalf("unexpected pairing service: %+v", services[0])
+		}
+		if services[1].Type != "_adb-tls-connect._tcp" || services[1].Address != "192.168.1.50:5555" {
+			t.Fatalf("unexpected connect service: %+v", services[1])
+		}
+
+		t.Setenv("FAKE_ADB_MODE", "mdns_fail")
+		if _, err := client.MdnsServices(ctx); err == nil || !strings.Contains(err.Error(), "mdns services unavailable") {
+			t.Fatalf("expected mdns stderr error, got: %v", err)
 		}
 	})
 

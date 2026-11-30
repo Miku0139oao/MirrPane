@@ -284,6 +284,34 @@ func apiHandler(
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		})
 
+		mux.HandleFunc("/api/android/mdns", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			services, err := am.MdnsServices(ctx)
+			type serviceJSON struct {
+				Name    string `json:"name"`
+				Type    string `json:"type"`
+				Address string `json:"address"`
+			}
+			resp := struct {
+				Services []serviceJSON `json:"services"`
+				Error    string        `json:"error,omitempty"`
+			}{Services: []serviceJSON{}}
+			if err != nil {
+				resp.Error = err.Error()
+			}
+			for _, svc := range services {
+				resp.Services = append(resp.Services, serviceJSON{Name: svc.Name, Type: svc.Type, Address: svc.Address})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Cache-Control", "no-store")
+			_ = json.NewEncoder(w).Encode(resp)
+		})
+
 		mux.HandleFunc("/api/android/pair", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				w.WriteHeader(http.StatusMethodNotAllowed)
@@ -298,12 +326,16 @@ func apiHandler(
 			}
 			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 			defer cancel()
-			if err := am.Pair(ctx, req.Address, req.Code); err != nil {
+			guid, err := am.Pair(ctx, req.Address, req.Code)
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_ = json.NewEncoder(w).Encode(struct {
+				OK   bool   `json:"ok"`
+				GUID string `json:"guid,omitempty"`
+			}{OK: true, GUID: guid})
 		})
 
 		mux.HandleFunc("/api/android/connect", func(w http.ResponseWriter, r *http.Request) {

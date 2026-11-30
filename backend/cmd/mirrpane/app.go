@@ -88,6 +88,7 @@ type mirrpaneApp struct {
 	androidLoading  bool
 	androidAddress  string
 	androidPairCode string
+	androidMdns     []AndroidMdnsService
 	inputCh         chan AndroidInput
 	androidPointer  bool
 
@@ -667,6 +668,9 @@ func (a *mirrpaneApp) refreshAndroidDevices() {
 	a.androidErr = ""
 	go func() {
 		devices, err := a.sidecar.AndroidDevices()
+		// mDNS discovery feeds the wireless section; losing it only costs the
+		// auto-fill, so its error is not shown as the dialog's error.
+		services, _ := a.sidecar.AndroidMdns()
 		msg := ""
 		if err != nil {
 			msg = err.Error()
@@ -674,6 +678,12 @@ func (a *mirrpaneApp) refreshAndroidDevices() {
 		a.dispatchUI(func() {
 			a.androidLoading = false
 			a.androidDevices = devices
+			a.androidMdns = services
+			if a.androidAddress == "" {
+				if addr, ok := pickPairingAddress(services); ok {
+					a.androidAddress = addr
+				}
+			}
 			a.androidErr = msg
 		})
 	}()
@@ -713,16 +723,52 @@ func (a *mirrpaneApp) pairAndroidWireless() {
 		a.pendingToast = "請輸入配對位址與 6 位數配對碼"
 		return
 	}
+	known := a.androidMdns
 	go func() {
-		if err := a.sidecar.AndroidPair(address, code); err != nil {
-			a.toastAsync("配對失敗：" + err.Error())
+		guid, err := a.sidecar.AndroidPair(address, code)
+		if err != nil {
+			a.toastAsync("配對失敗：" + err.Error() + androidConnHint("pair", err, address, known))
+			a.refreshAndroidDevices()
 			return
 		}
-		// Pairing uses its own port; adb connect needs the wireless-debugging
-		// port from the main screen, which may differ. Do not guess it.
-		a.toastAsync("配對成功，請改成無線偵錯頁面上的「IP:連接埠」再按無線連線")
+		// Pairing uses its own port. The connect service carries the same
+		// guid, so mDNS finds the wireless-debugging endpoint without asking
+		// the user to retype the port that changes on every toggle.
+		services := a.fetchMdnsServices()
+		if len(services) > 0 {
+			a.dispatchUI(func() { a.androidMdns = services })
+		}
+		ep, ok := pickConnectEndpoint(services, guid, address)
+		if !ok {
+			a.toastAsync("配對成功，但沒有找到可自動連線的無線偵錯服務；請填入手機無線偵錯主頁顯示的 IP:連接埠，按「無線連線」")
+			a.refreshAndroidDevices()
+			return
+		}
+		if err := a.sidecar.AndroidWireless(ep); err != nil {
+			a.toastAsync("配對成功，但自動無線連線失敗：" + err.Error() +
+				androidConnHint("wireless", err, ep, services))
+			a.refreshAndroidDevices()
+			return
+		}
+		a.dispatchUI(func() { a.androidAddress = ep })
+		a.toastAsync("配對成功，已無線連線 " + ep)
 		a.refreshAndroidDevices()
 	}()
+}
+
+// fetchMdnsServices lists adb's mDNS view of wireless-debugging endpoints.
+// Right after pairing the connect service can trail the pairing dialog by a
+// moment, so an empty or failed first answer is retried once.
+func (a *mirrpaneApp) fetchMdnsServices() []AndroidMdnsService {
+	services, err := a.sidecar.AndroidMdns()
+	if err == nil && len(services) > 0 {
+		return services
+	}
+	time.Sleep(600 * time.Millisecond)
+	if again, retryErr := a.sidecar.AndroidMdns(); retryErr == nil {
+		return again
+	}
+	return services
 }
 
 func (a *mirrpaneApp) connectAndroidWireless() {
@@ -734,11 +780,13 @@ func (a *mirrpaneApp) connectAndroidWireless() {
 		a.pendingToast = "請輸入「IP:連接埠」"
 		return
 	}
+	known := a.androidMdns
 	go func() {
 		if err := a.sidecar.AndroidWireless(address); err != nil {
-			a.toastAsync("無線連線失敗：" + err.Error())
+			a.toastAsync("無線連線失敗：" + err.Error() + androidConnHint("wireless", err, address, known))
 			return
 		}
+		a.toastAsync("已無線連線 " + address)
 		a.refreshAndroidDevices()
 	}()
 }
@@ -755,6 +803,95 @@ func androidDeviceLabel(state string) (string, ui.Color) {
 	default:
 		return state, colMuted
 	}
+}
+
+// mDNS service types a phone advertises for wireless debugging: the pairing
+// dialog listens on its own port, and adb connect needs the connect port.
+const (
+	mdnsPairingType = "_adb-tls-pairing._tcp"
+	mdnsConnectType = "_adb-tls-connect._tcp"
+)
+
+// pickPairingAddress returns the advertised pairing endpoint when exactly one
+// is on the network, so the dialog can pre-fill the address whose port
+// changes every time the pairing window opens.
+func pickPairingAddress(services []AndroidMdnsService) (string, bool) {
+	var found []string
+	for _, svc := range services {
+		if svc.Type == mdnsPairingType {
+			found = append(found, svc.Address)
+		}
+	}
+	if len(found) == 1 {
+		return found[0], true
+	}
+	return "", false
+}
+
+// pickConnectEndpoint chooses the _adb-tls-connect service belonging to the
+// device that was just paired. The pairing guid names the service exactly;
+// without a guid match it falls back to the only connect endpoint on the same
+// host, then to the only connect endpoint at all — with more than one
+// candidate it refuses to guess.
+func pickConnectEndpoint(services []AndroidMdnsService, guid, pairedAddr string) (string, bool) {
+	host, _, _ := strings.Cut(pairedAddr, ":")
+	var onHost, all []string
+	for _, svc := range services {
+		if svc.Type != mdnsConnectType {
+			continue
+		}
+		if guid != "" && svc.Name == guid {
+			return svc.Address, true
+		}
+		all = append(all, svc.Address)
+		if h, _, _ := strings.Cut(svc.Address, ":"); host != "" && h == host {
+			onHost = append(onHost, svc.Address)
+		}
+	}
+	if len(onHost) == 1 {
+		return onHost[0], true
+	}
+	if len(all) == 1 {
+		return all[0], true
+	}
+	return "", false
+}
+
+// androidConnHint explains the address mistakes behind the two frequent
+// wireless-debugging failures: the pairing and connect ports are different,
+// the pairing port dies with its window, and every toggle of wireless
+// debugging changes the connect port.
+func androidConnHint(action string, err error, addr string, services []AndroidMdnsService) string {
+	msg := err.Error()
+	refused := strings.Contains(msg, "cannot connect") ||
+		strings.Contains(msg, "failed to connect") ||
+		strings.Contains(msg, "refused") ||
+		strings.Contains(msg, "拒絕連線") ||
+		strings.Contains(msg, "10061")
+	var svcType string
+	for _, svc := range services {
+		if svc.Address == addr {
+			svcType = svc.Type
+			break
+		}
+	}
+	switch action {
+	case "pair":
+		if svcType == mdnsConnectType {
+			return "；這是「連線」用的位址。配對請用「使用配對碼配對裝置」視窗顯示的 IP:連接埠"
+		}
+		if refused || strings.Contains(msg, "protocol fault") {
+			return "；無法連上配對埠。請確認「使用配對碼配對裝置」視窗仍開著（關閉即失效），並使用該視窗顯示的 IP:連接埠"
+		}
+	case "wireless":
+		if svcType == mdnsPairingType {
+			return "；這是「配對」視窗的位址。請先按「配對」；連線請用無線偵錯主頁（或下方已發現服務）的 IP:連接埠"
+		}
+		if refused {
+			return "；連線遭拒代表該埠沒有服務在監聽。請確認無線偵錯仍開啟，並以手機目前顯示的 IP:連接埠為準（重新開啟無線偵錯後埠號會改變）"
+		}
+	}
+	return ""
 }
 
 func (a *mirrpaneApp) streaming() bool {
@@ -2271,6 +2408,39 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 						ui.Text(c, "Android 11+：無線偵錯 → 使用配對碼").
 							FontSize(11).TextColor(colFaint)
 					})
+					if len(a.androidMdns) > 0 {
+						ui.Column(c).FillWidth().Gap(5).Children(func() {
+							ui.Text(c, "已發現的無線偵錯服務（點選填入位址）").
+								FontSize(11).TextColor(colFaint)
+							for i, svc := range a.androidMdns {
+								if i >= 6 {
+									break
+								}
+								svc := svc
+								label, ic := "連線服務", icons.phone
+								if svc.Type == mdnsPairingType {
+									label, ic = "配對服務", icons.check
+								}
+								row := ui.ButtonBase(c.Key(fmt.Sprintf("android-mdns-%d", i))).
+									FillWidth().Padding(5, 10).Radius(radiusControl).Gap(8).
+									AlignItems(ui.Center)
+								row.Background(colCardBg).Border(1, colHairline).TextColor(colMuted)
+								if row.Hovered() {
+									row.Background(ui.RGBA(255, 255, 255, 0.06))
+								}
+								row.Children(func() {
+									ui.Icon(c, ic).Width(13).Height(13).TextColor(colFaint)
+									ui.Text(c, label).FontSize(11.5).TextColor(colFaint).SingleLine()
+									ui.Text(c, svc.Address).Font(fontMono).FontSize(11.5).
+										FontFeatures("tnum").TextColor(colInk).Grow(1).SingleLine()
+									ui.Text(c, "填入").FontSize(11).TextColor(colAccent)
+								})
+								if row.Clicked() {
+									a.androidAddress = svc.Address
+								}
+							}
+						})
+					}
 				})
 			})
 		})

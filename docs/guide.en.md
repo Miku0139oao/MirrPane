@@ -116,12 +116,12 @@ Any of these:
 ### 4.4 Wireless connection (Android 11+)
 
 1. Phone and PC on the same Wi-Fi.
-2. **Developer options → Wireless debugging**: turn it on and open **Pair device with pairing code**.
-3. Enter the “IP address & port” shown on the phone (for example `192.168.1.50:37123`) and the 6-digit pairing code into MirrPane's Android dialog.
-4. Press **配對** (Pair), then **無線連線** (Connect wirelessly). If it fails, check the port on the phone or pair once over USB.
-5. After connecting, the device appears in the list and can be connected directly next time.
+2. On the phone open **Developer options → Wireless debugging → Pair device with pairing code**.
+3. In MirrPane's Android dialog the wireless section lists the pairing and connect services adb discovered over mDNS. Enter the IP:port shown in the pairing window and the 6-digit code (the address field is already filled in when possible), then press **配對** (Pair).
+4. After pairing, MirrPane finds the phone's connect service by itself and connects wirelessly ("paired, wirelessly connected at IP:port"). If the network blocks mDNS, enter the IP:port shown on the wireless-debugging main screen and press **無線連線** (Connect wirelessly) instead.
+5. Once connected the phone appears in the device list; press **連線** (Connect) on its row.
 
-> The wireless-debugging port can change every time it is enabled; use the port the phone shows now.
+> Pairing and connecting use different ports: the pairing port stops listening when its dialog closes, and every toggle of wireless debugging (or reboot) changes the ports. "Connection refused" usually means a stale port or the pairing window's port — click a discovered service in the dialog to fill in the right address, or re-check the current IP:port on the phone's wireless-debugging screen.
 
 ### 4.5 Operating Android with mouse and keyboard
 
