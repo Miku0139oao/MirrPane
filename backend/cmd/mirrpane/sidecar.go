@@ -123,6 +123,7 @@ type AndroidState struct {
 	Device string `json:"device"`
 	Width  int    `json:"width"`
 	Height int    `json:"height"`
+	Audio  bool   `json:"audio"`
 }
 
 // AndroidDevice is one adb device as the receiver lists it.

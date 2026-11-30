@@ -260,7 +260,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 			st.Decoder = "ADB"
 			st.Android = &AndroidState{
 				Phase: "live", Serial: "DEMO-ADB", Device: "Pixel 9",
-				Width: 1920, Height: 1080,
+				Width: 1920, Height: 1080, Audio: true,
 			}
 			a.snap = Snapshot{Phase: PhaseLive, State: &st}
 		default:
@@ -471,6 +471,12 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 		switch snap.State.Android.Phase {
 		case "live":
 			a.showAndroid = false
+			// Say once, when the picture starts, that the device's audio
+			// cannot be captured (Android 10 and older). Silence alongside a
+			// picture is otherwise indistinguishable from a bug.
+			if (prevAndroid == nil || prevAndroid.Phase != "live") && !snap.State.Android.Audio {
+				a.pendingToast = "此裝置無法擷取系統音訊（需 Android 11 以上），畫面鏡像不受影響"
+			}
 		case "error":
 			if prevAndroid != nil && prevAndroid.Phase == "connecting" {
 				a.pendingToast = "Android 連線失敗：" + snap.State.Android.Error
@@ -1643,19 +1649,26 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		case ui.InputPointerDown:
 			if ev.Button == 0 {
 				a.androidPointerEvent(ev, c)
+				// Take the press: mygo delivers the release only to the
+				// handler that took the down, and the phone's finger must
+				// lift when the mouse does.
+				return true
 			}
 		case ui.InputPointerMove:
 			if a.androidPointer {
 				a.androidPointerEvent(ev, c)
+				return true
 			}
 		case ui.InputPointerUp:
 			if a.androidPointer {
 				a.androidPointerEvent(ev, c)
+				return true
 			}
 		case ui.InputScroll:
 			a.androidScrollEvent(ev, c)
+			return true
 		}
-		return false // observing only: the press goes on as it would
+		return false
 	})
 	box.Children(func() {
 		media := audioOnly(st)
@@ -1828,10 +1841,16 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				if android {
 					meta += " · Android"
 					textColor = colAccent
+					if st.Android != nil && !st.Android.Audio {
+						meta += " · 無音訊"
+					}
 				}
 				metaMax := float32(230)
 				if android {
 					metaMax = 210
+					if st.Android != nil && !st.Android.Audio {
+						metaMax = 275
+					}
 				}
 				ui.Text(c, meta).Font(fontMono).FontSize(11).TextColor(textColor).
 					FontFeatures("tnum").SingleLine().MaxWidth(metaMax).MarginStart(6)
@@ -2195,6 +2214,14 @@ func (a *mirrpaneApp) forwardAndroidKeys(c *ui.Context) {
 // pixel grid, undoing the view's rotation and mirror flip.
 func (a *mirrpaneApp) androidPoint(x, y float32, c *ui.Context) (int, int, bool) {
 	availW, availH := c.Size()
+	if availW <= 0 || availH <= 0 {
+		// Event handlers run after the frame that built them, when the build
+		// context no longer reports the content size; the window still does.
+		if a.win != nil && !a.win.IsDestroyed() {
+			winW, winH := a.win.ContentSize()
+			availW, availH = float32(winW), float32(winH)
+		}
+	}
 	rawW, rawH := a.bitmap.Size()
 	return androidMapPoint(x, y, availW, availH, float32(rawW), float32(rawH),
 		((a.quarterTurns%4)+4)%4, a.prefs.FlipHorizontal, a.prefs.FillViewport)
