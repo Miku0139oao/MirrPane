@@ -97,6 +97,7 @@ func (p *Player) pumpStep() {
 			if b.hdr.Flags&whdrDone != 0 {
 				b.inFlight = false
 				progressed = true
+				p.rateFrames += int(b.hdr.BytesRecorded) / BytesPerFr
 			} else {
 				inFlight++
 			}
@@ -104,6 +105,35 @@ func (p *Player) pumpStep() {
 	}
 	if progressed {
 		p.lastProgress = now
+	}
+
+	limit := p.inFlightCap()
+	// A device that returns headers slower than realtime playback (long
+	// turnaround under heavy GPU/CPU load, or a wedged driver) keeps the
+	// shallow queue permanently short of audio: playback gaps repeat and the
+	// ring grows without bound. Completions per second are wall-clock
+	// measurable, so settle a window, then deepen one step when the device
+	// ran slower than realtime, or step back down when playback has stayed
+	// clean for a full decay window. The estimator runs while the cap can
+	// still move in either direction.
+	if cap := int(p.maxInFlight.Load()); p.playing && p.baseInFlight > 0 && cap > 0 &&
+		(cap < len(p.bufs) || cap > p.baseInFlight) {
+		if p.rateStart.IsZero() {
+			p.rateStart = now
+			p.rateFrames = 0
+		} else if win := now.Sub(p.rateStart); win >= deviceRateWindow {
+			if rate := float64(p.rateFrames) / win.Seconds(); rate < float64(SampleRate)*deviceRateFloor && cap < len(p.bufs) {
+				p.deepenQueue(now)
+			} else if cap > p.baseInFlight && now.Sub(p.lastDeepen) >= deepenDecayWindow {
+				p.maxInFlight.Store(int32(cap - 1))
+				p.lastDeepen = now
+			}
+			p.rateStart = now
+			p.rateFrames = 0
+		}
+	} else {
+		p.rateStart = time.Time{}
+		p.rateFrames = 0
 	}
 
 	if p.supervisor {
@@ -143,6 +173,7 @@ func (p *Player) pumpStep() {
 		if p.playing {
 			p.playing = false
 			p.underrunCount.Add(1)
+			p.deepenQueue(now)
 		}
 		return
 	}
@@ -163,6 +194,12 @@ func (p *Player) pumpStep() {
 		b := &p.bufs[i]
 		if b.inFlight {
 			continue
+		}
+		if inFlight+submitted >= limit {
+			// The profile's queue cap is reached: leave the rest of the data
+			// in the ring so it is heard sooner instead of sitting in the
+			// driver. Finished buffers wake the pump again.
+			break
 		}
 		n := p.take(b.data)
 		if n == 0 {
@@ -297,6 +334,25 @@ func (p *Player) take(dst []byte) int {
 	}
 	p.mu.Unlock()
 	return want
+}
+
+// inFlightCap returns the current device-queue cap in buffers.
+func (p *Player) inFlightCap() int {
+	if n := int(p.maxInFlight.Load()); n > 0 {
+		return n
+	}
+	return len(p.bufs)
+}
+
+// deepenQueue grows the in-flight cap by one buffer after evidence that this
+// machine needs a deeper queue, up to the full pool. One step per event keeps
+// a single transient blip from jumping straight to full latency; the decay
+// window (and Flush) step it back down once playback is clean again.
+func (p *Player) deepenQueue(now time.Time) {
+	if n := int(p.maxInFlight.Load()); n > 0 && n < len(p.bufs) {
+		p.maxInFlight.Store(int32(n + 1))
+		p.lastDeepen = now
+	}
 }
 
 // hasAtLeast reports whether at least n frames are queued.

@@ -76,6 +76,8 @@ func newTestPlayer(profile string, dev *fakeDevice) *Player {
 		p.bufs[i].hdr.Data = uintptr(unsafe.Pointer(&p.bufs[i].data[0]))
 		p.bufs[i].hdr.BufferLength = uint32(len(p.bufs[i].data))
 	}
+	p.baseInFlight = initialInFlight(profile, count)
+	p.maxInFlight.Store(int32(p.baseInFlight))
 	return p
 }
 

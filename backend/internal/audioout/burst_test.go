@@ -56,7 +56,6 @@ func TestDelayedHeaderReturnDoesNotThrottlePlayback(t *testing.T) {
 		{"4_buffers_35ms", 4, 35 * time.Millisecond, false},
 		{"5_buffers_35ms_idle", 5, 35 * time.Millisecond, true},
 		{"5_buffers_55ms_2k_load", 5, 55 * time.Millisecond, false},
-		{"7_buffers_55ms_2k_load", 7, 55 * time.Millisecond, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Model the real waveOut path, where WHDR_DONE can trail actual
@@ -93,6 +92,44 @@ func TestDelayedHeaderReturnDoesNotThrottlePlayback(t *testing.T) {
 				t.Fatalf("device rate was throttled: submitted %d frames in 10 s", dev.submittedFrames)
 			}
 		})
+	}
+}
+
+// TestLowProfileDeepensUnderDelayedHeaderTurnaround models the 2K-load case:
+// 55 ms WHDR_DONE turnaround starves the 5-buffer start, so the pump must
+// deepen itself to the full 7-buffer pool (one step per device-rate window).
+// Playback may gap while the cap grows; once deepened it must be continuous.
+func TestLowProfileDeepensUnderDelayedHeaderTurnaround(t *testing.T) {
+	dev := &fakeDevice{completionDelay: 55 * time.Millisecond}
+	p := newTestPlayer("low", dev)
+	var phase float64
+	p.Write(makeToneFrames(bufFrames*8, &phase))
+	nextPacket := 10 * time.Millisecond
+	var gapsAtWarmup int
+	for now := time.Duration(0); now <= 10*time.Second; now += 3 * time.Millisecond {
+		dev.advanceTo(now)
+		for nextPacket <= now {
+			p.Write(makeToneFrames(bufFrames, &phase))
+			nextPacket += 10 * time.Millisecond
+		}
+		p.pumpStep()
+		if now == 3*time.Second {
+			gapsAtWarmup = dev.gaps
+		}
+	}
+	st := p.Stats()
+	if st.MaxInFlight != len(p.bufs) {
+		t.Fatalf("MaxInFlight = %d, want the full pool (%d)", st.MaxInFlight, len(p.bufs))
+	}
+	if st.UnderrunCount != 0 {
+		t.Fatalf("UnderrunCount = %d, want 0", st.UnderrunCount)
+	}
+	if dev.gaps != gapsAtWarmup {
+		t.Fatalf("playback still gapping after the cap deepened: %d gaps at 3 s, %d at 10 s (%v)",
+			gapsAtWarmup, dev.gaps, dev.gapDuration)
+	}
+	if dev.submittedFrames < 9500*SampleRate/1000 {
+		t.Fatalf("device rate was throttled: submitted %d frames in 10 s", dev.submittedFrames)
 	}
 }
 
