@@ -187,7 +187,11 @@ try {
         try {
             # One value drives the UI's version footer, the exe stamp, and the
             # zip name. The same executable runs the receiver via --airplayd.
-            go build -trimpath -ldflags "-s -w -H windowsgui -X main.appVersion=$Version" -o $uiExe ./cmd/mirrpane
+            # mygo_noinspector compiles the MyGo inspector out of shipped
+            # builds, as `mygo build` release mode does: F12 and Ctrl+Shift+I
+            # no longer open a developer panel for end users. Development
+            # builds (`go build` without tags) keep it.
+            go build -trimpath -tags mygo_noinspector -ldflags "-s -w -H windowsgui -X main.appVersion=$Version" -o $uiExe ./cmd/mirrpane
             if ($LASTEXITCODE -ne 0) { throw 'MirrPane build failed' }
         }
         finally {
