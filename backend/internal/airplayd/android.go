@@ -56,6 +56,8 @@ type androidManager struct {
 	device string
 	width  int
 	height int
+	// audio reports whether this session captures and plays device audio.
+	audio bool
 }
 
 // apiAndroid is the Android half of /api/state.
@@ -68,6 +70,10 @@ type apiAndroid struct {
 	Device string `json:"device,omitempty"`
 	Width  int    `json:"width,omitempty"`
 	Height int    `json:"height,omitempty"`
+	// Audio reports whether the device's audio is being captured and played.
+	// Android 10 and older cannot capture playback audio; the picture then
+	// mirrors without sound.
+	Audio bool `json:"audio"`
 }
 
 func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player) *androidManager {
@@ -164,6 +170,7 @@ func (m *androidManager) Connect(serial string, opt scrcpy.Options) error {
 	m.device = ""
 	m.model = ""
 	m.width, m.height = 0, 0
+	m.audio = false
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.mu.Unlock()
@@ -200,6 +207,8 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	m.errMsg = ""
 	m.device = info.DeviceName
 	m.width, m.height = info.Width, info.Height
+	_, audioOK := sess.AudioInfo()
+	m.audio = audioOK
 	m.mu.Unlock()
 	m.log.Printf("android: session live (%s, %s %dx%d)", serial, info.Codec, info.Width, info.Height)
 
@@ -209,7 +218,7 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
-	if _, ok := sess.AudioInfo(); ok && m.speaker != nil {
+	if audioOK && m.speaker != nil {
 		go m.pumpAudio(runCtx, sess)
 	}
 
@@ -311,6 +320,7 @@ func (m *androidManager) clear(gen uint64) {
 	m.reason = ""
 	m.sess = nil
 	m.width, m.height = 0, 0
+	m.audio = false
 	m.mu.Unlock()
 }
 
@@ -326,6 +336,7 @@ func (m *androidManager) Stop() {
 		m.phase = androidIdle
 		m.reason = ""
 	}
+	m.audio = false
 	m.gen++
 	m.mu.Unlock()
 	if cancel != nil {
@@ -359,6 +370,7 @@ func (m *androidManager) Status() apiAndroid {
 		Device: m.device,
 		Width:  m.width,
 		Height: m.height,
+		Audio:  m.audio,
 	}
 }
 

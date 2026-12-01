@@ -97,6 +97,10 @@ type mirrpaneApp struct {
 	androidMdns        []AndroidMdnsService
 	inputCh            chan AndroidInput
 	androidPointer     bool
+	// viewW and viewH are the live screen's content size as the last build
+	// saw it; event handlers map pointer coordinates with it because the
+	// build context reports 0×0 once the frame is over.
+	viewW, viewH float32
 
 	// Pending async feedback to show as toasts on the next build pass.
 	pendingToast       string
@@ -260,7 +264,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 			st.Decoder = "ADB"
 			st.Android = &AndroidState{
 				Phase: "live", Serial: "DEMO-ADB", Device: "Pixel 9",
-				Width: 1920, Height: 1080,
+				Width: 1920, Height: 1080, Audio: true,
 			}
 			a.snap = Snapshot{Phase: PhaseLive, State: &st}
 		default:
@@ -471,6 +475,12 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 		switch snap.State.Android.Phase {
 		case "live":
 			a.showAndroid = false
+			// Say once, when the picture starts, that the device's audio
+			// cannot be captured (Android 10 and older). Silence alongside a
+			// picture is otherwise indistinguishable from a bug.
+			if (prevAndroid == nil || prevAndroid.Phase != "live") && !snap.State.Android.Audio {
+				a.pendingToast = "此裝置無法擷取系統音訊（需 Android 11 以上），畫面鏡像不受影響"
+			}
 		case "error":
 			if prevAndroid != nil && prevAndroid.Phase == "connecting" {
 				a.pendingToast = "Android 連線失敗：" + snap.State.Android.Error
@@ -1616,10 +1626,16 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 	}
 
 	box := ui.Box(c).Fill().Background(ui.RGB(0, 0, 0))
+	// The content size as this frame built it: event handlers run after the
+	// frame, when the build context reports 0×0, and the window's page area
+	// includes the inspector pane development builds show beside the app.
+	a.viewW, a.viewH = c.Size()
 	// Pointer activity reveals the toolbar, and a double click toggles fullscreen.
-	// HandleInput receives only events left unhandled by the child controls.
+	// The handler sits on the video surface, not this box: mygo offers a press
+	// to the innermost handler before any child control, so a handler here
+	// would take the presses meant for the toolbar drawn over the picture.
 	android := a.androidLive()
-	box.HandleInput(func(ev ui.InputEvent) bool {
+	handleInput := func(ev ui.InputEvent) bool {
 		switch ev.Kind {
 		case ui.InputPointerMove, ui.InputPointerDown:
 			a.barLastMove = time.Now()
@@ -1636,6 +1652,15 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 				a.toggleFullScreen()
 			}
 		}
+		// Lift the phone's finger with the mouse's button even when this frame
+		// went to a panel opened mid-press, or the Android session gave way to
+		// AirPlay: mygo delivers the release only to the handler that took the
+		// down, so the up must not be dropped by the guard below. Releases of
+		// other buttons leave the press, and the phone's finger, held.
+		if ev.Kind == ui.InputPointerUp && a.androidPointer && (ev.Button == 0 || ev.Canceled) {
+			a.androidPointerEvent(ev, c)
+			return true
+		}
 		if !android || a.showSettings || a.showLogs || a.showAndroid {
 			return false
 		}
@@ -1643,23 +1668,25 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		case ui.InputPointerDown:
 			if ev.Button == 0 {
 				a.androidPointerEvent(ev, c)
+				// Take the press: mygo delivers the release only to the
+				// handler that took the down, and the phone's finger must
+				// lift when the mouse does.
+				return true
 			}
 		case ui.InputPointerMove:
 			if a.androidPointer {
 				a.androidPointerEvent(ev, c)
-			}
-		case ui.InputPointerUp:
-			if a.androidPointer {
-				a.androidPointerEvent(ev, c)
+				return true
 			}
 		case ui.InputScroll:
 			a.androidScrollEvent(ev, c)
+			return true
 		}
-		return false // observing only: the press goes on as it would
-	})
+		return false
+	}
 	box.Children(func() {
 		media := audioOnly(st)
-		a.buildVideoSurface(c, !interrupted && !media)
+		a.buildVideoSurface(c, !interrupted && !media).HandleInput(handleInput)
 
 		// Hide the toolbar once the pointer has rested outside it for
 		// BarHideSeconds; Context.After schedules the rebuild without 60 Hz
@@ -1828,10 +1855,16 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				if android {
 					meta += " · Android"
 					textColor = colAccent
+					if st.Android != nil && !st.Android.Audio {
+						meta += " · 無音訊"
+					}
 				}
 				metaMax := float32(230)
 				if android {
 					metaMax = 210
+					if st.Android != nil && !st.Android.Audio {
+						metaMax = 275
+					}
 				}
 				ui.Text(c, meta).Font(fontMono).FontSize(11).TextColor(textColor).
 					FontFeatures("tnum").SingleLine().MaxWidth(metaMax).MarginStart(6)
@@ -2195,6 +2228,13 @@ func (a *mirrpaneApp) forwardAndroidKeys(c *ui.Context) {
 // pixel grid, undoing the view's rotation and mirror flip.
 func (a *mirrpaneApp) androidPoint(x, y float32, c *ui.Context) (int, int, bool) {
 	availW, availH := c.Size()
+	if availW <= 0 || availH <= 0 {
+		// Event handlers run after the frame that built them, when the build
+		// context reports 0×0; the live screen's last build recorded its
+		// content size, which leaves out the inspector pane a development
+		// build shows beside the app, as the window's page area does not.
+		availW, availH = a.viewW, a.viewH
+	}
 	rawW, rawH := a.bitmap.Size()
 	return androidMapPoint(x, y, availW, availH, float32(rawW), float32(rawH),
 		((a.quarterTurns%4)+4)%4, a.prefs.FlipHorizontal, a.prefs.FillViewport)
