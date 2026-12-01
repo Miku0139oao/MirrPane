@@ -8,7 +8,7 @@
 
 - **License**: [GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **Repository**: [Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **Stable release v0.8.4** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
+- **Stable release v0.8.5** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
 - **Full user guide**: [install, AirPlay, Android, settings and troubleshooting](docs/guide.en.md)
 
 ---
@@ -260,9 +260,9 @@ This project draws from and benefits from the following open-source projects:
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.4
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.4/MirrPane-0.8.4-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.4/MirrPane-0.8.4-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.4/MirrPane-0.8.4-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.4/MirrPane-0.8.4-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.8.4
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.5
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.8.5
