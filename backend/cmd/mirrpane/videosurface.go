@@ -141,8 +141,11 @@ func (a *mirrpaneApp) clearVideoPicture() {
 // buildVideoSurface mounts the full-viewport video canvas and paints the current
 // bitmap inside Draw. When live is true, Draw calls Painter.AnimationFrame so
 // mygo repaints the video surface at display refresh without rebuilding or
-// re-laying-out the view tree (including the glass-blur top bar).
-func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) {
+// re-laying-out the view tree (including the glass-blur top bar). It returns
+// the surface so the caller can handle its input there: mygo offers a press to
+// the innermost handler before any child control, so a handler on the screen
+// box would take the presses meant for the toolbar drawn over the picture.
+func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) ui.Element {
 	surf := ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
 		if live {
 			p.AnimationFrame()
@@ -158,6 +161,7 @@ func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) {
 			"Saturation": a.prefs.Saturation,
 		}}))
 	}
+	return surf
 }
 
 // paintVideoBitmap lays out and paints a.bitmap inside r for the current
