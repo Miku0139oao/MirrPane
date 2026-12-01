@@ -90,6 +90,23 @@ func TestAndroidRightReleaseKeepsThePress(t *testing.T) {
 	}
 }
 
+// A resting Android screen shows 靜止 rather than its change-driven one or
+// two fps, which reads as a stalled mirror; real motion still shows the rate.
+func TestAndroidStillScreenShowsStill(t *testing.T) {
+	a, view := androidLiveTestApp(t)
+	view.Frame()
+	if !view.HasText("靜止") {
+		t.Fatalf("a resting Android picture was not named still: %v", view.Texts())
+	}
+	st := *a.snap.State
+	st.FPS = 42
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	view.Frame()
+	if !view.HasText("42 fps") {
+		t.Fatalf("a moving Android picture hid its frame rate: %v", view.Texts())
+	}
+}
+
 // Event handlers map coordinates with the size the last build recorded: the
 // build context reports 0×0 once the frame is over, and the window's page
 // area would include the inspector pane a development build shows.
