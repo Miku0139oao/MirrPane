@@ -400,7 +400,7 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 	if next.Phase != PhaseLive && next.Phase != PhaseInterrupted {
 		return false
 	}
-	if (a.FPS > 0) != (b.FPS > 0) {
+	if (displayedFPS(a) > 0) != (displayedFPS(b) > 0) {
 		return true
 	}
 	if hudVisible {
@@ -414,7 +414,20 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 			a.LagFrames != b.LagFrames ||
 			a.Dropped != b.Dropped
 	}
-	return roundWhole(a.FPS) != roundWhole(b.FPS)
+	return roundWhole(displayedFPS(a)) != roundWhole(displayedFPS(b))
+}
+
+// displayedFPS is the frame rate the live bar shows: the receiver's rate,
+// except that an Android picture below androidStillFPS shows as 靜止, so its
+// wobbling one-or-two fps must not rebuild windows as if it changed.
+func displayedFPS(st *ReceiverState) float64 {
+	if st == nil {
+		return 0
+	}
+	if st.Source == "android" && st.FPS < androidStillFPS {
+		return 0
+	}
+	return st.FPS
 }
 
 func equalPendingSender(a, b *PendingSender) bool {
@@ -1024,6 +1037,12 @@ func (a *mirrpaneApp) barShown(interrupted bool, st *ReceiverState) bool {
 func audioOnly(st *ReceiverState) bool {
 	return st != nil && st.Reason == "audio"
 }
+
+// androidStillFPS is the frame rate below which the live bar calls an Android
+// picture still: scrcpy sends frames only when the phone's screen changes, so
+// a resting screen reports one or two frames a second where AirPlay would
+// report its stream rate. Above it the number is real motion on the phone.
+const androidStillFPS = 5
 
 func (a *mirrpaneApp) takeSnapshot() {
 	go func() {
@@ -1846,7 +1865,14 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 			ui.Text(c, nonEmpty(st.Sender, "AirPlay")).FontSize(13.5).FontWeight(600).
 				TextColor(colInk).SingleLine().MaxWidth(senderMax)
 			if !compact {
-				meta := fmt.Sprintf("%s · %.0f fps", resText, displayFPS)
+				rate := fmt.Sprintf("%.0f fps", displayFPS)
+				if android && displayFPS < androidStillFPS {
+					// scrcpy sends frames only when the screen changes, so a
+					// resting phone would report one or two fps where AirPlay
+					// reports its stream rate; name the stillness instead.
+					rate = "靜止"
+				}
+				meta := fmt.Sprintf("%s · %s", resText, rate)
 				textColor := colMuted
 				if media {
 					meta = "僅音訊 · AAC-ELD"
