@@ -8,7 +8,7 @@
 
 - **授權條款**：[GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **專案儲存庫**：[Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **v0.8.5 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
+- **v0.8.6 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
 - **完整使用教學**：[安裝、AirPlay、Android、設定與排錯](docs/guide.md)
 
 ---
@@ -259,9 +259,9 @@ Windows 透過 DPAPI 保護接收器的配對金鑰種子，並以檔案權限�
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.5
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.5/MirrPane-0.8.5-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.8.5
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.8.6
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.6/MirrPane-0.8.6-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.6/MirrPane-0.8.6-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.6/MirrPane-0.8.6-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.8.6/MirrPane-0.8.6-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.8.6
