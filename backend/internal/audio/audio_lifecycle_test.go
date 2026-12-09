@@ -2,6 +2,8 @@ package audio
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"io"
 	"log"
@@ -52,13 +54,41 @@ func newTestAudioReceiver(t *testing.T, d audioDecoder) *Receiver {
 	}
 }
 
-func testAudioPacket(seq uint16) []byte {
-	pkt := make([]byte, HeaderLen+1)
+// The fixture key material; encrypted test packets must use exactly this.
+var (
+	testKey = bytes.Repeat([]byte{0x11}, 16)
+	testIV  = bytes.Repeat([]byte{0x22}, 16)
+)
+
+// buildAudioPacket assembles one datagram as a real sender emits it: an RTP
+// header plus an AES-CBC encrypted AAC-ELD frame (32 encrypted bytes and a 5
+// byte clear tail). firstByte is the first plaintext byte: 0x8c passes the
+// AAC-ELD plausibility check under the fixture key, 0x00 cannot.
+func buildAudioPacket(seq uint16, key, iv []byte, firstByte byte) []byte {
+	plain := make([]byte, 37)
+	plain[0] = firstByte
+	plain[1], plain[2] = byte(seq), byte(seq>>8)
+	for i := 3; i < len(plain); i++ {
+		plain[i] = byte(i * 7)
+	}
+	pkt := make([]byte, HeaderLen+len(plain))
+	pkt[0], pkt[1] = 0x80, 0x60 // RTP version 2, payload type 96
 	binary.BigEndian.PutUint16(pkt[2:4], seq)
-	// A short payload has no encrypted prefix, but still passes the AAC check.
-	pkt[HeaderLen] = 0x8c
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		panic(err)
+	}
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(pkt[HeaderLen:HeaderLen+32], plain[:32])
+	copy(pkt[HeaderLen+32:], plain[32:])
 	return pkt
 }
+
+// testAudioPacket is one datagram of the fixture's audio stream.
+func testAudioPacket(seq uint16) []byte { return buildAudioPacket(seq, testKey, testIV, 0x8c) }
+
+// undecryptableAudio cannot prove the session key: under the fixture key its
+// first plaintext byte is 0x00, which fails the AAC plausibility check.
+func undecryptableAudio(seq uint16) []byte { return buildAudioPacket(seq, testKey, testIV, 0x00) }
 
 func waitForAudioTest(t *testing.T, done <-chan struct{}, operation string) {
 	t.Helper()

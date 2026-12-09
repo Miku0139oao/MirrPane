@@ -70,7 +70,7 @@ type audioDecoder interface {
 type diagCounters struct {
 	dataRx          atomic.Uint64
 	controlRx       atomic.Uint64
-	peerDrops       atomic.Uint64 // source address is not the authenticated peer
+	peerDrops       atomic.Uint64 // source is not the authenticated peer and did not prove the session key
 	shortDrops      atomic.Uint64 // runt or non-RTP packet
 	sourceDrops     atomic.Uint64 // data from a port other than the chosen source
 	controlRTPDrops atomic.Uint64 // RTP audio sent to the control socket
@@ -117,16 +117,31 @@ type Receiver struct {
 	controlPort int
 
 	// Peer binding, pending repairs and key probing are protected by decMu.
-	peer                          netip.Addr
-	peerLogged                    bool
-	remoteControl                 netip.AddrPort
-	controlSource                 netip.AddrPort
-	dataSource                    netip.AddrPort
-	repair                        repairQueue
-	chosenFailures, probeFailures int
-	trialKey                      int
-	haveTrial                     bool
-	nextProbe, lastDecodeLog      time.Time
+	peer          netip.Addr
+	peerLogged    bool
+	remoteControl netip.AddrPort
+	controlSource netip.AddrPort
+	dataSource    netip.AddrPort
+	// candidates is the per-source confirmation table: an address other than
+	// the RTSP peer may own the stream only after one of its runs proves the
+	// session key. Runs are independent and bounded; held frames are released
+	// on adoption.
+	candidates     map[netip.AddrPort]*candidateRun
+	repair         repairQueue
+	chosenFailures int
+	trialKey       int
+	haveTrial      bool
+	// nextProbeFlush is when a tentative decode under a non-chosen key may
+	// switch the shared decoder's context again. Each switch flushes codec
+	// history the genuine stream needs, so a stranger that keeps making
+	// packets look plausible must not schedule the flush; one key switch per
+	// probeFlushCooldown is ample for real recovery.
+	nextProbeFlush time.Time
+	lastDecodeLog  time.Time
+	// probes bounds decode work per source address. A source that keeps
+	// failing the key is throttled alone; junk from one address can never
+	// starve the decode path of the peer or of the legitimate candidate.
+	probes map[netip.AddrPort]*probeGate
 
 	mu      sync.Mutex
 	keys    []Key
@@ -139,8 +154,7 @@ type Receiver struct {
 	configuredAt time.Time
 	lastFrame    time.Time
 
-	lastSeq     uint16
-	haveLast    bool
+	seq         seqTrack
 	syncClock   rtpSync
 	lateDropped uint64 // cumulative subset of dropped, logged at a sampled rate
 	lastLateLog time.Time
@@ -231,7 +245,7 @@ func (r *Receiver) ConfigurePeer(peer netip.Addr, controlPort int, keys []Key, i
 	r.keys = append([]Key(nil), keys...)
 	r.iv = append([]byte(nil), iv...)
 	r.chosen = -1
-	r.haveLast = false
+	r.seq = seqTrack{}
 	r.syncClock = rtpSync{}
 	r.configuredAt, r.lastFrame = time.Now(), time.Time{}
 	r.mu.Unlock()
@@ -280,7 +294,7 @@ func (r *Receiver) resetStream(clearKeys bool) {
 	}
 	r.clearIngress()
 	r.mu.Lock()
-	r.haveLast = false
+	r.seq = seqTrack{}
 	r.syncClock = rtpSync{}
 	r.configuredAt, r.lastFrame = time.Time{}, time.Time{}
 	if clearKeys {
@@ -386,19 +400,27 @@ func (r *Receiver) recordSync(pkt []byte) (uint32, uint64, uint32) {
 	return rtp, ntp, next
 }
 
-// handlePacket decrypts and decodes one RTP audio packet.
+// handlePacket decrypts and decodes one RTP audio packet. It is a test seam;
+// production datagrams travel receiveDatagram.
 func (r *Receiver) handlePacket(pkt []byte) {
 	r.decMu.Lock()
-	frame := r.consumePacket(pkt)
+	frame, _ := r.consumePacket(pkt, true, netip.AddrPort{}, nil)
 	r.decMu.Unlock()
 	if frame != nil && r.handlers.OnFrame != nil {
 		r.handlers.OnFrame(frame)
 	}
 }
 
-func (r *Receiver) consumePacket(pkt []byte) *decode.AudioFrame {
+// consumePacket decrypts and decodes one RTP audio packet. The error is the
+// decoder's verdict: ErrNoFrame during priming or a reset, a key failure when
+// the payload does not decrypt with any candidate. Callers that are only
+// evaluating a candidate pass emit=false and release the frame themselves;
+// from is the datagram's source, which scopes the per-source probe throttle,
+// and track is the sequence baseline the duplicate filter runs against (nil
+// for the stream's own baseline).
+func (r *Receiver) consumePacket(pkt []byte, emit bool, from netip.AddrPort, track *seqTrack) (*decode.AudioFrame, error) {
 	if len(pkt) < HeaderLen || r.closed {
-		return nil
+		return nil, nil
 	}
 	r.mu.Lock()
 	r.packets++
@@ -414,27 +436,31 @@ func (r *Receiver) consumePacket(pkt []byte) *decode.AudioFrame {
 
 	// At stream start the sender sends a 4-byte no-data marker; it is not audio.
 	if len(payload) == 4 && payload[0] == 0x00 && payload[1] == 0x68 && payload[2] == 0x34 && payload[3] == 0x00 {
-		return nil
+		return nil, nil
 	}
-	if len(payload) == 0 {
-		return nil
+	// AES-CBC decrypts whole blocks only, so a payload shorter than one block
+	// never exercises the session key: it cannot be audio, and it must never
+	// confirm a key or adopt a source on its own. Real AAC-ELD frames are far
+	// longer; the marker above is the only legitimate short payload.
+	if len(payload) < aes.BlockSize {
+		return nil, nil
 	}
 
 	seq := binary.BigEndian.Uint16(pkt[2:4])
 	rtp := binary.BigEndian.Uint32(pkt[4:8])
-	frame, err := r.decodePacketLocked(seq, rtp, payload)
+	frame, err := r.decodePacketLocked(seq, rtp, payload, from, track)
 	if err != nil {
 		now := r.clockNow()
 		if !errors.Is(err, decode.ErrNoFrame) && (r.lastDecodeLog.IsZero() || now.Sub(r.lastDecodeLog) >= lateDropLogInterval) {
 			r.lastDecodeLog = now
 			r.log.Printf("audio: decode: %v", err)
 		}
-		return nil
+		return nil, err
 	}
-	if frame != nil && r.handlers.Output != nil {
+	if frame != nil && emit && r.handlers.Output != nil {
 		r.handlers.Output(frame)
 	}
-	return frame
+	return frame, nil
 }
 
 // decodePacket keeps stream state, decryption and decoding together so a reset
@@ -442,23 +468,27 @@ func (r *Receiver) consumePacket(pkt []byte) *decode.AudioFrame {
 func (r *Receiver) decodePacket(seq uint16, rtp uint32, payload []byte) (*decode.AudioFrame, error) {
 	r.decMu.Lock()
 	defer r.decMu.Unlock()
-	return r.decodePacketLocked(seq, rtp, payload)
+	return r.decodePacketLocked(seq, rtp, payload, netip.AddrPort{}, nil)
 }
 
-func (r *Receiver) decodePacketLocked(seq uint16, rtp uint32, payload []byte) (*decode.AudioFrame, error) {
+func (r *Receiver) decodePacketLocked(seq uint16, rtp uint32, payload []byte, from netip.AddrPort, track *seqTrack) (*decode.AudioFrame, error) {
 	if r.closed {
 		return nil, nil
+	}
+	if track == nil {
+		track = &r.seq
 	}
 	r.mu.Lock()
 	// Each packet is sent three times. Sequence numbers only move forward, so a
 	// repeat or a late arrival is dropped.
-	if r.haveLast && int16(seq-r.lastSeq) <= 0 {
+	if track.have && int16(seq-track.last) <= 0 {
 		r.dropped++
 		r.mu.Unlock()
 		return nil, nil
 	}
-	r.lastSeq = seq
-	r.haveLast = true
+	prev := *track
+	track.last = seq
+	track.have = true
 	now := r.clockNow()
 	if expected, fresh := r.syncClock.expected(now); fresh {
 		delta := int32(rtp - expected)
@@ -481,8 +511,20 @@ func (r *Receiver) decodePacketLocked(seq uint16, rtp uint32, payload []byte) (*
 	}
 	r.mu.Unlock()
 
-	frame, err := r.decodeWithKey(payload, now)
+	frame, err := r.decodeWithKey(payload, now, from)
 	if err != nil || frame == nil {
+		if frame == nil && !errors.Is(err, decode.ErrNoFrame) {
+			// The sequence baseline records datagrams that proved something. A
+			// datagram whose key check failed — or that never reached the key at
+			// all, throttled or with no decoder — leaves no trace: an attacker
+			// who can spoof the peer's or the adopted source's address must not
+			// be able to black-hole the genuine stream behind a forged sequence
+			// number, and a spoofed baseline would do exactly that once the
+			// genuine datagrams read as duplicates. Priming (ErrNoFrame) and
+			// late drops keep their claim so the sender's triple sends are
+			// deduplicated.
+			*track = prev
+		}
 		return nil, err
 	}
 	// Decode's PCM buffer is reused. Own the delivered frame before releasing
@@ -500,16 +542,48 @@ var errNoAudioKey = errors.New("no configured key decoded this audio frame")
 
 // Only decoded PCM confirms a candidate. A guessed prefix is a cheap filter,
 // and ambiguous packets must not permanently choose the wrong compatibility key.
-func (r *Receiver) decodeWithKey(payload []byte, now time.Time) (*decode.AudioFrame, error) {
-	if r.dec == nil || len(r.keys) == 0 || len(r.iv) != aes.BlockSize || now.Before(r.nextProbe) {
+func (r *Receiver) decodeWithKey(payload []byte, now time.Time, from netip.AddrPort) (*decode.AudioFrame, error) {
+	if r.dec == nil || len(r.keys) == 0 || len(r.iv) != aes.BlockSize {
 		return nil, nil
 	}
+	// Decode work is throttled per source address: a stream that keeps failing
+	// the key only cools down its own address, so junk cannot black out the
+	// peer path or a legitimate foreign source sharing the session.
+	gate := r.probeGateFor(from)
+	if now.Before(gate.next) {
+		return nil, nil
+	}
+	// Only a source the session is entitled to hear — the peer, the adopted
+	// stream or a candidate whose confirmation evidence is still fresh — may
+	// count failures against the working key choice; a stranger's garbage must
+	// not retire that key. The freshness test matters: a source that harvested
+	// a rare accidental decode of random ciphertext (or that merely got one
+	// lucky frame in) must not keep that standing after its evidence has aged
+	// out, or a few junk datagrams per second could retire the working key
+	// forever. The throttle below, by contrast, counts every source: that is
+	// what keeps junk from burning decode work.
+	run := r.candidates[from]
+	own := !from.IsValid() || from.Addr() == r.peer || from == r.dataSource ||
+		(run != nil && len(run.frameAt) > 0 && now.Sub(run.frameAt[0]) <= maxHeldFrameAge)
 	try := func(i int) (*decode.AudioFrame, error) {
 		plain := cbcDecrypt(r.keys[i].Key, r.iv, payload)
 		if !plausibleAAC(plain) {
 			return nil, errNoAudioKey
 		}
 		if r.haveTrial && r.trialKey != i {
+			if i != r.chosen {
+				// A tentative decode under a key other than the chosen one
+				// switches the shared decoder's context and flushes codec
+				// history the genuine stream needs; the next genuine frame then
+				// decodes from lost state. Let looters schedule that at most once
+				// per cooldown — a real key recovery still gets its grant, it
+				// just waits for it — and skip the attempt entirely otherwise,
+				// touching neither the decoder nor the trial key.
+				if now.Before(r.nextProbeFlush) {
+					return nil, errNoAudioKey
+				}
+				r.nextProbeFlush = now.Add(probeFlushCooldown)
+			}
 			r.dec.Flush()
 		}
 		r.trialKey, r.haveTrial = i, true
@@ -523,38 +597,135 @@ func (r *Receiver) decodeWithKey(payload []byte, now time.Time) (*decode.AudioFr
 		frame, err := try(r.chosen)
 		if err == nil {
 			r.chosenFailures = 0
+			gate.failures, gate.next = 0, time.Time{}
 			return frame, nil
 		}
-		r.chosenFailures++
-		limit := 3
-		if errors.Is(err, decode.ErrNoFrame) {
-			limit = 8 // tolerate codec priming before reconsidering this choice
+		if own {
+			// The peer, the adopted stream and a proving candidate count
+			// failures against the working key choice: after a few, the choice
+			// is retired and the next datagram probes every key again.
+			r.chosenFailures++
+			limit := 3
+			if errors.Is(err, decode.ErrNoFrame) {
+				limit = 8 // tolerate codec priming before reconsidering this choice
+			}
+			if r.chosenFailures >= limit {
+				r.chosen, r.chosenFailures = -1, 0
+				r.haveTrial = false
+				r.dec.Flush()
+			}
+			return nil, err
 		}
-		if r.chosenFailures >= limit {
-			r.chosen, r.chosenFailures = -1, 0
-			r.haveTrial = false
-			r.dec.Flush()
+		// A foreign source the stream has not adopted yet counts as a stranger
+		// here, so a wrongly confirmed key must not be the end of the road: the
+		// chosen key is only the one that worked last. Probe the remaining
+		// candidates for this datagram — the throttle below bounds the work —
+		// so one bad confirmation can never strand a live stream.
+		primed := errors.Is(err, decode.ErrNoFrame)
+		lastErr := err
+		for i := range r.keys {
+			if i == r.chosen {
+				continue
+			}
+			frame, err := try(i)
+			if err == nil {
+				r.chosen, r.chosenFailures = i, 0
+				gate.failures, gate.next = 0, time.Time{}
+				r.log.Printf("audio: decoder switched key candidate to %q", r.keys[i].Name)
+				return frame, nil
+			}
+			if errors.Is(err, decode.ErrNoFrame) {
+				primed = true
+			}
+			lastErr = err
 		}
-		return nil, err
+		if primed {
+			// Some candidate key plausibly decrypted this frame and the
+			// decoder is priming: another key's hard failure is not evidence
+			// against the source, so report priming rather than a key failure.
+			return nil, decode.ErrNoFrame
+		}
+		// A stranger failing every candidate key only throttles its own
+		// address.
+		gate.failures++
+		if gate.failures >= 3 {
+			gate.next = now.Add(100 * time.Millisecond)
+			gate.failures = 0
+		}
+		return nil, lastErr
 	}
+	primed := false
 	var lastErr error
 	for i := range r.keys {
 		frame, err := try(i)
 		if err == nil {
-			r.chosen, r.probeFailures = i, 0
+			r.chosen, r.chosenFailures = i, 0
+			gate.failures, gate.next = 0, time.Time{}
 			r.log.Printf("audio: decoder confirmed key candidate %q", r.keys[i].Name)
 			return frame, nil
 		}
+		if errors.Is(err, decode.ErrNoFrame) {
+			primed = true
+		}
 		lastErr = err
 	}
+	if primed {
+		return nil, decode.ErrNoFrame
+	}
 	if !errors.Is(lastErr, decode.ErrNoFrame) {
-		r.probeFailures++
-		if r.probeFailures >= 3 {
-			r.nextProbe = now.Add(100 * time.Millisecond)
-			r.probeFailures = 0
+		gate.failures++
+		if gate.failures >= 3 {
+			gate.next = now.Add(100 * time.Millisecond)
+			gate.failures = 0
 		}
 	}
 	return nil, lastErr
+}
+
+// maxProbeSources bounds the per-source throttle table so datagrams from
+// unbounded addresses cannot grow receiver memory.
+const maxProbeSources = 16
+
+// probeFlushCooldown bounds how often a tentative decode under a key other than
+// the chosen one may flush the shared decoder. Each flush discards the genuine
+// stream's codec history, so its next frame decodes wrong; strangers that cycle
+// source ports evade the per-address probe gate, and without this budget they
+// could corrupt the stream continuously at the cheap-prefix hit rate. A real
+// key recovery is not harmed: it triggers on the next datagram after a grant.
+const probeFlushCooldown = time.Second
+
+// probeGate throttles decode work for one source address: after repeated key
+// failures the source may not try again until next.
+type probeGate struct {
+	failures int
+	next     time.Time
+}
+
+// probeGateFor returns the throttle state for one source, creating it on first
+// use. When the table is full, the entry whose throttle ends earliest is
+// evicted — the least active source — and losing its state only grants that one
+// source a fresh attempt window.
+func (r *Receiver) probeGateFor(from netip.AddrPort) *probeGate {
+	if r.probes == nil {
+		r.probes = make(map[netip.AddrPort]*probeGate, maxProbeSources)
+	}
+	if g, ok := r.probes[from]; ok {
+		return g
+	}
+	if len(r.probes) >= maxProbeSources {
+		var victim netip.AddrPort
+		var earliest time.Time
+		first := true
+		for addr, g := range r.probes {
+			if first || g.next.Before(earliest) {
+				victim, earliest, first = addr, g.next, false
+			}
+		}
+		delete(r.probes, victim)
+	}
+	g := &probeGate{}
+	r.probes[from] = g
+	return g
 }
 
 func cbcDecrypt(key, iv, payload []byte) []byte {
