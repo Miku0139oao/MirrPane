@@ -177,8 +177,8 @@ func TestLateDropDoesNotBreakSequenceWrap(t *testing.T) {
 	f.packet(65535, 50000)
 	f.packet(0, 100000)
 	f.packet(0, 50000)
-	if f.r.lateDropped != 1 || f.decodes != 1 || f.r.lastSeq != 0 {
-		t.Fatalf("sequence wrap after a late packet: late=%d decodes=%d seq=%d", f.r.lateDropped, f.decodes, f.r.lastSeq)
+	if f.r.lateDropped != 1 || f.decodes != 1 || f.r.seq.last != 0 {
+		t.Fatalf("sequence wrap after a late packet: late=%d decodes=%d seq=%d", f.r.lateDropped, f.decodes, f.r.seq.last)
 	}
 }
 
@@ -260,8 +260,8 @@ func TestStreamLifecycleClearsSyncButKeepsCounters(t *testing.T) {
 			case "reset_key":
 				f.r.ResetKey()
 			}
-			if f.r.syncClock.valid || f.r.haveLast || f.r.lateDropped != 1 {
-				t.Fatalf("lifecycle kept old stream timing or reset counters: clock=%+v haveLast=%t late=%d", f.r.syncClock, f.r.haveLast, f.r.lateDropped)
+			if f.r.syncClock.valid || f.r.seq.have || f.r.lateDropped != 1 {
+				t.Fatalf("lifecycle kept old stream timing or reset counters: clock=%+v have=%t late=%d", f.r.syncClock, f.r.seq.have, f.r.lateDropped)
 			}
 			if action != "reset_key" {
 				f.packet(1, 0)
