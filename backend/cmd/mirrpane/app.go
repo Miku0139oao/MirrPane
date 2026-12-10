@@ -45,8 +45,13 @@ type mirrpaneApp struct {
 	// nowArtworkLast is the id syncNowArtwork most recently handled; when the
 	// current id changes, an earlier failure recorded for the new id is
 	// forgotten so a cover that failed transiently is retried when it becomes
-	// current again. UI-thread only.
-	nowArtworkLast string
+	// current again. nowArtworkRetry is the earliest time the failed current
+	// cover may be fetched again, so a transient error also recovers while its
+	// id stays current; nowArtworkSeq stamps the load slot so a superseded
+	// fetch cannot clobber a newer one for the same id. UI-thread only.
+	nowArtworkLast  string
+	nowArtworkRetry time.Time
+	nowArtworkSeq   uint64
 
 	win *mygo.Window
 
@@ -1136,6 +1141,10 @@ func (a *mirrpaneApp) audioArtworkTile(c *ui.Context, size float32) {
 // declare a huge picture and make the decoder allocate gigabytes.
 const maxArtworkPixels = 16 << 20
 
+// artworkRetryPause is how long a failed cover waits before it is fetched
+// again while its id stays current.
+const artworkRetryPause = 10 * time.Second
+
 // decodeArtwork decodes a sender-supplied cover defensively: the declared
 // size is checked from the header before any pixel buffer exists, and a
 // decoder panic is treated as a failed cover rather than crashing the app.
@@ -1161,9 +1170,10 @@ func decodeArtwork(data []byte) (src ui.ImageSource) {
 // syncNowArtwork follows the announced ArtworkID: a new id downloads the
 // picture on a worker and installs it on the UI thread; a session without a
 // track releases the picture. A failed id is remembered while it stays
-// current so a receiver that answers 404 does not turn every poll into
-// another download attempt, but the failure is forgotten once the id
-// changes, so a transient error does not blacklist the cover for good.
+// current — so a receiver that answers 404 does not turn every poll into
+// another download attempt — but it is retried after a pause and again
+// whenever the id changes, so a transient error never blacklists the cover
+// for good.
 func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 	id := ""
 	if snap.State != nil && snap.State.NowPlaying != nil {
@@ -1178,15 +1188,26 @@ func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 		delete(a.nowArtworkTried, id)
 		a.nowArtworkLast = id
 	}
-	if a.demo || id == a.nowArtworkID || id == a.nowArtworkLoad || a.nowArtworkTried[id] {
+	if a.demo || id == a.nowArtworkID || id == a.nowArtworkLoad {
 		return
+	}
+	if a.nowArtworkTried[id] {
+		if time.Now().Before(a.nowArtworkRetry) {
+			return
+		}
+		delete(a.nowArtworkTried, id)
 	}
 	if a.nowArtworkTried == nil {
 		a.nowArtworkTried = make(map[string]bool)
 	} else if len(a.nowArtworkTried) > 128 {
 		clear(a.nowArtworkTried)
 	}
+	// A cover still on screen belongs to a different track: drop it rather
+	// than showing it beside the new title while this one loads.
+	a.nowArtwork, a.nowArtworkID = nil, ""
 	a.nowArtworkLoad = id
+	a.nowArtworkSeq++
+	seq := a.nowArtworkSeq
 	go func() {
 		data, err := a.sidecar.FetchArtwork()
 		if a.closed.Load() {
@@ -1197,12 +1218,16 @@ func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 			src = decodeArtwork(data)
 		}
 		a.dispatchUI(func() {
-			if a.nowArtworkLoad != id {
-				return // a newer announcement already superseded this one
+			if a.nowArtworkLoad != id || a.nowArtworkSeq != seq {
+				return // a newer load already superseded this one
 			}
 			a.nowArtworkLoad = ""
 			if src == nil {
 				a.nowArtworkTried[id] = true
+				a.nowArtworkRetry = time.Now().Add(artworkRetryPause)
+				if win := a.uiWindow(); win != nil && !win.IsDestroyed() {
+					win.Invalidate() // show the placeholder beside the new title
+				}
 				return
 			}
 			a.nowArtwork, a.nowArtworkID = src, id
