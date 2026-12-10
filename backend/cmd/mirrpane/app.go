@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -41,6 +42,11 @@ type mirrpaneApp struct {
 	nowArtworkID    string
 	nowArtworkLoad  string
 	nowArtworkTried map[string]bool
+	// nowArtworkLast is the id syncNowArtwork most recently handled; when the
+	// current id changes, an earlier failure recorded for the new id is
+	// forgotten so a cover that failed transiently is retried when it becomes
+	// current again. UI-thread only.
+	nowArtworkLast string
 
 	win *mygo.Window
 
@@ -1125,10 +1131,39 @@ func (a *mirrpaneApp) audioArtworkTile(c *ui.Context, size float32) {
 	})
 }
 
+// maxArtworkPixels bounds the cover a sender may announce. The bytes are
+// untrusted and only the RTSP body size is capped, so a short file can still
+// declare a huge picture and make the decoder allocate gigabytes.
+const maxArtworkPixels = 16 << 20
+
+// decodeArtwork decodes a sender-supplied cover defensively: the declared
+// size is checked from the header before any pixel buffer exists, and a
+// decoder panic is treated as a failed cover rather than crashing the app.
+func decodeArtwork(data []byte) (src ui.ImageSource) {
+	defer func() {
+		if recover() != nil {
+			src = nil
+		}
+	}()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > 1<<16 || cfg.Height > 1<<16 ||
+		int64(cfg.Width)*int64(cfg.Height) > maxArtworkPixels {
+		return nil
+	}
+	b, err := ui.DecodeBitmapScaled(data, 512)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
 // syncNowArtwork follows the announced ArtworkID: a new id downloads the
 // picture on a worker and installs it on the UI thread; a session without a
-// track releases the picture. A failed id is remembered so a receiver that
-// answers 404 does not turn every poll into another download attempt.
+// track releases the picture. A failed id is remembered while it stays
+// current so a receiver that answers 404 does not turn every poll into
+// another download attempt, but the failure is forgotten once the id
+// changes, so a transient error does not blacklist the cover for good.
 func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 	id := ""
 	if snap.State != nil && snap.State.NowPlaying != nil {
@@ -1136,7 +1171,12 @@ func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 	}
 	if id == "" {
 		a.nowArtwork, a.nowArtworkID, a.nowArtworkLoad = nil, "", ""
+		a.nowArtworkLast = ""
 		return
+	}
+	if id != a.nowArtworkLast {
+		delete(a.nowArtworkTried, id)
+		a.nowArtworkLast = id
 	}
 	if a.demo || id == a.nowArtworkID || id == a.nowArtworkLoad || a.nowArtworkTried[id] {
 		return
@@ -1154,9 +1194,7 @@ func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 		}
 		var src ui.ImageSource
 		if err == nil && len(data) > 0 {
-			if s, derr := ui.DecodeImage(data); derr == nil {
-				src = s
-			}
+			src = decodeArtwork(data)
 		}
 		a.dispatchUI(func() {
 			if a.nowArtworkLoad != id {

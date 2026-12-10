@@ -19,6 +19,7 @@ import (
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/audio"
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
+	"github.com/Miku0139oao/MirrPane/backend/internal/dmap"
 	"github.com/Miku0139oao/MirrPane/backend/internal/fairplay"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
 	"github.com/Miku0139oao/MirrPane/backend/internal/pairing"
@@ -139,6 +140,10 @@ type Receiver struct {
 	// The track the owning sender announced over SET_PARAMETER. Guarded by mu.
 	nowPlaying NowPlayingInfo
 	artwork    []byte
+	// An announcement that arrived while no sender owned the receiver. It is
+	// applied only when the connection that sent it commits /setup, so an
+	// unauthenticated probe cannot plant a track.
+	pendingNow *pendingNowPlaying
 
 	// stateMu serializes OnState delivery without holding mu. Lock order is
 	// strictly stateMu -> mu so callbacks can inspect mu safely and stale
@@ -163,6 +168,14 @@ type mediaEffects struct {
 	videoReset    bool
 	audioReset    bool
 	clientCleared bool
+}
+
+// pendingNowPlaying is a track announced over SET_PARAMETER before its
+// connection committed /setup; conn is the connection that must commit for
+// the announcement to apply.
+type pendingNowPlaying struct {
+	conn string
+	md   dmap.Metadata
 }
 
 // audioBinding is the peer, owner and key material currently configured in the
@@ -372,6 +385,10 @@ func (r *Receiver) Teardown(remote string, body []byte) {
 	if audioOnly {
 		var fx mediaEffects
 		idle := false
+		if owner {
+			// The sender that announced is tearing down; nothing stays pending.
+			r.pendingNow = nil
+		}
 		if owner && r.audioRx != nil {
 			r.audioRx.ResetStream()
 			r.audioBound, r.audioBind = false, nil
@@ -456,6 +473,7 @@ func (r *Receiver) dropMediaLocked() mediaEffects {
 	r.liveSource = ""
 	r.audioBound, r.audioBind = false, nil
 	r.clearNowPlayingLocked()
+	r.pendingNow = nil
 	return fx
 }
 
@@ -549,9 +567,10 @@ func (r *Receiver) handleMirrorDisconnected(session uint64) {
 	}
 	if r.clearClientLocked() {
 		fx.clientCleared = true
-		// The sender is gone, so its announced track is stale.
-		r.clearNowPlayingLocked()
 	}
+	// The sender is gone, so its announced track is stale — clear it even when
+	// the sender never named itself and clearClientLocked had nothing to do.
+	r.clearNowPlayingLocked()
 	if clean {
 		r.recordStateLocked(StatusIdle, "disconnected")
 	} else {
@@ -1115,9 +1134,24 @@ func (r *Receiver) setupLocked(remote string, req map[string]any) (map[string]an
 			r.cancelDisconnectLocked(r.activeConn)
 			delete(r.sessions, r.activeConn)
 		}
+		// A different sender taking over must not inherit the previous
+		// sender's announced track; the new owner re-announces its own. A
+		// repeat setup or a fresh connection of the same trusted identity
+		// keeps it: same sender, same track.
+		if r.activeConn != "" && r.activeConn != remote && !sameTrustedIdentity {
+			r.clearNowPlayingLocked()
+		}
 		r.activeConn = remote
 		r.activeRemote = remoteIP
 		r.activeFingerprint = fingerprint
+		// An announcement held from before this commit may now apply, but
+		// only for the connection that made it.
+		if p := r.pendingNow; p != nil {
+			r.pendingNow = nil
+			if p.conn == remote {
+				r.applyNowPlayingLocked(p.md)
+			}
+		}
 		if hasAudio {
 			// The audio receiver needs the authenticated peer and the sender's
 			// own control port to verify sources and request resends. A repeat

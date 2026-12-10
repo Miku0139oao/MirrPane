@@ -31,14 +31,26 @@ func (n NowPlayingInfo) Empty() bool {
 // interpret itself. AirPlay senders announce the playing track as a DMAP tree
 // (application/x-dmap-tagged) on the connection that owns the stream; a body
 // from any other connection is ignored so a probe cannot relabel the UI.
+// While no sender owns the receiver, an announcement is only remembered for
+// the connection that sent it and applies when — and only if — that same
+// connection later commits /setup: SET_PARAMETER alone carries no
+// authentication, so on its own it may not change what the UI shows.
 func (r *Receiver) SetParameter(remote, contentType string, body []byte) {
 	if contentType != "application/x-dmap-tagged" {
 		return
 	}
 	md := dmap.Parse(body)
 	r.mu.Lock()
-	if r.activeConn == "" || r.activeConn == remote {
+	switch {
+	case r.activeConn == remote:
 		r.applyNowPlayingLocked(md)
+	case r.activeConn == "":
+		// Latest announcement wins, but it stays pending until its connection
+		// commits a stream setup.
+		if md.Artwork != nil {
+			md.Artwork = append([]byte(nil), md.Artwork...)
+		}
+		r.pendingNow = &pendingNowPlaying{conn: remote, md: md}
 	}
 	r.mu.Unlock()
 }

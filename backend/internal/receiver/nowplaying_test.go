@@ -29,6 +29,7 @@ var testJPEG = []byte("\xff\xd8\xff\xe0fakejpeg")
 
 func TestSetParameterStoresAnnouncedTrack(t *testing.T) {
 	r, _, _ := bindingReceiver(t)
+	r.activeConn = "conn-a"
 	body := dmapTree(
 		dmapItem("minm", []byte("晴天")),
 		dmapItem("asar", []byte("周杰倫")),
@@ -65,6 +66,7 @@ func TestSetParameterIgnoresNonOwnerAndOtherContentTypes(t *testing.T) {
 
 func TestNewTrackWithoutArtworkDropsOldPicture(t *testing.T) {
 	r, _, _ := bindingReceiver(t)
+	r.activeConn = "conn-a"
 	r.SetParameter("conn-a", "application/x-dmap-tagged", dmapTree(
 		dmapItem("minm", []byte("track one")),
 		dmapItem("apic", append([]byte{0, 0, 0, 0}, testJPEG...)),
@@ -91,6 +93,7 @@ func TestNewTrackWithoutArtworkDropsOldPicture(t *testing.T) {
 
 func TestPictureOnlyUpdateKeepsAnnouncedFields(t *testing.T) {
 	r, _, _ := bindingReceiver(t)
+	r.activeConn = "conn-a"
 	r.SetParameter("conn-a", "application/x-dmap-tagged",
 		dmapTree(dmapItem("minm", []byte("same song"))))
 	r.SetParameter("conn-a", "application/x-dmap-tagged",
@@ -103,6 +106,7 @@ func TestPictureOnlyUpdateKeepsAnnouncedFields(t *testing.T) {
 
 func TestAudioTeardownClearsAnnouncedTrack(t *testing.T) {
 	r, _, _ := bindingReceiver(t)
+	r.activeConn = "conn-a"
 	r.SetParameter("conn-a", "application/x-dmap-tagged", dmapTree(
 		dmapItem("minm", []byte("ending")),
 		dmapItem("apic", testJPEG),
@@ -133,5 +137,83 @@ func TestDisconnectClearsAnnouncedTrack(t *testing.T) {
 	r.Disconnect()
 	if !r.NowPlaying().Empty() {
 		t.Fatal("metadata survived the disconnect")
+	}
+}
+
+// A SET_PARAMETER body carries no authentication: an announcement that arrives
+// while no sender owns the receiver must stay hidden until the connection that
+// sent it commits a stream setup.
+func TestIdleAnnouncementDoesNotFollowAnotherSender(t *testing.T) {
+	r, _, _ := bindingReceiver(t)
+	r.SetParameter("192.168.1.99", "application/x-dmap-tagged",
+		dmapTree(dmapItem("minm", []byte("probe"))))
+	if !r.NowPlaying().Empty() {
+		t.Fatal("an idle announcement reached the UI without a committed setup")
+	}
+	startSender(t, r, "192.168.1.20", 1)
+	if !r.NowPlaying().Empty() {
+		t.Fatalf("a probe's announcement applied to another sender: %+v", r.NowPlaying())
+	}
+}
+
+func TestPendingAnnouncementAppliesWhenItsConnectionCommits(t *testing.T) {
+	r, _, _ := bindingReceiver(t)
+	const remote = "192.168.1.20"
+	r.SetParameter(remote, "application/x-dmap-tagged", dmapTree(
+		dmapItem("minm", []byte("early")),
+		dmapItem("apic", testJPEG),
+	))
+	if !r.NowPlaying().Empty() {
+		t.Fatal("metadata was shown before its connection committed")
+	}
+	startSender(t, r, remote, 1)
+	np := r.NowPlaying()
+	if np.Title != "early" || np.ArtworkID == "" {
+		t.Fatalf("pending announcement lost at commit: %+v", np)
+	}
+	if art, mime := r.Artwork(); !bytes.Equal(art, testJPEG) || mime != "image/jpeg" {
+		t.Fatalf("pending artwork lost: %d bytes, mime %q", len(art), mime)
+	}
+}
+
+// A different sender taking over the receiver must not inherit the previous
+// owner's announced track.
+func TestHandoffDoesNotInheritPreviousSendersTrack(t *testing.T) {
+	r, m, a := bindingReceiver(t)
+	const owner, other = "192.168.1.20", "192.168.1.21"
+	startSender(t, r, owner, 1)
+	r.SetParameter(owner, "application/x-dmap-tagged",
+		dmapTree(dmapItem("minm", []byte("owner track"))))
+	if r.NowPlaying().Title != "owner track" {
+		t.Fatal("owner announcement was not stored")
+	}
+
+	verifySender(t, r, other)
+	if _, err := r.Setup(other, streamKeys(t, r, other, 2)); err != nil {
+		t.Fatal(err)
+	}
+	m.pending, m.client, a.busy = false, false, false
+	if _, err := r.Setup(other, streamRequest(110, 96)); err != nil {
+		t.Fatal(err)
+	}
+	if !r.NowPlaying().Empty() {
+		t.Fatalf("the new owner inherited the previous sender's track: %+v", r.NowPlaying())
+	}
+}
+
+// The track must clear when the mirror session ends even if the sender never
+// named itself, so clearClientLocked had nothing to clear.
+func TestMirrorDisconnectClearsTrackWithoutNamedSender(t *testing.T) {
+	r, _, _ := bindingReceiver(t)
+	r.activeConn = "conn-a"
+	r.SetParameter("conn-a", "application/x-dmap-tagged",
+		dmapTree(dmapItem("minm", []byte("unnamed"))))
+	r.mu.Lock()
+	r.videoSession = 7
+	r.liveSource = "video"
+	r.mu.Unlock()
+	r.handleMirrorDisconnected(7)
+	if !r.NowPlaying().Empty() {
+		t.Fatalf("the track survived the mirror session end: %+v", r.NowPlaying())
 	}
 }
