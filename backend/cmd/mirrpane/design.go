@@ -4,41 +4,43 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// MirrPane's Console Rail palette: deep slate-navy ground for persistent rails,
-// slightly lifted stage with cool cyan glows, translucent navy cards, recessed
-// #050810 wells, single #38BDF8 cyan accent, and semantic status lamps.
+// MirrPane's 宣紙 (paper) palette: a warm paper ground, ink text and hairlines,
+// one 硃砂 (seal) red for the brand mark, selection and the single primary
+// action, and quiet semantic lamps. Faces are opaque paper — no glass, no
+// gradients, no glows — and the corners are small, like a printed page.
 var (
-	colGround       = ui.Hex("#060A12")
-	colStage        = ui.Hex("#090F1D")
-	colWell         = ui.Hex("#050810")
-	colSurface      = ui.RGBA(15, 24, 43, 0.88)
-	colSurfaceSolid = ui.Hex("#0F182B")
-	colPanel        = ui.Hex("#0D1526")
-	colSurfaceHi    = ui.Hex("#172540")
-	colSurfacePr    = ui.Hex("#1E2E4F")
-	colBorder       = ui.RGBA(148, 163, 184, 0.18)
-	colModalBorder  = ui.RGBA(148, 163, 184, 0.22)
-	colHairline     = ui.RGBA(148, 163, 184, 0.11)
-	colRim          = ui.RGBA(186, 230, 253, 0.16)
-	colInk          = ui.Hex("#F8FAFC")
-	colSecondary    = ui.Hex("#CBD5E1")
-	colMuted        = ui.Hex("#8B9BB4")
-	colFaint        = ui.Hex("#64748B")
-	colAccent       = ui.Hex("#38BDF8")
-	colAccentHov    = ui.Hex("#60A5FA")
-	colAccentPrs    = ui.Hex("#0EA5E9")
-	colAccentInk    = ui.Hex("#041625")
-	colOK           = ui.Hex("#34D399")
-	colDanger       = ui.Hex("#FB7185")
-	colWarn         = ui.Hex("#FBBF24")
-	colGlass        = ui.RGBA(8, 13, 24, 0.88)
-	colHudBg        = ui.RGBA(8, 13, 24, 0.86)
-	colOverlayBg    = ui.RGBA(13, 21, 38, 0.92)
-	colStageWell    = ui.RGBA(6, 10, 18, 0.55)
-	colGuideBg      = ui.RGBA(6, 10, 18, 0.45)
-	colCardBg       = ui.RGBA(255, 255, 255, 0.05)
-	colHover        = ui.RGBA(255, 255, 255, 0.07)
-	colMenuBg       = ui.Hex("#0D1526")
+	colGround       = ui.Hex("#F2EFE7")
+	colStage        = ui.Hex("#F2EFE7")
+	colWell         = ui.Hex("#E6E1D3")
+	colSurface      = ui.Hex("#F7F4EC")
+	colSurfaceSolid = ui.Hex("#F7F4EC")
+	colPanel        = ui.Hex("#F5F1E7")
+	colSurfaceHi    = ui.Hex("#EAE5D7")
+	colSurfacePr    = ui.Hex("#DDD6C4")
+	colBorder       = ui.RGBA(34, 31, 26, 0.20)
+	colModalBorder  = ui.RGBA(34, 31, 26, 0.24)
+	colHairline     = ui.RGBA(34, 31, 26, 0.12)
+	colInk          = ui.Hex("#221F1A")
+	colSecondary    = ui.Hex("#4F4A40")
+	colMuted        = ui.Hex("#7C766A")
+	colFaint        = ui.Hex("#A39C8E")
+	colAccent       = ui.Hex("#B5432A")
+	colAccentHov    = ui.Hex("#C65436")
+	colAccentPrs    = ui.Hex("#9C3822")
+	colAccentInk    = ui.Hex("#FFF6EC")
+	colOK           = ui.Hex("#4F6B3F")
+	colDanger       = ui.Hex("#A23325")
+	colWarn         = ui.Hex("#A8762B")
+	colGlass        = ui.Hex("#F7F4EC")
+	colHudBg        = ui.Hex("#F7F4EC")
+	colOverlayBg    = ui.Hex("#F7F4EC")
+	colStageWell    = ui.RGBA(34, 31, 26, 0.045)
+	colCardBg       = ui.Hex("#F7F4EC")
+	colHover        = ui.RGBA(34, 31, 26, 0.06)
+	colMenuBg       = ui.Hex("#F7F4EC")
+	// colInkHover and colInkPressed lift and sink the ink primary button.
+	colInkHover   = ui.Hex("#3A342A")
+	colInkPressed = ui.Hex("#16130F")
 )
 
 const (
@@ -47,24 +49,22 @@ const (
 	fontMono    = "Cascadia Mono, Consolas"
 )
 
-// Direction A radius scale: 6 for step badges, 8 for icon buttons and rail items,
-// 10 for buttons/inputs/rows, 12 for wells/step groups/menus, 18 for cards,
-// 20 for modals. Pills (999) are strictly reserved for status chips and the
-// live toolbar capsule.
+// Small, printed-page radii: 3 for tags, 4 for icon buttons and rail items,
+// 5 for buttons/inputs/rows, 6 for wells and cards, 7 for modals.
 const (
-	radiusBadge   = 6
-	radiusIcon    = 8
-	radiusControl = 10
-	radiusMenu    = 12
-	radiusCard    = 18
-	radiusModal   = 20
+	radiusBadge   = 3
+	radiusIcon    = 4
+	radiusControl = 5
+	radiusMenu    = 6
+	radiusCard    = 6
+	radiusModal   = 7
 )
 
 func mirrpaneTheme() *ui.Theme {
-	t := ui.DarkTheme()
+	t := ui.LightTheme()
 	t.Background = colGround
-	// Controls sit in the well colour, inset into the surface panels.
-	t.Surface = colWell
+	// Controls sit on the card face; wells are the recessed step below it.
+	t.Surface = colSurfaceSolid
 	t.SurfaceHover = colSurfaceHi
 	t.SurfacePressed = colSurfacePr
 	t.Border = colBorder
@@ -78,14 +78,18 @@ func mirrpaneTheme() *ui.Theme {
 	t.Danger = colDanger
 	t.Warning = colWarn
 	t.Success = colOK
-	t.Focus = ui.RGBA(56, 189, 248, 0.7)
+	t.Selection = ui.RGBA(181, 67, 42, 0.22)
+	t.Focus = ui.RGBA(181, 67, 42, 0.60)
+	t.FocusRingWidth = 2
+	t.FocusRingOffset = 1
+	// Toasts and tooltips turn the page over: ink ground, paper text.
+	t.Inverse = colInk
+	t.InverseText = colAccentInk
+	t.Scrollbar = ui.RGBA(34, 31, 26, 0.28)
+	t.ScrollbarStyle = ui.ScrollbarStyle{ThumbWidth: 5, Thumb: ui.RGBA(34, 31, 26, 0.28), Hover: ui.RGBA(34, 31, 26, 0.46)}
 	t.Radius = radiusControl
 	t.Spacing = 4
 	t.Font = fontText
-	t.Inverse = colSurfaceHi
-	t.InverseText = colInk
-	t.Scrollbar = ui.RGBA(148, 163, 184, 0.22)
-	t.ScrollbarStyle = ui.ScrollbarStyle{ThumbWidth: 5, Thumb: ui.RGBA(148, 163, 184, 0.26), Hover: ui.RGBA(148, 163, 184, 0.4)}
 	return t
 }
 
@@ -134,89 +138,61 @@ var icons = struct {
 	androidNav: svgIcon(`<rect x="3.5" y="6" width="17" height="13" rx="2.6"/><path d="M8 2.8 10 6M16 2.8 14 6"/><circle cx="9" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="0.9" fill="currentColor" stroke="none"/>`),
 }
 
-// brandMark is the app's logo: cyan monitor with crisp white phone in front.
-var brandMark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-<rect x="18" y="10" width="40" height="28" rx="7" fill="none" stroke="#38BDF8" stroke-width="4.5"/>
-<rect x="6" y="23" width="18" height="31" rx="5.5" fill="#0A101E" stroke="#E8F1FF" stroke-width="4.5"/>
-<path d="M24 38h27" fill="none" stroke="#38BDF8" stroke-width="4.5" stroke-linecap="round"/>
-</svg>`))
-
 // ---------- shared building blocks ----------
 
-// stageGlowLayer paints the two cool cyan radial glows over colStage, sitting
-// behind all flow siblings via ZIndex(-1) without offscreen blur overhead.
-func stageGlowLayer(c *ui.Context) {
-	ui.Box(c).Absolute().Fill().PassThrough().ZIndex(-1).Children(func() {
-		ui.Box(c).Absolute().Fill().PassThrough().RadialGradient(ui.RadialGradient{
-			Center: ui.Point{X: 0.26, Y: 0.10},
-			Radius: 560,
-			Stops: []ui.GradientStop{
-				{Color: ui.RGBA(14, 116, 144, 0.20), At: 0},
-				{Color: ui.Transparent, At: 0.70},
-			},
-		})
-		ui.Box(c).Absolute().Fill().PassThrough().RadialGradient(ui.RadialGradient{
-			Center: ui.Point{X: 0.88, Y: 0.82},
-			Radius: 520,
-			Stops: []ui.GradientStop{
-				{Color: ui.RGBA(2, 132, 199, 0.11), At: 0},
-				{Color: ui.Transparent, At: 0.72},
-			},
-		})
-	})
-}
-
-// heroRoot is the full-window stage canvas for compact idle screens.
+// heroRoot is the full-window paper canvas for compact idle screens.
 func heroRoot(c *ui.Context) ui.Element {
-	root := ui.Column(c).Fill().Background(colStage)
-	root.Children(func() { stageGlowLayer(c) })
-	return root
+	return ui.Column(c).Fill().Background(colStage)
 }
 
 // stageSurface is the right-hand main canvas beside the Console Rail.
 func stageSurface(c *ui.Context) ui.Element {
-	stage := ui.Box(c).Grow(1).FillHeight().Background(colStage).Clip()
-	stage.Children(func() { stageGlowLayer(c) })
-	return stage
+	return ui.Box(c).Grow(1).FillHeight().Background(colStage).Clip()
 }
 
-// brandTile shows the logo in a solid-navy crisp-rimmed tile.
+// brandMark is MirrPane's own app icon redrawn as vector: the amber AirPlay
+// screen with the cream phone overlapping it in front. The phone is filled
+// with the tile's ink so it occludes the screen, exactly like the logo.
+var brandMark = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+<rect x="7.1" y="4.7" width="14.2" height="10.4" rx="2.4" fill="none" stroke="#F2A007" stroke-width="2.4"/>
+<rect x="2.6" y="8.9" width="7.3" height="10.5" rx="2.1" fill="#221F1A" stroke="#FFF6EC" stroke-width="2.4"/>
+</svg>`))
+
+// brandTile is MirrPane's own icon in an ink tile: the same mark the taskbar
+// and installer carry, so the window and its masthead share one identity.
 func brandTile(c *ui.Context, size float32) {
-	ui.Box(c).Width(size).Height(size).Radius(size*0.275).Background(colSurfaceSolid).
-		Border(1, colBorder).InsetShadow(0, 1, 0, 0, colRim).
-		Shadow(0, 10, 24, 0, ui.RGBA(0, 0, 0, 0.45)).Center().Shrink(0).
-		Children(func() {
-			ui.Image(c, brandMark).Width(size * 0.6).Height(size * 0.6)
-		})
+	ui.Box(c).Width(size).Height(size).Radius(size * 0.22).Background(colInk).
+		Center().Shrink(0).Children(func() {
+		ui.Image(c, brandMark).Width(size * 0.74).Height(size * 0.74)
+	})
 }
 
 // statusDot is the small coloured lamp that marks a screen's state.
 func statusDot(c *ui.Context, col ui.Color, size float32) ui.Element {
-	return ui.Box(c).Width(size).Height(size).Radius(size/2).Background(col).Shrink(0).
-		Shadow(0, 0, 8, 1, col.Alpha(0.5))
+	return ui.Box(c).Width(size).Height(size).Radius(size / 2).Background(col).Shrink(0)
 }
 
-// pill is a rounded status chip.
+// pill is a small paper tag: a tinted face, a hairline edge, no glow.
 func pill(c *ui.Context, text string, accent ui.Color) {
-	ui.Text(c, text).FontSize(11.5).FontWeight(600).TextColor(accent).
-		Padding(3, 10).Radius(999).Background(accent.Alpha(0.12)).
-		Border(1, accent.Alpha(0.28)).SingleLine()
+	ui.Text(c, text).FontSize(11).FontWeight(600).TextColor(accent).
+		Padding(2, 8).Radius(radiusBadge).Background(accent.Alpha(0.09)).
+		Border(1, accent.Alpha(0.22)).SingleLine()
 }
 
 // statusPill is a pill with a lamp inside, for stage status readouts.
 func statusPill(c *ui.Context, text string, accent ui.Color) {
-	ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(5, 12).Radius(999).
-		Background(accent.Alpha(0.10)).Border(1, accent.Alpha(0.26)).Children(func() {
-		statusDot(c, accent, 7)
+	ui.Row(c).Gap(7).AlignItems(ui.Center).Padding(3, 10).Radius(radiusBadge).
+		Background(accent.Alpha(0.08)).Border(1, accent.Alpha(0.22)).Children(func() {
+		statusDot(c, accent, 6)
 		ui.Text(c, text).FontSize(12).FontWeight(600).TextColor(accent).SingleLine()
 	})
 }
 
-// softButton is a secondary action with a quiet face.
+// softButton is a secondary action: a paper face with an ink hairline.
 func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, onClick func()) bool {
 	b := ui.ButtonBase(c.Key(key)).Padding(8, 15).Radius(radiusControl).Gap(7)
 	fg := colInk
-	bg := colCardBg
+	bg := colSurfaceSolid
 	border := colBorder
 	if danger {
 		fg = colDanger
@@ -228,14 +204,14 @@ func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, o
 		if danger {
 			b.Background(colDanger.Alpha(0.12))
 		} else {
-			b.Background(ui.RGBA(255, 255, 255, 0.085))
+			b.Background(colSurfaceHi)
 		}
 	}
 	if b.Pressed() {
 		if danger {
 			b.Background(colDanger.Alpha(0.18))
 		} else {
-			b.Background(ui.RGBA(255, 255, 255, 0.12))
+			b.Background(colSurfacePr)
 		}
 	}
 	b.Children(func() {
@@ -251,17 +227,16 @@ func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, o
 	return clicked
 }
 
-// primaryButton is the one accented action of a screen.
+// primaryButton is the one filled action of a screen: ink on paper.
 func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick func()) bool {
 	b := ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(radiusControl)
-	from, to := colAccent, colAccentHov
+	fill := colInk
 	if b.Pressed() {
-		from, to = colAccentPrs, colAccent
+		fill = colInkPressed
 	} else if b.Hovered() {
-		from, to = colAccentHov, ui.Hex("#93C5FD")
+		fill = colInkHover
 	}
-	b.Gradient(from, to, 135).TextColor(colAccentInk)
-	b.Shadow(0, 6, 18, 0, ui.RGBA(56, 189, 248, 0.24))
+	b.Background(fill).TextColor(colAccentInk)
 	b.Children(func() {
 		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 			if ic != nil {
@@ -282,9 +257,9 @@ func iconButtonSized(c *ui.Context, key any, ic *ui.SVG, tip string, active, dan
 	b := ui.ButtonBase(c.Key(key)).Padding(pad).Radius(radiusIcon)
 	switch {
 	case active:
-		b.Background(colAccent.Alpha(0.15)).TextColor(colAccent)
+		b.Background(colAccent.Alpha(0.10)).TextColor(colAccent)
 		if b.Hovered() {
-			b.Background(colAccent.Alpha(0.24))
+			b.Background(colAccent.Alpha(0.18))
 		}
 	case danger:
 		b.TextColor(colDanger)
@@ -301,7 +276,7 @@ func iconButtonSized(c *ui.Context, key any, ic *ui.SVG, tip string, active, dan
 			b.TextColor(colInk)
 		}
 		if b.Pressed() {
-			b.Background(ui.RGBA(255, 255, 255, 0.12))
+			b.Background(colSurfacePr)
 		}
 	}
 	if tip != "" {
@@ -322,9 +297,9 @@ func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger b
 func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool, pad float32) ui.Element {
 	b := ui.ButtonBase(c.Key(key)).Padding(pad, pad, pad, pad+1).Gap(3).Radius(radiusIcon)
 	if active {
-		b.Background(colAccent.Alpha(0.15)).TextColor(colAccent)
+		b.Background(colAccent.Alpha(0.10)).TextColor(colAccent)
 		if b.Hovered() {
-			b.Background(colAccent.Alpha(0.24))
+			b.Background(colAccent.Alpha(0.18))
 		}
 	} else {
 		b.TextColor(colMuted)
@@ -333,7 +308,7 @@ func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool
 			b.TextColor(colInk)
 		}
 		if b.Pressed() {
-			b.Background(ui.RGBA(255, 255, 255, 0.12))
+			b.Background(colSurfacePr)
 		}
 	}
 	if tip != "" {
@@ -350,7 +325,7 @@ func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool
 // idleChrome is the top-right window-control cluster shared by all idle screens.
 func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 	ui.Row(c).Absolute().Top(16).Right(18).Padding(4).Gap(4).Radius(radiusControl).
-		Background(colStageWell).Border(1, colHairline).ZIndex(80).Children(func() {
+		Background(colSurfaceSolid).Border(1, colHairline).ZIndex(80).Children(func() {
 		if iconButton(c, "chrome-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).Clicked() {
 			a.toggleAlwaysOnTop()
 		}
@@ -368,14 +343,14 @@ func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 
 // vrule separates groups of controls in the live capsule.
 func vrule(c *ui.Context) {
-	ui.Box(c).Width(1).Height(18).Background(ui.RGBA(148, 163, 184, 0.20)).MarginX(3)
+	ui.Box(c).Width(1).Height(18).Background(ui.RGBA(34, 31, 26, 0.16)).MarginX(3)
 }
 
-// menuPanel styles a popover menu's panel.
+// menuPanel styles a popover menu's panel: a paper card just above the page.
 func menuPanel(panel ui.Element) {
 	panel.Padding(6).Gap(2).Radius(radiusMenu).Background(colMenuBg).
-		Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim).
-		Shadow(0, 20, 50, 0, ui.RGBA(0, 0, 0, 0.55))
+		Border(1, colModalBorder).
+		Shadow(0, 12, 32, 0, ui.RGBA(28, 22, 14, 0.22))
 }
 
 // menuItem is one row of a popover menu.
@@ -415,7 +390,7 @@ func masthead(c *ui.Context, subtitle string) {
 		ui.Column(c).Gap(2).Children(func() {
 			ui.Text(c, "鏡屏").Font(fontDisplay).FontSize(19).Bold().
 				TextColor(colInk).LetterSpacing(0.4).SingleLine()
-			ui.Text(c, subtitle).FontSize(10).TextColor(colFaint).LetterSpacing(1.4).SingleLine()
+			ui.Text(c, subtitle).FontSize(10.5).TextColor(colFaint).SingleLine()
 		})
 	})
 }
@@ -430,12 +405,12 @@ func statusLine(c *ui.Context, text string, accent ui.Color) {
 
 // sectionLabel is the small muted overline heading of a section.
 func sectionLabel(c *ui.Context, text string) {
-	ui.Text(c, text).FontSize(10.5).Bold().TextColor(colFaint).LetterSpacing(1.4)
+	ui.Text(c, text).FontSize(10.5).Bold().TextColor(colMuted).LetterSpacing(0.6)
 }
 
 // railItem builds one item inside the left Console Rail or Settings Rail:
-// 8px radius, optional 3px accent left bar when selected, never a pill. An
-// item without an action is drawn as a plain selected row, not a button, so
+// a 4px radius row with a 2.5px seal-red left bar when selected, never a pill.
+// An item without an action is drawn as a plain selected row, not a button, so
 // the current source is a status, not a dead control.
 func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, activeTint bool, trailing func(), onClick func()) {
 	interactive := onClick != nil
@@ -447,24 +422,24 @@ func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, active
 	}
 	switch {
 	case selected && activeTint:
-		row.Background(colAccent.Alpha(0.11)).Border(1, colAccent.Alpha(0.20)).TextColor(colInk)
+		row.Background(colWell).TextColor(colInk)
 	case selected:
-		row.Background(colAccent.Alpha(0.12)).TextColor(colAccent)
+		row.Background(colWell).TextColor(colInk)
 	case interactive && row.Hovered():
 		row.Background(colHover).TextColor(colInk)
 	default:
-		row.TextColor(colMuted)
+		row.TextColor(colSecondary)
 	}
 	row.Children(func() {
 		if selected {
-			ui.Box(c).Absolute().Left(0).Top(7).Bottom(7).Width(3).
-				Radius(0, 3, 3, 0).Background(colAccent)
+			ui.Box(c).Absolute().Left(0).Top(7).Bottom(7).Width(2.5).
+				Radius(0, 2, 2, 0).Background(colAccent)
 		}
 		if ic != nil {
 			ui.Icon(c, ic).Width(16).Height(16)
 		}
 		txt := ui.Text(c, label).FontSize(13).Grow(1).SingleLine()
-		if selected && !activeTint {
+		if selected {
 			txt.FontWeight(600)
 		} else {
 			txt.FontWeight(500)
@@ -478,15 +453,15 @@ func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, active
 	}
 }
 
-// card is the surface card used by the stage screens.
+// card is the surface card used by the stage screens: a paper sheet with an
+// ink hairline, lifted off the page by almost nothing.
 func card(c *ui.Context, width float32) ui.Element {
 	return ui.Column(c).Width(width).Padding(26, 28).Gap(20).Radius(radiusCard).
 		Background(colSurface).Border(1, colBorder).
-		InsetShadow(0, 1, 0, 0, colRim).
-		Shadow(0, 24, 60, 0, ui.RGBA(0, 0, 0, 0.50))
+		Shadow(0, 1, 2, 0, ui.RGBA(34, 31, 26, 0.06))
 }
 
-// well is a recessed container: #050810 inside a surface panel.
+// well is a recessed container: a step below the card face.
 func well(c *ui.Context) ui.Element {
 	return ui.Column(c).Background(colWell).Border(1, colHairline).Radius(radiusMenu)
 }

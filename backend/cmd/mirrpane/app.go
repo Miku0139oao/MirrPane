@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
@@ -284,7 +283,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	if a.demo {
 		a.attachPendingWindow(win)
 	}
-	applyDarkTitleBar()
+	applyTitleBarColors()
 	a.startUpdateChecks()
 }
 
@@ -1357,7 +1356,7 @@ func (a *mirrpaneApp) idleShell(c *ui.Context, statusColor ui.Color, endpoint *R
 		a.idleChrome(c)
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().MinHeight(availH).Padding(20, 24).Children(func() {
-				masthead(c, "AIRPLAY 螢幕鏡像接收器")
+				masthead(c, "AirPlay 接收器")
 				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(16, 0).Children(func() {
 					buildStage(availW, availW-48)
 				})
@@ -1373,7 +1372,7 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 	ui.Scroll(c).Width(248).FillHeight().Shrink(0).Background(colGround).
 		BorderWidth(0, 1, 0, 0).BorderColor(colHairline).Children(func() {
 		ui.Column(c).FillWidth().MinHeight(availH).Padding(22, 16, 20, 16).Gap(20).Children(func() {
-			masthead(c, "AIRPLAY 螢幕鏡像接收器")
+			masthead(c, "AirPlay 接收器")
 
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Box(c).Padding(0, 8, 4, 8).Children(func() { sectionLabel(c, "輸入訊號") })
@@ -1501,21 +1500,10 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 	})
 }
 
-// guideCell is one unframed step of the wait card's 連線方式 row.
-func guideCell(c *ui.Context, n, text string) {
-	ui.Row(c).Grow(1).Gap(10).AlignItems(ui.Start).Children(func() {
-		ui.Box(c).Width(22).Height(22).Radius(radiusBadge).Background(colAccent.Alpha(0.11)).
-			Border(1, colAccent.Alpha(0.25)).Center().Shrink(0).Children(func() {
-			ui.Text(c, n).Font(fontMono).FontSize(11).FontWeight(600).TextColor(colAccent).FontFeatures("tnum")
-		})
-		ui.Text(c, text).FontSize(12.5).TextColor(colSecondary).Grow(1)
-	})
-}
-
 // buildConnectCard is the waiting screen's single focal card: the state, the
-// broadcast name to look for on the sender, and — in the wide rail layout —
-// the three connection steps. The endpoint (address, canvas, copy) lives once,
-// in the rail summary; the compact layout has no rail and keeps it here.
+// broadcast name to look for on the sender, and one line saying how to pick
+// it. The endpoint (address, canvas, copy) lives once, in the rail summary;
+// the compact layout has no rail and keeps it here.
 func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW, cardW float32) {
 	name := nonEmpty(st.Name, "鏡屏")
 	compact := availW < 920
@@ -1532,8 +1520,8 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
 			ui.Box(c).Width(3).Height(barH).Radius(2).Background(colAccent).Shrink(0)
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, "AIRPLAY 接收名稱").FontSize(10.5).FontWeight(600).
-					TextColor(colFaint).LetterSpacing(1.5)
+				ui.Text(c, "接收名稱").FontSize(10.5).FontWeight(600).
+					TextColor(colFaint).LetterSpacing(0.4)
 				ui.Text(c, name).Font(fontDisplay).FontSize(titleSize).Bold().
 					TextColor(colInk).SingleLine()
 			})
@@ -1558,23 +1546,16 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 		}
 
 		ui.Box(c).FillWidth().Height(1).Background(colHairline)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			sectionLabel(c, "連線方式")
-			ui.Spacer(c)
-			ui.Text(c, "iPhone 與此電腦需在同一個 Wi-Fi 網路。").FontSize(11.5).TextColor(colFaint)
-		})
-		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(26).Children(func() {
-			guideCell(c, "1", "開啟 iPhone 或 iPad 的\n「控制中心」")
-			guideCell(c, "2", "點一下「螢幕鏡像輸出」")
-			guideCell(c, "3", "選擇「"+name+"」")
-		})
+		ui.Text(c, "在 iPhone 或 iPad 的控制中心點「螢幕鏡像輸出」，選擇「"+name+"」。").
+			FontSize(13).TextColor(colSecondary)
+		ui.Text(c, "裝置與此電腦需在同一個 Wi-Fi 網路。").
+			FontSize(11.5).TextColor(colFaint)
 	})
 }
 
 // buildApprovalCard answers a sender that waits for manual approval.
 func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, cardW float32) {
-	card(c, cardW).Border(1, colAccent.Alpha(0.45)).
-		InsetShadow(0, 1, 0, 0, colRim).Children(func() {
+	card(c, cardW).Border(1, colAccent.Alpha(0.45)).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "新裝置配對請求").FontSize(11.5).Bold().TextColor(colAccent).LetterSpacing(0.6)
 			ui.Spacer(c)
@@ -1746,10 +1727,9 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 				Children(func() {
 					ui.Column(c).Width(400).Padding(26).Gap(12).Radius(radiusCard).
 						Background(colOverlayBg).Border(1, colModalBorder).
-						InsetShadow(0, 1, 0, 0, colRim).
-						Shadow(0, 22, 60, 0, ui.RGBA(0, 0, 0, 0.55)).
+						Shadow(0, 18, 44, 0, ui.RGBA(20, 16, 10, 0.32)).
 						AlignItems(ui.Center).Children(func() {
-						ui.Box(c).Width(52).Height(52).Radius(14).Background(colAccent.Alpha(0.12)).
+						ui.Box(c).Width(52).Height(52).Radius(radiusModal).Background(colAccent.Alpha(0.12)).
 							Border(1, colAccent.Alpha(0.30)).Center().Children(func() {
 							ui.Icon(c, icons.music).Width(24).Height(24).TextColor(colAccent)
 						})
@@ -1773,11 +1753,10 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		// Interrupted overlay card over the frozen last frame.
 		if interrupted {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
-				Background(ui.RGBA(3, 6, 12, 0.64)).ZIndex(70).Children(func() {
+				Background(ui.RGBA(26, 21, 14, 0.48)).ZIndex(70).Children(func() {
 				ui.Column(c).Width(430).Padding(26).Gap(14).Radius(radiusCard).
 					Background(colOverlayBg).Border(1, colWarn.Alpha(0.45)).
-					InsetShadow(0, 1, 0, 0, colRim).
-					Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.60)).
+					Shadow(0, 18, 48, 0, ui.RGBA(20, 16, 10, 0.36)).
 					AlignItems(ui.Center).Children(func() {
 					statusPill(c, "串流中斷", colWarn)
 					ui.Text(c, "畫面暫時中斷").Font(fontDisplay).FontSize(20).Bold().TextColor(colInk)
@@ -1817,13 +1796,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	narrowAndroid := android && !compact && viewW < 860
 	showMore := compact || narrowAndroid
 
-	// Material replaces Background in mygo, so wrap the tinted capsule inside
-	// a backdrop-blurred pill shell so dark glass stays legible over bright
-	// video.
+	// A paper strip resting on the video: an opaque face with a warm shadow,
+	// small corners, no blur.
 	maxBarW := min(float32(790), max(280, viewW-28))
-	shell := ui.Box(c).MaxWidth(maxBarW).Radius(999).
-		Material(glass.Blur{Radius: 20}).
-		Shadow(0, 14, 40, 0, ui.RGBA(0, 0, 0, 0.62))
+	shell := ui.Box(c).MaxWidth(maxBarW).Radius(radiusMenu).
+		Shadow(0, 10, 30, 0, ui.RGBA(20, 16, 10, 0.38))
 
 	iconPad := float32(7)
 	sliderW := float32(72)
@@ -1837,8 +1814,8 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 
 	var dispBtn, moreBtn ui.Element
 	shell.Children(func() {
-		bar := ui.Row(c).Padding(6, 10, 6, 15).Gap(1).AlignItems(ui.Center).Radius(999).
-			Background(colGlass).Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim)
+		bar := ui.Row(c).Padding(6, 10, 6, 15).Gap(1).AlignItems(ui.Center).Radius(radiusMenu).
+			Background(colGlass).Border(1, colModalBorder)
 		// Hovered and FocusWithin are read as the bar builds: mygo rebuilds when
 		// the pointer comes over it, leaves, or the keyboard focus changes, and
 		// while a control holds either the hide timer stays paused.
@@ -2072,7 +2049,7 @@ func hudMetric(c *ui.Context, label, text string, value, hi float64, levels *ui.
 			ui.Spacer(c)
 			ui.Text(c, text).Font(fontMono).FontSize(10.5).TextColor(colInk).FontFeatures("tnum")
 		})
-		ui.Meter(c, value, 0, hi, levels).FillWidth().Height(4.5).Background(colGround)
+		ui.Meter(c, value, 0, hi, levels).FillWidth().Height(4.5).Background(colWell)
 	})
 }
 
@@ -2115,8 +2092,8 @@ func (a *mirrpaneApp) buildHudOverlay(c *ui.Context, st *ReceiverState, showBar 
 	}
 
 	shell := ui.Box(c).Absolute().Top(top).Width(288).PassThrough().
-		Radius(radiusCard).Material(glass.Blur{Radius: 20}).
-		Shadow(0, 14, 40, 0, ui.RGBA(0, 0, 0, 0.55)).ZIndex(50)
+		Radius(radiusCard).
+		Shadow(0, 10, 30, 0, ui.RGBA(20, 16, 10, 0.34)).ZIndex(50)
 	if a.prefs.HudCorner == "topRight" || a.prefs.HudCorner == "bottomRight" {
 		shell.Right(14)
 	} else {
@@ -2124,11 +2101,10 @@ func (a *mirrpaneApp) buildHudOverlay(c *ui.Context, st *ReceiverState, showBar 
 	}
 	shell.Children(func() {
 		ui.Column(c).FillWidth().PassThrough().Padding(12, 14).Gap(8).Radius(radiusCard).
-			Background(colHudBg).Border(1, colModalBorder).
-			InsetShadow(0, 1, 0, 0, colRim).Children(func() {
+			Background(colHudBg).Border(1, colModalBorder).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 				statusDot(c, colOK, 6)
-				ui.Text(c, "效能 HUD").FontSize(10).Bold().TextColor(colMuted).LetterSpacing(1.4)
+				ui.Text(c, "效能 HUD").FontSize(10).Bold().TextColor(colMuted).LetterSpacing(0.6)
 				ui.Spacer(c)
 				detail := fmt.Sprintf("%d × %d", w, h)
 				if media {
@@ -2178,8 +2154,8 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 		}
 		ui.Column(c).Width(cardW).Gap(16).AlignItems(ui.Start).Children(func() {
 			ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Width(52).Height(52).Radius(14).Background(colDanger.Alpha(0.10)).
-					Border(1, colDanger.Alpha(0.40)).InsetShadow(0, 1, 0, 0, colRim).
+				ui.Box(c).Width(52).Height(52).Radius(radiusModal).Background(colDanger.Alpha(0.10)).
+					Border(1, colDanger.Alpha(0.40)).
 					Center().Shrink(0).Children(func() {
 					ui.Icon(c, icons.alert).Width(24).Height(24).TextColor(colDanger)
 				})
@@ -2465,7 +2441,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 									Padding(6, 13).Radius(radiusControl)
 								btn.Background(colCardBg).Border(1, colBorder).TextColor(colInk)
 								if btn.Hovered() && dev.State == "device" {
-									btn.Background(ui.RGBA(255, 255, 255, 0.085))
+									btn.Background(colSurfaceHi)
 								}
 								btn.Disabled(dev.State != "device")
 								btn.Children(func() {
@@ -2518,7 +2494,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 									AlignItems(ui.Center)
 								row.Background(colCardBg).Border(1, colHairline).TextColor(colMuted)
 								if row.Hovered() {
-									row.Background(ui.RGBA(255, 255, 255, 0.06))
+									row.Background(colSurfaceHi)
 								}
 								row.Children(func() {
 									ui.Icon(c, ic).Width(13).Height(13).TextColor(colFaint)
@@ -2548,7 +2524,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 func (a *mirrpaneApp) modalOverlay(c *ui.Context, open *bool, width, height, padding, gap float32, clip bool, fn func()) {
 	availW, availH := c.Size()
 	ui.DialogBase(c, open, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(3, 6, 12, 0.64))
+		back.Background(ui.RGBA(26, 21, 14, 0.45))
 		panel.Width(min(width, availW-32))
 		if height > 0 {
 			panel.Height(min(height, availH-32))
@@ -2556,8 +2532,8 @@ func (a *mirrpaneApp) modalOverlay(c *ui.Context, open *bool, width, height, pad
 			panel.MaxHeight(availH - 32)
 		}
 		panel.Padding(padding).Gap(gap).Radius(radiusModal).Background(colPanel).
-			Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim).
-			Shadow(0, 32, 84, 0, ui.RGBA(0, 0, 0, 0.72))
+			Border(1, colModalBorder).
+			Shadow(0, 26, 64, 0, ui.RGBA(26, 21, 14, 0.40))
 		if clip {
 			panel.Clip()
 		}
