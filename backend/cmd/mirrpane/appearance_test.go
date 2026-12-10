@@ -68,6 +68,31 @@ func TestAppearancePreferenceSwitchesPalette(t *testing.T) {
 	}
 }
 
+// The 外觀 preference resolves against the desktop appearance: an explicit
+// light or dark always wins; system and junk follow the desktop. resolveDark
+// is what keeps attachWindow in a demo run from stomping the saved choice with
+// the desktop's (demo builds never force mygo's theme source).
+func TestResolveDark(t *testing.T) {
+	cases := []struct {
+		preference string
+		systemDark bool
+		want       bool
+	}{
+		{"light", true, false},
+		{"light", false, false},
+		{"dark", false, true},
+		{"dark", true, true},
+		{"system", true, true},
+		{"system", false, false},
+		{"", true, true},
+	}
+	for _, c := range cases {
+		if got := resolveDark(c.preference, c.systemDark); got != c.want {
+			t.Errorf("resolveDark(%q, system %v) = %v, want %v", c.preference, c.systemDark, got, c.want)
+		}
+	}
+}
+
 // The appearance persists through config/ui_prefs.json and rejects junk.
 func TestUIPrefsAppearanceRoundTrip(t *testing.T) {
 	dir := t.TempDir()
