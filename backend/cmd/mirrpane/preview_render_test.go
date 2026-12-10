@@ -257,6 +257,9 @@ func TestRenderUIPreviews(t *testing.T) {
 		a.barVisible = true
 		setup(a)
 		a.applyAppearance(true)
+		// applyAppearance writes the package-level palette; put the light one
+		// back so a shuffled run's later previews do not inherit dark tokens.
+		t.Cleanup(useLightPalette)
 		savePreview(t, a, name, w, h)
 	}
 	renderDark("24-waiting-dark", 1280, 800, func(a *mirrpaneApp) {

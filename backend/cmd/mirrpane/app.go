@@ -1131,7 +1131,7 @@ func (a *mirrpaneApp) audioArtworkTile(c *ui.Context, size float32) {
 			return
 		}
 		ui.Box(c).Fill().Center().Children(func() {
-			ui.Icon(c, icons.music).Width(30).Height(30).TextColor(colAccent)
+			ui.Icon(c, icons.music).Width(30).Height(30).TextColor(colAccentText)
 		})
 	})
 }
@@ -1594,7 +1594,7 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 								ui.Text(c, addr).Font(fontMono).FontSize(13.5).FontWeight(600).
 									TextColor(colInk).FontFeatures("tnum").SingleLine()
 							})
-							if iconButtonSized(c, "rail-copy-addr", icons.copy, "複製位址", false, false, 5).Clicked() {
+							if iconButtonSized(c, "rail-copy-addr", icons.copy, "複製位址", false, false, 6).Clicked() {
 								c.WriteClipboard(addr)
 								c.Toast("已複製 " + addr)
 							}
@@ -1758,7 +1758,7 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, cardW float32) {
 	card(c, cardW).Border(1, colAccent.Alpha(0.45)).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "新裝置配對請求").FontSize(11.5).Bold().TextColor(colAccent).LetterSpacing(0.6)
+			ui.Text(c, "新裝置配對請求").FontSize(11.5).Bold().TextColor(colAccentText).LetterSpacing(0.6)
 			ui.Spacer(c)
 			ui.Textf(c, "%d 秒前", p.AgeSeconds).Font(fontMono).FontSize(11.5).
 				TextColor(colFaint).FontFeatures("tnum")
@@ -1800,11 +1800,11 @@ func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, cardW f
 
 func (a *mirrpaneApp) buildConnectingScreen(c *ui.Context) {
 	st := a.snap.State
-	a.idleShell(c, colAccent, st, func(availW, innerW float32) {
+	a.idleShell(c, colAccentText, st, func(availW, innerW float32) {
 		cardW := min(float32(460), innerW)
 		card(c, cardW).AlignItems(ui.Center).Gap(14).Children(func() {
 			brandTile(c, 48)
-			statusPill(c, "正在建立鏡像串流", colAccent)
+			statusPill(c, "正在建立鏡像串流", colAccentText)
 			device := "AirPlay 裝置"
 			if st != nil && st.Sender != "" {
 				device = st.Sender
@@ -1938,7 +1938,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 							ui.Row(c).FillWidth().Gap(18).AlignItems(ui.Center).Children(func() {
 								a.audioArtworkTile(c, 118)
 								ui.Column(c).Grow(1).Gap(5).Children(func() {
-									ui.Row(c).Children(func() { pill(c, "僅音訊", colAccent) })
+									ui.Row(c).Children(func() { pill(c, "僅音訊", colAccentText) })
 									title := "AirPlay 音訊串流"
 									if np != nil && np.Title != "" {
 										title = np.Title
@@ -2074,11 +2074,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				textColor := colMuted
 				if media {
 					meta = "僅音訊 · AAC-ELD"
-					textColor = colAccent
+					textColor = colAccentText
 				}
 				if android {
 					meta += " · Android"
-					textColor = colAccent
+					textColor = colAccentText
 					if st.Android != nil && !st.Android.Audio {
 						meta += " · 無音訊"
 					}
@@ -2126,7 +2126,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 			if a.prefs.Muted {
 				vol = 0
 			}
-			if ui.Slider(c.Key("live-vol"), &vol, 0, 1).Width(sliderW).MarginX(2).Changed() {
+			if sliderControl(c, "live-vol", &vol, 0, 1, "音量").Width(sliderW).MarginX(2).Changed() {
 				next := a.prefs
 				next.Volume = vol
 				next.Muted = vol <= 0.001
@@ -2583,7 +2583,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 		st := a.androidState()
 		active := a.androidActive()
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Icon(c, icons.phone).Width(17).Height(17).TextColor(colAccent)
+			ui.Icon(c, icons.phone).Width(17).Height(17).TextColor(colAccentText)
 			ui.Text(c, "Android 裝置").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
 			ui.Text(c, "ADB").Font(fontMono).FontSize(10.5).TextColor(colFaint)
 			ui.Spacer(c)
@@ -2607,7 +2607,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 								ui.Text(c, "已連線").FontSize(13).Bold().TextColor(colOK)
 							} else {
 								ui.Spinner(c)
-								ui.Text(c, "正在啟動 scrcpy 伺服器…").FontSize(13).Bold().TextColor(colAccent)
+								ui.Text(c, "正在啟動 scrcpy 伺服器…").FontSize(13).Bold().TextColor(colAccentText)
 							}
 							ui.Spacer(c)
 							if st != nil && st.Phase == "live" {
@@ -2658,12 +2658,10 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 										TextColor(colFaint).FontFeatures("tnum").SingleLine()
 								})
 								pill(c, label, color)
-								btn := ui.ButtonBase(c.Key(fmt.Sprintf("android-connect-%d", i))).
-									Padding(6, 13).Radius(radiusControl)
-								btn.Background(colCardBg).Border(1, colBorder).TextColor(colInk)
-								if btn.Hovered() && dev.State == "device" {
-									btn.Background(colSurfaceHi)
-								}
+								btn := pressable(ui.ButtonBase(c.Key(fmt.Sprintf("android-connect-%d", i))).
+									Padding(6, 13).Radius(radiusControl), 0.96)
+								h := progress(btn, "hover", btn.Hovered() && dev.State == "device", fadeMotion)
+								btn.Background(colCardBg.Mix(colSurfaceHi, h)).Border(1, colBorder).TextColor(colInk)
 								btn.Disabled(dev.State != "device")
 								btn.Children(func() {
 									ui.Text(c, "連線").FontSize(12.5).FontWeight(500)
@@ -2684,9 +2682,9 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 					sectionLabel(c, "無線偵錯")
 					ui.Row(c).FillWidth().Gap(8).Children(func() {
 						ui.TextInput(c.Key("android-addr"), &a.androidAddress).
-							Placeholder("192.168.1.50:5555").Font(fontMono).FontSize(12.5).Grow(1)
+							Placeholder("192.168.1.50:5555").Font(fontMono).FontSize(12.5).Grow(1).Label("Android 位址")
 						ui.TextInput(c.Key("android-code"), &a.androidPairCode).
-							Placeholder("配對碼").Width(116)
+							Placeholder("配對碼").Width(116).Label("配對碼")
 					})
 					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 						if softButton(c, "android-pair", icons.check, "配對", false, a.pairAndroidWireless) {
@@ -2710,19 +2708,17 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 								if svc.Type == mdnsPairingType {
 									label, ic = "配對服務", icons.check
 								}
-								row := ui.ButtonBase(c.Key(fmt.Sprintf("android-mdns-%d", i))).
-									FillWidth().Padding(5, 10).Radius(radiusControl).Gap(8).
-									AlignItems(ui.Center)
-								row.Background(colCardBg).Border(1, colHairline).TextColor(colMuted)
-								if row.Hovered() {
-									row.Background(colSurfaceHi)
-								}
+								row := pressable(ui.ButtonBase(c.Key(fmt.Sprintf("android-mdns-%d", i))).
+									FillWidth().Padding(6, 10).Radius(radiusControl).Gap(8).
+									AlignItems(ui.Center), 0.98)
+								h := progress(row, "hover", row.Hovered(), fadeMotion)
+								row.Background(colCardBg.Mix(colSurfaceHi, h)).Border(1, colHairline).TextColor(colMuted)
 								row.Children(func() {
 									ui.Icon(c, ic).Width(13).Height(13).TextColor(colFaint)
 									ui.Text(c, label).FontSize(11.5).TextColor(colFaint).SingleLine()
 									ui.Text(c, svc.Address).Font(fontMono).FontSize(11.5).
 										FontFeatures("tnum").TextColor(colInk).Grow(1).SingleLine()
-									ui.Text(c, "填入").FontSize(11).TextColor(colAccent)
+									ui.Text(c, "填入").FontSize(11).TextColor(colAccentText)
 								})
 								if row.Clicked() {
 									// An explicit pick is the user's choice; later
@@ -2765,7 +2761,7 @@ func (a *mirrpaneApp) modalOverlay(c *ui.Context, open *bool, width, height, pad
 func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
 	a.modalOverlay(c.Key("logs-panel"), &a.showLogs, 860, 560, 20, 13, false, func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Icon(c, icons.logs).Width(17).Height(17).TextColor(colAccent)
+			ui.Icon(c, icons.logs).Width(17).Height(17).TextColor(colAccentText)
 			ui.Text(c, "接收器日誌").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
 			ui.Text(c, filepath.Base(a.sidecar.LogPath())).Font(fontMono).FontSize(11).
 				TextColor(colFaint).SingleLine().Tooltip(a.sidecar.LogPath())
@@ -2882,6 +2878,10 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 					ui.Text(c, "即時偏好已自動儲存").FontSize(11.5).TextColor(colFaint)
 				}
 				ui.Spacer(c)
+				if a.settingsTab == 2 {
+					if softButton(c, "set-reset-prefs", icons.refresh, "重設畫面偏好", false, a.resetPicturePrefs) {
+					}
+				}
 				if dirty {
 					softButton(c, "set-cancel", nil, "放棄變更", false, func() { a.showSettings = false })
 					primaryButton(c, "set-save", icons.check, "套用並重啟", a.saveConfigAndRestart)
@@ -2898,7 +2898,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 					BorderWidth(0, 1, 0, 0).BorderColor(colHairline).
 					Padding(20, 12, 16, 12).Gap(14).Children(func() {
 					ui.Row(c).Padding(2, 8, 6, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-						ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccent)
+						ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccentText)
 						ui.Text(c, "設定").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
 					})
 					ui.Column(c).FillWidth().Gap(3).Children(func() {
@@ -2931,7 +2931,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 						}
 					})
 					ui.Box(c).FillWidth().Height(1).Background(colHairline)
-					ui.Scroll(c).Grow(1).FillWidth().Padding(18, 24).Children(builder)
+					ui.Scroll(c).Grow(1).FillWidth().Padding(14, 24).Children(builder)
 					ui.Box(c).FillWidth().Height(1).Background(colHairline)
 					renderFooter(true)
 				})
@@ -2942,7 +2942,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 		// Narrow / compact fallback (e.g. 640×420 @ 150%): top tabs keep
 		// controls reachable and the footer button visible without clipping.
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccent)
+			ui.Icon(c, icons.settings).Width(17).Height(17).TextColor(colAccentText)
 			ui.Text(c, "設定").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
 			ui.Text(c, "v"+appVersion).Font(fontMono).FontSize(10.5).TextColor(colFaint)
 			ui.Spacer(c)
@@ -2981,7 +2981,7 @@ func settingRow(c *ui.Context, label, desc string, control func()) {
 func switchRow(c *ui.Context, key any, label, desc string, v *bool) bool {
 	changed := false
 	settingRow(c, label, desc, func() {
-		if ui.Switch(c.Key(key), v).Changed() {
+		if switchControl(c, key, label, v).Changed() {
 			changed = true
 		}
 	})
@@ -2992,18 +2992,19 @@ func switchRow(c *ui.Context, key any, label, desc string, v *bool) bool {
 func selectField(c *ui.Context, key any, label, desc string, value *string, options []string) bool {
 	changed := false
 	settingRow(c, label, desc, func() {
-		if ui.Select(c.Key(key), value, options).Width(236).Changed() {
+		if ui.Select(c.Key(key), value, options).Width(236).Label(label).Changed() {
 			changed = true
 		}
 	})
 	return changed
 }
 
-// segmentedField is a settingRow with a segmented control.
+// segmentedField is a settingRow with a segmented control. The track is
+// stretched to the 28 DIP minimum height; the segments stay centred.
 func segmentedField(c *ui.Context, key any, label, desc string, idx *int, labels ...string) bool {
 	changed := false
 	settingRow(c, label, desc, func() {
-		if ui.Segmented(c.Key(key), idx, labels...).Changed() {
+		if ui.Segmented(c.Key(key), idx, labels...).Height(34).Label(label).Changed() {
 			changed = true
 		}
 	})
@@ -3023,7 +3024,7 @@ func indexOf(list []string, v string) int {
 func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	sectionLabel(c, "接收器")
 	settingRow(c, "接收名稱", "", func() {
-		ui.TextInput(c.Key("set-name-in"), &a.configDraft.name).Width(220)
+		ui.TextInput(c.Key("set-name-in"), &a.configDraft.name).Width(220).Label("接收名稱")
 	})
 	if switchRow(c, "set-approval", "首次連線需人工核准",
 		"關閉時，已配對的裝置第一次連線就自動加入信任名單", &a.configDraft.requireApproval) {
@@ -3231,7 +3232,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 				ui.Textf(c, "%+.2f", brightness).Font(fontMono).FontSize(10.5).
 					TextColor(colFaint).FontFeatures("tnum")
 			})
-			if ui.Slider(c.Key("set-bri"), &brightness, -0.3, 0.3).FillWidth().Changed() {
+			if sliderControl(c, "set-bri", &brightness, -0.3, 0.3, "亮度").FillWidth().Changed() {
 				next := a.prefs
 				next.Brightness = brightness
 				a.savePrefs(next)
@@ -3244,7 +3245,7 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 				ui.Textf(c, "%.2f", contrast).Font(fontMono).FontSize(10.5).
 					TextColor(colFaint).FontFeatures("tnum")
 			})
-			if ui.Slider(c.Key("set-con"), &contrast, 0.7, 1.4).FillWidth().Changed() {
+			if sliderControl(c, "set-con", &contrast, 0.7, 1.4, "對比").FillWidth().Changed() {
 				next := a.prefs
 				next.Contrast = contrast
 				a.savePrefs(next)
@@ -3257,30 +3258,30 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 				ui.Textf(c, "%.2f", saturation).Font(fontMono).FontSize(10.5).
 					TextColor(colFaint).FontFeatures("tnum")
 			})
-			if ui.Slider(c.Key("set-sat"), &saturation, 0.5, 1.5).FillWidth().Changed() {
+			if sliderControl(c, "set-sat", &saturation, 0.5, 1.5, "飽和度").FillWidth().Changed() {
 				next := a.prefs
 				next.Saturation = saturation
 				a.savePrefs(next)
 			}
 		})
 	})
+}
 
-	ui.Row(c).FillWidth().Children(func() {
-		softButton(c, "set-reset-prefs", icons.refresh, "重設畫面偏好", false, func() {
-			next := DefaultUIPrefs()
-			next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
-			next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
-			a.savePrefs(next)
-			c.Toast("已重設畫面偏好")
-		})
-	})
+// resetPicturePrefs restores the picture preferences to their defaults,
+// keeping the audio and update preferences the render tab does not own.
+func (a *mirrpaneApp) resetPicturePrefs() {
+	next := DefaultUIPrefs()
+	next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
+	next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
+	a.savePrefs(next)
+	a.pendingToast = "已重設畫面偏好"
 }
 
 func (a *mirrpaneApp) buildSettingsAudio(c *ui.Context) {
 	sectionLabel(c, "播放")
 	vol := a.prefs.Volume
 	settingRow(c, "音量", fmt.Sprintf("%.0f%%", vol*100), func() {
-		if ui.Slider(c.Key("set-vol"), &vol, 0, 1).Width(236).Changed() {
+		if sliderControl(c, "set-vol", &vol, 0, 1, "音量").Width(236).Changed() {
 			next := a.prefs
 			next.Volume = vol
 			next.Muted = vol <= 0.001
