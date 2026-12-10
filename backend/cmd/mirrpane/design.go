@@ -14,19 +14,22 @@ import (
 // useDarkPalette writes them from the two value tables, and every screen reads
 // them while it builds, so a switch shows from the next frame.
 var (
-	colGround, colStage, colWell                 ui.Color
-	colSurface, colSurfaceSolid, colPanel        ui.Color
-	colSurfaceHi, colSurfacePr                   ui.Color
-	colBorder, colModalBorder, colHairline       ui.Color
-	colRule                                      ui.Color
-	colInk, colSecondary, colMuted, colFaint     ui.Color
-	colAccent, colAccentHov, colAccentPrs        ui.Color
-	colAccentInk                                 ui.Color
-	colOK, colDanger, colWarn                    ui.Color
-	colGlass, colHudBg, colOverlayBg             ui.Color
-	colStageWell, colCardBg, colHover, colMenuBg ui.Color
-	colInkHover, colInkPressed, colInkInverse    ui.Color
-	colShadowSoft, colShadow, colScrim           ui.Color
+	colGround, colStage, colWell              ui.Color
+	colSurface, colSurfaceSolid, colPanel     ui.Color
+	colSurfaceHi, colSurfacePr                ui.Color
+	colBorder, colModalBorder, colHairline    ui.Color
+	colRule                                   ui.Color
+	colInk, colSecondary, colMuted, colFaint  ui.Color
+	colAccent, colAccentHov, colAccentPrs     ui.Color
+	colAccentText                             ui.Color
+	colAccentFill                             ui.Color
+	colAccentInk                              ui.Color
+	colOK, colDanger, colWarn                 ui.Color
+	colGlass, colHudBg, colOverlayBg          ui.Color
+	colStageWell, colCardBg, colMenuBg        ui.Color
+	colHoverA                                 float32
+	colInkHover, colInkPressed, colInkInverse ui.Color
+	colShadowSoft, colShadow, colScrim        ui.Color
 )
 
 // palette is one appearance's token values.
@@ -38,11 +41,14 @@ type palette struct {
 	hairline, rule               ui.Color
 	ink, secondary, muted, faint ui.Color
 	accent, accentHov, accentPrs ui.Color
+	accentText                   ui.Color
+	accentFill                   ui.Color
 	accentInk                    ui.Color
 	ok, danger, warn             ui.Color
 	glass, hudBg, overlayBg      ui.Color
 	stageWell, cardBg            ui.Color
-	hover, menuBg                ui.Color
+	menuBg                       ui.Color
+	hoverA                       float32
 	inkHover, inkPressed         ui.Color
 	inkInverse                   ui.Color
 	shadowSoft, shadow, scrim    ui.Color
@@ -58,12 +64,15 @@ var lightPalette = palette{
 	ink: ui.Hex("#221F1A"), secondary: ui.Hex("#4F4A40"),
 	muted: ui.Hex("#5C5548"), faint: ui.Hex("#665F4F"),
 	accent: ui.Hex("#B5432A"), accentHov: ui.Hex("#C65436"), accentPrs: ui.Hex("#9C3822"),
-	accentInk: ui.Hex("#FFF6EC"),
-	ok:        ui.Hex("#4F6B3F"), danger: ui.Hex("#A23325"), warn: ui.Hex("#8A6020"),
+	accentText: ui.Hex("#A83B24"),
+	// The fill theme widgets put cream text on, as the Select's chosen row.
+	accentFill: ui.Hex("#B5432A"),
+	accentInk:  ui.Hex("#FFF6EC"),
+	ok:         ui.Hex("#45602E"), danger: ui.Hex("#A23325"), warn: ui.Hex("#6F4C14"),
 	glass: ui.Hex("#F7F4EC"), hudBg: ui.Hex("#F7F4EC"), overlayBg: ui.Hex("#F7F4EC"),
 	stageWell: ui.RGBA(34, 31, 26, 0.045),
 	cardBg:    ui.Hex("#F7F4EC"),
-	hover:     ui.RGBA(34, 31, 26, 0.06),
+	hoverA:    0.06,
 	menuBg:    ui.Hex("#F7F4EC"),
 	// The ink primary button: fill, hover, press, and the text on it.
 	inkHover: ui.Hex("#3A342A"), inkPressed: ui.Hex("#16130F"), inkInverse: ui.Hex("#FFF6EC"),
@@ -79,14 +88,16 @@ var darkPalette = palette{
 	border: ui.RGBA(237, 231, 217, 0.18), modalBorder: ui.RGBA(237, 231, 217, 0.26),
 	hairline: ui.RGBA(237, 231, 217, 0.12), rule: ui.RGBA(237, 231, 217, 0.18),
 	ink: ui.Hex("#EDE7D9"), secondary: ui.Hex("#CFC7B5"),
-	muted: ui.Hex("#A79E8C"), faint: ui.Hex("#8F8776"),
+	muted: ui.Hex("#A79E8C"), faint: ui.Hex("#9C9483"),
 	accent: ui.Hex("#C65436"), accentHov: ui.Hex("#D5673F"), accentPrs: ui.Hex("#A8432A"),
-	accentInk: ui.Hex("#FFF3E6"),
-	ok:        ui.Hex("#8FAE74"), danger: ui.Hex("#D97A64"), warn: ui.Hex("#D0A155"),
+	accentText: ui.Hex("#DB8560"),
+	accentFill: ui.Hex("#A8432A"),
+	accentInk:  ui.Hex("#FFF3E6"),
+	ok:         ui.Hex("#8FAE74"), danger: ui.Hex("#D97A64"), warn: ui.Hex("#D0A155"),
 	glass: ui.Hex("#201C16"), hudBg: ui.Hex("#201C16"), overlayBg: ui.Hex("#201C16"),
 	stageWell: ui.RGBA(237, 231, 217, 0.05),
 	cardBg:    ui.Hex("#201C16"),
-	hover:     ui.RGBA(237, 231, 217, 0.07),
+	hoverA:    0.07,
 	menuBg:    ui.Hex("#201C16"),
 	// The primary button turns the page over: paper fill, ink text.
 	inkHover: ui.Hex("#F5EFE2"), inkPressed: ui.Hex("#D9D1BE"), inkInverse: ui.Hex("#1B1712"),
@@ -103,11 +114,14 @@ func usePalette(p palette) {
 	colHairline, colRule = p.hairline, p.rule
 	colInk, colSecondary, colMuted, colFaint = p.ink, p.secondary, p.muted, p.faint
 	colAccent, colAccentHov, colAccentPrs = p.accent, p.accentHov, p.accentPrs
+	colAccentText = p.accentText
+	colAccentFill = p.accentFill
 	colAccentInk = p.accentInk
 	colOK, colDanger, colWarn = p.ok, p.danger, p.warn
 	colGlass, colHudBg, colOverlayBg = p.glass, p.hudBg, p.overlayBg
 	colStageWell, colCardBg = p.stageWell, p.cardBg
-	colHover, colMenuBg = p.hover, p.menuBg
+	colMenuBg = p.menuBg
+	colHoverA = p.hoverA
 	colInkHover, colInkPressed, colInkInverse = p.inkHover, p.inkPressed, p.inkInverse
 	colShadowSoft, colShadow, colScrim = p.shadowSoft, p.shadow, p.scrim
 }
@@ -149,11 +163,11 @@ func mirrpaneTheme(dark bool) *ui.Theme {
 	t.Border = colBorder
 	t.Text = colInk
 	t.TextMuted = colMuted
-	t.Accent = colAccent
+	t.Accent = colAccentFill
 	t.AccentHover = colAccentHov
 	t.AccentPressed = colAccentPrs
 	t.AccentText = colAccentInk
-	t.InactiveAccent = colAccent
+	t.InactiveAccent = colAccentFill
 	t.Danger = colDanger
 	t.Warning = colWarn
 	t.Success = colOK
@@ -252,41 +266,140 @@ func statusDot(c *ui.Context, col ui.Color, size float32) ui.Element {
 	return ui.Box(c).Width(size).Height(size).Radius(size / 2).Background(col).Shrink(0)
 }
 
+// pillTintA is the alpha of every pill's tinted face, shared by pill,
+// statusPill and the contrast guard so the measured face is the drawn one.
+const pillTintA = 0.09
+
 // pill is a small paper tag: a tinted face, a hairline edge, no glow.
 func pill(c *ui.Context, text string, accent ui.Color) {
 	ui.Text(c, text).FontSize(11).FontWeight(600).TextColor(accent).
-		Padding(2, 8).Radius(radiusBadge).Background(accent.Alpha(0.09)).
+		Padding(2, 8).Radius(radiusBadge).Background(accent.Alpha(pillTintA)).
 		Border(1, accent.Alpha(0.22)).SingleLine()
 }
 
 // statusPill is a pill with a lamp inside, for stage status readouts.
 func statusPill(c *ui.Context, text string, accent ui.Color) {
 	ui.Row(c).Gap(7).AlignItems(ui.Center).Padding(3, 10).Radius(radiusBadge).
-		Background(accent.Alpha(0.08)).Border(1, accent.Alpha(0.22)).Children(func() {
+		Background(accent.Alpha(pillTintA)).Border(1, accent.Alpha(0.22)).Children(func() {
 		statusDot(c, accent, 6)
 		ui.Text(c, text).FontSize(12).FontWeight(600).TextColor(accent).SingleLine()
 	})
 }
 
+// switchControl is the settings switch built on SwitchBase: the familiar
+// 36x20 track and 16 knob stay the visual, the element grows to the 28 DIP
+// hit minimum, the knob eases on the app's own 140ms curve, a hover wash
+// fades into the track, a held press widens the knob, and the keyboard
+// focus ring hugs the track rather than the taller hit box.
+func switchControl(c *ui.Context, key any, label string, on *bool) ui.Element {
+	sw := ui.SwitchBase(c.Key(key), on).Size(36, 28).Label(label).FocusRing(false)
+	target := float32(0)
+	if *on {
+		target = 1
+	}
+	pos := sw.AnimateTo("knob", target, switchMotion)
+	hov := progress(sw, "hover", sw.Hovered(), fadeMotion)
+	hold := progress(sw, "hold", sw.Pressed(), pressMotion)
+	off := colBorder.Mix(colInk, 0.15)
+	rtl := c.Direction() == ui.RightToLeft
+	sw.Draw(func(p *ui.Painter, r ui.Rect) {
+		const trackH, knobIn = float32(20), float32(2)
+		track := ui.Rect{X: r.X, Y: r.Y + (r.H-trackH)/2, W: r.W, H: trackH}
+		p.Fill(track, off.Mix(colAccent, pos).Mix(colAccent, 0.14*hov), trackH/2)
+		at := pos
+		if rtl {
+			at = 1 - pos
+		}
+		knobH := trackH - 2*knobIn
+		knobW := knobH + 4*hold
+		knob := ui.Rect{X: track.X + knobIn + at*(track.W-2*knobIn-knobW), Y: track.Y + knobIn, W: knobW, H: knobH}
+		p.Shadow(knob, knobH/2, 0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.25))
+		p.Fill(knob, ui.RGB(255, 255, 255), knobH/2)
+		if sw.FocusVisible() {
+			p.FocusRing(track, [4]float32{trackH / 2, trackH / 2, trackH / 2, trackH / 2})
+		}
+	})
+	return sw
+}
+
+// sliderControl is the app's slider built on SliderBase: the built-in look
+// (a 6 DIP track, a 20x16 white knob that grows into a lens while held, the
+// accent fill, the knob-shaped focus ring) drawn centred in a 28 DIP hit
+// box. mygo's own Slider paints its track at a fixed 10 DIP from the top,
+// which would sit 4 DIP above the centre of the taller box.
+func sliderControl(c *ui.Context, key any, v *float64, lo, hi float64, label string) ui.Element {
+	t := c.Theme()
+	kw, kh := t.Space(5), t.Space(4)
+	s := ui.SliderBase(c.Key(key), v, lo, hi).Height(28).
+		PaddingX(kw / 2).FocusRing(false).Label(label)
+	held := progress(s, "held", s.Pressed(), quickMotion)
+	rtl := c.Direction() == ui.RightToLeft
+	frac := float32(0)
+	if hi > lo {
+		frac = float32(min(max(*v, lo), hi)-lo) / float32(hi-lo)
+	}
+	if rtl {
+		frac = 1 - frac
+	}
+	face, rim, drop := ui.RGB(255, 255, 255), ui.RGBA(0, 0, 0, 0.22), ui.RGBA(0, 0, 0, 0.14)
+	if t.Dark {
+		face, rim, drop = ui.RGB(224, 225, 225), ui.RGBA(0, 0, 0, 0.7), ui.RGBA(0, 0, 0, 0.3)
+	}
+	s.Draw(func(p *ui.Painter, r ui.Rect) {
+		const trackH = float32(6)
+		cy := r.Y + r.H/2
+		track := ui.Rect{X: r.X, Y: cy - trackH/2, W: r.W, H: trackH}
+		x := r.X + kw/2 + (r.W-kw)*frac
+		g := 1 + 0.35*held
+		knob := ui.Rect{X: x - kw*g/2, Y: cy - kh*g/2, W: kw * g, H: kh * g}
+		if held > 0 {
+			// The lens lightens what is behind it, under the track.
+			p.Fill(knob, ui.RGBA(255, 255, 255, 0.1*held), knob.H/2)
+		}
+		p.Fill(track, colBorder, trackH/2)
+		if rtl {
+			p.Fill(ui.Rect{X: x, Y: track.Y, W: track.X + track.W - x, H: trackH}, colAccent, trackH/2)
+		} else {
+			p.Fill(ui.Rect{X: track.X, Y: track.Y, W: x - track.X, H: trackH}, colAccent, trackH/2)
+		}
+		rad := knob.H / 2
+		if held > 0 {
+			p.Shadow(knob, rad, 0, 8, 14, -3, drop.Alpha(held))
+		}
+		if held < 1 {
+			// A tight shadow edges the knob, a soft one lifts it.
+			p.Shadow(knob, rad, 0, 0.5, 1, 0, ui.RGBA(0, 0, 0, 0.08*(1-held)))
+			p.Shadow(knob, rad, 0, 1.5, 7, 0, ui.RGBA(0, 0, 0, 0.1*(1-held)))
+			p.Fill(knob, face.Alpha(1-held), rad)
+		}
+		if held > 0 {
+			// The lens's rim, lit on the inside.
+			p.Stroke(knob, rim.Alpha(held), rad, 1)
+			p.Stroke(ui.Rect{X: knob.X + 1, Y: knob.Y + 1, W: knob.W - 2, H: knob.H - 2},
+				ui.RGBA(255, 255, 255, 0.25*held), rad-1, 1)
+		}
+		if s.FocusVisible() {
+			p.FocusRing(knob, [4]float32{rad, rad, rad, rad})
+		}
+	})
+	return s
+}
+
 // softButton is a secondary action: a paper face with an ink hairline.
 func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, onClick func()) bool {
-	b := ui.ButtonBase(c.Key(key)).Padding(8, 15).Radius(radiusControl).Gap(7)
+	b := pressable(ui.ButtonBase(c.Key(key)).Padding(8, 15).Radius(radiusControl).Gap(7), 0.96)
 	fg := colInk
 	bg := colSurfaceSolid
 	border := colBorder
+	hoverBg := colSurfaceHi
 	if danger {
 		fg = colDanger
 		bg = colDanger.Alpha(0.06)
 		border = colDanger.Alpha(0.28)
+		hoverBg = colDanger.Alpha(0.12)
 	}
-	b.Background(bg).Border(1, border).TextColor(fg)
-	if b.Hovered() {
-		if danger {
-			b.Background(colDanger.Alpha(0.12))
-		} else {
-			b.Background(colSurfaceHi)
-		}
-	}
+	h := progress(b, "hover", b.Hovered(), fadeMotion)
+	b.Background(bg.Mix(hoverBg, h)).Border(1, border).TextColor(fg)
 	if b.Pressed() {
 		if danger {
 			b.Background(colDanger.Alpha(0.18))
@@ -309,12 +422,11 @@ func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, o
 
 // primaryButton is the one filled action of a screen: ink on paper.
 func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick func()) bool {
-	b := ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(radiusControl)
-	fill := colInk
+	b := pressable(ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(radiusControl), 0.96)
+	h := progress(b, "hover", b.Hovered(), fadeMotion)
+	fill := colInk.Mix(colInkHover, h)
 	if b.Pressed() {
 		fill = colInkPressed
-	} else if b.Hovered() {
-		fill = colInkHover
 	}
 	b.Background(fill).TextColor(colInkInverse)
 	b.Children(func() {
@@ -334,27 +446,23 @@ func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick fun
 
 // iconButtonSized builds a bare icon control with custom padding.
 func iconButtonSized(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger bool, pad float32) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Padding(pad).Radius(radiusIcon)
+	b := pressable(ui.ButtonBase(c.Key(key)).Padding(pad).Radius(radiusIcon), 0.86)
+	h := progress(b, "hover", b.Hovered(), fadeMotion)
 	switch {
 	case active:
-		b.Background(colAccent.Alpha(0.10)).TextColor(colAccent)
-		if b.Hovered() {
-			b.Background(colAccent.Alpha(0.18))
+		b.Background(colAccent.Alpha(0.10 + 0.08*h)).TextColor(colAccentText)
+		if b.Pressed() {
+			b.Background(colAccent.Alpha(0.22))
 		}
 	case danger:
 		b.TextColor(colDanger)
-		if b.Hovered() {
-			b.Background(colDanger.Alpha(0.14))
-		}
+		b.Background(colDanger.Alpha(0.14 * h))
 		if b.Pressed() {
 			b.Background(colDanger.Alpha(0.20))
 		}
 	default:
-		b.TextColor(colMuted)
-		if b.Hovered() {
-			b.Background(colHover)
-			b.TextColor(colInk)
-		}
+		b.Background(colInk.Alpha(colHoverA * h))
+		b.TextColor(colMuted.Mix(colInk, h))
 		if b.Pressed() {
 			b.Background(colSurfacePr)
 		}
@@ -375,18 +483,16 @@ func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger b
 // iconCaretButton is an icon button with a trailing mini chevron caret, used for
 // the display-adjustment popover trigger on the live capsule.
 func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool, pad float32) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Padding(pad, pad, pad, pad+1).Gap(3).Radius(radiusIcon)
+	b := pressable(ui.ButtonBase(c.Key(key)).Padding(pad, pad, pad, pad+1).Gap(3).Radius(radiusIcon), 0.86)
+	h := progress(b, "hover", b.Hovered(), fadeMotion)
 	if active {
-		b.Background(colAccent.Alpha(0.10)).TextColor(colAccent)
-		if b.Hovered() {
-			b.Background(colAccent.Alpha(0.18))
+		b.Background(colAccent.Alpha(0.10 + 0.08*h)).TextColor(colAccentText)
+		if b.Pressed() {
+			b.Background(colAccent.Alpha(0.22))
 		}
 	} else {
-		b.TextColor(colMuted)
-		if b.Hovered() {
-			b.Background(colHover)
-			b.TextColor(colInk)
-		}
+		b.Background(colInk.Alpha(colHoverA * h))
+		b.TextColor(colMuted.Mix(colInk, h))
 		if b.Pressed() {
 			b.Background(colSurfacePr)
 		}
@@ -397,7 +503,7 @@ func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool
 	}
 	b.Children(func() {
 		ui.Icon(c, ic).Width(17).Height(17)
-		ui.Icon(c, icons.chevron).Width(11).Height(11).TextColor(colorIf(active, colAccent, colFaint))
+		ui.Icon(c, icons.chevron).Width(11).Height(11).TextColor(colorIf(active, colAccentText, colFaint))
 	})
 	return b
 }
@@ -435,15 +541,13 @@ func menuPanel(panel ui.Element) {
 
 // menuItem is one row of a popover menu.
 func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, danger bool, action func()) bool {
-	row := ui.ButtonBase(c.Key(key)).FillWidth().Padding(7, 9).Radius(radiusIcon).Gap(9)
+	row := pressable(ui.ButtonBase(c.Key(key)).FillWidth().Padding(7, 9).Radius(radiusIcon).Gap(9), 0.98)
+	h := progress(row, "hover", row.Hovered(), fadeMotion)
 	fg := colInk
 	if danger {
 		fg = colDanger
 	}
-	row.TextColor(fg)
-	if row.Hovered() {
-		row.Background(colSurfaceHi)
-	}
+	row.Background(colSurfaceHi.Alpha(h)).TextColor(fg)
 	row.Children(func() {
 		if ic != nil {
 			ui.Icon(c, ic).Width(16).Height(16)
@@ -453,7 +557,7 @@ func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, d
 			ui.Text(c, hint).Font(fontMono).FontSize(11).TextColor(colFaint)
 		}
 		if checked {
-			ui.Icon(c, icons.check).Width(14).Height(14).TextColor(colAccent)
+			ui.Icon(c, icons.check).Width(14).Height(14).TextColor(colAccentText)
 		}
 	})
 	clicked := row.Clicked()
@@ -496,17 +600,21 @@ func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, active
 	interactive := onClick != nil
 	var row ui.Element
 	if interactive {
-		row = ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip()
+		row = pressable(ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip(), 0.98)
 	} else {
 		row = ui.Row(c).FillWidth().Padding(9, 10).Radius(radiusIcon).Gap(10).Clip()
+	}
+	var h float32
+	if interactive {
+		h = progress(row, "hover", row.Hovered(), fadeMotion)
 	}
 	switch {
 	case selected && activeTint:
 		row.Background(colWell).TextColor(colInk)
 	case selected:
 		row.Background(colWell).TextColor(colInk)
-	case interactive && row.Hovered():
-		row.Background(colHover).TextColor(colInk)
+	case interactive:
+		row.Background(colInk.Alpha(colHoverA * h)).TextColor(colSecondary.Mix(colInk, h))
 	default:
 		row.TextColor(colSecondary)
 	}
