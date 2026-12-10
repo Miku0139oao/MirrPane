@@ -210,12 +210,45 @@ func apiHandler(
 			if pending := recv.PendingSenders(); len(pending) > 0 {
 				body.PendingSender = &pending[0]
 			}
+			if np := recv.NowPlaying(); !np.Empty() {
+				body.NowPlaying = &apiNowPlaying{
+					Title:       np.Title,
+					Artist:      np.Artist,
+					Album:       np.Album,
+					AlbumArtist: np.AlbumArtist,
+					Genre:       np.Genre,
+					ArtworkID:   np.ArtworkID,
+					ArtworkType: np.ArtworkType,
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			log.Printf("api: encode: %v", err)
 		}
+	})
+
+	mux.HandleFunc("/api/artwork", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if recv == nil {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		data, mime := recv.Artwork()
+		if len(data) == 0 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if mime == "" {
+			mime = "application/octet-stream"
+		}
+		w.Header().Set("Content-Type", mime)
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(data)
 	})
 
 	mux.HandleFunc("/api/disconnect", func(w http.ResponseWriter, r *http.Request) {

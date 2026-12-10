@@ -47,6 +47,10 @@ type Server struct {
 	OnTeardown   func(remote string, body []byte)
 	OnFeedback   func(remote string, body []byte)
 	OnEvent      func(remote string, body []byte)
+	// OnSetParameter receives SET_PARAMETER bodies the control server does not
+	// interpret itself, with their Content-Type. AirPlay senders announce the
+	// playing track as a DMAP tree (application/x-dmap-tagged) here.
+	OnSetParameter func(remote, contentType string, body []byte)
 	// OnDisconnect forgets a specific control connection when it closes. It
 	// may follow a full OnTeardown, so forgetting the connection must be idempotent.
 	OnDisconnect func(remote string)
@@ -299,7 +303,7 @@ func (s *Server) dispatchRTSP(req *Request, remote string, path string) *Respons
 		return s.handleGetParameter(req)
 
 	case "SET_PARAMETER":
-		return s.handleSetParameter(req)
+		return s.handleSetParameter(remote, req)
 
 	case "RECORD":
 		// Advertises the audio pipeline latency the sender should account for.
@@ -598,12 +602,17 @@ func (s *Server) handleGetParameter(req *Request) *Response {
 	return &Response{}
 }
 
-// handleSetParameter accepts volume and scrub updates.
-func (s *Server) handleSetParameter(req *Request) *Response {
+// handleSetParameter accepts volume and scrub updates, and hands any other body
+// — the sender's track metadata arrives as application/x-dmap-tagged — to the
+// protocol layer.
+func (s *Server) handleSetParameter(remote string, req *Request) *Response {
 	if req.Header("Content-Type") == "" {
 		return &Response{Status: 451}
 	}
 	if req.Header("Content-Type") != "text/parameters" {
+		if s.OnSetParameter != nil {
+			s.OnSetParameter(remote, req.Header("Content-Type"), req.Body)
+		}
 		return &Response{}
 	}
 	body := req.Body

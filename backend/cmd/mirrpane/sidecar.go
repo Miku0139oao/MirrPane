@@ -111,6 +111,21 @@ type ReceiverState struct {
 
 	// Android is the scrcpy session's state, if the receiver exposes one.
 	Android *AndroidState `json:"android,omitempty"`
+
+	// NowPlaying is the track an audio sender announced. The picture itself is
+	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
+	NowPlaying *NowPlayingState `json:"nowPlaying,omitempty"`
+}
+
+// NowPlayingState mirrors the receiver's apiNowPlaying payload.
+type NowPlayingState struct {
+	Title       string `json:"title"`
+	Artist      string `json:"artist"`
+	Album       string `json:"album"`
+	AlbumArtist string `json:"albumArtist,omitempty"`
+	Genre       string `json:"genre,omitempty"`
+	ArtworkID   string `json:"artworkId,omitempty"`
+	ArtworkType string `json:"artworkType,omitempty"`
 }
 
 // AndroidState mirrors the receiver's apiAndroid payload.
@@ -643,6 +658,41 @@ func (s *Sidecar) tickFor(ctx context.Context, gen uint64) {
 		Phase: phaseFromStatus(state.Status),
 		State: &state,
 	})
+}
+
+// FetchArtwork downloads the current track's cover picture from the receiver.
+// It returns nil bytes when the receiver no longer holds one. The caller runs it
+// off the UI thread.
+func (s *Sidecar) FetchArtwork() ([]byte, error) {
+	s.mu.Lock()
+	base := s.baseURL
+	stopped := s.stopped || s.closed
+	s.mu.Unlock()
+	if base == "" || stopped {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/artwork", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := s.pollClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("artwork: status %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // Startup deadlines. The backend provisions FFmpeg under a 30-minute cap and

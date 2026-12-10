@@ -63,6 +63,13 @@ func main() {
 	app.demoWaiting = *demoWaiting && *demoFlag
 	app.demoDevices = *demoDevices && *demoFlag
 	app.sidecar.mapping = *shmFlag
+	// The saved appearance applies before the window exists, so the first
+	// frame and the native caption start in the right one.
+	if *demoFlag {
+		app.setAppearanceSource(app.prefs.Appearance)
+	} else {
+		mygo.Theme.SetSource(mygo.ThemeSource(app.prefs.Appearance))
+	}
 	if *demoSettings {
 		app.openSettings()
 	}
@@ -87,7 +94,7 @@ func main() {
 			Height:          800,
 			MinWidth:        640,
 			MinHeight:       420,
-			BackgroundColor: "#060A12",
+			BackgroundColor: "light-dark(#F2EFE7, #16130E)",
 			Content:         ui.View(app.view),
 		})
 		app.attachWindow(win)

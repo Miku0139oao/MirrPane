@@ -15,6 +15,8 @@ import (
 
 // UIPrefs holds the desktop settings stored in config/ui_prefs.json.
 type UIPrefs struct {
+	// Appearance is "system", "light" or "dark": which palette the app uses.
+	Appearance     string  `json:"appearance"`
 	FilterQuality  string  `json:"filterQuality"`
 	Brightness     float64 `json:"brightness"`
 	Contrast       float64 `json:"contrast"`
@@ -31,6 +33,7 @@ type UIPrefs struct {
 }
 
 var (
+	allowedAppearances     = []string{"system", "light", "dark"}
 	allowedFilterQualities = []string{"none", "low", "medium", "high"}
 	allowedHudCorners      = []string{"topLeft", "topRight", "bottomLeft", "bottomRight"}
 	allowedBarHideSeconds  = []int{0, 2, 4}
@@ -39,6 +42,7 @@ var (
 // DefaultUIPrefs returns the canonical default frontend preferences.
 func DefaultUIPrefs() UIPrefs {
 	return UIPrefs{
+		Appearance:     "system",
 		FilterQuality:  "medium",
 		Brightness:     0.0,
 		Contrast:       1.0,
@@ -56,6 +60,9 @@ func DefaultUIPrefs() UIPrefs {
 
 // Sanitize clamps numeric values and replaces invalid enum fields with defaults.
 func (p UIPrefs) Sanitize() UIPrefs {
+	if !slices.Contains(allowedAppearances, p.Appearance) {
+		p.Appearance = "system"
+	}
 	if !slices.Contains(allowedFilterQualities, p.FilterQuality) {
 		p.FilterQuality = "medium"
 	}
@@ -109,6 +116,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	p := DefaultUIPrefs()
 	if raw == nil {
 		return p
+	}
+	if v, ok := raw["appearance"].(string); ok && slices.Contains(allowedAppearances, v) {
+		p.Appearance = v
 	}
 	if v, ok := raw["filterQuality"].(string); ok && slices.Contains(allowedFilterQualities, v) {
 		p.FilterQuality = v

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
@@ -18,7 +19,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
@@ -32,6 +32,26 @@ type mirrpaneApp struct {
 	videoPicture image.Image // the frame currently held for display
 	videoSharp   bool
 	theme        *ui.Theme
+	// darkMode is the resolved appearance the palette and theme currently
+	// follow (mygo.Theme.IsDark, or the 外觀 setting in demo builds).
+	darkMode bool
+
+	// nowArtwork is the cover picture an audio sender announced, loaded from
+	// the receiver API when NowPlaying.ArtworkID changes. UI-thread only.
+	nowArtwork      ui.ImageSource
+	nowArtworkID    string
+	nowArtworkLoad  string
+	nowArtworkTried map[string]bool
+	// nowArtworkLast is the id syncNowArtwork most recently handled; when the
+	// current id changes, an earlier failure recorded for the new id is
+	// forgotten so a cover that failed transiently is retried when it becomes
+	// current again. nowArtworkRetry is the earliest time the failed current
+	// cover may be fetched again, so a transient error also recovers while its
+	// id stays current; nowArtworkSeq stamps the load slot so a superseded
+	// fetch cannot clobber a newer one for the same id. UI-thread only.
+	nowArtworkLast  string
+	nowArtworkRetry time.Time
+	nowArtworkSeq   uint64
 
 	win *mygo.Window
 
@@ -174,7 +194,7 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 		installDir:  installDir,
 		frameSrc:    frameSrc,
 		bitmap:      ui.NewBitmap(opaqueBlank()),
-		theme:       mirrpaneTheme(),
+		theme:       mirrpaneTheme(false),
 		prefs:       prefs,
 		demo:        demo,
 		snap:        Snapshot{Phase: PhaseBooting, Message: "正在啟動接收器…"},
@@ -284,8 +304,62 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	if a.demo {
 		a.attachPendingWindow(win)
 	}
-	applyDarkTitleBar()
+	a.applyAppearance(mygo.Theme.IsDark())
+	a.watchAppearance()
 	a.startUpdateChecks()
+}
+
+// applyAppearance selects the palette for dark, rebuilds the theme from it and
+// repaints the native caption. Runs on the UI thread.
+func (a *mirrpaneApp) applyAppearance(dark bool) {
+	a.darkMode = dark
+	if dark {
+		useDarkPalette()
+	} else {
+		useLightPalette()
+	}
+	a.theme = mirrpaneTheme(dark)
+	a.repaintTitleBar()
+	if win := a.uiWindow(); win != nil && !win.IsDestroyed() {
+		win.Invalidate()
+	}
+}
+
+// watchAppearance keeps the palette in step with the desktop's light/dark
+// setting for the whole run.
+func (a *mirrpaneApp) watchAppearance() {
+	mygo.Theme.OnUpdated(func() {
+		a.dispatchUI(func() { a.applyAppearance(mygo.Theme.IsDark()) })
+	})
+}
+
+// setAppearanceSource applies the 外觀 preference: an explicit light or dark
+// forces mygo's appearance, anything else follows the desktop. Demo builds run
+// no mygo app to consult, so the preference resolves locally there.
+func (a *mirrpaneApp) setAppearanceSource(source string) {
+	if a.demo {
+		switch source {
+		case "light":
+			a.applyAppearance(false)
+		case "dark":
+			a.applyAppearance(true)
+		}
+		return
+	}
+	mygo.Theme.SetSource(mygo.ThemeSource(source))
+	// Not every backend reports its own change; settling from IsDark keeps the
+	// frame correct even when OnUpdated stays quiet.
+	a.applyAppearance(mygo.Theme.IsDark())
+}
+
+// repaintTitleBar paints the native caption from the active palette, as
+// 0x00BBGGRR words.
+func (a *mirrpaneApp) repaintTitleBar() {
+	if a.darkMode {
+		applyTitleBarColors(0x0E1316, 0xD9E7ED, true) // #16130E on #EDE7D9
+	} else {
+		applyTitleBarColors(0xE7EFF2, 0x1A1F22, false) // #F2EFE7 on #221F1A
+	}
 }
 
 func (a *mirrpaneApp) shutdown() {
@@ -394,7 +468,8 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		a.AudioBuffer != b.AudioBuffer ||
 		a.RequireApproval != b.RequireApproval ||
 		!equalPendingSender(a.PendingSender, b.PendingSender) ||
-		!equalAndroidState(a.Android, b.Android) {
+		!equalAndroidState(a.Android, b.Android) ||
+		!equalNowPlaying(a.NowPlaying, b.NowPlaying) {
 		return true
 	}
 	if next.Phase != PhaseLive && next.Phase != PhaseInterrupted {
@@ -444,6 +519,13 @@ func equalAndroidState(a, b *AndroidState) bool {
 	return *a == *b
 }
 
+func equalNowPlaying(a, b *NowPlayingState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
 func roundWhole(v float64) int64  { return int64(math.Round(v)) }
 func roundTenths(v float64) int64 { return int64(math.Round(v * 10)) }
 
@@ -484,6 +566,7 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	}
 	prevAndroid := a.androidState()
 	a.snap = snap
+	a.syncNowArtwork(snap)
 	if snap.State != nil && snap.State.Android != nil {
 		switch snap.State.Android.Phase {
 		case "live":
@@ -1038,6 +1121,123 @@ func audioOnly(st *ReceiverState) bool {
 	return st != nil && st.Reason == "audio"
 }
 
+// audioArtworkTile draws the cover the sender announced, or a quiet music tile
+// when it sent none.
+func (a *mirrpaneApp) audioArtworkTile(c *ui.Context, size float32) {
+	ui.Box(c).Width(size).Height(size).Radius(radiusMenu).
+		Background(colWell).Border(1, colHairline).Clip().Shrink(0).Children(func() {
+		if a.nowArtwork != nil {
+			ui.Image(c, a.nowArtwork).FillWidth().FillHeight()
+			return
+		}
+		ui.Box(c).Fill().Center().Children(func() {
+			ui.Icon(c, icons.music).Width(30).Height(30).TextColor(colAccent)
+		})
+	})
+}
+
+// maxArtworkPixels bounds the cover a sender may announce. The bytes are
+// untrusted and only the RTSP body size is capped, so a short file can still
+// declare a huge picture and make the decoder allocate gigabytes.
+const maxArtworkPixels = 16 << 20
+
+// artworkRetryPause is how long a failed cover waits before it is fetched
+// again while its id stays current.
+const artworkRetryPause = 10 * time.Second
+
+// decodeArtwork decodes a sender-supplied cover defensively: the declared
+// size is checked from the header before any pixel buffer exists, and a
+// decoder panic is treated as a failed cover rather than crashing the app.
+func decodeArtwork(data []byte) (src ui.ImageSource) {
+	defer func() {
+		if recover() != nil {
+			src = nil
+		}
+	}()
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 ||
+		cfg.Width > 1<<16 || cfg.Height > 1<<16 ||
+		int64(cfg.Width)*int64(cfg.Height) > maxArtworkPixels {
+		return nil
+	}
+	b, err := ui.DecodeBitmapScaled(data, 512)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+// syncNowArtwork follows the announced ArtworkID: a new id downloads the
+// picture on a worker and installs it on the UI thread; a session without a
+// track releases the picture. A failed id is remembered while it stays
+// current — so a receiver that answers 404 does not turn every poll into
+// another download attempt — but it is retried after a pause and again
+// whenever the id changes, so a transient error never blacklists the cover
+// for good.
+func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
+	id := ""
+	if snap.State != nil && snap.State.NowPlaying != nil {
+		id = snap.State.NowPlaying.ArtworkID
+	}
+	if id == "" {
+		a.nowArtwork, a.nowArtworkID, a.nowArtworkLoad = nil, "", ""
+		a.nowArtworkLast = ""
+		return
+	}
+	if id != a.nowArtworkLast {
+		delete(a.nowArtworkTried, id)
+		a.nowArtworkLast = id
+	}
+	if a.demo || id == a.nowArtworkID || id == a.nowArtworkLoad {
+		return
+	}
+	if a.nowArtworkTried[id] {
+		if time.Now().Before(a.nowArtworkRetry) {
+			return
+		}
+		delete(a.nowArtworkTried, id)
+	}
+	if a.nowArtworkTried == nil {
+		a.nowArtworkTried = make(map[string]bool)
+	} else if len(a.nowArtworkTried) > 128 {
+		clear(a.nowArtworkTried)
+	}
+	// A cover still on screen belongs to a different track: drop it rather
+	// than showing it beside the new title while this one loads.
+	a.nowArtwork, a.nowArtworkID = nil, ""
+	a.nowArtworkLoad = id
+	a.nowArtworkSeq++
+	seq := a.nowArtworkSeq
+	go func() {
+		data, err := a.sidecar.FetchArtwork()
+		if a.closed.Load() {
+			return
+		}
+		var src ui.ImageSource
+		if err == nil && len(data) > 0 {
+			src = decodeArtwork(data)
+		}
+		a.dispatchUI(func() {
+			if a.nowArtworkLoad != id || a.nowArtworkSeq != seq {
+				return // a newer load already superseded this one
+			}
+			a.nowArtworkLoad = ""
+			if src == nil {
+				a.nowArtworkTried[id] = true
+				a.nowArtworkRetry = time.Now().Add(artworkRetryPause)
+				if win := a.uiWindow(); win != nil && !win.IsDestroyed() {
+					win.Invalidate() // show the placeholder beside the new title
+				}
+				return
+			}
+			a.nowArtwork, a.nowArtworkID = src, id
+			if win := a.uiWindow(); win != nil && !win.IsDestroyed() {
+				win.Invalidate()
+			}
+		})
+	}()
+}
+
 // androidStillFPS is the frame rate below which the live bar calls an Android
 // picture still: scrcpy sends frames only when the phone's screen changes, so
 // a resting screen reports one or two frames a second where AirPlay would
@@ -1357,7 +1557,7 @@ func (a *mirrpaneApp) idleShell(c *ui.Context, statusColor ui.Color, endpoint *R
 		a.idleChrome(c)
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().MinHeight(availH).Padding(20, 24).Children(func() {
-				masthead(c, "AIRPLAY 螢幕鏡像接收器")
+				masthead(c, "AirPlay 接收器")
 				ui.Column(c).Grow(1).Justify(ui.Center).FillWidth().Padding(16, 0).Children(func() {
 					buildStage(availW, availW-48)
 				})
@@ -1373,7 +1573,7 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 	ui.Scroll(c).Width(248).FillHeight().Shrink(0).Background(colGround).
 		BorderWidth(0, 1, 0, 0).BorderColor(colHairline).Children(func() {
 		ui.Column(c).FillWidth().MinHeight(availH).Padding(22, 16, 20, 16).Gap(20).Children(func() {
-			masthead(c, "AIRPLAY 螢幕鏡像接收器")
+			masthead(c, "AirPlay 接收器")
 
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
 				ui.Box(c).Padding(0, 8, 4, 8).Children(func() { sectionLabel(c, "輸入訊號") })
@@ -1501,21 +1701,10 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 	})
 }
 
-// guideCell is one unframed step of the wait card's 連線方式 row.
-func guideCell(c *ui.Context, n, text string) {
-	ui.Row(c).Grow(1).Gap(10).AlignItems(ui.Start).Children(func() {
-		ui.Box(c).Width(22).Height(22).Radius(radiusBadge).Background(colAccent.Alpha(0.11)).
-			Border(1, colAccent.Alpha(0.25)).Center().Shrink(0).Children(func() {
-			ui.Text(c, n).Font(fontMono).FontSize(11).FontWeight(600).TextColor(colAccent).FontFeatures("tnum")
-		})
-		ui.Text(c, text).FontSize(12.5).TextColor(colSecondary).Grow(1)
-	})
-}
-
 // buildConnectCard is the waiting screen's single focal card: the state, the
-// broadcast name to look for on the sender, and — in the wide rail layout —
-// the three connection steps. The endpoint (address, canvas, copy) lives once,
-// in the rail summary; the compact layout has no rail and keeps it here.
+// broadcast name to look for on the sender, and one line saying how to pick
+// it. The endpoint (address, canvas, copy) lives once, in the rail summary;
+// the compact layout has no rail and keeps it here.
 func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW, cardW float32) {
 	name := nonEmpty(st.Name, "鏡屏")
 	compact := availW < 920
@@ -1532,8 +1721,8 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(14).Children(func() {
 			ui.Box(c).Width(3).Height(barH).Radius(2).Background(colAccent).Shrink(0)
 			ui.Column(c).Grow(1).Gap(3).Children(func() {
-				ui.Text(c, "AIRPLAY 接收名稱").FontSize(10.5).FontWeight(600).
-					TextColor(colFaint).LetterSpacing(1.5)
+				ui.Text(c, "接收名稱").FontSize(10.5).FontWeight(600).
+					TextColor(colFaint).LetterSpacing(0.4)
 				ui.Text(c, name).Font(fontDisplay).FontSize(titleSize).Bold().
 					TextColor(colInk).SingleLine()
 			})
@@ -1558,23 +1747,16 @@ func (a *mirrpaneApp) buildConnectCard(c *ui.Context, st *ReceiverState, availW,
 		}
 
 		ui.Box(c).FillWidth().Height(1).Background(colHairline)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			sectionLabel(c, "連線方式")
-			ui.Spacer(c)
-			ui.Text(c, "iPhone 與此電腦需在同一個 Wi-Fi 網路。").FontSize(11.5).TextColor(colFaint)
-		})
-		ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(26).Children(func() {
-			guideCell(c, "1", "開啟 iPhone 或 iPad 的\n「控制中心」")
-			guideCell(c, "2", "點一下「螢幕鏡像輸出」")
-			guideCell(c, "3", "選擇「"+name+"」")
-		})
+		ui.Text(c, "在 iPhone 或 iPad 的控制中心點「螢幕鏡像輸出」，選擇「"+name+"」。").
+			FontSize(13).TextColor(colSecondary)
+		ui.Text(c, "裝置與此電腦需在同一個 Wi-Fi 網路。").
+			FontSize(11.5).TextColor(colFaint)
 	})
 }
 
 // buildApprovalCard answers a sender that waits for manual approval.
 func (a *mirrpaneApp) buildApprovalCard(c *ui.Context, p *PendingSender, cardW float32) {
-	card(c, cardW).Border(1, colAccent.Alpha(0.45)).
-		InsetShadow(0, 1, 0, 0, colRim).Children(func() {
+	card(c, cardW).Border(1, colAccent.Alpha(0.45)).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "新裝置配對請求").FontSize(11.5).Bold().TextColor(colAccent).LetterSpacing(0.6)
 			ui.Spacer(c)
@@ -1739,26 +1921,45 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 			}
 		}
 
-		// Audio-only sessions have no picture; name the sender on the empty
-		// surface so a live audio stream does not look like a missing video.
+		// Audio-only sessions have no picture. When the sender announced the
+		// playing track, show it like a record sleeve; otherwise say plainly
+		// that only sound is arriving.
 		if !interrupted && media {
+			var np *NowPlayingState
+			if st != nil {
+				np = st.NowPlaying
+			}
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().
 				Children(func() {
-					ui.Column(c).Width(400).Padding(26).Gap(12).Radius(radiusCard).
+					ui.Column(c).Width(430).Padding(24).Gap(14).Radius(radiusCard).
 						Background(colOverlayBg).Border(1, colModalBorder).
-						InsetShadow(0, 1, 0, 0, colRim).
-						Shadow(0, 22, 60, 0, ui.RGBA(0, 0, 0, 0.55)).
-						AlignItems(ui.Center).Children(func() {
-						ui.Box(c).Width(52).Height(52).Radius(14).Background(colAccent.Alpha(0.12)).
-							Border(1, colAccent.Alpha(0.30)).Center().Children(func() {
-							ui.Icon(c, icons.music).Width(24).Height(24).TextColor(colAccent)
+						Shadow(0, 18, 44, 0, colShadow).
+						Children(func() {
+							ui.Row(c).FillWidth().Gap(18).AlignItems(ui.Center).Children(func() {
+								a.audioArtworkTile(c, 118)
+								ui.Column(c).Grow(1).Gap(5).Children(func() {
+									ui.Row(c).Children(func() { pill(c, "僅音訊", colAccent) })
+									title := "AirPlay 音訊串流"
+									if np != nil && np.Title != "" {
+										title = np.Title
+									}
+									ui.Text(c, title).Font(fontDisplay).FontSize(19).Bold().
+										TextColor(colInk).MaxLines(2)
+									if np != nil && np.Artist != "" {
+										ui.Text(c, np.Artist).FontSize(14).TextColor(colSecondary).SingleLine()
+									}
+									if np != nil && np.Album != "" {
+										ui.Text(c, np.Album).FontSize(12).TextColor(colMuted).SingleLine()
+									}
+									ui.Textf(c, "來源裝置：%s", nonEmpty(st.Sender, "AirPlay")).
+										FontSize(11).TextColor(colFaint).SingleLine()
+								})
+							})
+							if np == nil || np.Title == "" {
+								ui.Text(c, "發送端正在播放音訊，沒有視訊畫面。").
+									FontSize(12).TextColor(colMuted)
+							}
 						})
-						pill(c, "僅音訊", colAccent)
-						ui.Textf(c, "來源裝置：%s", nonEmpty(st.Sender, "AirPlay")).
-							Font(fontDisplay).FontSize(16).Bold().TextColor(colInk)
-						ui.Text(c, "發送端正在播放音訊，沒有視訊畫面。").
-							FontSize(12.5).TextColor(colMuted).TextAlign(ui.Center)
-					})
 				})
 		}
 
@@ -1773,11 +1974,10 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		// Interrupted overlay card over the frozen last frame.
 		if interrupted {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
-				Background(ui.RGBA(3, 6, 12, 0.64)).ZIndex(70).Children(func() {
+				Background(colScrim).ZIndex(70).Children(func() {
 				ui.Column(c).Width(430).Padding(26).Gap(14).Radius(radiusCard).
 					Background(colOverlayBg).Border(1, colWarn.Alpha(0.45)).
-					InsetShadow(0, 1, 0, 0, colRim).
-					Shadow(0, 24, 64, 0, ui.RGBA(0, 0, 0, 0.60)).
+					Shadow(0, 18, 48, 0, colShadow).
 					AlignItems(ui.Center).Children(func() {
 					statusPill(c, "串流中斷", colWarn)
 					ui.Text(c, "畫面暫時中斷").Font(fontDisplay).FontSize(20).Bold().TextColor(colInk)
@@ -1817,13 +2017,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	narrowAndroid := android && !compact && viewW < 860
 	showMore := compact || narrowAndroid
 
-	// Material replaces Background in mygo, so wrap the tinted capsule inside
-	// a backdrop-blurred pill shell so dark glass stays legible over bright
-	// video.
+	// A paper strip resting on the video: an opaque face with a warm shadow,
+	// small corners, no blur.
 	maxBarW := min(float32(790), max(280, viewW-28))
-	shell := ui.Box(c).MaxWidth(maxBarW).Radius(999).
-		Material(glass.Blur{Radius: 20}).
-		Shadow(0, 14, 40, 0, ui.RGBA(0, 0, 0, 0.62))
+	shell := ui.Box(c).MaxWidth(maxBarW).Radius(radiusMenu).
+		Shadow(0, 10, 30, 0, colShadow)
 
 	iconPad := float32(7)
 	sliderW := float32(72)
@@ -1837,8 +2035,8 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 
 	var dispBtn, moreBtn ui.Element
 	shell.Children(func() {
-		bar := ui.Row(c).Padding(6, 10, 6, 15).Gap(1).AlignItems(ui.Center).Radius(999).
-			Background(colGlass).Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim)
+		bar := ui.Row(c).Padding(6, 10, 6, 15).Gap(1).AlignItems(ui.Center).Radius(radiusMenu).
+			Background(colGlass).Border(1, colModalBorder)
 		// Hovered and FocusWithin are read as the bar builds: mygo rebuilds when
 		// the pointer comes over it, leaves, or the keyboard focus changes, and
 		// while a control holds either the hide timer stays paused.
@@ -2072,7 +2270,7 @@ func hudMetric(c *ui.Context, label, text string, value, hi float64, levels *ui.
 			ui.Spacer(c)
 			ui.Text(c, text).Font(fontMono).FontSize(10.5).TextColor(colInk).FontFeatures("tnum")
 		})
-		ui.Meter(c, value, 0, hi, levels).FillWidth().Height(4.5).Background(colGround)
+		ui.Meter(c, value, 0, hi, levels).FillWidth().Height(4.5).Background(colWell)
 	})
 }
 
@@ -2115,8 +2313,8 @@ func (a *mirrpaneApp) buildHudOverlay(c *ui.Context, st *ReceiverState, showBar 
 	}
 
 	shell := ui.Box(c).Absolute().Top(top).Width(288).PassThrough().
-		Radius(radiusCard).Material(glass.Blur{Radius: 20}).
-		Shadow(0, 14, 40, 0, ui.RGBA(0, 0, 0, 0.55)).ZIndex(50)
+		Radius(radiusCard).
+		Shadow(0, 10, 30, 0, colShadow).ZIndex(50)
 	if a.prefs.HudCorner == "topRight" || a.prefs.HudCorner == "bottomRight" {
 		shell.Right(14)
 	} else {
@@ -2124,11 +2322,10 @@ func (a *mirrpaneApp) buildHudOverlay(c *ui.Context, st *ReceiverState, showBar 
 	}
 	shell.Children(func() {
 		ui.Column(c).FillWidth().PassThrough().Padding(12, 14).Gap(8).Radius(radiusCard).
-			Background(colHudBg).Border(1, colModalBorder).
-			InsetShadow(0, 1, 0, 0, colRim).Children(func() {
+			Background(colHudBg).Border(1, colModalBorder).Children(func() {
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 				statusDot(c, colOK, 6)
-				ui.Text(c, "效能 HUD").FontSize(10).Bold().TextColor(colMuted).LetterSpacing(1.4)
+				ui.Text(c, "效能 HUD").FontSize(10).Bold().TextColor(colMuted).LetterSpacing(0.6)
 				ui.Spacer(c)
 				detail := fmt.Sprintf("%d × %d", w, h)
 				if media {
@@ -2178,8 +2375,8 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 		}
 		ui.Column(c).Width(cardW).Gap(16).AlignItems(ui.Start).Children(func() {
 			ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Width(52).Height(52).Radius(14).Background(colDanger.Alpha(0.10)).
-					Border(1, colDanger.Alpha(0.40)).InsetShadow(0, 1, 0, 0, colRim).
+				ui.Box(c).Width(52).Height(52).Radius(radiusModal).Background(colDanger.Alpha(0.10)).
+					Border(1, colDanger.Alpha(0.40)).
 					Center().Shrink(0).Children(func() {
 					ui.Icon(c, icons.alert).Width(24).Height(24).TextColor(colDanger)
 				})
@@ -2465,7 +2662,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 									Padding(6, 13).Radius(radiusControl)
 								btn.Background(colCardBg).Border(1, colBorder).TextColor(colInk)
 								if btn.Hovered() && dev.State == "device" {
-									btn.Background(ui.RGBA(255, 255, 255, 0.085))
+									btn.Background(colSurfaceHi)
 								}
 								btn.Disabled(dev.State != "device")
 								btn.Children(func() {
@@ -2518,7 +2715,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 									AlignItems(ui.Center)
 								row.Background(colCardBg).Border(1, colHairline).TextColor(colMuted)
 								if row.Hovered() {
-									row.Background(ui.RGBA(255, 255, 255, 0.06))
+									row.Background(colSurfaceHi)
 								}
 								row.Children(func() {
 									ui.Icon(c, ic).Width(13).Height(13).TextColor(colFaint)
@@ -2548,7 +2745,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 func (a *mirrpaneApp) modalOverlay(c *ui.Context, open *bool, width, height, padding, gap float32, clip bool, fn func()) {
 	availW, availH := c.Size()
 	ui.DialogBase(c, open, func(back, panel ui.Element) {
-		back.Background(ui.RGBA(3, 6, 12, 0.64))
+		back.Background(colScrim)
 		panel.Width(min(width, availW-32))
 		if height > 0 {
 			panel.Height(min(height, availH-32))
@@ -2556,8 +2753,8 @@ func (a *mirrpaneApp) modalOverlay(c *ui.Context, open *bool, width, height, pad
 			panel.MaxHeight(availH - 32)
 		}
 		panel.Padding(padding).Gap(gap).Radius(radiusModal).Background(colPanel).
-			Border(1, colModalBorder).InsetShadow(0, 1, 0, 0, colRim).
-			Shadow(0, 32, 84, 0, ui.RGBA(0, 0, 0, 0.72))
+			Border(1, colModalBorder).
+			Shadow(0, 26, 64, 0, colShadow)
 		if clip {
 			panel.Clip()
 		}
@@ -2965,6 +3162,15 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 		statusDot(c, colOK, 6)
 		ui.Text(c, "這些設定即時生效").FontSize(11.5).TextColor(colOK)
 	})
+
+	appearanceIdx := indexOf(allowedAppearances, a.prefs.Appearance)
+	if segmentedField(c, "set-appearance", "外觀", "跟隨系統，或固定宣紙淺色／墨紙深色",
+		&appearanceIdx, "跟隨系統", "淺色", "深色") {
+		next := a.prefs
+		next.Appearance = allowedAppearances[appearanceIdx]
+		a.savePrefs(next)
+		a.setAppearanceSource(next.Appearance)
+	}
 
 	sectionLabel(c, "構圖")
 	fill := a.prefs.FillViewport

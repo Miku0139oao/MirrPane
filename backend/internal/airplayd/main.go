@@ -292,6 +292,7 @@ func Main() {
 	srv.OnPairVerify = recv.PairVerify
 	srv.OnSetup = recv.Setup
 	srv.OnTeardown = recv.Teardown
+	srv.OnSetParameter = recv.SetParameter
 	srv.OnDisconnect = recv.DropSession
 	srv.OnStop = recv.DropAllSessions
 

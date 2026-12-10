@@ -41,6 +41,9 @@ type trustResetControl struct {
 	pending                   []receiver.PendingSender
 	approved, rejected        []string
 	approvalErr, rejectionErr error
+	nowPlaying                receiver.NowPlayingInfo
+	artwork                   []byte
+	artworkType               string
 }
 
 func (c *trustResetControl) Disconnect() {}
@@ -59,6 +62,15 @@ func (c *trustResetControl) PendingSenders() []receiver.PendingSender {
 func (c *trustResetControl) AudioLateDropped() uint64 { return 0 }
 
 func (c *trustResetControl) AudioDiagnostics() audio.Diagnostics { return audio.Diagnostics{} }
+
+func (c *trustResetControl) NowPlaying() receiver.NowPlayingInfo { return c.nowPlaying }
+
+func (c *trustResetControl) Artwork() ([]byte, string) {
+	if len(c.artwork) == 0 {
+		return nil, ""
+	}
+	return append([]byte(nil), c.artwork...), c.artworkType
+}
 
 func (c *trustResetControl) ApproveSender(fingerprint string) error {
 	if c.approvalErr != nil {

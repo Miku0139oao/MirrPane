@@ -20,23 +20,22 @@ func railWaiting(t *testing.T, w, h int) *ui.Tester {
 	return view
 }
 
-// The Console Rail and the three-column guide belong to windows of 920 DIPs
-// and wider; narrower windows fall back to the masthead and the one-line
-// instruction instead of squeezing the rail.
+// The Console Rail and the in-card endpoint belong to windows of 920 DIPs and
+// wider; narrower windows fall back to the masthead and the compact one-liner.
 func TestConsoleRailBreakpoint(t *testing.T) {
 	wide := railWaiting(t, 1000, 700)
-	if !wide.HasText("端點摘要") || !wide.HasText("連線方式") {
-		t.Fatalf("wide waiting screen lost the rail or the guide: %v", wide.Texts())
+	if !wide.HasText("端點摘要") || !wide.HasText("接收名稱") {
+		t.Fatalf("wide waiting screen lost the rail or the name label: %v", wide.Texts())
 	}
-	if wide.HasText("在 iPhone 控制中心") {
+	if wide.HasText("在 iPhone 控制中心 →") {
 		t.Fatal("wide waiting screen still shows the compact one-liner")
 	}
 
 	narrow := railWaiting(t, 900, 620)
-	if narrow.HasText("端點摘要") || narrow.HasText("連線方式") {
+	if narrow.HasText("端點摘要") {
 		t.Fatalf("narrow waiting screen kept the rail layout: %v", narrow.Texts())
 	}
-	for _, want := range []string{"鏡屏", "在 iPhone 控制中心", "重新廣播", "截圖資料夾"} {
+	for _, want := range []string{"鏡屏", "在 iPhone 控制中心 →", "重新廣播", "截圖資料夾"} {
 		if !narrow.HasText(want) {
 			t.Fatalf("narrow waiting screen lost %q: %v", want, narrow.Texts())
 		}
