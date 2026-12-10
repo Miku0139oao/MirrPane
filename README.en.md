@@ -4,6 +4,8 @@
 
 [繁體中文](README.md) | **English**
 
+[![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mirrpane)
+
 **An AirPlay screen mirroring receiver for Windows**, built with **Go + FFmpeg D3D11VA + MyGo**. Turn your Windows PC into a wireless display for an iPhone or iPad with a native desktop UI. Ships as a per-user installer (no administrator rights) and as portable archives that run where they are extracted; the portable builds write no registry keys and need no extra runtime installed.
 
 - **License**: [GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
