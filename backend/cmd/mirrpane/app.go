@@ -304,7 +304,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	if a.demo {
 		a.attachPendingWindow(win)
 	}
-	a.applyAppearance(mygo.Theme.IsDark())
+	a.applyAppearance(a.appearanceDark())
 	a.watchAppearance()
 	a.startUpdateChecks()
 }
@@ -325,11 +325,32 @@ func (a *mirrpaneApp) applyAppearance(dark bool) {
 	}
 }
 
+// resolveDark maps an 外觀 preference onto the appearance to draw: an explicit
+// light or dark wins, anything else follows the desktop.
+func resolveDark(preference string, systemDark bool) bool {
+	switch preference {
+	case "light":
+		return false
+	case "dark":
+		return true
+	}
+	return systemDark
+}
+
+// appearanceDark resolves the saved preference against the desktop appearance.
+// Real builds force mygo's theme source from the same preference, so the
+// desktop value they report is already resolved; demo builds run no
+// Theme.SetSource and must resolve locally, or attachWindow would stomp the
+// saved choice with the desktop's.
+func (a *mirrpaneApp) appearanceDark() bool {
+	return resolveDark(a.prefs.Appearance, mygo.Theme.IsDark())
+}
+
 // watchAppearance keeps the palette in step with the desktop's light/dark
 // setting for the whole run.
 func (a *mirrpaneApp) watchAppearance() {
 	mygo.Theme.OnUpdated(func() {
-		a.dispatchUI(func() { a.applyAppearance(mygo.Theme.IsDark()) })
+		a.dispatchUI(func() { a.applyAppearance(a.appearanceDark()) })
 	})
 }
 
@@ -338,6 +359,9 @@ func (a *mirrpaneApp) watchAppearance() {
 // no mygo app to consult, so the preference resolves locally there.
 func (a *mirrpaneApp) setAppearanceSource(source string) {
 	if a.demo {
+		// Before the window exists there is no mygo runtime to ask, and
+		// Theme.IsDark would block; the explicit values seed the palette here
+		// and attachWindow resolves system once the runtime is alive.
 		switch source {
 		case "light":
 			a.applyAppearance(false)
