@@ -1572,7 +1572,7 @@ func (a *mirrpaneApp) idleShell(c *ui.Context, statusColor ui.Color, endpoint *R
 func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *ReceiverState, availH float32) {
 	ui.Scroll(c).Width(248).FillHeight().Shrink(0).Background(colGround).
 		BorderWidth(0, 1, 0, 0).BorderColor(colHairline).Children(func() {
-		ui.Column(c).FillWidth().MinHeight(availH).Padding(22, 16, 20, 16).Gap(20).Children(func() {
+		ui.Column(c).FillWidth().MinHeight(availH).Padding(22, 16, 26, 16).Gap(20).Children(func() {
 			masthead(c, "AirPlay 接收器")
 
 			ui.Column(c).FillWidth().Gap(6).Children(func() {
