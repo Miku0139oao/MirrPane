@@ -136,6 +136,10 @@ type Receiver struct {
 	clientName     string
 	clientModel    string
 
+	// The track the owning sender announced over SET_PARAMETER. Guarded by mu.
+	nowPlaying NowPlayingInfo
+	artwork    []byte
+
 	// stateMu serializes OnState delivery without holding mu. Lock order is
 	// strictly stateMu -> mu so callbacks can inspect mu safely and stale
 	// connecting transitions cannot overwrite newer live or idle state.
@@ -371,6 +375,8 @@ func (r *Receiver) Teardown(remote string, body []byte) {
 		if owner && r.audioRx != nil {
 			r.audioRx.ResetStream()
 			r.audioBound, r.audioBind = false, nil
+			// The track that announced the metadata has ended.
+			r.clearNowPlayingLocked()
 			fx.audioReset = true
 			if r.liveSource == "audio" {
 				r.liveSource = ""
@@ -449,6 +455,7 @@ func (r *Receiver) dropMediaLocked() mediaEffects {
 	r.preparedSession, r.videoSession = 0, 0
 	r.liveSource = ""
 	r.audioBound, r.audioBind = false, nil
+	r.clearNowPlayingLocked()
 	return fx
 }
 
@@ -542,6 +549,8 @@ func (r *Receiver) handleMirrorDisconnected(session uint64) {
 	}
 	if r.clearClientLocked() {
 		fx.clientCleared = true
+		// The sender is gone, so its announced track is stale.
+		r.clearNowPlayingLocked()
 	}
 	if clean {
 		r.recordStateLocked(StatusIdle, "disconnected")

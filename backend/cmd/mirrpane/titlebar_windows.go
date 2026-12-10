@@ -26,13 +26,15 @@ const (
 	dwmwaTextColor            = 36
 )
 
-// applyTitleBarColors paints the native caption in the app's paper ground so a
-// Windows accent colour does not put a coloured bar over the warm UI. The
-// window appears on the main loop's next turn, so it retries briefly.
-func applyTitleBarColors() {
+// applyTitleBarColors paints the native caption in the app's ground colour so a
+// Windows accent colour does not put a coloured bar over the warm UI. caption
+// and text are 0x00BBGGRR words; dark flips the system's own dark-caption
+// handling (close-button glyphs, hover fills). The window appears on the main
+// loop's next turn, so it retries briefly.
+func applyTitleBarColors(caption, text uint32, dark bool) {
 	go func() {
 		for range 40 {
-			if setTitleBarColorsOnce() {
+			if setTitleBarColorsOnce(caption, text, dark) {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)
@@ -40,16 +42,19 @@ func applyTitleBarColors() {
 	}()
 }
 
-func setTitleBarColorsOnce() bool {
+func setTitleBarColorsOnce(caption, text uint32, dark bool) bool {
 	hwnd := findOwnWindow()
 	if hwnd == 0 {
 		return false
 	}
-	dwmSetColor(hwnd, dwmwaCaptionColor, 0xE7EFF2) // #F2EFE7 as 0x00BBGGRR
-	dwmSetColor(hwnd, dwmwaBorderColor, 0xE7EFF2)
-	dwmSetColor(hwnd, dwmwaTextColor, 0x1A1F22) // #221F1A
-	dark := int32(0)
-	dwmSet(hwnd, dwmwaUseImmersiveDarkMode, unsafe.Pointer(&dark), unsafe.Sizeof(dark))
+	dwmSetColor(hwnd, dwmwaCaptionColor, caption)
+	dwmSetColor(hwnd, dwmwaBorderColor, caption)
+	dwmSetColor(hwnd, dwmwaTextColor, text)
+	darkFlag := int32(0)
+	if dark {
+		darkFlag = 1
+	}
+	dwmSet(hwnd, dwmwaUseImmersiveDarkMode, unsafe.Pointer(&darkFlag), unsafe.Sizeof(darkFlag))
 	return true
 }
 

@@ -115,9 +115,25 @@ type apiState struct {
 	AudioSourceDrops     uint64 `json:"audioSourceDrops"`
 	AudioControlRTPDrops uint64 `json:"audioControlRtpDrops"`
 
+	// nowPlaying is the track the owning sender announced for an audio stream.
+	// The picture itself is served by /api/artwork, keyed by ArtworkID, so the
+	// polled state stays small.
+	NowPlaying *apiNowPlaying `json:"nowPlaying,omitempty"`
+
 	// Android is the optional scrcpy session's state. Source is "android"
 	// while that session owns the display.
 	Android *apiAndroid `json:"android,omitempty"`
+}
+
+// apiNowPlaying mirrors receiver.NowPlayingInfo for the UI.
+type apiNowPlaying struct {
+	Title       string `json:"title"`
+	Artist      string `json:"artist"`
+	Album       string `json:"album"`
+	AlbumArtist string `json:"albumArtist,omitempty"`
+	Genre       string `json:"genre,omitempty"`
+	ArtworkID   string `json:"artworkId,omitempty"`
+	ArtworkType string `json:"artworkType,omitempty"`
 }
 
 // firstNonEmpty returns the first value that has content.
@@ -152,4 +168,6 @@ type receiverControl interface {
 	RejectSender(string) error
 	AudioLateDropped() uint64
 	AudioDiagnostics() audio.Diagnostics
+	NowPlaying() receiver.NowPlayingInfo
+	Artwork() ([]byte, string)
 }

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -9,6 +12,46 @@ import (
 
 	"github.com/egoist/mygo/ui"
 )
+
+// demoCover paints a record-sleeve-like diagonal wash (seal red into ochre)
+// and decodes it the way the app decodes a sender's artwork.
+func demoCover(t *testing.T) ui.ImageSource {
+	t.Helper()
+	const n = 240
+	img := image.NewRGBA(image.Rect(0, 0, n, n))
+	for y := 0; y < n; y++ {
+		for x := 0; x < n; x++ {
+			f := float64(x+y) / (2 * n)
+			img.Set(x, y, color.RGBA{
+				R: uint8(122 + 90*f),
+				G: uint8(48 + 44*f),
+				B: uint8(36 + 26*f),
+				A: 255,
+			})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	src, err := ui.DecodeImage(buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return src
+}
+
+// demoNowPlaying is the track the audio-only previews announce.
+func demoNowPlaying() *NowPlayingState {
+	return &NowPlayingState{
+		Title:       "晴天",
+		Artist:      "周杰倫",
+		Album:       "葉惠美",
+		AlbumArtist: "周杰倫",
+		ArtworkID:   "demo-cover-1",
+		ArtworkType: "image/png",
+	}
+}
 
 // TestRenderUIPreviews draws the app's screens to PNG files without opening a
 // window, for design review. Set MIRRPANE_UI_PREVIEW to an output directory
@@ -98,7 +141,9 @@ func TestRenderUIPreviews(t *testing.T) {
 	render("06-live-audio-only", 1280, 800, func(a *mirrpaneApp) {
 		st := liveState()
 		st.Reason = "audio"
+		st.NowPlaying = demoNowPlaying()
 		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+		a.nowArtwork = demoCover(t)
 	})
 	render("07-interrupted", 1280, 800, func(a *mirrpaneApp) {
 		st := liveState()
@@ -121,8 +166,10 @@ func TestRenderUIPreviews(t *testing.T) {
 	render("11-hud", 1280, 800, func(a *mirrpaneApp) {
 		st := liveState()
 		st.Reason = "audio"
+		st.NowPlaying = demoNowPlaying()
 		a.prefs.ShowHud = true
 		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+		a.nowArtwork = demoCover(t)
 	})
 	render("12-settings-graphics", 1280, 800, func(a *mirrpaneApp) {
 		st := waitingState()
@@ -198,6 +245,42 @@ func TestRenderUIPreviews(t *testing.T) {
 		a.moreMenuOpen = true
 	})
 	render("23-live-mid", 960, 640, func(a *mirrpaneApp) {
+		st := liveState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+
+	// The dark appearance: the same screens in the 墨紙 inversion.
+	renderDark := func(name string, w, h int, setup func(a *mirrpaneApp)) {
+		t.Helper()
+		a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+		a.demo = true
+		a.barVisible = true
+		setup(a)
+		a.applyAppearance(true)
+		savePreview(t, a, name, w, h)
+	}
+	renderDark("24-waiting-dark", 1280, 800, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+	})
+	renderDark("25-live-dark", 1280, 800, func(a *mirrpaneApp) {
+		st := liveState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+	renderDark("26-audio-dark", 1280, 800, func(a *mirrpaneApp) {
+		st := liveState()
+		st.Reason = "audio"
+		st.NowPlaying = demoNowPlaying()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+		a.nowArtwork = demoCover(t)
+	})
+	renderDark("27-settings-dark", 1280, 800, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+		a.openSettings()
+		a.settingsTab = 2
+	})
+	renderDark("28-live-dark-mid", 960, 640, func(a *mirrpaneApp) {
 		st := liveState()
 		a.snap = Snapshot{Phase: PhaseLive, State: &st}
 	})

@@ -4,44 +4,118 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// MirrPane's 宣紙 (paper) palette: a warm paper ground, ink text and hairlines,
-// one 硃砂 (seal) red for the brand mark, selection and the single primary
-// action, and quiet semantic lamps. Faces are opaque paper — no glass, no
-// gradients, no glows — and the corners are small, like a printed page.
+// MirrPane's palette: 宣紙 (paper) in light, its 墨紙 (ink paper) inversion in
+// dark — a warm ground, ink text and hairlines, one 硃砂 (seal) red for the
+// brand mark, selection and the single primary action, and quiet semantic
+// lamps. Faces are opaque, there is no glass, gradients or glows, and the
+// corners are small, like a printed page.
+//
+// The tokens below are pointers into the active appearance: useLightPalette or
+// useDarkPalette writes them from the two value tables, and every screen reads
+// them while it builds, so a switch shows from the next frame.
 var (
-	colGround       = ui.Hex("#F2EFE7")
-	colStage        = ui.Hex("#F2EFE7")
-	colWell         = ui.Hex("#E6E1D3")
-	colSurface      = ui.Hex("#F7F4EC")
-	colSurfaceSolid = ui.Hex("#F7F4EC")
-	colPanel        = ui.Hex("#F5F1E7")
-	colSurfaceHi    = ui.Hex("#EAE5D7")
-	colSurfacePr    = ui.Hex("#DDD6C4")
-	colBorder       = ui.RGBA(34, 31, 26, 0.20)
-	colModalBorder  = ui.RGBA(34, 31, 26, 0.24)
-	colHairline     = ui.RGBA(34, 31, 26, 0.12)
-	colInk          = ui.Hex("#221F1A")
-	colSecondary    = ui.Hex("#4F4A40")
-	colMuted        = ui.Hex("#7C766A")
-	colFaint        = ui.Hex("#A39C8E")
-	colAccent       = ui.Hex("#B5432A")
-	colAccentHov    = ui.Hex("#C65436")
-	colAccentPrs    = ui.Hex("#9C3822")
-	colAccentInk    = ui.Hex("#FFF6EC")
-	colOK           = ui.Hex("#4F6B3F")
-	colDanger       = ui.Hex("#A23325")
-	colWarn         = ui.Hex("#A8762B")
-	colGlass        = ui.Hex("#F7F4EC")
-	colHudBg        = ui.Hex("#F7F4EC")
-	colOverlayBg    = ui.Hex("#F7F4EC")
-	colStageWell    = ui.RGBA(34, 31, 26, 0.045)
-	colCardBg       = ui.Hex("#F7F4EC")
-	colHover        = ui.RGBA(34, 31, 26, 0.06)
-	colMenuBg       = ui.Hex("#F7F4EC")
-	// colInkHover and colInkPressed lift and sink the ink primary button.
-	colInkHover   = ui.Hex("#3A342A")
-	colInkPressed = ui.Hex("#16130F")
+	colGround, colStage, colWell                 ui.Color
+	colSurface, colSurfaceSolid, colPanel        ui.Color
+	colSurfaceHi, colSurfacePr                   ui.Color
+	colBorder, colModalBorder, colHairline       ui.Color
+	colRule                                      ui.Color
+	colInk, colSecondary, colMuted, colFaint     ui.Color
+	colAccent, colAccentHov, colAccentPrs        ui.Color
+	colAccentInk                                 ui.Color
+	colOK, colDanger, colWarn                    ui.Color
+	colGlass, colHudBg, colOverlayBg             ui.Color
+	colStageWell, colCardBg, colHover, colMenuBg ui.Color
+	colInkHover, colInkPressed, colInkInverse    ui.Color
+	colShadowSoft, colShadow, colScrim           ui.Color
 )
+
+// palette is one appearance's token values.
+type palette struct {
+	ground, stage, well          ui.Color
+	surface, surfaceSolid, panel ui.Color
+	surfaceHi, surfacePr         ui.Color
+	border, modalBorder          ui.Color
+	hairline, rule               ui.Color
+	ink, secondary, muted, faint ui.Color
+	accent, accentHov, accentPrs ui.Color
+	accentInk                    ui.Color
+	ok, danger, warn             ui.Color
+	glass, hudBg, overlayBg      ui.Color
+	stageWell, cardBg            ui.Color
+	hover, menuBg                ui.Color
+	inkHover, inkPressed         ui.Color
+	inkInverse                   ui.Color
+	shadowSoft, shadow, scrim    ui.Color
+}
+
+var lightPalette = palette{
+	ground: ui.Hex("#F2EFE7"), stage: ui.Hex("#F2EFE7"),
+	well:    ui.Hex("#E6E1D3"),
+	surface: ui.Hex("#F7F4EC"), surfaceSolid: ui.Hex("#F7F4EC"), panel: ui.Hex("#F5F1E7"),
+	surfaceHi: ui.Hex("#EAE5D7"), surfacePr: ui.Hex("#DDD6C4"),
+	border: ui.RGBA(34, 31, 26, 0.20), modalBorder: ui.RGBA(34, 31, 26, 0.24),
+	hairline: ui.RGBA(34, 31, 26, 0.12), rule: ui.RGBA(34, 31, 26, 0.16),
+	ink: ui.Hex("#221F1A"), secondary: ui.Hex("#4F4A40"),
+	muted: ui.Hex("#7C766A"), faint: ui.Hex("#A39C8E"),
+	accent: ui.Hex("#B5432A"), accentHov: ui.Hex("#C65436"), accentPrs: ui.Hex("#9C3822"),
+	accentInk: ui.Hex("#FFF6EC"),
+	ok:        ui.Hex("#4F6B3F"), danger: ui.Hex("#A23325"), warn: ui.Hex("#A8762B"),
+	glass: ui.Hex("#F7F4EC"), hudBg: ui.Hex("#F7F4EC"), overlayBg: ui.Hex("#F7F4EC"),
+	stageWell: ui.RGBA(34, 31, 26, 0.045),
+	cardBg:    ui.Hex("#F7F4EC"),
+	hover:     ui.RGBA(34, 31, 26, 0.06),
+	menuBg:    ui.Hex("#F7F4EC"),
+	// The ink primary button: fill, hover, press, and the text on it.
+	inkHover: ui.Hex("#3A342A"), inkPressed: ui.Hex("#16130F"), inkInverse: ui.Hex("#FFF6EC"),
+	shadowSoft: ui.RGBA(20, 16, 10, 0.22), shadow: ui.RGBA(20, 16, 10, 0.36),
+	scrim: ui.RGBA(26, 21, 14, 0.45),
+}
+
+var darkPalette = palette{
+	ground: ui.Hex("#16130E"), stage: ui.Hex("#16130E"),
+	well:    ui.Hex("#100D09"),
+	surface: ui.Hex("#1F1B15"), surfaceSolid: ui.Hex("#1F1B15"), panel: ui.Hex("#221E17"),
+	surfaceHi: ui.Hex("#2B251C"), surfacePr: ui.Hex("#352D22"),
+	border: ui.RGBA(237, 231, 217, 0.18), modalBorder: ui.RGBA(237, 231, 217, 0.26),
+	hairline: ui.RGBA(237, 231, 217, 0.12), rule: ui.RGBA(237, 231, 217, 0.18),
+	ink: ui.Hex("#EDE7D9"), secondary: ui.Hex("#CFC7B5"),
+	muted: ui.Hex("#A79E8C"), faint: ui.Hex("#6F685B"),
+	accent: ui.Hex("#C65436"), accentHov: ui.Hex("#D5673F"), accentPrs: ui.Hex("#A8432A"),
+	accentInk: ui.Hex("#FFF3E6"),
+	ok:        ui.Hex("#8FAE74"), danger: ui.Hex("#D97A64"), warn: ui.Hex("#D0A155"),
+	glass: ui.Hex("#201C16"), hudBg: ui.Hex("#201C16"), overlayBg: ui.Hex("#201C16"),
+	stageWell: ui.RGBA(237, 231, 217, 0.05),
+	cardBg:    ui.Hex("#201C16"),
+	hover:     ui.RGBA(237, 231, 217, 0.07),
+	menuBg:    ui.Hex("#201C16"),
+	// The primary button turns the page over: paper fill, ink text.
+	inkHover: ui.Hex("#F5EFE2"), inkPressed: ui.Hex("#D9D1BE"), inkInverse: ui.Hex("#1B1712"),
+	shadowSoft: ui.RGBA(0, 0, 0, 0.40), shadow: ui.RGBA(0, 0, 0, 0.55),
+	scrim: ui.RGBA(5, 4, 3, 0.55),
+}
+
+// usePalette writes the tokens from p.
+func usePalette(p palette) {
+	colGround, colStage, colWell = p.ground, p.stage, p.well
+	colSurface, colSurfaceSolid, colPanel = p.surface, p.surfaceSolid, p.panel
+	colSurfaceHi, colSurfacePr = p.surfaceHi, p.surfacePr
+	colBorder, colModalBorder = p.border, p.modalBorder
+	colHairline, colRule = p.hairline, p.rule
+	colInk, colSecondary, colMuted, colFaint = p.ink, p.secondary, p.muted, p.faint
+	colAccent, colAccentHov, colAccentPrs = p.accent, p.accentHov, p.accentPrs
+	colAccentInk = p.accentInk
+	colOK, colDanger, colWarn = p.ok, p.danger, p.warn
+	colGlass, colHudBg, colOverlayBg = p.glass, p.hudBg, p.overlayBg
+	colStageWell, colCardBg = p.stageWell, p.cardBg
+	colHover, colMenuBg = p.hover, p.menuBg
+	colInkHover, colInkPressed, colInkInverse = p.inkHover, p.inkPressed, p.inkInverse
+	colShadowSoft, colShadow, colScrim = p.shadowSoft, p.shadow, p.scrim
+}
+
+func useLightPalette() { usePalette(lightPalette) }
+func useDarkPalette()  { usePalette(darkPalette) }
+
+func init() { useLightPalette() }
 
 const (
 	fontDisplay = "Segoe UI Variable Display, Microsoft JhengHei UI"
@@ -60,8 +134,13 @@ const (
 	radiusModal   = 7
 )
 
-func mirrpaneTheme() *ui.Theme {
-	t := ui.LightTheme()
+func mirrpaneTheme(dark bool) *ui.Theme {
+	var t *ui.Theme
+	if dark {
+		t = ui.DarkTheme()
+	} else {
+		t = ui.LightTheme()
+	}
 	t.Background = colGround
 	// Controls sit on the card face; wells are the recessed step below it.
 	t.Surface = colSurfaceSolid
@@ -78,15 +157,16 @@ func mirrpaneTheme() *ui.Theme {
 	t.Danger = colDanger
 	t.Warning = colWarn
 	t.Success = colOK
-	t.Selection = ui.RGBA(181, 67, 42, 0.22)
-	t.Focus = ui.RGBA(181, 67, 42, 0.60)
+	t.Selection = colAccent.Alpha(0.22)
+	t.Focus = colAccent.Alpha(0.60)
 	t.FocusRingWidth = 2
 	t.FocusRingOffset = 1
-	// Toasts and tooltips turn the page over: ink ground, paper text.
+	// Toasts and tooltips turn the page over: ink ground, the text that
+	// reads on it.
 	t.Inverse = colInk
-	t.InverseText = colAccentInk
-	t.Scrollbar = ui.RGBA(34, 31, 26, 0.28)
-	t.ScrollbarStyle = ui.ScrollbarStyle{ThumbWidth: 5, Thumb: ui.RGBA(34, 31, 26, 0.28), Hover: ui.RGBA(34, 31, 26, 0.46)}
+	t.InverseText = colInkInverse
+	t.Scrollbar = colInk.Alpha(0.28)
+	t.ScrollbarStyle = ui.ScrollbarStyle{ThumbWidth: 5, Thumb: colInk.Alpha(0.28), Hover: colInk.Alpha(0.46)}
 	t.Radius = radiusControl
 	t.Spacing = 4
 	t.Font = fontText
@@ -236,7 +316,7 @@ func primaryButton(c *ui.Context, key any, ic *ui.SVG, label string, onClick fun
 	} else if b.Hovered() {
 		fill = colInkHover
 	}
-	b.Background(fill).TextColor(colAccentInk)
+	b.Background(fill).TextColor(colInkInverse)
 	b.Children(func() {
 		ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
 			if ic != nil {
@@ -343,14 +423,14 @@ func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 
 // vrule separates groups of controls in the live capsule.
 func vrule(c *ui.Context) {
-	ui.Box(c).Width(1).Height(18).Background(ui.RGBA(34, 31, 26, 0.16)).MarginX(3)
+	ui.Box(c).Width(1).Height(18).Background(colRule).MarginX(3)
 }
 
 // menuPanel styles a popover menu's panel: a paper card just above the page.
 func menuPanel(panel ui.Element) {
 	panel.Padding(6).Gap(2).Radius(radiusMenu).Background(colMenuBg).
 		Border(1, colModalBorder).
-		Shadow(0, 12, 32, 0, ui.RGBA(28, 22, 14, 0.22))
+		Shadow(0, 12, 32, 0, colShadowSoft)
 }
 
 // menuItem is one row of a popover menu.
@@ -458,7 +538,7 @@ func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, active
 func card(c *ui.Context, width float32) ui.Element {
 	return ui.Column(c).Width(width).Padding(26, 28).Gap(20).Radius(radiusCard).
 		Background(colSurface).Border(1, colBorder).
-		Shadow(0, 1, 2, 0, ui.RGBA(34, 31, 26, 0.06))
+		Shadow(0, 1, 2, 0, colShadowSoft)
 }
 
 // well is a recessed container: a step below the card face.
