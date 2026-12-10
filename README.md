@@ -4,6 +4,8 @@
 
 **繁體中文** | [English](README.en.md)
 
+[![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mirrpane)
+
 **Windows AirPlay 螢幕鏡像接收器** — 基於 **Go + FFmpeg D3D11VA + MyGo** 打造，以原生桌面介面將 Windows 電腦變成 iPhone / iPad 的無線外接顯示器。提供免管理員的使用者安裝檔，以及整包解壓即用的便攜版；便攜版不寫入系統登錄檔、無需額外安裝執行期環境。
 
 - **授權條款**：[GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
