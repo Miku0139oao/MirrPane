@@ -899,10 +899,12 @@ func (s *Sidecar) AndroidDevices() ([]AndroidDevice, error) {
 }
 
 // AndroidConnect starts a scrcpy session; the UI follows its phase through
-// the polled receiver state.
-func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int) error {
+// the polled receiver state. keepActive asks the server to keep the device
+// awake for the session (the user's 連線期間保持手機清醒 setting).
+func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int, keepActive bool) error {
 	err := s.requestJSON(http.MethodPost, "/api/android/connect", map[string]any{
 		"serial": serial, "maxSize": maxSize, "maxFps": maxFPS, "bitRate": bitRate,
+		"keepActive": keepActive,
 	}, nil, 6*time.Second)
 	s.triggerPoll()
 	return err

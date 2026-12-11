@@ -377,20 +377,22 @@ func apiHandler(
 				return
 			}
 			var req struct {
-				Serial  string `json:"serial"`
-				MaxSize int    `json:"maxSize"`
-				MaxFPS  int    `json:"maxFps"`
-				BitRate int    `json:"bitRate"`
+				Serial     string `json:"serial"`
+				MaxSize    int    `json:"maxSize"`
+				MaxFPS     int    `json:"maxFps"`
+				BitRate    int    `json:"bitRate"`
+				KeepActive bool   `json:"keepActive"`
 			}
 			if !decodeAPIJSON(w, r, &req) {
 				return
 			}
 			opt := scrcpy.Options{
-				MaxSize: req.MaxSize,
-				Audio:   true,
-				MaxFPS:  req.MaxFPS,
-				BitRate: req.BitRate,
-				Logf:    func(format string, args ...any) { log.Printf("android: "+format, args...) },
+				MaxSize:    req.MaxSize,
+				Audio:      true,
+				MaxFPS:     req.MaxFPS,
+				BitRate:    req.BitRate,
+				KeepActive: req.KeepActive,
+				Logf:       func(format string, args ...any) { log.Printf("android: "+format, args...) },
 			}
 			if err := am.Connect(req.Serial, opt); err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)

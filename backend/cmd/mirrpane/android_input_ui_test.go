@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -108,7 +109,8 @@ func TestAndroidStillScreenShowsStill(t *testing.T) {
 }
 
 // A blanked Android panel still names the live session and offers to light
-// the screen again from the same toolbar.
+// the screen again: from the toolbar when the capsule is wide, and from the
+// More menu when the 900-DIP fixture folds the navigation controls.
 func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 	a, view := androidLiveTestApp(t)
 	st := *a.snap.State
@@ -121,14 +123,95 @@ func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 	if !view.HasText("熄屏") {
 		t.Fatalf("the toolbar did not name the blanked panel: %v", view.Texts())
 	}
+
 	// Ctrl+O drives the same toggle; the demo guard answers on the toast.
 	view.Key(ui.Ctrl, ui.KeyO)
 	view.Frame()
 	if !view.HasText("預覽模式無法使用熄屏操控") {
 		t.Fatalf("Ctrl+O did not reach the screen-off toggle: %v", view.Texts())
 	}
+	// Let the toast expire so each later check proves a fresh action.
+	view.Advance(5 * time.Second)
+	view.Frame()
+	if view.HasText("預覽模式無法使用熄屏操控") {
+		t.Fatalf("the toggle toast did not expire: %v", view.Texts())
+	}
+
+	// The compact bar folds the navigation controls; the wake action must be
+	// wired there, not merely painted.
+	if err := view.Click("更多"); err != nil {
+		t.Fatalf("the compact toolbar lost its More button: %v", err)
+	}
+	view.Frame()
+	if err := view.Click("點亮手機螢幕"); err != nil {
+		t.Fatalf("the wake control was not in the More menu: %v", err)
+	}
+	if !view.HasText("預覽模式無法使用熄屏操控") {
+		t.Fatalf("the More row is not wired to the toggle: %v", view.Texts())
+	}
+	view.Advance(5 * time.Second)
+	view.Frame()
+	if view.HasText("預覽模式無法使用熄屏操控") {
+		t.Fatalf("the toggle toast did not expire: %v", view.Texts())
+	}
+
+	// A wide window keeps the dedicated toolbar button; it must be wired too.
+	view.SetSize(1280, 800)
+	view.Frame()
 	if err := view.Click("點亮手機螢幕 (Ctrl+O)"); err != nil {
-		t.Fatalf("the wake control was not in the toolbar: %v", err)
+		t.Fatalf("the wide toolbar lost its wake button: %v", err)
+	}
+	if !view.HasText("預覽模式無法使用熄屏操控") {
+		t.Fatalf("the toolbar button is not wired to the toggle: %v", view.Texts())
+	}
+}
+
+// The Android capsule's five navigation controls need ~940 DIP; below that
+// they fold into More so the meta line keeps its full text. Before the fold
+// threshold was raised, the dedicated screen-off button squeezed the "· 熄屏"
+// tag out of the 860–940 band's meta line.
+func TestAndroidBarFoldsNavBelow940(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.barVisible = true
+	st := defaultReceiverState()
+	st.Status = "live"
+	st.Source = "android"
+	st.Sender = "Pixel 9 Pro XL"
+	st.Width, st.Height = 1080, 2400
+	st.FPS = 60
+	st.Android = &AndroidState{Phase: "live", Serial: "R58M12345", Device: "Pixel 9 Pro XL",
+		Width: 1080, Height: 2400, Audio: true, DisplayOff: true}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+
+	meta := "1080x2400 · 60 fps · Android · 熄屏"
+	view := ui.NewTester(a.view, 939, 540)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
+		t.Fatal("the capsule kept the screen-off button below 940 DIP")
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "更多"); !ok {
+		t.Fatalf("the compact Android capsule lost its More button: %v", view.Texts())
+	}
+	compactRect, ok := view.Find(meta)
+	if !ok {
+		t.Fatalf("the meta line lost the screen-off tag: %v", view.Texts())
+	}
+
+	view.SetSize(1280, 800)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
+		t.Fatalf("the wide capsule lost its screen-off button: %v", view.Texts())
+	}
+	wideRect, ok := view.Find(meta)
+	if !ok {
+		t.Fatalf("the wide meta line lost the screen-off tag: %v", view.Texts())
+	}
+	// The wide capsule has room to spare, so its width is the line's natural
+	// width; the folded layout must not lay the tag out any narrower.
+	if compactRect.W < wideRect.W-1 {
+		t.Fatalf("the meta line squeezes the screen-off tag below 940 DIP: %.1f DIP compact vs %.1f DIP natural",
+			compactRect.W, wideRect.W)
 	}
 }
 

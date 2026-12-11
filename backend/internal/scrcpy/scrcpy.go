@@ -30,17 +30,26 @@ const ServerVersion = "5.0.1"
 const (
 	deviceServerPath = "/data/local/tmp/scrcpy-server.jar"
 	socketPrefix     = "scrcpy_"
+
+	// panelWriteTimeout bounds the display-power control message. A wedged
+	// control socket must never hold Session.Close (and the receiver's Stop)
+	// hostage: the v5.0.1 server's CleanUp restores the panel on clean
+	// shutdown, so abandoning a timed-out restore loses nothing.
+	panelWriteTimeout = time.Second
 )
 
 // Options configures a scrcpy v5.0.1 mirroring session.
 type Options struct {
-	Serial   string // adb serial from Devices
-	MaxSize  int    // 0 = device native
-	MaxFPS   int    // 0 = unlimited
-	BitRate  int    // bits/s, 0 = scrcpy default
-	Audio    bool   // request raw PCM audio (48 kHz stereo s16le)
-	LogLevel string // "" = info
-	Logf     func(string, ...any)
+	Serial  string // adb serial from Devices
+	MaxSize int    // 0 = device native
+	MaxFPS  int    // 0 = unlimited
+	BitRate int    // bits/s, 0 = scrcpy default
+	Audio   bool   // request raw PCM audio (48 kHz stereo s16le)
+	// KeepActive asks the server to signal user activity periodically so the
+	// device does not fall asleep from its screen timeout while mirroring.
+	KeepActive bool
+	LogLevel   string // "" = info
+	Logf       func(string, ...any)
 }
 
 // VideoPacket represents one H.264 Annex-B packet emitted by the scrcpy server.
@@ -283,7 +292,10 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 	return sess, nil
 }
 
-func newSessionFromConns(videoConn, controlConn net.Conn, info Info) *Session {
+// NewSessionWithConns builds a session over already-open video and control
+// connections with the given stream metadata. Start normally creates these
+// itself; the constructor exists for embedding and tests.
+func NewSessionWithConns(videoConn, controlConn net.Conn, info Info) *Session {
 	sess := &Session{
 		videoConn:   videoConn,
 		videoReader: bufio.NewReaderSize(videoConn, 64*1024),
@@ -368,7 +380,9 @@ func (s *Session) Control() *Controller {
 // SetDisplayPower blanks or restores the device panel while the session keeps
 // running: video keeps streaming and injected input keeps working with the
 // panel off. The server restores the panel when the session ends, and Close
-// asks for it explicitly as well.
+// asks for it explicitly as well. The write is bounded (see panelWriteTimeout)
+// so a stalled control socket cannot pin displayMu — and with it Close —
+// forever.
 func (s *Session) SetDisplayPower(on bool) error {
 	s.displayMu.Lock()
 	defer s.displayMu.Unlock()
@@ -379,7 +393,15 @@ func (s *Session) SetDisplayPower(on bool) error {
 	if s.controller == nil {
 		return errors.New("scrcpy: session has no control channel")
 	}
-	if err := s.controller.SetDisplayPower(on); err != nil {
+	if s.controlConn != nil {
+		_ = s.controlConn.SetWriteDeadline(time.Now().Add(panelWriteTimeout))
+	}
+	err := s.controller.SetDisplayPower(on)
+	if s.controlConn != nil {
+		// Clear the deadline so ordinary input injection is not bound by it.
+		_ = s.controlConn.SetWriteDeadline(time.Time{})
+	}
+	if err != nil {
 		return err
 	}
 	s.displayOff.Store(!on)
@@ -444,8 +466,12 @@ func (s *Session) Close() error {
 		s.closed.Store(true)
 		// Turn the panel back on before tearing the sockets down. The server's
 		// cleanup process also restores it when the session dies, but asking
-		// first keeps the screen on as soon as the user disconnects.
+		// first keeps the screen on as soon as the user disconnects. The write
+		// is bounded so a stalled socket cannot block Close indefinitely.
 		if s.displayOff.Swap(false) && s.controller != nil {
+			if s.controlConn != nil {
+				_ = s.controlConn.SetWriteDeadline(time.Now().Add(panelWriteTimeout))
+			}
 			_ = s.controller.SetDisplayPower(true)
 		}
 		s.displayMu.Unlock()
@@ -578,10 +604,12 @@ func buildServerArgs(opt Options, scidHex, logLevel string) []string {
 		"audio=" + strconv.FormatBool(opt.Audio),
 		"control=true",
 		"tunnel_forward=true",
+	}
+	if opt.KeepActive {
 		// Signal user activity every few seconds so the phone does not fall
 		// asleep from its screen timeout while the user operates it from the
 		// PC — essential once the panel is blanked by "screen off" mode.
-		"keep_active=true",
+		args = append(args, "keep_active=true")
 	}
 	if opt.Audio {
 		// Raw PCM keeps the receiver free of a second audio decoder: scrcpy

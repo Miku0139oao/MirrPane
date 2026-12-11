@@ -899,8 +899,9 @@ func (a *mirrpaneApp) connectAndroid(serial string) {
 		return
 	}
 	a.androidErr = ""
+	keepActive := a.prefs.AndroidKeepAwake
 	go func() {
-		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0); err != nil {
+		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0, keepActive); err != nil {
 			a.toastAsync("連接 Android 失敗：" + err.Error())
 		}
 	}()
@@ -2172,7 +2173,10 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	media := audioOnly(st)
 	android := a.androidLive()
 	compact := viewW < 720
-	narrowAndroid := android && !compact && viewW < 860
+	// Five navigation controls (Back, Home, Recents, Rotate and screen-off)
+	// plus the meta text need ~940 DIP; below that they fold into More, which
+	// also keeps "· 熄屏" from being the ellipsis'd tail of the meta line.
+	narrowAndroid := android && !compact && viewW < 940
 	showMore := compact || narrowAndroid
 	if !showMore {
 		// The More button is not built in wide layouts; an open popover whose
@@ -3443,6 +3447,16 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 				})
 			})
 		})
+	}
+
+	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	sectionLabel(c, "Android 鏡像")
+	keepAwake := a.prefs.AndroidKeepAwake
+	if switchRow(c, "set-keep-awake", "連線期間保持手機清醒",
+		"鏡像期間避免手機因螢幕逾時休眠；變更於下一次 Android 連線生效", &keepAwake) {
+		next := a.prefs
+		next.AndroidKeepAwake = keepAwake
+		a.savePrefs(next)
 	}
 }
 

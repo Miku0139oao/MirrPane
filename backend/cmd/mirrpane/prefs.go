@@ -30,6 +30,9 @@ type UIPrefs struct {
 	Volume         float64 `json:"volume"`
 	CheckUpdates   bool    `json:"checkUpdates"`
 	SkippedUpdate  string  `json:"skippedUpdate"`
+	// AndroidKeepAwake asks the scrcpy server to keep the phone awake while
+	// an Android session runs (keep_active); on by default.
+	AndroidKeepAwake bool `json:"androidKeepAwake"`
 }
 
 var (
@@ -42,19 +45,20 @@ var (
 // DefaultUIPrefs returns the canonical default frontend preferences.
 func DefaultUIPrefs() UIPrefs {
 	return UIPrefs{
-		Appearance:     "system",
-		FilterQuality:  "medium",
-		Brightness:     0.0,
-		Contrast:       1.0,
-		Saturation:     1.0,
-		FlipHorizontal: false,
-		FillViewport:   false,
-		ShowHud:        false,
-		HudCorner:      "bottomLeft",
-		BarHideSeconds: 2,
-		Muted:          false,
-		Volume:         1.0,
-		CheckUpdates:   true,
+		Appearance:       "system",
+		FilterQuality:    "medium",
+		Brightness:       0.0,
+		Contrast:         1.0,
+		Saturation:       1.0,
+		FlipHorizontal:   false,
+		FillViewport:     false,
+		ShowHud:          false,
+		HudCorner:        "bottomLeft",
+		BarHideSeconds:   2,
+		Muted:            false,
+		Volume:           1.0,
+		CheckUpdates:     true,
+		AndroidKeepAwake: true,
 	}
 }
 
@@ -161,6 +165,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["skippedUpdate"].(string); ok {
 		p.SkippedUpdate = v
+	}
+	if v, ok := raw["androidKeepAwake"].(bool); ok {
+		p.AndroidKeepAwake = v
 	}
 	return p.Sanitize()
 }
