@@ -138,8 +138,11 @@ Any of these:
 | Toolbar “Home” | Home |
 | Toolbar “▣” | Recents |
 | Toolbar “↻” | Rotate the phone |
+| Toolbar “screen-slash” | Screen-off control: blank the phone panel while mirroring and input keep working (`Ctrl+O`) |
 
-- In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys fold into the **More (⋯)** menu at the far right of the toolbar.
+- **Screen-off control**: the toolbar's screen-slash icon (or `Ctrl+O`) blanks the phone panel through display power (SurfaceControl) rather than a POWER press, so the device stays awake and unlocked while the mirror stream, mouse, wheel and keyboard input all keep working. Press it again (or `Ctrl+O`) to light the screen. During a session the receiver signals user activity periodically by default so the phone does not sleep on its screen timeout; turn that off in **Settings → General → Android mirroring → Keep the phone awake while connected** (applies to the next connection). The panel is restored automatically on disconnect or exit; if the connection drops abruptly (unplugged cable or lost network) before the restore lands, press the phone's power button once.
+
+- In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys and screen-off control fold into the **More (⋯)** menu at the far right of the toolbar.
 - Android audio (Android 11+) plays as 48 kHz stereo through the default Windows output; volume, mute and the anti-jitter buffer are shared with AirPlay.
 - Android text input currently forwards only navigation keys (arrows, Enter, Backspace, Tab, Esc); **letters and IME typing are not supported yet**. Type directly on the phone when needed.
 - To end an Android session: the power button at the far right of the toolbar, or **Android 裝置 → Disconnect**.
@@ -168,7 +171,8 @@ The toolbar hides after 2 seconds without pointer movement; move the pointer to 
 
 | Control | Meaning |
 | :--- | :--- |
-| Sender · resolution · fps | Current source and stream state; Android adds “· Android” |
+| Sender · resolution · fps | Current source and stream state; Android adds “· Android”, and screen-off control adds “· screen-off” |
+| Android navigation keys | While Android is connected the left side of the toolbar offers Back, Home, Recents, Rotate and screen-off control; on narrower windows they fold into More |
 | Speaker + slider | Mute and volume (`M` toggles mute) |
 | Camera | Snapshot (`Ctrl+S`) into `screenshots\` |
 | Display icon | “Display” menu: rotate, flip, fill, performance HUD |
@@ -248,6 +252,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 | `Ctrl+L` | Logs |
 | `Ctrl+S` | Snapshot (while mirroring) |
 | `Ctrl+D` | Disconnect (while mirroring) |
+| `Ctrl+O` | Screen-off / screen-on toggle (while Android mirroring) |
 | `R` | Rotate 90° |
 | `H` | Flip horizontally |
 | `Z` | Fill the window |
