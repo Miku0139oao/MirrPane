@@ -74,6 +74,8 @@ func TestPaletteTextContrast(t *testing.T) {
 			{"faint on card", p.faint, p.cardBg},
 			{"faint on hovered menu row", p.faint, p.surfaceHi},
 			{"ink inverse on ink", p.inkInverse, p.ink},
+			{"toast action on ink", p.toastAction, p.ink},
+			{"toast action on hovered ink", p.toastAction, blend(p.inkInverse.Alpha(0.10), p.ink)},
 			// The Select draws its chosen row with theme.AccentText on
 			// theme.Accent, which this app maps to accentInk on accentFill.
 			{"accent ink on accent fill", p.accentInk, p.accentFill},
@@ -81,6 +83,7 @@ func TestPaletteTextContrast(t *testing.T) {
 			{"accent text on ground", p.accentText, p.ground},
 			{"accent text pill on surface", p.accentText, pillFace(p.accentText, surface)},
 			{"accent text pill on overlay", p.accentText, pillFace(p.accentText, p.overlayBg)},
+			{"accent text pill on well", p.accentText, pillFace(p.accentText, p.well)},
 			{"danger on surface", p.danger, surface},
 			{"danger on ground", p.danger, p.ground},
 			{"danger on danger button", p.danger, blend(p.danger.Alpha(0.06), surface)},
