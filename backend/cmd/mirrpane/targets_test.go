@@ -108,10 +108,31 @@ func guardScreens() []guardScreen {
 				{Name: "adb-2", Type: mdnsConnectType, Address: "192.168.1.60:5555"},
 			}
 		}},
+		{name: "android-modal-connect", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+			waiting(a)
+			a.showAndroid = true
+			a.androidWirelessTab = 1
+			a.androidMdns = []AndroidMdnsService{
+				{Name: "adb-2", Type: mdnsConnectType, Address: "192.168.1.60:5555"},
+			}
+		}},
 		{name: "android-error", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
 			waiting(a)
 			a.showAndroid = true
 			a.androidErr = "找不到 adb.exe：請安裝 Android Platform Tools"
+		}},
+		{name: "settings-confirm", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+			waiting(a)
+			a.openSettings()
+			a.settingsConfirm = "reset-id"
+		}},
+		{name: "shortcuts-wide", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+			waiting(a)
+			a.openShortcuts()
+		}},
+		{name: "shortcuts-compact", w: 640, h: 420, setup: func(t *testing.T, a *mirrpaneApp) {
+			waiting(a)
+			a.openShortcuts()
 		}},
 		{name: "waiting-dark", w: 1000, h: 700, dark: true, setup: func(t *testing.T, a *mirrpaneApp) { waiting(a) }},
 		{name: "live-wide", w: 1280, h: 800, live: true, setup: func(t *testing.T, a *mirrpaneApp) { live(a) }},
@@ -131,6 +152,18 @@ func guardScreens() []guardScreen {
 			st.NowPlaying = demoNowPlaying()
 			a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
 			a.nowArtwork = demoCover(t)
+		}},
+		{name: "live-audio-hud", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+			st := guardLiveState()
+			st.Reason = "audio"
+			st.NowPlaying = demoNowPlaying()
+			a.prefs.ShowHud = true
+			a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+			a.nowArtwork = demoCover(t)
+		}},
+		{name: "toast-action", w: 1280, h: 800, live: true, setup: func(t *testing.T, a *mirrpaneApp) {
+			live(a)
+			a.pendingToastAction = &toastAction{msg: "已儲存截圖：snap.png", label: "開啟資料夾", folder: "C:\\temp"}
 		}},
 		{name: "interrupted", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
 			st := guardLiveState()
@@ -185,8 +218,7 @@ func screenTester(t *testing.T, sc guardScreen) (*ui.Tester, *int) {
 // every one carries an accessible name. Controls inside a scroll body are
 // measured with the body at its top and at its bottom, keeping the larger
 // of the two, so a row split by the viewport edge is not misread as small.
-// The framework's toast action button is drawn by mygo itself and cannot be
-// sized here; that screen is deliberately not in the list.
+// Custom toast action buttons through mirrpaneToastViewport are covered too.
 func TestInteractiveTargetsAreAtLeast28(t *testing.T) {
 	for _, sc := range guardScreens() {
 		sc := sc
@@ -227,14 +259,20 @@ func TestInteractiveTargetsAreAtLeast28(t *testing.T) {
 				}
 			}
 			measure()
-			// Sweep any scroll body to both ends and measure again, so rows
-			// split by the viewport edge are seen whole at one end.
-			for _, dy := range []float32{-4000, 8000} {
-				view.Scroll(float32(sc.w)/2, float32(sc.h)/2, 0, dy)
-				view.Advance(700 * time.Millisecond)
+			// Sweep any scroll body in 100 DIP steps so rows in the middle of a
+			// short viewport are seen whole instead of split at the viewport
+			// edge, then at the body's end so a deep body's bottom rows are
+			// measured too.
+			for range 8 {
+				view.Scroll(float32(sc.w)/2, float32(sc.h)/2, 0, 100)
+				view.Advance(300 * time.Millisecond)
 				view.Frame()
 				measure()
 			}
+			view.Scroll(float32(sc.w)/2, float32(sc.h)/2, 0, 8000)
+			view.Advance(300 * time.Millisecond)
+			view.Frame()
+			measure()
 			for k, r := range seen {
 				if r.W < 28 || r.H < 28 {
 					t.Errorf("%v %q is %.1fx%.1f, under 28x28", k.role, k.name, r.W, r.H)

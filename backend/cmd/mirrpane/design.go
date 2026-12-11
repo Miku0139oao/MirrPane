@@ -1,6 +1,8 @@
 package main
 
 import (
+	"time"
+
 	"github.com/egoist/mygo/ui"
 )
 
@@ -29,6 +31,7 @@ var (
 	colStageWell, colCardBg, colMenuBg        ui.Color
 	colHoverA                                 float32
 	colInkHover, colInkPressed, colInkInverse ui.Color
+	colToastAction, colToastBorder            ui.Color
 	colShadowSoft, colShadow, colScrim        ui.Color
 )
 
@@ -51,6 +54,7 @@ type palette struct {
 	hoverA                       float32
 	inkHover, inkPressed         ui.Color
 	inkInverse                   ui.Color
+	toastAction, toastBorder     ui.Color
 	shadowSoft, shadow, scrim    ui.Color
 }
 
@@ -64,7 +68,7 @@ var lightPalette = palette{
 	ink: ui.Hex("#221F1A"), secondary: ui.Hex("#4F4A40"),
 	muted: ui.Hex("#5C5548"), faint: ui.Hex("#665F4F"),
 	accent: ui.Hex("#B5432A"), accentHov: ui.Hex("#C65436"), accentPrs: ui.Hex("#9C3822"),
-	accentText: ui.Hex("#A83B24"),
+	accentText: ui.Hex("#A0331F"),
 	// The fill theme widgets put cream text on, as the Select's chosen row.
 	accentFill: ui.Hex("#B5432A"),
 	accentInk:  ui.Hex("#FFF6EC"),
@@ -76,6 +80,7 @@ var lightPalette = palette{
 	menuBg:    ui.Hex("#F7F4EC"),
 	// The ink primary button: fill, hover, press, and the text on it.
 	inkHover: ui.Hex("#3A342A"), inkPressed: ui.Hex("#16130F"), inkInverse: ui.Hex("#FFF6EC"),
+	toastAction: ui.Hex("#F2A007"), toastBorder: ui.RGBA(247, 244, 236, 0.30),
 	shadowSoft: ui.RGBA(20, 16, 10, 0.22), shadow: ui.RGBA(20, 16, 10, 0.36),
 	scrim: ui.RGBA(26, 21, 14, 0.45),
 }
@@ -101,6 +106,7 @@ var darkPalette = palette{
 	menuBg:    ui.Hex("#201C16"),
 	// The primary button turns the page over: paper fill, ink text.
 	inkHover: ui.Hex("#F5EFE2"), inkPressed: ui.Hex("#D9D1BE"), inkInverse: ui.Hex("#1B1712"),
+	toastAction: ui.Hex("#8F2E1A"), toastBorder: ui.RGBA(34, 31, 26, 0.28),
 	shadowSoft: ui.RGBA(0, 0, 0, 0.40), shadow: ui.RGBA(0, 0, 0, 0.55),
 	scrim: ui.RGBA(5, 4, 3, 0.55),
 }
@@ -123,6 +129,7 @@ func usePalette(p palette) {
 	colMenuBg = p.menuBg
 	colHoverA = p.hoverA
 	colInkHover, colInkPressed, colInkInverse = p.inkHover, p.inkPressed, p.inkInverse
+	colToastAction, colToastBorder = p.toastAction, p.toastBorder
 	colShadowSoft, colShadow, colScrim = p.shadowSoft, p.shadow, p.scrim
 }
 
@@ -200,6 +207,7 @@ var icons = struct {
 	refresh, rotate, flip, fill, hud, close         *ui.SVG
 	check, chevron, alert, music, external, image   *ui.SVG
 	phone, backArrow, homeIcon, recents, androidNav *ui.SVG
+	help                                            *ui.SVG
 }{
 	volume:     svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M17.8 6.6a8 8 0 0 1 0 10.8"/>`),
 	mute:       svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.5 9.7l4.6 4.6M20.1 9.7l-4.6 4.6"/>`),
@@ -214,7 +222,7 @@ var icons = struct {
 	copy:       svgIcon(`<rect x="9" y="9" width="11" height="11" rx="2.4"/><path d="M6 14.8H5.2A2.2 2.2 0 0 1 3 12.6V5.2A2.2 2.2 0 0 1 5.2 3h7.4A2.2 2.2 0 0 1 14.8 5.2V6"/>`),
 	folder:     svgIcon(`<path d="M3.5 7.2A2.7 2.7 0 0 1 6.2 4.5h3.6l1.9 2.4h6.1a2.7 2.7 0 0 1 2.7 2.7v7.7a2.7 2.7 0 0 1-2.7 2.7H6.2a2.7 2.7 0 0 1-2.7-2.7V7.2z"/>`),
 	refresh:    svgIcon(`<path d="M19.5 12a7.5 7.5 0 1 1-2.2-5.3"/><path d="M19.8 3.8v4.2h-4.2"/>`),
-	rotate:     svgIcon(`<path d="M4.8 8.6A8 8 0 1 1 4.3 15"/><path d="M4.8 3.8v4.8h4.8"/>`),
+	rotate:     svgIcon(`<path d="M6.7 17.3A7.5 7.5 0 1 1 19.2 10"/><path d="M19.2 5.2V10h-4.8"/>`),
 	flip:       svgIcon(`<path d="M12 3.5v17"/><path d="M8.2 7.2 4.2 12l4 4.8V7.2z"/><path d="M15.8 7.2l4 4.8-4 4.8V7.2z"/>`),
 	fill:       svgIcon(`<rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><rect x="12" y="11" width="6.4" height="6.2" rx="1.4" fill="currentColor" stroke="none"/>`),
 	hud:        svgIcon(`<path d="M3.5 12h4l2.2-5.4 4.4 10.8 2.2-5.4h4.2"/>`),
@@ -230,6 +238,7 @@ var icons = struct {
 	homeIcon:   svgIcon(`<path d="M4 11.2 12 4l8 7.2"/><path d="M6.5 9.8v9.7h11V9.8"/>`),
 	recents:    svgIcon(`<rect x="4.5" y="5" width="6" height="14" rx="1.6"/><rect x="13.5" y="5" width="6" height="14" rx="1.6"/>`),
 	androidNav: svgIcon(`<rect x="3.5" y="6" width="17" height="13" rx="2.6"/><path d="M8 2.8 10 6M16 2.8 14 6"/><circle cx="9" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="0.9" fill="currentColor" stroke="none"/>`),
+	help:       svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
 }
 
 // ---------- shared building blocks ----------
@@ -313,8 +322,12 @@ func switchControl(c *ui.Context, key any, label string, on *bool) ui.Element {
 		knobH := trackH - 2*knobIn
 		knobW := knobH + 4*hold
 		knob := ui.Rect{X: track.X + knobIn + at*(track.W-2*knobIn-knobW), Y: track.Y + knobIn, W: knobW, H: knobH}
+		knobFace := ui.Hex("#FFFDF8")
+		if c.Theme().Dark {
+			knobFace = ui.Hex("#EDE7D9")
+		}
 		p.Shadow(knob, knobH/2, 0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.25))
-		p.Fill(knob, ui.RGB(255, 255, 255), knobH/2)
+		p.Fill(knob, knobFace, knobH/2)
 		if sw.FocusVisible() {
 			p.FocusRing(track, [4]float32{trackH / 2, trackH / 2, trackH / 2, trackH / 2})
 		}
@@ -323,11 +336,18 @@ func switchControl(c *ui.Context, key any, label string, on *bool) ui.Element {
 }
 
 // sliderControl is the app's slider built on SliderBase: the built-in look
-// (a 6 DIP track, a 20x16 white knob that grows into a lens while held, the
+// (a 6 DIP track, a 20x16 knob that grows into a lens while held, the
 // accent fill, the knob-shaped focus ring) drawn centred in a 28 DIP hit
 // box. mygo's own Slider paints its track at a fixed 10 DIP from the top,
 // which would sit 4 DIP above the centre of the taller box.
 func sliderControl(c *ui.Context, key any, v *float64, lo, hi float64, label string) ui.Element {
+	return sliderControlAnchored(c, key, v, lo, hi, lo, label)
+}
+
+// sliderControlAnchored is sliderControl with an optional neutral anchor inside
+// (lo, hi): bipolar picture adjustments fill outward from that neutral tick
+// instead of appearing half-turned-up from the left edge at default values.
+func sliderControlAnchored(c *ui.Context, key any, v *float64, lo, hi, anchor float64, label string) ui.Element {
 	t := c.Theme()
 	kw, kh := t.Space(5), t.Space(4)
 	s := ui.SliderBase(c.Key(key), v, lo, hi).Height(28).
@@ -335,21 +355,26 @@ func sliderControl(c *ui.Context, key any, v *float64, lo, hi float64, label str
 	held := progress(s, "held", s.Pressed(), quickMotion)
 	rtl := c.Direction() == ui.RightToLeft
 	frac := float32(0)
+	anchorFrac := float32(0)
 	if hi > lo {
 		frac = float32(min(max(*v, lo), hi)-lo) / float32(hi-lo)
+		anchorFrac = float32(min(max(anchor, lo), hi)-lo) / float32(hi-lo)
 	}
 	if rtl {
 		frac = 1 - frac
+		anchorFrac = 1 - anchorFrac
 	}
-	face, rim, drop := ui.RGB(255, 255, 255), ui.RGBA(0, 0, 0, 0.22), ui.RGBA(0, 0, 0, 0.14)
+	centered := hi > lo && anchor > lo && anchor < hi
+	face, rim, drop := ui.Hex("#FFFDF8"), ui.RGBA(0, 0, 0, 0.22), ui.RGBA(0, 0, 0, 0.14)
 	if t.Dark {
-		face, rim, drop = ui.RGB(224, 225, 225), ui.RGBA(0, 0, 0, 0.7), ui.RGBA(0, 0, 0, 0.3)
+		face, rim, drop = ui.Hex("#EDE7D9"), ui.RGBA(0, 0, 0, 0.7), ui.RGBA(0, 0, 0, 0.3)
 	}
 	s.Draw(func(p *ui.Painter, r ui.Rect) {
 		const trackH = float32(6)
 		cy := r.Y + r.H/2
 		track := ui.Rect{X: r.X, Y: cy - trackH/2, W: r.W, H: trackH}
 		x := r.X + kw/2 + (r.W-kw)*frac
+		ax := r.X + kw/2 + (r.W-kw)*anchorFrac
 		g := 1 + 0.35*held
 		knob := ui.Rect{X: x - kw*g/2, Y: cy - kh*g/2, W: kw * g, H: kh * g}
 		if held > 0 {
@@ -357,7 +382,14 @@ func sliderControl(c *ui.Context, key any, v *float64, lo, hi float64, label str
 			p.Fill(knob, ui.RGBA(255, 255, 255, 0.1*held), knob.H/2)
 		}
 		p.Fill(track, colBorder, trackH/2)
-		if rtl {
+		if centered {
+			tick := ui.Rect{X: ax - 1, Y: cy - trackH/2 - 2, W: 2, H: trackH + 4}
+			p.Fill(tick, colMuted.Alpha(0.55), 1)
+			left, right := min32(ax, x), max32(ax, x)
+			if right > left {
+				p.Fill(ui.Rect{X: left, Y: track.Y, W: right - left, H: trackH}, colAccent, trackH/2)
+			}
+		} else if rtl {
 			p.Fill(ui.Rect{X: x, Y: track.Y, W: track.X + track.W - x, H: trackH}, colAccent, trackH/2)
 		} else {
 			p.Fill(ui.Rect{X: track.X, Y: track.Y, W: x - track.X, H: trackH}, colAccent, trackH/2)
@@ -521,6 +553,9 @@ func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 		if iconButton(c, "chrome-logs", icons.logs, "日誌 (Ctrl+L)", false, false).Clicked() {
 			a.openLogs()
 		}
+		if iconButton(c, "chrome-help", icons.help, "快捷鍵一覽 (F1)", a.showShortcuts, false).Clicked() {
+			a.openShortcuts()
+		}
 		if iconButton(c, "chrome-settings", icons.settings, "設定 (Ctrl+K)", false, false).Clicked() {
 			a.openSettings()
 		}
@@ -539,15 +574,22 @@ func menuPanel(panel ui.Element) {
 		Shadow(0, 12, 32, 0, colShadowSoft)
 }
 
-// menuItem is one row of a popover menu.
-func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, danger bool, action func()) bool {
-	row := pressable(ui.ButtonBase(c.Key(key)).FillWidth().Padding(7, 9).Radius(radiusIcon).Gap(9), 0.98)
-	h := progress(row, "hover", row.Hovered(), fadeMotion)
-	fg := colInk
-	if danger {
-		fg = colDanger
+// menuItem is one row of a popover menu. Disabled items render muted, reject
+// hover/press/click, and drop out of keyboard focus so unavailable options
+// never masquerade as red danger actions.
+func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, danger, disabled bool, action func()) bool {
+	row := ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Padding(7, 9).Radius(radiusIcon).Gap(9)
+	if disabled {
+		row.Disabled(true).TextColor(colFaint)
+	} else {
+		row = pressable(row, 0.98)
+		h := progress(row, "hover", row.Hovered(), fadeMotion)
+		fg := colInk
+		if danger {
+			fg = colDanger
+		}
+		row.Background(colSurfaceHi.Alpha(h)).TextColor(fg)
 	}
-	row.Background(colSurfaceHi.Alpha(h)).TextColor(fg)
 	row.Children(func() {
 		if ic != nil {
 			ui.Icon(c, ic).Width(16).Height(16)
@@ -557,10 +599,10 @@ func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, d
 			ui.Text(c, hint).Font(fontMono).FontSize(11).TextColor(colFaint)
 		}
 		if checked {
-			ui.Icon(c, icons.check).Width(14).Height(14).TextColor(colAccentText)
+			ui.Icon(c, icons.check).Width(14).Height(14).TextColor(colorIf(disabled, colFaint, colAccentText))
 		}
 	})
-	clicked := row.Clicked()
+	clicked := !disabled && row.Clicked()
 	if clicked && action != nil {
 		action()
 	}
@@ -660,4 +702,66 @@ func colorIf(cond bool, yes, no ui.Color) ui.Color {
 		return yes
 	}
 	return no
+}
+
+// toastFade matches the built-in toast fade: a toast enters and leaves over
+// this long, on the runtime's clock, so a preview that advances time and a
+// window both show it at full opacity once settled.
+const toastFade = 200 * time.Millisecond
+
+// mirrpaneToastViewport replaces mygo's built-in toast look with MirrPane's
+// bordered inverse capsule so light-mode toasts keep crisp edge contrast over
+// black letterbox bars and action buttons always reach the 28 DIP floor. It
+// keeps the built-in fade in and out: ToastParts only exposes Left, so the
+// age is derived from the toast's own Timeout.
+func mirrpaneToastViewport(c *ui.Context) {
+	w, _ := c.Size()
+	maxW := max(240, w-48)
+	ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
+		if len(toasts) == 0 {
+			return
+		}
+		viewport.Bottom(24).AlignItems(ui.Center).Gap(8)
+		for _, ts := range toasts {
+			p := ui.ToastBase(c, ts)
+			opacity := float32(1)
+			life := ts.Timeout
+			if life == 0 {
+				life = 4 * time.Second
+			}
+			if life > 0 {
+				left := p.Left()
+				if left < life {
+					if age := life - left; age < toastFade {
+						opacity = float32(age) / float32(toastFade)
+						c.AnimationFrame()
+					}
+				}
+				if left > 0 && left < toastFade {
+					if out := float32(left) / float32(toastFade); out < opacity {
+						opacity = out
+					}
+					c.AnimationFrame()
+				}
+			}
+			box := p.Root.Row().AlignItems(ui.Center).Gap(12).
+				Padding(8, 14).Radius(radiusMenu).MaxWidth(maxW).
+				Background(colInk).Border(1, colToastBorder).
+				TextColor(colInkInverse).Shadow(0, 8, 24, 0, colShadow)
+			box.Opacity(opacity)
+			box.Children(func() {
+				ui.Text(c, ts.Title).FontSize(13).TextColor(colInkInverse)
+				if ts.Action == "" {
+					return
+				}
+				b := pressable(p.ActionButton().MinHeight(28).Padding(5, 11).
+					Radius(radiusControl).Label(ts.Action), 0.96)
+				h := progress(b, "hover", b.Hovered(), fadeMotion)
+				b.Background(colInkInverse.Alpha(0.10 * h)).TextColor(colToastAction)
+				b.Children(func() {
+					ui.Text(c, ts.Action).FontSize(12.5).FontWeight(600).SingleLine()
+				})
+			})
+		}
+	})
 }

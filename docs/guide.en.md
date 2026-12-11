@@ -183,14 +183,14 @@ The toolbar hides after 2 seconds without pointer movement; move the pointer to 
 - **Rotate 90°** (`R`)
 - **Flip horizontally** (`H`)
 - **Fill the window** (`Z`): crop the edges to fill; off keeps the full aspect ratio
-- **Performance HUD** (`Tab`)
+- **Performance HUD** (`I`)
 
 **Performance HUD** shows:
 
 - Current fps and resolution
 - Decode latency (average / p95 against the 16.7 ms budget at 60 fps)
 - Audio buffer (milliseconds / underruns)
-- LAG (producer-to-UI frame distance) and DROP (frames skipped because they could not be shown)
+- Lagged frames (producer-to-UI frame distance) and dropped frames (skipped because they could not be shown)
 
 The HUD corner is configurable; when the HUD is off it takes no space.
 
@@ -224,7 +224,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 
 - Fill the window (Z), flip horizontally (H)
 - Scaling: sharp (pixelated) or smooth (interpolated)
-- Performance HUD (Tab), HUD corner, toolbar auto-hide (never / 2 s / 4 s)
+- Performance HUD (`I`), HUD corner, toolbar auto-hide (never / 2 s / 4 s)
 - Brightness (−0.3 to +0.3), contrast (0.7 to 1.4), saturation (0.5 to 1.5)
 - Reset picture preferences
 
@@ -239,17 +239,21 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 
 | Key | Action |
 | :--- | :--- |
+| `F1` / `?` | Shortcut reference |
+| `F10` | Reveal and focus live toolbar |
 | `F11` | Fullscreen |
 | `Esc` | Close settings/logs, leave fullscreen; in Android mode: Back |
 | `Ctrl+T` | Always on top |
 | `Ctrl+,` or `Ctrl+K` | Settings |
 | `Ctrl+L` | Logs |
 | `Ctrl+S` | Snapshot (while mirroring) |
+| `Ctrl+D` | Disconnect (while mirroring) |
 | `R` | Rotate 90° |
 | `H` | Flip horizontally |
 | `Z` | Fill the window |
 | `M` | Mute |
-| `Tab` | Performance HUD; in Android mode: forwarded to the phone |
+| `I` | Performance HUD |
+| `Tab` | Move keyboard focus across controls (forwarded to Android when toolbar is unfocused) |
 | Double-click | Toggle fullscreen (not in Android mode) |
 
 Single-letter shortcuts do not fire while a text field has focus.
