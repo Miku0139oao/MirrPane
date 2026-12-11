@@ -99,6 +99,11 @@ type Session struct {
 
 	drainDone chan struct{}
 
+	// displayMu serialises panel-power changes with Close, so a toggle that
+	// races the teardown cannot leave the phone dark after the session ends.
+	displayMu  sync.Mutex
+	displayOff atomic.Bool
+
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -360,6 +365,32 @@ func (s *Session) Control() *Controller {
 	return s.controller
 }
 
+// SetDisplayPower blanks or restores the device panel while the session keeps
+// running: video keeps streaming and injected input keeps working with the
+// panel off. The server restores the panel when the session ends, and Close
+// asks for it explicitly as well.
+func (s *Session) SetDisplayPower(on bool) error {
+	s.displayMu.Lock()
+	defer s.displayMu.Unlock()
+
+	if s.closed.Load() {
+		return errors.New("scrcpy: session is closed")
+	}
+	if s.controller == nil {
+		return errors.New("scrcpy: session has no control channel")
+	}
+	if err := s.controller.SetDisplayPower(on); err != nil {
+		return err
+	}
+	s.displayOff.Store(!on)
+	return nil
+}
+
+// DisplayOff reports whether the session has blanked the device panel.
+func (s *Session) DisplayOff() bool {
+	return s.displayOff.Load()
+}
+
 // ReadVideo reads the next H.264 packet (config or frame) from the video stream.
 // Mid-stream session metadata headers update Session.Info() transparently.
 // Returns io.EOF when the stream ends or the session is closed.
@@ -409,7 +440,15 @@ func (s *Session) ReadVideo(ctx context.Context) (VideoPacket, error) {
 // concurrently with ReadVideo.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
+		s.displayMu.Lock()
 		s.closed.Store(true)
+		// Turn the panel back on before tearing the sockets down. The server's
+		// cleanup process also restores it when the session dies, but asking
+		// first keeps the screen on as soon as the user disconnects.
+		if s.displayOff.Swap(false) && s.controller != nil {
+			_ = s.controller.SetDisplayPower(true)
+		}
+		s.displayMu.Unlock()
 		if s.controller != nil {
 			s.controller.close()
 		}
@@ -539,6 +578,10 @@ func buildServerArgs(opt Options, scidHex, logLevel string) []string {
 		"audio=" + strconv.FormatBool(opt.Audio),
 		"control=true",
 		"tunnel_forward=true",
+		// Signal user activity every few seconds so the phone does not fall
+		// asleep from its screen timeout while the user operates it from the
+		// PC — essential once the panel is blanked by "screen off" mode.
+		"keep_active=true",
 	}
 	if opt.Audio {
 		// Raw PCM keeps the receiver free of a second audio decoder: scrcpy

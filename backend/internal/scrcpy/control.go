@@ -145,6 +145,19 @@ func (c *Controller) BackOrScreenOn(action KeyAction) error {
 	return c.writeMsg(msg[:])
 }
 
+// SetDisplayPower turns the device display on or off without ending the
+// session. scrcpy blanks the panel through SurfaceControl instead of pressing
+// POWER, so the device stays awake and unlocked while video capture and input
+// injection continue — the "turn screen off" mode.
+func (c *Controller) SetDisplayPower(on bool) error {
+	var value byte
+	if on {
+		value = 1
+	}
+	msg := [2]byte{controlMsgTypeSetDisplayPower, value}
+	return c.writeMsg(msg[:])
+}
+
 // Rotate sends a rotate-device control message.
 func (c *Controller) Rotate() error {
 	msg := encodeEmpty(controlMsgTypeRotateDevice)

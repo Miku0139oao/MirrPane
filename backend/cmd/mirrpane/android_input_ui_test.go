@@ -107,6 +107,31 @@ func TestAndroidStillScreenShowsStill(t *testing.T) {
 	}
 }
 
+// A blanked Android panel still names the live session and offers to light
+// the screen again from the same toolbar.
+func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
+	a, view := androidLiveTestApp(t)
+	st := *a.snap.State
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Audio: true, DisplayOff: true}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	view.Frame()
+	if !a.androidLive() || !a.androidDisplayOff() {
+		t.Fatal("a display-off session was not still live")
+	}
+	if !view.HasText("熄屏") {
+		t.Fatalf("the toolbar did not name the blanked panel: %v", view.Texts())
+	}
+	// Ctrl+O drives the same toggle; the demo guard answers on the toast.
+	view.Key(ui.Ctrl, ui.KeyO)
+	view.Frame()
+	if !view.HasText("預覽模式無法使用熄屏操控") {
+		t.Fatalf("Ctrl+O did not reach the screen-off toggle: %v", view.Texts())
+	}
+	if err := view.Click("點亮手機螢幕 (Ctrl+O)"); err != nil {
+		t.Fatalf("the wake control was not in the toolbar: %v", err)
+	}
+}
+
 // Event handlers map coordinates with the size the last build recorded: the
 // build context reports 0×0 once the frame is over, and the window's page
 // area would include the inspector pane a development build shows.

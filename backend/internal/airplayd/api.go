@@ -426,6 +426,32 @@ func apiHandler(
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		})
+
+		// Blank or restore the phone panel while the session stays live.
+		// A dedicated endpoint (not the fire-and-forget input queue) lets the
+		// UI report failures and keeps the toggle state authoritative.
+		mux.HandleFunc("/api/android/display", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				On *bool `json:"on"`
+			}
+			if !decodeAPIJSON(w, r, &req) {
+				return
+			}
+			if req.On == nil {
+				http.Error(w, "missing 'on'", http.StatusBadRequest)
+				return
+			}
+			if err := am.SetDisplayPower(*req.On); err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
 	}
 
 	mux.HandleFunc("/api/pairing/trust/reset", func(w http.ResponseWriter, r *http.Request) {

@@ -58,6 +58,9 @@ type androidManager struct {
 	height int
 	// audio reports whether this session captures and plays device audio.
 	audio bool
+	// displayOff reports that the phone panel is blanked while the session
+	// stays live ("熄屏操控").
+	displayOff bool
 }
 
 // apiAndroid is the Android half of /api/state.
@@ -74,6 +77,9 @@ type apiAndroid struct {
 	// Android 10 and older cannot capture playback audio; the picture then
 	// mirrors without sound.
 	Audio bool `json:"audio"`
+	// DisplayOff reports that the phone panel is off while mirroring and
+	// input injection continue.
+	DisplayOff bool `json:"displayOff"`
 }
 
 func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player) *androidManager {
@@ -171,6 +177,7 @@ func (m *androidManager) Connect(serial string, opt scrcpy.Options) error {
 	m.model = ""
 	m.width, m.height = 0, 0
 	m.audio = false
+	m.displayOff = false
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.mu.Unlock()
@@ -321,6 +328,7 @@ func (m *androidManager) clear(gen uint64) {
 	m.sess = nil
 	m.width, m.height = 0, 0
 	m.audio = false
+	m.displayOff = false
 	m.mu.Unlock()
 }
 
@@ -337,6 +345,7 @@ func (m *androidManager) Stop() {
 		m.reason = ""
 	}
 	m.audio = false
+	m.displayOff = false
 	m.gen++
 	m.mu.Unlock()
 	if cancel != nil {
@@ -362,16 +371,45 @@ func (m *androidManager) Status() apiAndroid {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return apiAndroid{
-		Phase:  m.phase,
-		Reason: m.reason,
-		Error:  m.errMsg,
-		Serial: m.serial,
-		Model:  m.model,
-		Device: m.device,
-		Width:  m.width,
-		Height: m.height,
-		Audio:  m.audio,
+		Phase:      m.phase,
+		Reason:     m.reason,
+		Error:      m.errMsg,
+		Serial:     m.serial,
+		Model:      m.model,
+		Device:     m.device,
+		Width:      m.width,
+		Height:     m.height,
+		Audio:      m.audio,
+		DisplayOff: m.displayOff,
 	}
+}
+
+// SetDisplayPower blanks or restores the phone panel without ending the
+// session. While the panel is off the picture keeps streaming, and mouse,
+// keyboard and touch injection keep reaching the device — scrcpy's "turn
+// screen off" mode, not a POWER press, so the phone stays awake and unlocked.
+func (m *androidManager) SetDisplayPower(on bool) error {
+	m.mu.Lock()
+	sess := m.sess
+	live := m.phase == androidLive
+	m.mu.Unlock()
+	if sess == nil || !live {
+		return errors.New("沒有進行中的 Android 工作階段")
+	}
+	if err := sess.SetDisplayPower(on); err != nil {
+		return fmt.Errorf("切換手機螢幕電源失敗：%w", err)
+	}
+	m.mu.Lock()
+	if m.sess == sess {
+		m.displayOff = !on
+	}
+	m.mu.Unlock()
+	if on {
+		m.log.Printf("android: display on")
+	} else {
+		m.log.Printf("android: display off — mirroring and input stay live")
+	}
+	return nil
 }
 
 // Input injection. The UI sends one message per pointer or key event; the
@@ -398,6 +436,7 @@ func (m *androidManager) Input(in androidInput) error {
 	m.mu.Lock()
 	sess := m.sess
 	live := m.phase == androidLive
+	displayOff := m.displayOff
 	m.mu.Unlock()
 	if sess == nil || !live {
 		return errors.New("沒有進行中的 Android 工作階段")
@@ -458,6 +497,14 @@ func (m *androidManager) Input(in androidInput) error {
 	case "text":
 		return ctrl.Text(in.Text)
 	case "back":
+		// With the panel blanked, BackOrScreenOn would press POWER and wake
+		// it; inject a plain BACK so the phone stays dark.
+		if displayOff {
+			if err := ctrl.Key(scrcpy.KeyDown, keycodeBack, 0, 0); err != nil {
+				return err
+			}
+			return ctrl.Key(scrcpy.KeyUp, keycodeBack, 0, 0)
+		}
 		if err := ctrl.BackOrScreenOn(scrcpy.KeyDown); err != nil {
 			return err
 		}

@@ -207,6 +207,7 @@ var icons = struct {
 	refresh, rotate, flip, fill, hud, close         *ui.SVG
 	check, chevron, alert, music, external, image   *ui.SVG
 	phone, backArrow, homeIcon, recents, androidNav *ui.SVG
+	screenOff                                       *ui.SVG
 	help                                            *ui.SVG
 }{
 	volume:     svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M17.8 6.6a8 8 0 0 1 0 10.8"/>`),
@@ -238,7 +239,10 @@ var icons = struct {
 	homeIcon:   svgIcon(`<path d="M4 11.2 12 4l8 7.2"/><path d="M6.5 9.8v9.7h11V9.8"/>`),
 	recents:    svgIcon(`<rect x="4.5" y="5" width="6" height="14" rx="1.6"/><rect x="13.5" y="5" width="6" height="14" rx="1.6"/>`),
 	androidNav: svgIcon(`<rect x="3.5" y="6" width="17" height="13" rx="2.6"/><path d="M8 2.8 10 6M16 2.8 14 6"/><circle cx="9" cy="12" r="0.9" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="0.9" fill="currentColor" stroke="none"/>`),
-	help:       svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
+	// A phone with its panel struck through: the panel is off, not the
+	// session.
+	screenOff: svgIcon(`<rect x="6.8" y="2.5" width="10.4" height="19" rx="2.6"/><path d="M10.6 5.2h2.8"/><path d="M3.6 3.4 20.4 20.6"/>`),
+	help:      svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
 }
 
 // ---------- shared building blocks ----------

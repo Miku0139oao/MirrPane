@@ -130,15 +130,16 @@ type NowPlayingState struct {
 
 // AndroidState mirrors the receiver's apiAndroid payload.
 type AndroidState struct {
-	Phase  string `json:"phase"`
-	Reason string `json:"reason"`
-	Error  string `json:"error"`
-	Serial string `json:"serial"`
-	Model  string `json:"model"`
-	Device string `json:"device"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
-	Audio  bool   `json:"audio"`
+	Phase      string `json:"phase"`
+	Reason     string `json:"reason"`
+	Error      string `json:"error"`
+	Serial     string `json:"serial"`
+	Model      string `json:"model"`
+	Device     string `json:"device"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Audio      bool   `json:"audio"`
+	DisplayOff bool   `json:"displayOff"`
 }
 
 // AndroidDevice is one adb device as the receiver lists it.
@@ -953,6 +954,15 @@ func (s *Sidecar) AndroidWireless(address string) error {
 // AndroidInput forwards one pointer, key or navigation message.
 func (s *Sidecar) AndroidInput(in AndroidInput) error {
 	return s.requestJSON(http.MethodPost, "/api/android/input", in, nil, 4*time.Second)
+}
+
+// AndroidDisplayPower blanks or restores the phone panel while the session
+// keeps mirroring and accepting input. The resulting state arrives through
+// the polled AndroidState.DisplayOff.
+func (s *Sidecar) AndroidDisplayPower(on bool) error {
+	err := s.requestJSON(http.MethodPost, "/api/android/display", map[string]any{"on": on}, nil, 5*time.Second)
+	s.triggerPoll()
+	return err
 }
 
 // AndroidDisconnect ends the Android session without touching AirPlay.

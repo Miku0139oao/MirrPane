@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
@@ -73,6 +74,52 @@ func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 	}
 	if am.Active() {
 		t.Fatal("a refused connect left the manager active")
+	}
+}
+
+func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
+	state := newRuntimeState()
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am.phase = androidLive
+	am.serial = "R58M12345"
+	am.displayOff = true
+
+	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
+	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host = "127.0.0.1:54321"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var body apiState
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Android == nil || !body.Android.DisplayOff {
+		t.Fatalf("display-off state not exposed: %+v", body.Android)
+	}
+
+	// Without a live scrcpy session the receiver refuses the toggle instead
+	// of pretending the panel changed.
+	req = httptest.NewRequest(http.MethodPost, "/api/android/display", strings.NewReader(`{"on":false}`))
+	req.Host = "127.0.0.1:54321"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("display toggle without a session = %d, want 409: %s", rec.Code, rec.Body.String())
+	}
+
+	// The field is required, so a malformed body cannot blank the panel.
+	req = httptest.NewRequest(http.MethodPost, "/api/android/display", strings.NewReader(`{}`))
+	req.Host = "127.0.0.1:54321"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("display toggle without 'on' = %d, want 400: %s", rec.Code, rec.Body.String())
 	}
 }
 

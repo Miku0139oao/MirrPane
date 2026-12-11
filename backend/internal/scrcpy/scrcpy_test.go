@@ -175,6 +175,25 @@ func TestControlMessageGoldenBytes(t *testing.T) {
 		}
 	})
 
+	t.Run("SetDisplayPower", func(t *testing.T) {
+		var buf bytes.Buffer
+		ctrl := newController(&buf)
+		if err := ctrl.SetDisplayPower(false); err != nil {
+			t.Fatalf("SetDisplayPower off: %v", err)
+		}
+		if err := ctrl.SetDisplayPower(true); err != nil {
+			t.Fatalf("SetDisplayPower on: %v", err)
+		}
+
+		want := []byte{
+			0x0a, 0x00, // panel off
+			0x0a, 0x01, // panel on
+		}
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("SetDisplayPower golden mismatch:\n got: %x\nwant: %x", buf.Bytes(), want)
+		}
+	})
+
 	t.Run("BackOrScreenOn Rotate Expand Collapse", func(t *testing.T) {
 		var buf bytes.Buffer
 		ctrl := newController(&buf)
@@ -816,6 +835,53 @@ func TestAudioHeaderAndPacket(t *testing.T) {
 	binary.Write(&broken, binary.BigEndian, uint32(codecIDConfigError))
 	if _, err := readAudioHeader(&broken); err == nil {
 		t.Fatal("configuration error went unreported")
+	}
+}
+
+func TestSessionDisplayPowerRestoresPanelOnClose(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	cClient, cServer := net.Pipe()
+	defer vServer.Close()
+	defer cServer.Close()
+
+	sess := newSessionFromConns(vClient, cClient, Info{
+		DeviceName: "TestDevice",
+		Codec:      "h264",
+		Width:      1080,
+		Height:     1920,
+	})
+
+	// net.Pipe writes block until read; the session's control writes must be
+	// drained so SetDisplayPower and Close can return.
+	sent := make(chan []byte, 2)
+	go func() {
+		for i := 0; i < 2; i++ {
+			buf := make([]byte, 2)
+			if _, err := io.ReadFull(cServer, buf); err != nil {
+				return
+			}
+			sent <- buf
+		}
+	}()
+
+	if err := sess.SetDisplayPower(false); err != nil {
+		t.Fatalf("SetDisplayPower off: %v", err)
+	}
+	if !sess.DisplayOff() {
+		t.Fatal("session did not record the blanked panel")
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if sess.DisplayOff() {
+		t.Fatal("closing the session left the panel marked off")
+	}
+
+	if msg := <-sent; !bytes.Equal(msg, []byte{0x0a, 0x00}) {
+		t.Fatalf("power-off message = %x, want 0a00", msg)
+	}
+	if msg := <-sent; !bytes.Equal(msg, []byte{0x0a, 0x01}) {
+		t.Fatalf("close did not restore the panel: got %x, want 0a01", msg)
 	}
 }
 
