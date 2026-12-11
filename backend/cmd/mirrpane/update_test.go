@@ -118,3 +118,27 @@ func TestUIPrefsUpdatePersistence(t *testing.T) {
 		t.Fatalf("oversized skippedUpdate survived: %q", got.SkippedUpdate)
 	}
 }
+
+// The keep-awake preference defaults to on, survives a prefs file written
+// before the field existed, and round-trips an explicit opt-out.
+func TestUIPrefsAndroidKeepAwake(t *testing.T) {
+	if !DefaultUIPrefs().AndroidKeepAwake {
+		t.Fatal("AndroidKeepAwake must default to true")
+	}
+	if !UIPrefsFromMap(map[string]any{"appearance": "dark"}).AndroidKeepAwake {
+		t.Fatal("a prefs file without androidKeepAwake did not fall back to true")
+	}
+	if UIPrefsFromMap(map[string]any{"androidKeepAwake": false}).AndroidKeepAwake {
+		t.Fatal("androidKeepAwake=false was not honored")
+	}
+
+	dir := t.TempDir()
+	p := DefaultUIPrefs()
+	p.AndroidKeepAwake = false
+	if err := p.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if got := LoadUIPrefs(dir); got.AndroidKeepAwake {
+		t.Fatal("androidKeepAwake=false did not survive the save/load round-trip")
+	}
+}

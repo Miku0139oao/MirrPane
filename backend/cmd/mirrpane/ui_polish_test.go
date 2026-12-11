@@ -409,6 +409,40 @@ func TestAndroidKeyIAndPopoverFocus(t *testing.T) {
 	}
 }
 
+// TestSettingsKeepAwakeSwitchPersists guards the keep-awake preference: the
+// settings switch is a live pref that persists immediately, outside the
+// draft-and-restart flow.
+func TestSettingsKeepAwakeSwitchPersists(t *testing.T) {
+	dir := t.TempDir()
+	a := newMirrPaneApp(dir, &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.settingsTab = 0
+	a.openSettings()
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+	// The setting row's own text is not a hit target; click the switch.
+	sw, ok := view.AccessByRole(ui.RoleSwitch, "連線期間保持手機清醒")
+	if !ok {
+		t.Fatalf("the keep-awake switch is missing from settings: %v", view.Texts())
+	}
+	view.ClickAt(sw.Bounds.X+sw.Bounds.W/2, sw.Bounds.Y+sw.Bounds.H/2)
+	view.Frame()
+	if a.prefs.AndroidKeepAwake {
+		t.Fatal("clicking the switch did not turn keep-awake off")
+	}
+	if got := LoadUIPrefs(dir); got.AndroidKeepAwake {
+		t.Fatal("the keep-awake change did not persist")
+	}
+	if a.settingsDirty() {
+		t.Fatal("a live preference marked the receiver draft dirty")
+	}
+	view.ClickAt(sw.Bounds.X+sw.Bounds.W/2, sw.Bounds.Y+sw.Bounds.H/2)
+	view.Frame()
+	if !a.prefs.AndroidKeepAwake {
+		t.Fatal("clicking the switch again did not restore keep-awake")
+	}
+}
+
 // TestLiveMoreMenuSurvivesWidthCrossing guards the overflow popover: opening
 // 更多 in a compact window and then widening past the threshold removes the
 // More button, and the open menu must close instead of dereferencing the

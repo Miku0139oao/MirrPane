@@ -29,7 +29,7 @@
 - 鏡像與音訊串流使用配對裝置的身分，並綁定傳送端；裝置完成配對後第一次連線就自動加入信任名單，不必再到電腦上按允許。需要逐台確認時，可在設定開啟「首次連線需人工核准」。本機管理 API 檢查 `Host` 與 `Origin`，防護細節見[安全性](#安全性)。
 - **綠色免安裝**：便攜版的設定檔（`config.json`）、UI 偏好與配對金鑰皆儲存於程式資料夾，不寫入 Windows 登錄檔，也不需要系統管理員權限；安裝版安裝於 `%LOCALAPPDATA%\Programs\MirrPane`，僅新增標準的使用者層級解除安裝項目。唯一例外是 MyGo 於首次啟動在 `%LOCALAPPDATA%\MyGo\ShaderCache` 建立的著色器快取。
 - **單一實例與精簡包**：同一登入工作階段只允許一個接收器，重複啟動會把既有視窗帶回前景，避免兩個實例搶用 AirPlay 連接埠並重複廣播名稱；另提供不含 FFmpeg 的精簡包（約 8 MB），首次啟動自動下載並以 SHA-256 驗證固定版 runtime。
-- **Android 鏡像（ADB／scrcpy）**：接上開啟 USB 偵錯的 Android 手機，或已配對的無線偵錯裝置，即可在 MirrPane 中鏡像 Android 畫面，並用滑鼠、滾輪與鍵盤直接操作裝置（返回、主畫面、最近應用、旋轉與方向鍵）；Android 11 以上的裝置音訊會以 48 kHz 立體聲一併播放，沿用同一組音量、靜音與抗抖動緩衝。需要系統中的 `adb`（Android Platform Tools）；內嵌固定版 [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1（Apache-2.0），不需另外安裝 scrcpy。
+- **Android 鏡像（ADB／scrcpy）**：接上開啟 USB 偵錯的 Android 手機，或已配對的無線偵錯裝置，即可在 MirrPane 中鏡像 Android 畫面，並用滑鼠、滾輪與鍵盤直接操作裝置（返回、主畫面、最近應用、旋轉與方向鍵）；Android 11 以上的裝置音訊會以 48 kHz 立體聲一併播放，沿用同一組音量、靜音與抗抖動緩衝。工具列另有**熄屏操控**（`Ctrl+O`）：手機面板關閉後仍持續鏡像並接受滑鼠與鍵盤輸入，畫面只留在電腦上；連線期間預設會維持裝置清醒（可在「設定 → 一般 → Android 鏡像」關閉），中斷連線或關閉程式時自動點亮手機螢幕。需要系統中的 `adb`（Android Platform Tools）；內嵌固定版 [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1（Apache-2.0），不需另外安裝 scrcpy。
 
 ---
 
@@ -114,7 +114,7 @@ MirrPane/
 3. 在 iPhone / iPad 開啟「控制中心」→ 點選「螢幕鏡像輸出」→ 選擇接收器名稱（預設為 `鏡屏`）。
 4. 首次連線不需要在電腦上核准：裝置完成配對後會自動加入信任名單，直接開始鏡像。若在設定開啟「首次連線需人工核准」，才需要在電腦上確認裝置名稱並按「允許連線」，再回到 iPhone 或 iPad 選一次「鏡屏」。
 5. 介面提供 `F11` 全螢幕、`Ctrl+T` 置頂、`Ctrl+,`／`Ctrl+K` 設定、`Ctrl+L` 日誌與 `Ctrl+S` 截圖等快捷鍵；設定視窗包含一般、圖形與解碼、渲染、音訊等區段。
-6. Android 鏡像：以 `winget install Google.PlatformTools` 安裝 `adb`，在手機開啟「開發人員選項 → USB 偵錯」，於待機頁按「Android 裝置」選擇裝置即可；無線偵錯可輸入配對位址與 6 位數配對碼。Android 工作階段中，滑鼠點按／拖曳／滾輪會轉為觸控與捲動，`Esc` 是返回鍵，工具列提供返回、主畫面、最近應用與旋轉。
+6. Android 鏡像：以 `winget install Google.PlatformTools` 安裝 `adb`，在手機開啟「開發人員選項 → USB 偵錯」，於待機頁按「Android 裝置」選擇裝置即可；無線偵錯可輸入配對位址與 6 位數配對碼。Android 工作階段中，滑鼠點按／拖曳／滾輪會轉為觸控與捲動，`Esc` 是返回鍵，工具列提供返回、主畫面、最近應用、旋轉與熄屏操控（`Ctrl+O`）：手機面板熄滅後鏡像與操作不中斷，斷線時自動點亮螢幕。
 
 ---
 

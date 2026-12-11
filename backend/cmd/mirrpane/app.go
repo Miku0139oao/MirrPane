@@ -812,6 +812,34 @@ func (a *mirrpaneApp) androidActive() bool {
 	return s != nil && (s.Phase == "connecting" || s.Phase == "live")
 }
 
+// androidDisplayOff reports that the phone panel is blanked while the
+// session keeps mirroring and accepting input.
+func (a *mirrpaneApp) androidDisplayOff() bool {
+	s := a.androidState()
+	return s != nil && s.Phase == "live" && s.DisplayOff
+}
+
+// toggleAndroidDisplay blanks or restores the phone panel. The receiver's
+// polled state stays authoritative; the toast only reports the request.
+func (a *mirrpaneApp) toggleAndroidDisplay() {
+	if a.demo {
+		a.pendingToast = "預覽模式無法使用熄屏操控"
+		return
+	}
+	on := a.androidDisplayOff() // panel off -> light it; on -> blank it
+	go func() {
+		if err := a.sidecar.AndroidDisplayPower(on); err != nil {
+			a.toastAsync("切換手機螢幕失敗：" + err.Error())
+			return
+		}
+		if on {
+			a.toastAsync("手機螢幕已點亮")
+		} else {
+			a.toastAsync("手機螢幕已熄滅，畫面與操作不中斷")
+		}
+	}()
+}
+
 func (a *mirrpaneApp) openAndroid() {
 	a.showSettings = false
 	a.showLogs = false
@@ -871,8 +899,9 @@ func (a *mirrpaneApp) connectAndroid(serial string) {
 		return
 	}
 	a.androidErr = ""
+	keepActive := a.prefs.AndroidKeepAwake
 	go func() {
-		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0); err != nil {
+		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0, keepActive); err != nil {
 			a.toastAsync("連接 Android 失敗：" + err.Error())
 		}
 	}()
@@ -1534,6 +1563,9 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 		if shortcut(c, ui.Ctrl, ui.KeyD) && a.streaming() {
 			a.disconnect()
 		}
+		if shortcut(c, ui.Ctrl, ui.KeyO) && a.androidLive() {
+			a.toggleAndroidDisplay()
+		}
 	}
 	if shortcut(c, ui.Ctrl, ui.KeyT) {
 		a.toggleAlwaysOnTop()
@@ -2141,7 +2173,10 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	media := audioOnly(st)
 	android := a.androidLive()
 	compact := viewW < 720
-	narrowAndroid := android && !compact && viewW < 860
+	// Five navigation controls (Back, Home, Recents, Rotate and screen-off)
+	// plus the meta text need ~940 DIP; below that they fold into More, which
+	// also keeps "· 熄屏" from being the ellipsis'd tail of the meta line.
+	narrowAndroid := android && !compact && viewW < 940
 	showMore := compact || narrowAndroid
 	if !showMore {
 		// The More button is not built in wide layouts; an open popover whose
@@ -2218,6 +2253,9 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					if st.Android != nil && !st.Android.Audio {
 						meta += " · 無音訊"
 					}
+					if a.androidDisplayOff() {
+						meta += " · 熄屏"
+					}
 				}
 				metaMax := float32(250)
 				if android {
@@ -2242,6 +2280,14 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				}
 				if barBtn("live-android-rot", icons.rotate, "旋轉裝置", false, false).Clicked() {
 					a.forwardInput(AndroidInput{Kind: "rotate"})
+				}
+				displayOff := a.androidDisplayOff()
+				screenTip := "熄屏操控 (Ctrl+O)"
+				if displayOff {
+					screenTip = "點亮手機螢幕 (Ctrl+O)"
+				}
+				if barBtn("live-android-screen", icons.screenOff, screenTip, displayOff, false).Clicked() {
+					a.toggleAndroidDisplay()
 				}
 				vrule(c)
 			}
@@ -2374,6 +2420,15 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				menuItem(c, "more-rot", icons.rotate, "旋轉裝置", "", false, false, false, func() {
 					a.moreMenuOpen = false
 					a.forwardInput(AndroidInput{Kind: "rotate"})
+				})
+				displayOff := a.androidDisplayOff()
+				screenLabel := "熄屏操控"
+				if displayOff {
+					screenLabel = "點亮手機螢幕"
+				}
+				menuItem(c, "more-screen", icons.screenOff, screenLabel, "Ctrl+O", displayOff, false, false, func() {
+					a.moreMenuOpen = false
+					a.toggleAndroidDisplay()
 				})
 				if compact {
 					ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(4)
@@ -3393,6 +3448,16 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 			})
 		})
 	}
+
+	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	sectionLabel(c, "Android 鏡像")
+	keepAwake := a.prefs.AndroidKeepAwake
+	if switchRow(c, "set-keep-awake", "連線期間保持手機清醒",
+		"鏡像期間避免手機因螢幕逾時休眠；變更於下一次 Android 連線生效", &keepAwake) {
+		next := a.prefs
+		next.AndroidKeepAwake = keepAwake
+		a.savePrefs(next)
+	}
 }
 
 // configOptionLists map the config.json values onto the labels the settings
@@ -3660,6 +3725,7 @@ func (a *mirrpaneApp) buildShortcutsModal(c *ui.Context) {
 				ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
 				sectionLabel(c, "Android 鏡像控制")
 				infoRow(c, "返回鍵", "Esc")
+				infoRow(c, "熄屏操控（Android）", "Ctrl+O")
 				infoRow(c, "裝置導覽按鍵（工具列未聚焦時）", "方向鍵 / Enter / Tab / Backspace")
 			})
 		})

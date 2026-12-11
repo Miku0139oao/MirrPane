@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -357,5 +358,53 @@ func TestEarlySidecarSnapshotsBufferedUntilAttach(t *testing.T) {
 	// Duplicate of the drained snapshot should be skipped.
 	if a.acceptSidecarSnapshot(Snapshot{Phase: PhaseWaiting, State: &ReceiverState{Status: "idle", Name: "鏡屏", IP: "192.168.1.42", Port: 7000, UptimeSeconds: 5}}) {
 		t.Fatal("duplicate after draining buffered snapshot should be skipped")
+	}
+}
+
+// AndroidConnect must carry the keep-awake choice on the wire, and
+// AndroidDisplayPower must carry the target panel state: these JSON keys are
+// the app's only contract with the receiver's Android options.
+func TestSidecarAndroidOptionsWireContract(t *testing.T) {
+	type call struct{ path, body string }
+	var mu sync.Mutex
+	var calls []call
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls = append(calls, call{r.URL.Path, string(body)})
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	s := &Sidecar{}
+	s.mu.Lock()
+	s.baseURL = srv.URL
+	s.mu.Unlock()
+
+	if err := s.AndroidConnect("R58M12345", 0, 0, 0, true); err != nil {
+		t.Fatalf("AndroidConnect: %v", err)
+	}
+	if err := s.AndroidDisplayPower(false); err != nil {
+		t.Fatalf("AndroidDisplayPower: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	bodies := map[string]map[string]any{}
+	for _, c := range calls {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(c.body), &m); err != nil {
+			t.Fatalf("body of %s is not JSON: %v", c.path, err)
+		}
+		bodies[c.path] = m
+	}
+	conn := bodies["/api/android/connect"]
+	if conn == nil || conn["keepActive"] != true || conn["serial"] != "R58M12345" {
+		t.Fatalf("AndroidConnect body = %v, want serial and keepActive:true", conn)
+	}
+	disp := bodies["/api/android/display"]
+	if disp == nil || disp["on"] != false {
+		t.Fatalf("AndroidDisplayPower body = %v, want on:false", disp)
 	}
 }

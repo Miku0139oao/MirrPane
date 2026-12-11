@@ -175,6 +175,25 @@ func TestControlMessageGoldenBytes(t *testing.T) {
 		}
 	})
 
+	t.Run("SetDisplayPower", func(t *testing.T) {
+		var buf bytes.Buffer
+		ctrl := newController(&buf)
+		if err := ctrl.SetDisplayPower(false); err != nil {
+			t.Fatalf("SetDisplayPower off: %v", err)
+		}
+		if err := ctrl.SetDisplayPower(true); err != nil {
+			t.Fatalf("SetDisplayPower on: %v", err)
+		}
+
+		want := []byte{
+			0x0a, 0x00, // panel off
+			0x0a, 0x01, // panel on
+		}
+		if !bytes.Equal(buf.Bytes(), want) {
+			t.Fatalf("SetDisplayPower golden mismatch:\n got: %x\nwant: %x", buf.Bytes(), want)
+		}
+	})
+
 	t.Run("BackOrScreenOn Rotate Expand Collapse", func(t *testing.T) {
 		var buf bytes.Buffer
 		ctrl := newController(&buf)
@@ -439,7 +458,7 @@ func TestSessionPipeDrainAndConcurrentClose(t *testing.T) {
 	vClient, vServer := net.Pipe()
 	cClient, cServer := net.Pipe()
 
-	sess := newSessionFromConns(vClient, cClient, Info{
+	sess := NewSessionWithConns(vClient, cClient, Info{
 		DeviceName: "TestDevice",
 		Codec:      "h264",
 		Width:      1080,
@@ -819,6 +838,110 @@ func TestAudioHeaderAndPacket(t *testing.T) {
 	}
 }
 
+func TestSessionDisplayPowerRestoresPanelOnClose(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	cClient, cServer := net.Pipe()
+	defer vServer.Close()
+	defer cServer.Close()
+
+	sess := NewSessionWithConns(vClient, cClient, Info{
+		DeviceName: "TestDevice",
+		Codec:      "h264",
+		Width:      1080,
+		Height:     1920,
+	})
+
+	// net.Pipe writes block until read; the session's control writes must be
+	// drained so SetDisplayPower and Close can return. The channel closes when
+	// the reader gives up so a missing message fails fast instead of hanging
+	// the package until the test timeout.
+	sent := make(chan []byte, 2)
+	go func() {
+		defer close(sent)
+		for i := 0; i < 2; i++ {
+			buf := make([]byte, 2)
+			if _, err := io.ReadFull(cServer, buf); err != nil {
+				return
+			}
+			sent <- buf
+		}
+	}()
+	recv := func(what string) []byte {
+		t.Helper()
+		select {
+		case msg, ok := <-sent:
+			if !ok {
+				t.Fatalf("%s never reached the control socket", what)
+			}
+			return msg
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not arrive on the control socket within 5s", what)
+			return nil
+		}
+	}
+
+	if err := sess.SetDisplayPower(false); err != nil {
+		t.Fatalf("SetDisplayPower off: %v", err)
+	}
+	if !sess.DisplayOff() {
+		t.Fatal("session did not record the blanked panel")
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if sess.DisplayOff() {
+		t.Fatal("closing the session left the panel marked off")
+	}
+
+	if msg := recv("the power-off message"); !bytes.Equal(msg, []byte{0x0a, 0x00}) {
+		t.Fatalf("power-off message = %x, want 0a00", msg)
+	}
+	if msg := recv("the panel restore"); !bytes.Equal(msg, []byte{0x0a, 0x01}) {
+		t.Fatalf("close did not restore the panel: got %x, want 0a01", msg)
+	}
+}
+
+// A stalled control socket must not hold Close hostage: the restore write is
+// bounded by panelWriteTimeout, so disconnecting over a wedged link returns,
+// and the panel-restore flag is cleared whether or not the write lands.
+func TestSessionCloseBoundsPanelRestoreOnStalledControl(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	cClient, cServer := net.Pipe()
+	defer vServer.Close()
+	defer cServer.Close()
+
+	sess := NewSessionWithConns(vClient, cClient, Info{
+		DeviceName: "TestDevice",
+		Codec:      "h264",
+		Width:      1080,
+		Height:     1920,
+	})
+
+	// Let the power-off message through, then stop reading: the restore write
+	// stalls on the unbuffered pipe like a wedged adb forward.
+	go func() {
+		buf := make([]byte, 2)
+		_, _ = io.ReadFull(cServer, buf)
+	}()
+	if err := sess.SetDisplayPower(false); err != nil {
+		t.Fatalf("SetDisplayPower off: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- sess.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close blocked on a stalled control socket instead of bounding the restore write")
+	}
+	if sess.DisplayOff() {
+		t.Fatal("an abandoned panel restore left the session marked off")
+	}
+}
+
 func TestServerArgsRequestRawAudio(t *testing.T) {
 	args := strings.Join(buildServerArgs(Options{Audio: true}, "ab12cd34", "info"), " ")
 	if !strings.Contains(args, "audio=true") || !strings.Contains(args, "audio_codec=raw") {
@@ -827,5 +950,13 @@ func TestServerArgsRequestRawAudio(t *testing.T) {
 	args = strings.Join(buildServerArgs(Options{}, "ab12cd34", "info"), " ")
 	if !strings.Contains(args, "audio=false") || strings.Contains(args, "audio_codec=") {
 		t.Fatalf("audio requested without the option: %s", args)
+	}
+	// keep_active is opt-in: the receiver sends it from the user's setting.
+	if strings.Contains(args, "keep_active=") {
+		t.Fatalf("keep_active sent without the option: %s", args)
+	}
+	args = strings.Join(buildServerArgs(Options{KeepActive: true}, "ab12cd34", "info"), " ")
+	if !strings.Contains(args, "keep_active=true") {
+		t.Fatalf("keep_active not requested: %s", args)
 	}
 }

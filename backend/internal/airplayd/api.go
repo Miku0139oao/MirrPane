@@ -377,20 +377,22 @@ func apiHandler(
 				return
 			}
 			var req struct {
-				Serial  string `json:"serial"`
-				MaxSize int    `json:"maxSize"`
-				MaxFPS  int    `json:"maxFps"`
-				BitRate int    `json:"bitRate"`
+				Serial     string `json:"serial"`
+				MaxSize    int    `json:"maxSize"`
+				MaxFPS     int    `json:"maxFps"`
+				BitRate    int    `json:"bitRate"`
+				KeepActive bool   `json:"keepActive"`
 			}
 			if !decodeAPIJSON(w, r, &req) {
 				return
 			}
 			opt := scrcpy.Options{
-				MaxSize: req.MaxSize,
-				Audio:   true,
-				MaxFPS:  req.MaxFPS,
-				BitRate: req.BitRate,
-				Logf:    func(format string, args ...any) { log.Printf("android: "+format, args...) },
+				MaxSize:    req.MaxSize,
+				Audio:      true,
+				MaxFPS:     req.MaxFPS,
+				BitRate:    req.BitRate,
+				KeepActive: req.KeepActive,
+				Logf:       func(format string, args ...any) { log.Printf("android: "+format, args...) },
 			}
 			if err := am.Connect(req.Serial, opt); err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)
@@ -420,6 +422,32 @@ func apiHandler(
 				return
 			}
 			if err := am.Input(in); err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
+
+		// Blank or restore the phone panel while the session stays live.
+		// A dedicated endpoint (not the fire-and-forget input queue) lets the
+		// UI report failures and keeps the toggle state authoritative.
+		mux.HandleFunc("/api/android/display", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				On *bool `json:"on"`
+			}
+			if !decodeAPIJSON(w, r, &req) {
+				return
+			}
+			if req.On == nil {
+				http.Error(w, "missing 'on'", http.StatusBadRequest)
+				return
+			}
+			if err := am.SetDisplayPower(*req.On); err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
