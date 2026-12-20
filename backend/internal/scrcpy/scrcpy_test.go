@@ -960,3 +960,195 @@ func TestServerArgsRequestRawAudio(t *testing.T) {
 		t.Fatalf("keep_active not requested: %s", args)
 	}
 }
+
+// A control write that fails after sending part of a message must poison the
+// controller: the scrcpy control stream has no resynchronisation point, so a
+// later message would be parsed as the torn frame's tail.
+type partialErrWriter struct {
+	writes int
+	data   []byte
+}
+
+func (w *partialErrWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes > 1 {
+		return 0, errors.New("write after a torn message")
+	}
+	n := len(p) / 2
+	w.data = append(w.data, p[:n]...)
+	return n, errors.New("connection reset by peer")
+}
+
+func TestControllerPoisonedAfterPartialWrite(t *testing.T) {
+	w := &partialErrWriter{}
+	ctrl := newController(w)
+	err := ctrl.Touch(TouchDown, PointerIDMouse, 10, 20, 1080, 2400, 1, 1)
+	if err == nil || !strings.Contains(err.Error(), "after 16 of 32 bytes") {
+		t.Fatalf("torn Touch write error = %v, want the partial-length detail", err)
+	}
+	if err := ctrl.Key(KeyDown, 4, 0, 0); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("write after a torn message = %v, want a broken controller", err)
+	}
+	if w.writes != 1 {
+		t.Fatalf("controller wrote %d times after a torn message, want 1", w.writes)
+	}
+}
+
+// A write wedged on a dead control socket holds the controller's write slot.
+// Close must still return: when the panel is on there is no restore write to
+// arm a deadline on, so Close has to close the socket itself to unblock it.
+func TestSessionCloseUnblocksWedgedControlWrite(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	cClient, cServer := net.Pipe()
+	defer vServer.Close()
+	defer cServer.Close()
+	sess := NewSessionWithConns(vClient, cClient, Info{
+		DeviceName: "TestDevice",
+		Codec:      "h264",
+		Width:      1080,
+		Height:     1920,
+	})
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- sess.Control().Touch(TouchDown, PointerIDMouse, 10, 20, 1080, 2400, 1, 1)
+	}()
+	_ = cServer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var one [1]byte
+	if _, err := io.ReadFull(cServer, one[:]); err != nil {
+		t.Fatalf("touch message did not start: %v", err)
+	}
+	_ = cServer.SetReadDeadline(time.Time{})
+
+	done := make(chan error, 1)
+	go func() { done <- sess.Close() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close blocked on a wedged control write")
+	}
+	select {
+	case err := <-writeDone:
+		if err == nil {
+			t.Fatal("the wedged input write succeeded after Close")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the wedged input write did not wake after Close")
+	}
+}
+
+// The panel write's deadline must bound only the panel message: an input
+// write already stalled on a slow link is neither aborted by it nor does it
+// eat the toggle's budget. Once the input completes, the toggle goes out and
+// succeeds.
+func TestSessionDisplayPowerDoesNotAbortInFlightInput(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	cClient, cServer := net.Pipe()
+	sess := NewSessionWithConns(vClient, cClient, Info{
+		DeviceName: "TestDevice",
+		Codec:      "h264",
+		Width:      1080,
+		Height:     1920,
+	})
+	defer func() {
+		_ = cServer.Close()
+		_ = vServer.Close()
+		_ = sess.Close()
+	}()
+
+	touchErr := make(chan error, 1)
+	go func() {
+		touchErr <- sess.Control().Touch(TouchDown, PointerIDMouse, 10, 20, 1080, 2400, 1, 1)
+	}()
+	_ = cServer.SetReadDeadline(time.Now().Add(3 * time.Second))
+	var one [1]byte
+	if _, err := io.ReadFull(cServer, one[:]); err != nil {
+		t.Fatalf("touch message did not start: %v", err)
+	}
+	_ = cServer.SetReadDeadline(time.Time{})
+	if one[0] != controlMsgTypeInjectTouchEvent {
+		t.Fatalf("first byte = 0x%02x, want touch type", one[0])
+	}
+
+	blank := make(chan error, 1)
+	go func() { blank <- sess.SetDisplayPower(false) }()
+
+	// Stall the in-flight input past the panel deadline. Under the old
+	// shared-socket deadline, the toggle timed out this write and then failed
+	// its own write on the expired deadline.
+	time.Sleep(panelWriteTimeout + 100*time.Millisecond)
+	rest := make([]byte, 31)
+	if _, err := io.ReadFull(cServer, rest); err != nil {
+		t.Fatalf("in-flight touch message was not completed: %v", err)
+	}
+	if err := <-touchErr; err != nil {
+		t.Fatalf("panel toggle aborted the in-flight touch write: %v", err)
+	}
+	var power [2]byte
+	if _, err := io.ReadFull(cServer, power[:]); err != nil {
+		t.Fatalf("display-power message did not arrive: %v", err)
+	}
+	if !bytes.Equal(power[:], []byte{0x0a, 0x00}) {
+		t.Fatalf("display-power message = %x, want 0a00", power)
+	}
+	if err := <-blank; err != nil {
+		t.Fatalf("SetDisplayPower: %v", err)
+	}
+	if !sess.DisplayOff() {
+		t.Fatal("SetDisplayPower(false) did not record the blanked panel")
+	}
+}
+
+// A panel write that itself times out leaves a torn message on the stream.
+// The controller must stop accepting writes, the session must end its video
+// stream with the control failure (not a bare EOF), and displayOff must stay
+// false because the panel was never blanked.
+func TestSessionDisplayPowerTimeoutPoisonsControl(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	cClient, cServer := net.Pipe()
+	defer vServer.Close()
+	defer cServer.Close()
+	sess := NewSessionWithConns(vClient, cClient, Info{
+		DeviceName: "TestDevice",
+		Codec:      "h264",
+		Width:      1080,
+		Height:     1920,
+	})
+	defer sess.Close()
+
+	readErr := make(chan error, 1)
+	go func() {
+		_, err := sess.ReadVideo(context.Background())
+		readErr <- err
+	}()
+
+	start := time.Now()
+	err := sess.SetDisplayPower(false)
+	if err == nil {
+		t.Fatal("SetDisplayPower succeeded on a stalled control socket")
+	}
+	if !strings.Contains(err.Error(), "control write failed") {
+		t.Fatalf("SetDisplayPower error = %v, want a control write failure", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("SetDisplayPower took %v, want it bounded by %v", elapsed, panelWriteTimeout)
+	}
+	if sess.DisplayOff() {
+		t.Fatal("a timed-out blank left the session marked display-off")
+	}
+
+	if err := sess.Control().Rotate(); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("write after a failed control message = %v, want a broken controller", err)
+	}
+	select {
+	case err := <-readErr:
+		if err == nil || !strings.Contains(err.Error(), "control write failed") {
+			t.Fatalf("ReadVideo after the control failure = %v, want the control write error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ReadVideo stayed blocked after the control channel broke")
+	}
+}

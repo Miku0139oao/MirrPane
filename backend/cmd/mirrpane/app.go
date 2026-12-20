@@ -124,6 +124,23 @@ type mirrpaneApp struct {
 	androidWirelessTab int
 	inputCh            chan AndroidInput
 	androidPointer     bool
+	// androidDisplay* track the panel state the user last asked for while a
+	// toggle request or the 350ms snapshot poll is in flight, so rapid Ctrl+O
+	// presses alternate instead of resending the stale snapshot's target.
+	// androidDisplayBusy is true while the single worker sends the queued
+	// targets in press order; a non-live snapshot bumps androidDisplayEpoch
+	// so answers for the ended session are ignored. androidDisplayPresses
+	// counts presses so a failed request still carries the chain on to a
+	// press that landed while it was in flight. UI-thread only.
+	androidDisplayWantOff  bool
+	androidDisplayHaveWant bool
+	androidDisplayBusy     bool
+	androidDisplayEpoch    uint64
+	androidDisplayPresses  uint64
+	// androidDisplaySettled counts the worker's returns to idle; it lets
+	// tests without a window wait for the completion without racing the UI
+	// writes that precede it.
+	androidDisplaySettled atomic.Uint64
 	// viewW and viewH are the live screen's content size as the last build
 	// saw it; event handlers map pointer coordinates with it because the
 	// build context reports 0×0 once the frame is over.
@@ -604,6 +621,7 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	}
 	prevAndroid := a.androidState()
 	a.snap = snap
+	a.reconcileAndroidDisplay()
 	a.syncNowArtwork(snap)
 	if snap.State != nil && snap.State.Android != nil {
 		switch snap.State.Android.Phase {
@@ -618,6 +636,10 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 		case "error":
 			if prevAndroid != nil && prevAndroid.Phase == "connecting" {
 				a.pendingToast = "Android 連線失敗：" + snap.State.Android.Error
+			} else if prevAndroid != nil && prevAndroid.Phase == "live" {
+				// The session ended on its own mid-stream; the receiver's
+				// message already names the failure ("Android 串流結束：…").
+				a.pendingToast = snap.State.Android.Error
 			}
 		}
 	}
@@ -819,25 +841,106 @@ func (a *mirrpaneApp) androidDisplayOff() bool {
 	return s != nil && s.Phase == "live" && s.DisplayOff
 }
 
-// toggleAndroidDisplay blanks or restores the phone panel. The receiver's
-// polled state stays authoritative; the toast only reports the request.
+// androidDisplayOffTarget reports the panel state a toggle acts on: the
+// user's last requested target while a request or snapshot poll is in flight,
+// otherwise the receiver's polled state.
+func (a *mirrpaneApp) androidDisplayOffTarget() bool {
+	if a.androidDisplayHaveWant {
+		return a.androidDisplayWantOff
+	}
+	return a.androidDisplayOff()
+}
+
+// toggleAndroidDisplay blanks or restores the phone panel. Rapid presses flip
+// the requested target and one worker sends the resulting states in order, so
+// two quick Ctrl+O presses alternate instead of both targeting the stale
+// polled snapshot; the receiver's polled state reconciles the target once it
+// arrives.
 func (a *mirrpaneApp) toggleAndroidDisplay() {
 	if a.demo {
 		a.pendingToast = "預覽模式無法使用熄屏操控"
 		return
 	}
-	on := a.androidDisplayOff() // panel off -> light it; on -> blank it
+	a.androidDisplayWantOff = !a.androidDisplayOffTarget()
+	a.androidDisplayHaveWant = true
+	a.androidDisplayPresses++
+	if !a.androidDisplayBusy {
+		a.androidDisplayBusy = true
+		a.sendAndroidDisplay()
+	}
+}
+
+// sendAndroidDisplay sends the pending panel target through the sidecar. A
+// press while the request is in flight updates androidDisplayWantOff; the
+// completion then sends the newer target, so requests reach the receiver in
+// press order and the last press wins. A failed request still carries the
+// chain on when a press landed meanwhile; only a failure with no newer press
+// settles the toggle and reports the error.
+func (a *mirrpaneApp) sendAndroidDisplay() {
+	wantOff := a.androidDisplayWantOff
+	epoch := a.androidDisplayEpoch
+	presses := a.androidDisplayPresses
 	go func() {
-		if err := a.sidecar.AndroidDisplayPower(on); err != nil {
-			a.toastAsync("切換手機螢幕失敗：" + err.Error())
-			return
-		}
-		if on {
-			a.toastAsync("手機螢幕已點亮")
-		} else {
-			a.toastAsync("手機螢幕已熄滅，畫面與操作不中斷")
-		}
+		err := a.sidecar.AndroidDisplayPower(!wantOff)
+		a.dispatchUI(func() {
+			if epoch != a.androidDisplayEpoch {
+				// The session ended while the request was in flight; its
+				// answer no longer describes the current session.
+				a.androidDisplaySettled.Add(1)
+				return
+			}
+			if err != nil {
+				if a.androidDisplayHaveWant && a.androidDisplayPresses != presses {
+					// A press landed while this request was failing, so the
+					// last requested target has not reached the receiver yet:
+					// send it rather than dropping it.
+					a.sendAndroidDisplay()
+					return
+				}
+				a.androidDisplayBusy = false
+				a.androidDisplayHaveWant = false
+				// Already on the UI thread (dispatchUI); set the toast directly.
+				a.pendingToast = "切換手機螢幕失敗：" + err.Error()
+				a.androidDisplaySettled.Add(1)
+				return
+			}
+			if a.androidDisplayHaveWant && a.androidDisplayWantOff != wantOff {
+				// A newer press changed the target meanwhile: send it next.
+				a.sendAndroidDisplay()
+				return
+			}
+			a.androidDisplayBusy = false
+			a.reconcileAndroidDisplay()
+			if a.androidLive() {
+				if wantOff {
+					a.pendingToast = "手機螢幕已熄滅，畫面與操作不中斷"
+				} else {
+					a.pendingToast = "手機螢幕已點亮"
+				}
+			}
+			a.androidDisplaySettled.Add(1)
+		})
 	}()
+}
+
+// reconcileAndroidDisplay drops the pending target once the polled receiver
+// state agrees with it, or when the Android session ends (which also
+// invalidates any request still in flight from that session).
+func (a *mirrpaneApp) reconcileAndroidDisplay() {
+	if !a.androidLive() {
+		if a.androidDisplayHaveWant || a.androidDisplayBusy {
+			a.androidDisplayHaveWant = false
+			a.androidDisplayBusy = false
+			a.androidDisplayEpoch++
+		}
+		return
+	}
+	if a.androidDisplayBusy || !a.androidDisplayHaveWant {
+		return
+	}
+	if a.androidDisplayOff() == a.androidDisplayWantOff {
+		a.androidDisplayHaveWant = false
+	}
 }
 
 func (a *mirrpaneApp) openAndroid() {
@@ -2174,9 +2277,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	android := a.androidLive()
 	compact := viewW < 720
 	// Five navigation controls (Back, Home, Recents, Rotate and screen-off)
-	// plus the meta text need ~940 DIP; below that they fold into More, which
-	// also keeps "· 熄屏" from being the ellipsis'd tail of the meta line.
-	narrowAndroid := android && !compact && viewW < 940
+	// plus the meta text need ~940 DIP of capsule content; the capsule itself
+	// is capped at viewW-28, so below 968 DIP they fold into More, which also
+	// keeps "· 熄屏" (and "· 無音訊" on Android 10 and older) from being the
+	// ellipsized tail of the meta line.
+	narrowAndroid := android && !compact && viewW-28 < 940
 	showMore := compact || narrowAndroid
 	if !showMore {
 		// The More button is not built in wide layouts; an open popover whose
@@ -2253,7 +2358,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					if st.Android != nil && !st.Android.Audio {
 						meta += " · 無音訊"
 					}
-					if a.androidDisplayOff() {
+					if a.androidDisplayOffTarget() {
 						meta += " · 熄屏"
 					}
 				}
@@ -2281,7 +2386,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				if barBtn("live-android-rot", icons.rotate, "旋轉裝置", false, false).Clicked() {
 					a.forwardInput(AndroidInput{Kind: "rotate"})
 				}
-				displayOff := a.androidDisplayOff()
+				displayOff := a.androidDisplayOffTarget()
 				screenTip := "熄屏操控 (Ctrl+O)"
 				if displayOff {
 					screenTip = "點亮手機螢幕 (Ctrl+O)"
@@ -2421,7 +2526,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					a.moreMenuOpen = false
 					a.forwardInput(AndroidInput{Kind: "rotate"})
 				})
-				displayOff := a.androidDisplayOff()
+				displayOff := a.androidDisplayOffTarget()
 				screenLabel := "熄屏操控"
 				if displayOff {
 					screenLabel = "點亮手機螢幕"
@@ -3643,12 +3748,13 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 }
 
 // resetPicturePrefs restores the picture preferences to their defaults,
-// keeping the audio and update preferences the render tab does not own, and
-// re-applies the restored appearance source immediately.
+// keeping the audio, update and Android preferences the render tab does not
+// own, and re-applies the restored appearance source immediately.
 func (a *mirrpaneApp) resetPicturePrefs() {
 	next := DefaultUIPrefs()
 	next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
 	next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
+	next.AndroidKeepAwake = a.prefs.AndroidKeepAwake
 	a.savePrefs(next)
 	a.setAppearanceSource(next.Appearance)
 	a.pendingToast = "已重設畫面偏好"

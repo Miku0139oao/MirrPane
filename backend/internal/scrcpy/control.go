@@ -3,9 +3,12 @@ package scrcpy
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
-	"sync"
+	"net"
+	"os"
+	"time"
 	"unicode/utf8"
 )
 
@@ -69,43 +72,166 @@ const (
 )
 
 // Controller sends serialized scrcpy v5.0.1 control messages over the control socket.
-// All methods are safe for concurrent use.
+// All methods are safe for concurrent use. A failed write poisons the controller
+// and closes its socket: a partial message has no resynchronisation point in the
+// scrcpy control stream, so nothing more may be sent after one.
 type Controller struct {
-	mu     sync.Mutex
+	// slot is a one-token semaphore serialising whole messages. It is a
+	// channel rather than a mutex so a bounded write can also give up while
+	// waiting behind an earlier message.
+	slot   chan struct{}
 	w      io.Writer
+	conn   net.Conn // w when it is a socket: the deadline target and socket to close
 	closed bool
+	broken error
+	// onBroken, when set, is notified once with the error that poisoned the
+	// controller; the session uses it to end the session. Called holding slot.
+	onBroken func(error)
 }
 
 func newController(w io.Writer) *Controller {
-	return &Controller{w: w}
+	c := &Controller{slot: make(chan struct{}, 1), w: w}
+	if nc, ok := w.(net.Conn); ok {
+		c.conn = nc
+	}
+	return c
 }
 
+// close marks the controller closed and closes its socket. The socket goes
+// first: a Write wedged on a dead link holds the slot, and closing the
+// connection is what unblocks it, so waiting for the slot beforehand would
+// let a stalled socket hold Close (and the receiver's Stop) hostage.
 func (c *Controller) close() {
-	c.mu.Lock()
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	c.slot <- struct{}{}
 	c.closed = true
-	c.mu.Unlock()
+	<-c.slot
 }
 
-func (c *Controller) writeMsg(buf []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// acquire takes the slot, giving up at deadline when it is set.
+func (c *Controller) acquire(deadline time.Time) error {
+	if deadline.IsZero() {
+		c.slot <- struct{}{}
+		return nil
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return fmt.Errorf("scrcpy: control channel busy: %w", os.ErrDeadlineExceeded)
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case c.slot <- struct{}{}:
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("scrcpy: control channel busy: %w", os.ErrDeadlineExceeded)
+	}
+}
 
+// writeMsg serialises one complete control message behind earlier writes.
+func (c *Controller) writeMsg(buf []byte) error {
+	if err := c.acquire(time.Time{}); err != nil {
+		return err
+	}
+	defer func() { <-c.slot }()
+	return c.writeLocked(buf, time.Time{})
+}
+
+// writeMsgAfterSerial waits for earlier messages to drain, then writes buf
+// under a socket deadline of timeout (when positive) measured from that
+// point. The deadline is armed and cleared while the slot is held, so it
+// bounds only this message and never an input write already in flight.
+func (c *Controller) writeMsgAfterSerial(buf []byte, timeout time.Duration) error {
+	if err := c.acquire(time.Time{}); err != nil {
+		return err
+	}
+	defer func() { <-c.slot }()
+	var deadline time.Time
+	if timeout > 0 && c.conn != nil {
+		deadline = time.Now().Add(timeout)
+	}
+	return c.writeLocked(buf, deadline)
+}
+
+// writeMsgWithin bounds the wait for the slot and the write together by
+// timeout. Close uses it: teardown must finish even when the slot is stuck
+// behind a message on a wedged socket.
+func (c *Controller) writeMsgWithin(buf []byte, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	if err := c.acquire(deadline); err != nil {
+		return err
+	}
+	defer func() { <-c.slot }()
+	if c.conn == nil {
+		deadline = time.Time{}
+	}
+	return c.writeLocked(buf, deadline)
+}
+
+// writeLocked writes one complete message with the slot held. deadline, when
+// non-zero, bounds the socket write. Any write error poisons the controller
+// and closes the socket so a torn frame cannot desync later messages.
+func (c *Controller) writeLocked(buf []byte, deadline time.Time) error {
+	if c.broken != nil {
+		return fmt.Errorf("scrcpy: controller is broken: %w", c.broken)
+	}
 	if c.closed || c.w == nil {
 		return errors.New("scrcpy: controller is closed")
 	}
-
+	if !deadline.IsZero() {
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("scrcpy: control write: %w", os.ErrDeadlineExceeded)
+		}
+		_ = c.conn.SetWriteDeadline(deadline)
+	}
 	written := 0
 	for written < len(buf) {
 		n, err := c.w.Write(buf[written:])
+		written += n
+		if err == nil && n == 0 {
+			err = io.ErrShortWrite
+		}
 		if err != nil {
+			if !deadline.IsZero() {
+				_ = c.conn.SetWriteDeadline(time.Time{})
+			}
+			if written > 0 {
+				err = fmt.Errorf("%w (after %d of %d bytes)", err, written, len(buf))
+			}
+			err = fmt.Errorf("scrcpy: control write failed: %w", err)
+			c.poison(err)
 			return err
 		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		written += n
+	}
+	if !deadline.IsZero() {
+		_ = c.conn.SetWriteDeadline(time.Time{})
 	}
 	return nil
+}
+
+// poison marks the control stream unusable and closes its socket so a write
+// blocked on a dead link wakes up. The caller holds the slot.
+func (c *Controller) poison(err error) {
+	first := c.broken == nil
+	if first {
+		c.broken = err
+	}
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
+	if first && c.onBroken != nil {
+		c.onBroken(err)
+	}
+}
+
+func displayPowerMessage(on bool) [2]byte {
+	var value byte
+	if on {
+		value = 1
+	}
+	return [2]byte{controlMsgTypeSetDisplayPower, value}
 }
 
 // Touch injects a touch or mouse pointer event.
@@ -148,14 +274,23 @@ func (c *Controller) BackOrScreenOn(action KeyAction) error {
 // SetDisplayPower turns the device display on or off without ending the
 // session. scrcpy blanks the panel through SurfaceControl instead of pressing
 // POWER, so the device stays awake and unlocked while video capture and input
-// injection continue — the "turn screen off" mode.
+// injection continue — the "turn screen off" mode. The write is serialised
+// behind earlier messages and bounded by panelWriteTimeout from the moment it
+// may send, so a stalled control socket fails the toggle instead of holding it
+// forever, while an input write already in flight is never disturbed by its
+// deadline.
 func (c *Controller) SetDisplayPower(on bool) error {
-	var value byte
-	if on {
-		value = 1
-	}
-	msg := [2]byte{controlMsgTypeSetDisplayPower, value}
-	return c.writeMsg(msg[:])
+	return c.setDisplayPowerAfterSerial(on, panelWriteTimeout)
+}
+
+func (c *Controller) setDisplayPowerAfterSerial(on bool, timeout time.Duration) error {
+	msg := displayPowerMessage(on)
+	return c.writeMsgAfterSerial(msg[:], timeout)
+}
+
+func (c *Controller) setDisplayPowerWithin(on bool, timeout time.Duration) error {
+	msg := displayPowerMessage(on)
+	return c.writeMsgWithin(msg[:], timeout)
 }
 
 // Rotate sends a rotate-device control message.

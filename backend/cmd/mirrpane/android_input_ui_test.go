@@ -1,7 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"image"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -166,11 +171,13 @@ func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 	}
 }
 
-// The Android capsule's five navigation controls need ~940 DIP; below that
-// they fold into More so the meta line keeps its full text. Before the fold
-// threshold was raised, the dedicated screen-off button squeezed the "· 熄屏"
-// tag out of the 860–940 band's meta line.
-func TestAndroidBarFoldsNavBelow940(t *testing.T) {
+// The Android capsule's five navigation controls plus the meta line need
+// ~940 DIP of capsule content, and the capsule is capped at viewW-28, so
+// below 968 DIP they fold into More. Audio=false (Android 10 and older) adds
+// "· 無音訊" and is the widest meta: with the old 940 DIP window threshold,
+// 940–959 DIP kept the dedicated controls and squeezed the tail of the meta
+// (the "· 熄屏" tag) out of the line.
+func TestAndroidBarFoldsNavBelow968(t *testing.T) {
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
 	a.barVisible = true
@@ -180,38 +187,292 @@ func TestAndroidBarFoldsNavBelow940(t *testing.T) {
 	st.Sender = "Pixel 9 Pro XL"
 	st.Width, st.Height = 1080, 2400
 	st.FPS = 60
+	// Keep the bar up through the width sweep even on a slow (race) run.
+	a.prefs.BarHideSeconds = 0
 	st.Android = &AndroidState{Phase: "live", Serial: "R58M12345", Device: "Pixel 9 Pro XL",
-		Width: 1080, Height: 2400, Audio: true, DisplayOff: true}
+		Width: 1080, Height: 2400, Audio: false, DisplayOff: true}
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
 
-	meta := "1080x2400 · 60 fps · Android · 熄屏"
-	view := ui.NewTester(a.view, 939, 540)
+	meta := "1080x2400 · 60 fps · Android · 無音訊 · 熄屏"
+	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
-	if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
-		t.Fatal("the capsule kept the screen-off button below 940 DIP")
-	}
-	if _, ok := view.AccessByRole(ui.RoleButton, "更多"); !ok {
-		t.Fatalf("the compact Android capsule lost its More button: %v", view.Texts())
-	}
-	compactRect, ok := view.Find(meta)
+	natural, ok := view.Find(meta)
 	if !ok {
-		t.Fatalf("the meta line lost the screen-off tag: %v", view.Texts())
+		t.Fatalf("the wide meta line lost its tags: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
+		t.Fatalf("the wide capsule lost the screen-off button: %v", view.Texts())
+	}
+	checkNatural := func(w int) {
+		t.Helper()
+		rect, ok := view.Find(meta)
+		if !ok {
+			t.Fatalf("%d DIP: the meta line lost its tags: %v", w, view.Texts())
+		}
+		if rect.W < natural.W-1 {
+			t.Fatalf("%d DIP: the meta line squeezed to %.1f DIP from %.1f natural", w, rect.W, natural.W)
+		}
 	}
 
-	view.SetSize(1280, 800)
-	view.Frame()
-	if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
-		t.Fatalf("the wide capsule lost its screen-off button: %v", view.Texts())
+	// The whole band below the capsule cap folds the controls into More so
+	// the meta line keeps its natural width.
+	for _, w := range []int{939, 940, 945, 950, 955, 959, 960, 967} {
+		view.SetSize(w, 800)
+		view.Frame()
+		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
+			t.Fatalf("%d DIP: the capsule kept the screen-off button below 968 DIP", w)
+		}
+		if _, ok := view.AccessByRole(ui.RoleButton, "更多"); !ok {
+			t.Fatalf("%d DIP: the folded Android capsule lost its More button: %v", w, view.Texts())
+		}
+		checkNatural(w)
 	}
-	wideRect, ok := view.Find(meta)
-	if !ok {
-		t.Fatalf("the wide meta line lost the screen-off tag: %v", view.Texts())
+	// From 968 DIP the capsule has its ~940 DIP of content: the dedicated
+	// controls fit without squeezing the meta line.
+	for _, w := range []int{968, 975, 1024, 1280} {
+		view.SetSize(w, 800)
+		view.Frame()
+		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
+			t.Fatalf("%d DIP: the wide capsule lost the screen-off button: %v", w, view.Texts())
+		}
+		checkNatural(w)
 	}
-	// The wide capsule has room to spare, so its width is the line's natural
-	// width; the folded layout must not lay the tag out any narrower.
-	if compactRect.W < wideRect.W-1 {
-		t.Fatalf("the meta line squeezes the screen-off tag below 940 DIP: %.1f DIP compact vs %.1f DIP natural",
-			compactRect.W, wideRect.W)
+}
+
+// A stream that ends by itself must reach the user as an error, not a silent
+// return to the waiting screen: the receiver keeps phase=error (and the error
+// text) after the snapshot, and the UI toasts it once when live → error.
+func TestAndroidMidStreamFailureSurfacesError(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	st := defaultReceiverState()
+	st.Status = "live"
+	st.Source = "android"
+	st.Sender = "Pixel 9"
+	st.Width, st.Height = 1080, 2400
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
+		Width: 1080, Height: 2400, Audio: true}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+
+	const reason = "Android 串流結束：EOF"
+	ended := st
+	ended.Status = "idle"
+	ended.Source = "android"
+	ended.Reason = reason
+	ended.Android = &AndroidState{Phase: "error", Serial: "emulator-5554", Device: "Pixel 9", Error: reason}
+	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &ended})
+	if !strings.Contains(a.pendingToast, reason) {
+		t.Fatalf("mid-stream Android failure was not surfaced: toast = %q", a.pendingToast)
+	}
+
+	// The error phase persists across polls; it must not re-toast each poll.
+	a.pendingToast = ""
+	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &ended})
+	if a.pendingToast != "" {
+		t.Fatalf("a repeated error poll re-toasted: %q", a.pendingToast)
+	}
+}
+
+// androidToggleTestApp returns a non-demo app showing a live Android session
+// whose sidecar talks to srv. There is no receiver here; skip the audio-sync
+// preference hand-off so the background pref writer never talks to the stub
+// server.
+func androidToggleTestApp(t *testing.T, srv *httptest.Server) *mirrpaneApp {
+	t.Helper()
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	st := defaultReceiverState()
+	st.Status = "live"
+	st.Source = "android"
+	st.Sender = "Pixel 9"
+	st.Width, st.Height = 1080, 2400
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
+		Width: 1080, Height: 2400, Audio: true}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	a.sidecar.mu.Lock()
+	a.sidecar.baseURL = srv.URL
+	a.sidecar.mu.Unlock()
+	return a
+}
+
+// displayPowerServer decodes each /api/android/display request's on flag into
+// requests and lets respond decide the answer, so tests can stall or fail
+// individual requests.
+func displayPowerServer(t *testing.T, requests chan<- bool, respond func(n int, w http.ResponseWriter)) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/android/display" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			On *bool `json:"on"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.On == nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		requests <- *body.On
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+		respond(n, w)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// Two rapid 熄屏 presses must alternate instead of both targeting the stale
+// polled snapshot, and the requests must reach the receiver in press order.
+func TestAndroidDisplayToggleRapidPressesAlternate(t *testing.T) {
+	requests := make(chan bool, 4)
+	firstArrived := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	srv := displayPowerServer(t, requests, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			close(firstArrived)
+			<-releaseFirst
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	a := androidToggleTestApp(t, srv)
+
+	// Panel on (displayOff false): the first press asks to blank it.
+	a.toggleAndroidDisplay()
+	<-firstArrived
+	// A second press before the request completes or the poll arrives must
+	// flip back to lighting the panel instead of sending "off" twice.
+	a.toggleAndroidDisplay()
+	close(releaseFirst)
+
+	got := make([]bool, 0, 2)
+	for i := 0; i < 2; i++ {
+		select {
+		case on := <-requests:
+			got = append(got, on)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d display request(s) arrived, want 2", len(got))
+		}
+	}
+	if got[0] || !got[1] {
+		t.Fatalf("rapid presses requested on=%v, want [false true]", got)
+	}
+	waitFor(t, "the toggle worker to settle on the last press", func() bool {
+		return a.androidDisplaySettled.Load() >= 1
+	})
+	if a.pendingToast != "手機螢幕已點亮" {
+		t.Fatalf("final toggle toast = %q, want the lit-screen confirmation", a.pendingToast)
+	}
+	if a.androidDisplayBusy || a.androidDisplayHaveWant {
+		t.Fatalf("settled toggle left pending state: busy=%v haveWant=%v", a.androidDisplayBusy, a.androidDisplayHaveWant)
+	}
+}
+
+// A request that fails after newer presses were queued must not drop them:
+// two further presses while the first request is in flight leave the target
+// back at "off" (the same target the failed request never applied), and the
+// worker must send it again instead of settling on the error.
+func TestAndroidDisplayToggleFailureContinuesQueuedPress(t *testing.T) {
+	requests := make(chan bool, 4)
+	firstArrived := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	srv := displayPowerServer(t, requests, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			close(firstArrived)
+			<-releaseFirst
+			http.Error(w, "control write failed", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	a := androidToggleTestApp(t, srv)
+
+	// Panel on: press 1 asks to blank it (on=false).
+	a.toggleAndroidDisplay()
+	<-firstArrived
+	// Two more presses while request 1 is in flight: the last press asks for
+	// the same "off" target again, which still has not reached the receiver.
+	a.toggleAndroidDisplay()
+	a.toggleAndroidDisplay()
+	close(releaseFirst)
+
+	got := make([]bool, 0, 2)
+	for i := 0; i < 2; i++ {
+		select {
+		case on := <-requests:
+			got = append(got, on)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d display request(s) arrived, want 2", len(got))
+		}
+	}
+	if got[0] || got[1] {
+		t.Fatalf("requests after a failed first toggle = on=%v, want [false false] so the last press is applied", got)
+	}
+	waitFor(t, "the toggle worker to settle on the last press", func() bool {
+		return a.androidDisplaySettled.Load() >= 1
+	})
+	if a.pendingToast != "手機螢幕已熄滅，畫面與操作不中斷" {
+		t.Fatalf("final toggle toast = %q, want the blanked-screen confirmation", a.pendingToast)
+	}
+	if a.androidDisplayBusy {
+		t.Fatal("settled toggle left the worker busy")
+	}
+	// The polled state confirming the last press clears the pending target.
+	st := *a.snap.State
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
+		Width: 1080, Height: 2400, Audio: true, DisplayOff: true}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	if a.androidDisplayHaveWant {
+		t.Fatal("a poll confirming the blanked panel did not clear the pending target")
+	}
+}
+
+// A request that fails while a single newer press is queued must send that
+// press's target, not settle on the failed request.
+func TestAndroidDisplayToggleFailureAppliesLatestPress(t *testing.T) {
+	requests := make(chan bool, 4)
+	firstArrived := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	srv := displayPowerServer(t, requests, func(n int, w http.ResponseWriter) {
+		if n == 1 {
+			close(firstArrived)
+			<-releaseFirst
+			http.Error(w, "control write failed", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	a := androidToggleTestApp(t, srv)
+
+	a.toggleAndroidDisplay()
+	<-firstArrived
+	a.toggleAndroidDisplay() // flips the target back to lighting the panel
+	close(releaseFirst)
+
+	got := make([]bool, 0, 2)
+	for i := 0; i < 2; i++ {
+		select {
+		case on := <-requests:
+			got = append(got, on)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("only %d display request(s) arrived, want 2", len(got))
+		}
+	}
+	if got[0] || !got[1] {
+		t.Fatalf("requests after a failed first toggle = on=%v, want [false true]", got)
+	}
+	waitFor(t, "the toggle worker to settle on the last press", func() bool {
+		return a.androidDisplaySettled.Load() >= 1
+	})
+	if a.pendingToast != "手機螢幕已點亮" {
+		t.Fatalf("final toggle toast = %q, want the lit-screen confirmation", a.pendingToast)
+	}
+	if a.androidDisplayBusy || a.androidDisplayHaveWant {
+		t.Fatalf("settled toggle left pending state: busy=%v haveWant=%v", a.androidDisplayBusy, a.androidDisplayHaveWant)
 	}
 }
 
