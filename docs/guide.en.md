@@ -211,6 +211,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 - Connection info: LAN address, current decoder, AirPlay version.
 - Updates: automatic new-version checks (can be turned off), get or skip a new version, check now (see section 9).
 - Maintenance: open screenshots folder, open program folder, clear trusted devices, reset pairing identity (every phone pairs again on its next connection).
+- Android mirroring: Keep the phone awake while connected (on by default; prevents the screen timeout from sleeping the phone while mirroring; the change applies to the next Android connection).
 
 **Graphics & decoding** (need restart)
 
