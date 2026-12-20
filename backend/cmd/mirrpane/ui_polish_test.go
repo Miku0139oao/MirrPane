@@ -430,9 +430,11 @@ func TestSettingsKeepAwakeSwitchPersists(t *testing.T) {
 	if a.prefs.AndroidKeepAwake {
 		t.Fatal("clicking the switch did not turn keep-awake off")
 	}
-	if got := LoadUIPrefs(dir); got.AndroidKeepAwake {
-		t.Fatal("the keep-awake change did not persist")
-	}
+	// savePrefs writes through the background pref writer; wait for the disk
+	// write instead of racing it (an immediate read flaked on a single CPU).
+	waitFor(t, "the keep-awake change to persist", func() bool {
+		return !LoadUIPrefs(dir).AndroidKeepAwake
+	})
 	if a.settingsDirty() {
 		t.Fatal("a live preference marked the receiver draft dirty")
 	}
@@ -440,6 +442,29 @@ func TestSettingsKeepAwakeSwitchPersists(t *testing.T) {
 	view.Frame()
 	if !a.prefs.AndroidKeepAwake {
 		t.Fatal("clicking the switch again did not restore keep-awake")
+	}
+	waitFor(t, "the restored keep-awake preference to persist", func() bool {
+		return LoadUIPrefs(dir).AndroidKeepAwake
+	})
+}
+
+// resetPicturePrefs owns only the picture preferences; the Android keep-awake
+// setting (and the audio/update settings) must survive it.
+func TestResetPicturePrefsKeepsKeepAwake(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	next := a.prefs
+	next.AndroidKeepAwake = false
+	next.Muted = true
+	next.CheckUpdates = false
+	a.savePrefs(next)
+
+	a.resetPicturePrefs()
+	if a.prefs.AndroidKeepAwake {
+		t.Fatal("resetPicturePrefs silently re-enabled keep-awake")
+	}
+	if !a.prefs.Muted || a.prefs.CheckUpdates {
+		t.Fatalf("resetPicturePrefs dropped non-picture preferences: %+v", a.prefs)
 	}
 }
 
