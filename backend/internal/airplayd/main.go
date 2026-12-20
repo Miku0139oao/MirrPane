@@ -216,13 +216,15 @@ func Main() {
 	}
 
 	note("decode: FFmpeg %s", decode.Version())
-	sink := newFrameSink(dec, pub, rec)
+	recorder := newScreenRecorder(log.Default(), filepath.Join(filepath.Dir(dataFolder), "recordings"))
+	defer recorder.Close()
+	sink := newFrameSink(dec, pub, rec, recorder)
 	state := newRuntimeState()
 
 	speaker := audioout.NewReceiverPlayer(cfg.AudioBuffer)
 	defer speaker.Close()
 
-	android := newAndroidManager(log.Default(), sink, state, speaker)
+	android := newAndroidManager(log.Default(), sink, state, speaker, recorder)
 	defer android.Stop()
 
 	var running atomic.Pointer[receiver.Receiver]
@@ -253,6 +255,7 @@ func Main() {
 		},
 		OnAudio: func(f *decode.AudioFrame) {
 			speaker.Write(f.Samples)
+			recorder.WriteAudio(f.Samples, f.SampleRate, f.Channels)
 			n := audioFrames.Add(1)
 			if !chatty {
 				return
@@ -266,6 +269,9 @@ func Main() {
 			// any Android session instead of letting two producers interleave.
 			if s == receiver.StatusLive || s == receiver.StatusConnecting {
 				android.Stop()
+			}
+			if s != receiver.StatusLive {
+				recorder.StopAuto("")
 			}
 			state.set(s, reason)
 			log.Printf("state: %v (%s)", s, reason)
@@ -325,7 +331,7 @@ func Main() {
 	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

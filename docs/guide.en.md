@@ -35,7 +35,7 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 - **Full** `MirrPane-<version>-win64.zip`: bundles the FFmpeg runtime; extract and run offline.
 - **Lite** `MirrPane-<version>-win64-lite.zip`: no FFmpeg (about 8 MB). The **first launch needs a network connection**; it downloads and SHA-256-verifies the pinned runtime.
 
-Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs and screenshots stay in that folder; no registry keys are written.
+Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings stay in that folder; no registry keys are written.
 
 > To verify a download, compare its SHA-256 from `Get-FileHash` with the `.sha256` file beside it.
 
@@ -142,7 +142,8 @@ Any of these:
 
 - **Screen-off control**: the toolbar's screen-slash icon (or `Ctrl+O`) blanks the phone panel through display power (SurfaceControl) rather than a POWER press, so the device stays awake and unlocked while the mirror stream, mouse, wheel and keyboard input all keep working. Press it again (or `Ctrl+O`) to light the screen. During a session the receiver signals user activity periodically by default so the phone does not sleep on its screen timeout; turn that off in **Settings → General → Android mirroring → Keep the phone awake while connected** (applies to the next connection). The panel is restored automatically on disconnect or exit; if the connection drops abruptly (unplugged cable or lost network) before the restore lands, press the phone's power button once.
 
-- In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys and screen-off control fold into the **More (⋯)** menu at the far right of the toolbar.
+- In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys, screen-off control and recording fold into the **More (⋯)** menu at the far right of the toolbar.
+- Android sessions can be recorded too (the toolbar's record button or `Ctrl+R`); see [Screen recording](#53-screen-recording).
 - Android audio (Android 11+) plays as 48 kHz stereo through the default Windows output; volume, mute and the anti-jitter buffer are shared with AirPlay.
 - Android text input currently forwards only navigation keys (arrows, Enter, Backspace, Tab, Esc); **letters and IME typing are not supported yet**. Type directly on the phone when needed.
 - To end an Android session: the power button at the far right of the toolbar, or **Android 裝置 → Disconnect**.
@@ -167,7 +168,7 @@ Any of these:
 
 ![Live toolbar and HUD](images/live.png)
 
-The toolbar hides after 2 seconds without pointer movement; move the pointer to reveal it. On narrower windows the camera, pin and logs fold into the **More (⋯)** menu at the far right; the Android navigation keys do the same. From left to right:
+The toolbar hides after 2 seconds without pointer movement; move the pointer to reveal it. On narrower windows the camera, pin, logs and recording fold into the **More (⋯)** menu at the far right; on narrow Android windows the navigation keys and recording fold into More too. From left to right:
 
 | Control | Meaning |
 | :--- | :--- |
@@ -175,6 +176,7 @@ The toolbar hides after 2 seconds without pointer movement; move the pointer to 
 | Android navigation keys | While Android is connected the left side of the toolbar offers Back, Home, Recents, Rotate and screen-off control; on narrower windows they fold into More |
 | Speaker + slider | Mute and volume (`M` toggles mute) |
 | Camera | Snapshot (`Ctrl+S`) into `screenshots\` |
+| Record (● / ■) | Start/stop recording (`Ctrl+R`) into `recordings\`; while recording the icon becomes a stop button and a `REC mm:ss` pill appears at the bottom of the picture |
 | Display icon | “Display” menu: rotate, flip, fill, performance HUD |
 | Pin | Always on top (`Ctrl+T`) |
 | Fullscreen | Enter/leave fullscreen (`F11`; double-click also works, except in Android mode) |
@@ -198,7 +200,17 @@ The toolbar hides after 2 seconds without pointer movement; move the pointer to 
 
 The HUD corner is configurable; when the HUD is off it takes no space.
 
-### 5.3 Settings
+### 5.3 Screen recording
+
+While mirroring, press the toolbar's record icon (or `Ctrl+R`) to start and press it again to stop; on narrow windows it lives in the **More (⋯)** menu. Both AirPlay and Android sessions are supported.
+
+- **File and format**: recordings are saved as `MirrPane-<date>-<time>.mkv` (for example `MirrPane-20261221-153000.mkv`) under `recordings\` in the program folder. The video is the received H.264 stream passed through without re-encoding, keeping the source resolution and quality and needing no extra encoder; the audio is the decoded 48 kHz stereo 16-bit PCM taken before playback, so it is captured regardless of mute and volume. The files play in VLC, MPV or ffplay.
+- **Starting and the timer**: after pressing, the toolbar's record button becomes a stop button and a `REC mm:ss` pill appears at the bottom of the picture (it stays visible when the toolbar auto-hides, and moves to the bottom-left when the performance HUD occupies the bottom-right corner). The file starts on the first keyframe (IDR); when recording an Android session, MirrPane asks scrcpy to emit a fresh configuration and keyframe right away, so a resting phone starts promptly. If nothing recordable arrives before you stop, no empty file is left behind and a toast says there was no content to record.
+- **Audio**: Android 10 and older cannot capture system audio, so those recordings are video only; an AirPlay audio-only session is recorded as an MKV with just the audio track.
+- **Ending automatically**: when the stream ends (disconnect, Android device lost, AirPlay stopped) or the picture format changes mid-recording (for example an Android rotation or a resolution/encoder change), the recording is finished automatically and a toast gives the reason. The changed picture cannot continue in the same H.264 track, so the recording ends with “the picture format changed”, keeps what was recorded, and you can start a new recording if needed.
+- **Finishing and safety**: a normal stop or automatic ending shows “已儲存錄影：<file>（<time> · <size>）” with an **Open folder** action. Recording runs in the receiver process, so minimising the window does not interrupt it, and closing the window normally finishes the file first. The header is written as soon as recording starts and clusters reach disk as they close (about every 2 seconds, 2 MB, or each keyframe), so the part already written remains playable even if the app is killed or crashes.
+
+### 5.4 Settings
 
 ![Settings](images/settings.png)
 
@@ -252,6 +264,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 | `Ctrl+,` or `Ctrl+K` | Settings |
 | `Ctrl+L` | Logs |
 | `Ctrl+S` | Snapshot (while mirroring) |
+| `Ctrl+R` | Start/stop recording (while mirroring) |
 | `Ctrl+D` | Disconnect (while mirroring) |
 | `Ctrl+O` | Screen-off / screen-on toggle (while Android mirroring) |
 | `R` | Rotate 90° |
@@ -276,6 +289,7 @@ Single-letter shortcuts do not fire while a text field has focus.
 | Trusted devices | `config\trusted_senders.json` | same |
 | Logs | `logs\airplayd.log` | same |
 | Screenshots | `screenshots\` | same |
+| Recordings | `recordings\` | same |
 | FFmpeg | `ffmpeg\` in the program folder (lite downloads on first launch) | same |
 | MyGo shader cache | `%LOCALAPPDATA%\MyGo\ShaderCache` (the only file outside the app folder) | same |
 
@@ -348,7 +362,7 @@ The check reads only GitHub's public release metadata and uploads nothing local;
 
 ### Updating manually
 
-- **Update**: run the newer installer over the old one (settings in `config\` are kept). For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`).
+- **Update**: run the newer installer over the old one (settings in `config\` are kept). For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`, `recordings\`).
 
 ### Uninstalling
 

@@ -1,0 +1,398 @@
+package airplayd
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/record"
+)
+
+// apiRecording is the recording half of /api/state. While a recording runs,
+// Path, ElapsedMs and Bytes describe the open file. After it ends they
+// describe the file that was saved, Note explains anything short of a clean
+// save, and Seq counts finished recordings so the UI announces each ending
+// exactly once.
+type apiRecording struct {
+	Active    bool   `json:"active"`
+	Path      string `json:"path,omitempty"`
+	ElapsedMs int64  `json:"elapsedMs,omitempty"`
+	Bytes     uint64 `json:"bytes,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
+}
+
+type recordOptions struct {
+	audioOnly bool
+	withAudio bool
+}
+
+// screenRecorder captures the mirrored stream into an MKV file. Video is the
+// already-decrypted H.264 access units the receiver holds —
+// written through without re-encoding, so full quality and no encoder — and
+// audio is the decoded 48 kHz stereo PCM both sources feed to the speaker,
+// captured before mute and volume. Recording lives in the receiver process,
+// so it continues while the UI is minimized and does not depend on the window
+// repainting.
+type screenRecorder struct {
+	log *log.Logger
+	dir string
+	now func() time.Time
+
+	mu     sync.Mutex
+	active atomic.Bool
+
+	path      string
+	audioOnly bool
+	withAudio bool
+	started   time.Time
+	base      time.Time // timeline origin: the first recorded sample
+	writer    *record.Writer
+
+	sps, pps [][]byte
+	cfg      *record.VideoConfig
+
+	lastVideoTS int64
+
+	audioStarted bool
+	audioBaseMs  int64
+	audioFrames  uint64
+
+	lastPath      string
+	lastElapsedMs int64
+	lastBytes     uint64
+	lastNote      string
+	seq           uint64
+}
+
+func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
+	if logger == nil {
+		logger = log.Default()
+	}
+	return &screenRecorder{log: logger, dir: dir, now: time.Now}
+}
+
+// Start arms a recording into a new timestamped file under the recordings
+// directory. The file is created when the first recordable sample arrives (a
+// video IDR frame, or audio for an audio-only session). A video recording
+// waits for an IDR because a Matroska AVC track must open on a keyframe.
+func (r *screenRecorder) Start(opt recordOptions) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active.Load() {
+		return "", errors.New("已在錄影中")
+	}
+	if opt.audioOnly {
+		opt.withAudio = true
+	}
+	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+		return "", fmt.Errorf("無法建立錄影資料夾：%w", err)
+	}
+	start := r.now()
+	stamp := start.Format("20060102-150405")
+	path := filepath.Join(r.dir, "MirrPane-"+stamp+".mkv")
+	for i := 2; ; i++ {
+		if _, err := os.Stat(path); os.IsNotExist(err) {
+			break
+		}
+		path = filepath.Join(r.dir, fmt.Sprintf("MirrPane-%s-%d.mkv", stamp, i))
+	}
+
+	r.path = path
+	r.audioOnly = opt.audioOnly
+	r.withAudio = opt.withAudio
+	r.started = start
+	r.base = time.Time{}
+	r.writer = nil
+	r.sps, r.pps, r.cfg = nil, nil, nil
+	r.lastVideoTS = 0
+	r.audioStarted = false
+	r.audioBaseMs = 0
+	r.audioFrames = 0
+	r.active.Store(true)
+	r.log.Printf("record: armed %s", path)
+	return path, nil
+}
+
+// Status reports the current or most recently finished recording.
+func (r *screenRecorder) Status() apiRecording {
+	if r == nil {
+		return apiRecording{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active.Load() {
+		elapsed := r.now().Sub(r.started).Milliseconds()
+		var written uint64
+		if r.writer != nil {
+			written = r.writer.Bytes()
+		}
+		return apiRecording{Active: true, Path: r.path, ElapsedMs: elapsed, Bytes: written, Seq: r.seq}
+	}
+	return apiRecording{
+		Path:      r.lastPath,
+		ElapsedMs: r.lastElapsedMs,
+		Bytes:     r.lastBytes,
+		Note:      r.lastNote,
+		Seq:       r.seq,
+	}
+}
+
+// WriteVideo feeds one access unit from the frame sink. Every unit is passed
+// through, including configuration packets and units that do not produce a
+// picture, because the recorder may be waiting for its first IDR.
+func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
+	if r == nil || !valid || len(data) == 0 || !r.active.Load() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() || r.audioOnly {
+		return
+	}
+
+	nals := record.SplitAnnexB(data)
+	sps, pps := record.ExtractParameterSets(nals)
+	if len(sps) > 0 || len(pps) > 0 {
+		if r.rememberParameterSets(sps, pps) && r.cfg != nil && r.writer != nil {
+			// A new SPS/PPS mid-stream (rotation or resize) cannot be expressed
+			// as a changed track in the open file: end the recording here with
+			// the reason, so the user can start a fresh file.
+			r.stopLocked("畫面格式變更，已自動結束錄影")
+			return
+		}
+	}
+
+	sample, keyframe, picture := record.AVCCSample(nals)
+	if !picture || len(sample) == 0 {
+		return // parameter sets or delimiters only
+	}
+
+	if r.writer == nil {
+		if !keyframe || r.cfg == nil {
+			return // wait for an IDR with a complete decoder configuration
+		}
+		writer, err := record.NewWriter(r.path, &record.VideoSpec{
+			Width:  r.cfg.Width,
+			Height: r.cfg.Height,
+			AvcC:   r.cfg.AvcC,
+		}, r.withAudio)
+		if err != nil {
+			r.stopLocked("無法建立錄影檔：" + err.Error())
+			return
+		}
+		r.writer = writer
+		r.base = r.now()
+		r.lastVideoTS = 0
+		r.audioStarted = false
+		r.audioBaseMs = 0
+		r.audioFrames = 0
+		if err := writer.AddVideo(0, true, sample); err != nil {
+			r.stopLocked("寫入錄影檔失敗：" + err.Error())
+		}
+		return
+	}
+
+	ts := r.now().Sub(r.base).Milliseconds()
+	if ts < r.lastVideoTS {
+		ts = r.lastVideoTS
+	}
+	r.lastVideoTS = ts
+	if err := r.writer.AddVideo(ts, keyframe, sample); err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	}
+}
+
+// rememberParameterSets updates the pending stream configuration from the
+// parameter sets in one access unit. It reports whether that produced a
+// configuration different from the one already in force.
+func (r *screenRecorder) rememberParameterSets(sps, pps [][]byte) bool {
+	if len(sps) > 0 {
+		r.sps = cloneNALs(sps)
+	}
+	if len(pps) > 0 {
+		r.pps = cloneNALs(pps)
+	}
+	if len(r.sps) == 0 || len(r.pps) == 0 {
+		return false
+	}
+	cfg, err := record.ConfigFromSPSPPS(r.sps, r.pps)
+	if err != nil {
+		r.log.Printf("record: ignoring H.264 parameter sets: %v", err)
+		return false
+	}
+	if r.cfg != nil && bytes.Equal(r.cfg.AvcC, cfg.AvcC) {
+		return false
+	}
+	r.cfg = cfg
+	return true
+}
+
+func cloneNALs(in [][]byte) [][]byte {
+	out := make([][]byte, len(in))
+	for i := range in {
+		out[i] = append([]byte(nil), in[i]...)
+	}
+	return out
+}
+
+// WriteAudio feeds decoded 48 kHz stereo PCM (interleaved signed 16-bit).
+// AirPlay and Android both deliver this format to the speaker; tapping it
+// here keeps the soundtrack in the file even while the PC is muted.
+func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
+	if r == nil || len(samples) == 0 || sampleRate != 48000 || channels != 2 || !r.active.Load() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() || !r.withAudio {
+		return
+	}
+	pcm := make([]byte, len(samples)*2)
+	for i, s := range samples {
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
+	}
+
+	if r.audioOnly {
+		if r.writer == nil {
+			writer, err := record.NewWriter(r.path, nil, true)
+			if err != nil {
+				r.stopLocked("無法建立錄影檔：" + err.Error())
+				return
+			}
+			r.writer = writer
+			r.base = r.now()
+			r.audioBaseMs = 0
+			r.audioFrames = 0
+		}
+		// 48 PCM frames per millisecond at 48 kHz.
+		ts := int64(r.audioFrames / 48)
+		r.audioFrames += uint64(len(samples) / 2)
+		if err := r.writer.AddAudio(ts, pcm); err != nil {
+			r.stopLocked("寫入錄影檔失敗：" + err.Error())
+		}
+		return
+	}
+
+	if r.writer == nil {
+		return // a video recording starts with its first IDR, not with audio
+	}
+	if !r.audioStarted {
+		r.audioStarted = true
+		r.audioBaseMs = r.now().Sub(r.base).Milliseconds()
+		r.audioFrames = 0
+	}
+	ts := r.audioBaseMs + int64(r.audioFrames/48)
+	r.audioFrames += uint64(len(samples) / 2)
+	if err := r.writer.AddAudio(ts, pcm); err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	}
+}
+
+// Stop ends a recording at the user's request. The result is reported by
+// Status (Seq, Path, ElapsedMs, Bytes, Note).
+func (r *screenRecorder) Stop() error {
+	if r == nil {
+		return errors.New("錄影器不可用")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() {
+		return errors.New("目前沒有在錄影")
+	}
+	r.stopLocked("")
+	return nil
+}
+
+// StopAuto ends an active recording because the stream or device it captured
+// went away. It does nothing when no recording is active.
+func (r *screenRecorder) StopAuto(note string) {
+	if r == nil || !r.active.Load() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() {
+		return
+	}
+	r.stopLocked(note)
+}
+
+// Close finalizes an active recording during orderly process shutdown.
+func (r *screenRecorder) Close() {
+	r.StopAuto("")
+}
+
+// stopLocked finalizes the open file, records the outcome and disarms. The
+// caller holds r.mu.
+func (r *screenRecorder) stopLocked(note string) {
+	if !r.active.Load() {
+		return
+	}
+	r.active.Store(false)
+
+	elapsed := r.now().Sub(r.started).Milliseconds()
+	savedPath := ""
+	var savedBytes uint64
+
+	if writer := r.writer; writer != nil {
+		if !r.base.IsZero() {
+			writer.MarkEnd(r.now().Sub(r.base).Milliseconds())
+		}
+		stats, err := writer.Close()
+		r.writer = nil
+		if err != nil {
+			if note == "" {
+				note = "寫入錄影檔失敗：" + err.Error()
+			} else {
+				note += "；" + err.Error()
+			}
+		}
+		if stats.Bytes > 0 {
+			savedPath = r.path
+			savedBytes = stats.Bytes
+			if info, statErr := os.Stat(r.path); statErr == nil {
+				savedBytes = uint64(info.Size())
+			}
+			if stats.DurationMs > 0 {
+				elapsed = stats.DurationMs
+			}
+		} else {
+			// No block ever reached the file: do not leave an empty stub.
+			_ = os.Remove(r.path)
+		}
+	}
+	if savedPath == "" && note == "" {
+		note = "沒有收到可錄製的內容"
+	}
+
+	r.lastPath = savedPath
+	r.lastBytes = savedBytes
+	r.lastElapsedMs = elapsed
+	r.lastNote = note
+	r.seq++
+	if savedPath != "" {
+		r.log.Printf("record: saved %s (%d ms, %d bytes)", savedPath, elapsed, savedBytes)
+	} else {
+		r.log.Printf("record: ended without a file (%s)", note)
+	}
+
+	// Drop the per-recording state so nothing leaks into the next one.
+	r.path = ""
+	r.audioOnly = false
+	r.withAudio = false
+	r.started = time.Time{}
+	r.base = time.Time{}
+	r.sps, r.pps, r.cfg = nil, nil, nil
+	r.lastVideoTS = 0
+	r.audioStarted = false
+	r.audioBaseMs = 0
+	r.audioFrames = 0
+}

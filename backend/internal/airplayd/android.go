@@ -41,6 +41,7 @@ type androidManager struct {
 	sink    *frameSink
 	state   *runtimeState
 	speaker *audioout.Player
+	rec     *screenRecorder
 
 	mu     sync.Mutex
 	client *adb.Client
@@ -82,11 +83,11 @@ type apiAndroid struct {
 	DisplayOff bool `json:"displayOff"`
 }
 
-func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player) *androidManager {
+func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder) *androidManager {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, phase: androidIdle}
+	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, rec: rec, phase: androidIdle}
 }
 
 func (m *androidManager) androidClient() (*adb.Client, error) {
@@ -272,10 +273,15 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 		m.fail(gen, streamErr)
 	}
 	m.finish(gen, streamErr != nil)
+	if streamErr != nil && m.rec != nil {
+		// The source went away on its own: finish the file it was feeding.
+		m.rec.StopAuto("")
+	}
 }
 
 // pumpAudio plays scrcpy's raw PCM (48 kHz stereo s16le) through the same
 // waveOut player the AirPlay path uses, so mute/volume/anti-jitter apply.
+// The recorder taps the same samples ahead of that processing.
 func (m *androidManager) pumpAudio(ctx context.Context, sess *scrcpy.Session) {
 	for {
 		pkt, err := sess.ReadAudio(ctx)
@@ -285,7 +291,11 @@ func (m *androidManager) pumpAudio(ctx context.Context, sess *scrcpy.Session) {
 		if pkt.Config || len(pkt.Data) < 4 {
 			continue
 		}
-		m.speaker.Write(pcm16le(pkt.Data))
+		samples := pcm16le(pkt.Data)
+		m.speaker.Write(samples)
+		if m.rec != nil {
+			m.rec.WriteAudio(samples, 48000, 2)
+		}
 	}
 }
 
@@ -374,6 +384,28 @@ func (m *androidManager) Stop() {
 	}
 	if m.sink != nil {
 		m.sink.ResetStream()
+	}
+	if m.rec != nil {
+		m.rec.StopAuto("")
+	}
+}
+
+// RequestKeyframe asks the scrcpy server to restart the video encoder, so a
+// configuration packet and an IDR frame arrive at once. A recording started on
+// a static phone screen would otherwise wait for the next screen change before
+// scrcpy sends anything at all.
+func (m *androidManager) RequestKeyframe() {
+	m.mu.Lock()
+	sess := m.sess
+	live := m.phase == androidLive
+	m.mu.Unlock()
+	if sess == nil || !live {
+		return
+	}
+	if ctrl := sess.Control(); ctrl != nil {
+		if err := ctrl.RequestKeyframe(); err != nil {
+			m.log.Printf("android: request keyframe: %v", err)
+		}
 	}
 }
 

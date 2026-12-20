@@ -112,9 +112,26 @@ type ReceiverState struct {
 	// Android is the scrcpy session's state, if the receiver exposes one.
 	Android *AndroidState `json:"android,omitempty"`
 
+	// Recording is the receiver's screen-recording state, always present on
+	// builds that expose it.
+	Recording *RecordingState `json:"recording,omitempty"`
+
 	// NowPlaying is the track an audio sender announced. The picture itself is
 	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
 	NowPlaying *NowPlayingState `json:"nowPlaying,omitempty"`
+}
+
+// RecordingState mirrors the receiver's apiRecording payload. While a
+// recording runs, Path, ElapsedMs and Bytes describe the open file; once it
+// ends they describe the saved file, Note carries a failure or reason, and Seq
+// counts finished recordings so each ending is announced once.
+type RecordingState struct {
+	Active    bool   `json:"active"`
+	Path      string `json:"path,omitempty"`
+	ElapsedMs int64  `json:"elapsedMs,omitempty"`
+	Bytes     uint64 `json:"bytes,omitempty"`
+	Note      string `json:"note,omitempty"`
+	Seq       uint64 `json:"seq,omitempty"`
 }
 
 // NowPlayingState mirrors the receiver's apiNowPlaying payload.
@@ -1003,6 +1020,32 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 		return "", errors.New("snapshot response missing path")
 	}
 	return resp.Path, nil
+}
+
+// StartRecording begins saving the live mirror stream to an MKV file and
+// returns that file's path. The active state and the final result arrive
+// through the polled RecordingState.
+func (s *Sidecar) StartRecording() (string, error) {
+	var resp struct {
+		Path string `json:"path"`
+	}
+	err := s.requestJSON(http.MethodPost, "/api/record/start", nil, &resp, 5*time.Second)
+	s.triggerPoll()
+	if err != nil {
+		return "", err
+	}
+	if resp.Path == "" {
+		return "", errors.New("record response missing path")
+	}
+	return resp.Path, nil
+}
+
+// StopRecording ends the active recording. The receiver finalizes the file
+// and reports it through the polled RecordingState (Seq changes).
+func (s *Sidecar) StopRecording() error {
+	err := s.requestJSON(http.MethodPost, "/api/record/stop", nil, nil, 5*time.Second)
+	s.triggerPoll()
+	return err
 }
 
 // ApproveSender approves a verified pending sender by fingerprint.

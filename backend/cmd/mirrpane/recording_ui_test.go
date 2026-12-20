@@ -1,0 +1,506 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// recordSnap returns a live snapshot carrying rec as the receiver's recording
+// state, leaving the rest of base untouched.
+func recordSnap(base ReceiverState, rec *RecordingState) Snapshot {
+	st := base
+	st.Recording = rec
+	return Snapshot{Phase: PhaseLive, State: &st}
+}
+
+func recordTestBase() ReceiverState {
+	st := defaultReceiverState()
+	st.Status = "live"
+	st.Source = "android"
+	st.Sender = "Pixel 9"
+	st.Width, st.Height = 1080, 2400
+	st.FPS = 60
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
+		Width: 1080, Height: 2400, Audio: true}
+	return st
+}
+
+// The elapsed clock inside a recording rebuilds the window once per second,
+// not on every 350ms poll, while every other field still counts as a change.
+func TestEqualRecordingStateSecondGranularity(t *testing.T) {
+	if !equalRecordingState(nil, nil) {
+		t.Fatal("two absent recording states compared unequal")
+	}
+	rec := &RecordingState{Active: true, Path: "rec.mkv", Bytes: 100, ElapsedMs: 1234, Seq: 2}
+	if equalRecordingState(nil, rec) || equalRecordingState(rec, nil) {
+		t.Fatal("a present recording state compared equal to an absent one")
+	}
+	same := *rec
+	same.ElapsedMs = 1999
+	if !equalRecordingState(rec, &same) {
+		t.Fatal("the elapsed clock within one visible second rebuilt the window")
+	}
+	next := *rec
+	next.ElapsedMs = 2000
+	if equalRecordingState(rec, &next) {
+		t.Fatal("the elapsed clock crossing a second did not rebuild the window")
+	}
+	for name, mutate := range map[string]func(*RecordingState){
+		"active": func(r *RecordingState) { r.Active = false },
+		"path":   func(r *RecordingState) { r.Path = "other.mkv" },
+		"bytes":  func(r *RecordingState) { r.Bytes = 101 },
+		"note":   func(r *RecordingState) { r.Note = "沒有收到可錄製的內容" },
+		"seq":    func(r *RecordingState) { r.Seq = 3 },
+	} {
+		changed := *rec
+		mutate(&changed)
+		if equalRecordingState(rec, &changed) {
+			t.Fatalf("a changed %s field was ignored by the rebuild check", name)
+		}
+	}
+}
+
+func TestSnapshotUIChangedTracksRecording(t *testing.T) {
+	base := recordSnap(recordTestBase(), &RecordingState{Active: true, Path: "rec.mkv", Bytes: 100, ElapsedMs: 1234})
+	same := recordSnap(recordTestBase(), &RecordingState{Active: true, Path: "rec.mkv", Bytes: 100, ElapsedMs: 1900})
+	if snapshotUIChanged(base, same, false) {
+		t.Fatal("a poll with the same visible recording second rebuilt the window")
+	}
+	ended := recordSnap(recordTestBase(), &RecordingState{Path: "rec.mkv", Bytes: 4096, ElapsedMs: 5000, Seq: 1})
+	if !snapshotUIChanged(base, ended, false) {
+		t.Fatal("a finished recording did not count as a UI change")
+	}
+}
+
+// A running recording shows a REC pill with the elapsed clock over the
+// picture and flips the toolbar button to stop; the pill stays after the
+// toolbar auto-hides so a recording is never silent on screen.
+func TestRecordBadgeAndToolbarButton(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	base := recordTestBase()
+	if a.pendingToast != "" {
+		t.Fatalf("unexpected initial toast %q", a.pendingToast)
+	}
+	a.applySnapshot(recordSnap(base, &RecordingState{}))
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); !ok {
+		t.Fatalf("idle live toolbar lost its record button: %v", view.Texts())
+	}
+	if view.HasText("REC 0:00") {
+		t.Fatalf("an idle session painted a REC badge: %v", view.Texts())
+	}
+
+	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 12345, Bytes: 2048}))
+	view.Frame()
+	if !view.HasText("REC 0:12") {
+		t.Fatalf("an active recording did not paint its REC clock: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "停止錄影 (Ctrl+R)"); !ok {
+		t.Fatalf("an active recording did not flip the toolbar button to stop: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
+		t.Fatalf("an active recording still offered the start button: %v", view.Texts())
+	}
+
+	// The toolbar hides on idle, the REC pill must not.
+	a.prefs.BarHideSeconds = 3
+	a.barVisible = false
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "停止錄影 (Ctrl+R)"); ok {
+		t.Fatalf("the toolbar did not hide: %v", view.Texts())
+	}
+	if !view.HasText("REC 0:12") {
+		t.Fatalf("the REC badge vanished with the toolbar: %v", view.Texts())
+	}
+
+	// Past an hour the pill clock grows an hours field.
+	a.prefs.BarHideSeconds = 0
+	a.barVisible = true
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 3661000, Bytes: 2048}))
+	view.Frame()
+	if !view.HasText("REC 1:01:01") {
+		t.Fatalf("an hourly recording clock rendered wrong: %v", view.Texts())
+	}
+}
+
+// Ctrl+R toggles recording only on the live screen, and the demo guard
+// answers on the toast instead of touching a sidecar.
+func TestRecordShortcutDemoAndPhaseGate(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	a.applySnapshot(recordSnap(recordTestBase(), &RecordingState{}))
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+
+	view.Key(ui.Ctrl, ui.KeyR)
+	view.Frame()
+	if !view.HasText("預覽模式無法錄影") {
+		t.Fatalf("Ctrl+R on the live screen did not reach the recording toggle: %v", view.Texts())
+	}
+	view.Advance(5 * time.Second)
+	view.Frame()
+	if view.HasText("預覽模式無法錄影") {
+		t.Fatalf("the recording toast did not expire: %v", view.Texts())
+	}
+
+	// On the waiting screen Ctrl+R is not a recording shortcut.
+	base := recordTestBase()
+	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &base})
+	view.Frame()
+	view.Key(ui.Ctrl, ui.KeyR)
+	view.Frame()
+	if a.pendingToast != "" || view.HasText("預覽模式無法錄影") {
+		t.Fatalf("Ctrl+R away from the live screen fired: toast=%q texts=%v", a.pendingToast, view.Texts())
+	}
+}
+
+// In the compact layout the record control lives in the More menu, wired to
+// the same toggle (the demo guard proves the row's click path).
+func TestRecordInCompactMoreMenu(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	base := recordTestBase()
+	base.Source = "airplay"
+	base.Android = nil
+	a.applySnapshot(recordSnap(base, &RecordingState{}))
+	view := ui.NewTester(a.view, 640, 420)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
+		t.Fatalf("the compact bar kept a dedicated record button: %v", view.Texts())
+	}
+	if err := view.Click("更多"); err != nil {
+		t.Fatalf("the compact bar lost its More button: %v", err)
+	}
+	view.Frame()
+	if err := view.Click("開始錄影"); err != nil {
+		t.Fatalf("the compact More menu has no record row: %v", view.Texts())
+	}
+	view.Frame()
+	if !view.HasText("預覽模式無法錄影") {
+		t.Fatalf("the compact More record row is not wired to the toggle: %v", view.Texts())
+	}
+}
+
+// On a narrow Android window the record button folds into More alongside the
+// navigation controls, and an active recording is announced there as stop.
+func TestRecordInNarrowAndroidMoreMenu(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	base := recordTestBase()
+	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 5000}))
+	view := ui.NewTester(a.view, 900, 540)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
+		t.Fatalf("the narrow Android bar kept a dedicated record button: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "停止錄影 (Ctrl+R)"); ok {
+		t.Fatalf("the narrow Android bar kept a dedicated stop button: %v", view.Texts())
+	}
+	if !view.HasText("REC 0:05") {
+		t.Fatalf("the narrow Android screen lost its REC pill: %v", view.Texts())
+	}
+	if err := view.Click("更多"); err != nil {
+		t.Fatalf("the narrow Android bar lost its More button: %v", err)
+	}
+	view.Frame()
+	if err := view.Click("停止錄影"); err != nil {
+		t.Fatalf("the narrow Android More menu has no stop row: %v", view.Texts())
+	}
+	view.Frame()
+	if !view.HasText("預覽模式無法錄影") {
+		t.Fatalf("the narrow Android More record row is not wired to the toggle: %v", view.Texts())
+	}
+}
+
+// Ending a recording is announced exactly once per Seq: with a saved file as
+// a toast carrying "開啟資料夾", with a receiver note as the reason, and with
+// neither as a plain refusal (no empty file).
+func TestRecordingEndedToastFromSnapshot(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "recordings")
+	name := "MirrPane-20261221-120000.mkv"
+	recPath := filepath.Join(dir, name)
+	base := recordTestBase()
+
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath}))
+
+	// Clean save: file, duration and size.
+	a.applySnapshot(recordSnap(base, &RecordingState{
+		Path: recPath, ElapsedMs: 125000, Bytes: 5 << 20, Seq: 1,
+	}))
+	ta := a.pendingToastAction
+	if ta == nil {
+		t.Fatalf("a finished recording set no action toast (pending=%q)", a.pendingToast)
+	}
+	if want := "已儲存錄影：" + name + "（2:05 · 5.0 MiB）"; ta.msg != want {
+		t.Fatalf("finished toast = %q, want %q", ta.msg, want)
+	}
+	if ta.label != "開啟資料夾" || ta.folder != dir {
+		t.Fatalf("finished toast action = %+v, want folder %q", ta, dir)
+	}
+	if a.pendingToast != "" {
+		t.Fatalf("finished recording also queued a plain toast: %q", a.pendingToast)
+	}
+
+	// The receiver keeps reporting the same finished record; it must not be
+	// announced again.
+	a.pendingToastAction = nil
+	a.applySnapshot(recordSnap(base, &RecordingState{
+		Path: recPath, ElapsedMs: 125000, Bytes: 5 << 20, Seq: 1,
+	}))
+	if a.pendingToastAction != nil || a.pendingToast != "" {
+		t.Fatalf("the same finished record was announced twice: action=%+v toast=%q", a.pendingToastAction, a.pendingToast)
+	}
+
+	// Ended by the receiver with a reason, but the file was saved.
+	a.applySnapshot(recordSnap(base, &RecordingState{
+		Path: recPath, ElapsedMs: 4000, Bytes: 3 << 10, Seq: 2, Note: "畫面格式變更，已自動結束錄影",
+	}))
+	ta = a.pendingToastAction
+	if ta == nil {
+		t.Fatalf("a noted end with a saved file set no action toast (pending=%q)", a.pendingToast)
+	}
+	if want := "錄影已結束：畫面格式變更，已自動結束錄影（已儲存 " + name + "）"; ta.msg != want {
+		t.Fatalf("noted end toast = %q, want %q", ta.msg, want)
+	}
+	if ta.label != "開啟資料夾" || ta.folder != dir {
+		t.Fatalf("noted end toast action = %+v, want folder %q", ta, dir)
+	}
+
+	// Ended with no file at all: the note is the whole message and there is
+	// no folder to open.
+	a.pendingToastAction = nil
+	a.applySnapshot(recordSnap(base, &RecordingState{Seq: 3, Note: "沒有收到可錄製的內容"}))
+	if a.pendingToastAction != nil {
+		t.Fatalf("a recording with no file offered a folder: %+v", a.pendingToastAction)
+	}
+	if want := "錄影已結束：沒有收到可錄製的內容"; a.pendingToast != want {
+		t.Fatalf("empty recording toast = %q, want %q", a.pendingToast, want)
+	}
+
+	// A file with no duration or size metadata still announces the name.
+	a.pendingToast = ""
+	a.applySnapshot(recordSnap(base, &RecordingState{Path: recPath, Seq: 4}))
+	ta = a.pendingToastAction
+	if ta == nil || ta.msg != "已儲存錄影："+name {
+		t.Fatalf("file-only end toast = %+v, want name only", ta)
+	}
+}
+
+func TestFormatRecordClockAndBytes(t *testing.T) {
+	for ms, want := range map[int64]string{
+		-5000:    "0:00",
+		0:        "0:00",
+		999:      "0:00",
+		59000:    "0:59",
+		60000:    "1:00",
+		125000:   "2:05",
+		3599000:  "59:59",
+		3600000:  "1:00:00",
+		3661000:  "1:01:01",
+		36000000: "10:00:00",
+	} {
+		if got := formatRecordClock(ms); got != want {
+			t.Errorf("formatRecordClock(%d) = %q, want %q", ms, got, want)
+		}
+	}
+	for n, want := range map[uint64]string{
+		0:             "0 B",
+		1023:          "1023 B",
+		1024:          "1 KiB",
+		3 << 10:       "3 KiB",
+		5 << 20:       "5.0 MiB",
+		5<<20 + 1<<19: "5.5 MiB",
+		1 << 30:       "1.00 GiB",
+		5<<30 + 1<<28: "5.25 GiB",
+	} {
+		if got := formatRecordBytes(n); got != want {
+			t.Errorf("formatRecordBytes(%d) = %q, want %q", n, got, want)
+		}
+	}
+}
+
+// The sidecar's recording calls use POST on the receiver's record endpoints
+// and surface receiver refusals as errors.
+func TestSidecarRecordRequests(t *testing.T) {
+	type call struct{ method, path string }
+	var mu sync.Mutex
+	var calls []call
+	status := http.StatusOK
+	reply := `{"path":"C:\\rec\\MirrPane-20261221-120000.mkv"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		calls = append(calls, call{r.Method, r.URL.Path})
+		code, body := status, reply
+		mu.Unlock()
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+
+	s := &Sidecar{}
+	s.mu.Lock()
+	s.baseURL = srv.URL
+	s.mu.Unlock()
+
+	path, err := s.StartRecording()
+	if err != nil {
+		t.Fatalf("StartRecording: %v", err)
+	}
+	if path != `C:\rec\MirrPane-20261221-120000.mkv` {
+		t.Fatalf("StartRecording path = %q", path)
+	}
+	if err := s.StopRecording(); err != nil {
+		t.Fatalf("StopRecording: %v", err)
+	}
+
+	// A receiver refusal reaches the caller as the receiver's message.
+	mu.Lock()
+	status, reply = http.StatusConflict, "目前沒有在錄影"
+	mu.Unlock()
+	if err := s.StopRecording(); err == nil || !strings.Contains(err.Error(), "目前沒有在錄影") {
+		t.Fatalf("StopRecording conflict error = %v", err)
+	}
+	mu.Lock()
+	status, reply = http.StatusOK, `{}`
+	mu.Unlock()
+	if _, err := s.StartRecording(); err == nil {
+		t.Fatal("StartRecording accepted a response without a path")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 4 {
+		t.Fatalf("sidecar made %d record calls, want 4: %+v", len(calls), calls)
+	}
+	for i, want := range []call{
+		{http.MethodPost, "/api/record/start"},
+		{http.MethodPost, "/api/record/stop"},
+		{http.MethodPost, "/api/record/stop"},
+		{http.MethodPost, "/api/record/start"},
+	} {
+		if calls[i] != want {
+			t.Fatalf("record call %d = %+v, want %+v", i, calls[i], want)
+		}
+	}
+}
+
+// Clicking the live toolbar's record button drives sidecar StartRecording,
+// announces the saved file name, and once the receiver reports the recording
+// active the button switches to StopRecording.
+func TestRecordToolbarCallsSidecar(t *testing.T) {
+	type call struct{ method, path string }
+	var mu sync.Mutex
+	var calls []call
+	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		mu.Lock()
+		calls = append(calls, call{r.Method, r.URL.Path})
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/api/record/start":
+			resp, _ := json.Marshal(map[string]string{"path": recPath})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(resp)
+		case "/api/record/stop":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := androidToggleTestApp(t, srv)
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+	if err := view.Click("開始錄影 (Ctrl+R)"); err != nil {
+		t.Fatalf("the live toolbar lost its record button: %v", err)
+	}
+	waitFor(t, "the start recording request", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) >= 1
+	})
+	// The start toast is queued from the sidecar goroutine and may land either
+	// before or after the tester's click frames render; render until it shows.
+	wantToast := "開始錄影：" + filepath.Base(recPath)
+	deadline := time.Now().Add(5 * time.Second)
+	shown := false
+	for time.Now().Before(deadline) {
+		if view.HasText(wantToast) {
+			shown = true
+			break
+		}
+		view.Frame()
+		if view.HasText(wantToast) {
+			shown = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !shown {
+		mu.Lock()
+		got := append([]call(nil), calls...)
+		mu.Unlock()
+		t.Fatalf("start recording toast not shown: pendingToast=%q calls=%v", a.pendingToast, got)
+	}
+
+	// The receiver now reports the recording active; click Stop.
+	base := *a.snap.State
+	base.Recording = &RecordingState{Active: true, Path: recPath, ElapsedMs: 1500, Bytes: 1024}
+	a.applySnapshot(recordSnap(base, base.Recording))
+	a.pendingToast = ""
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleButton, "停止錄影 (Ctrl+R)"); !ok {
+		t.Fatalf("the active live toolbar did not offer stop: %v", view.Texts())
+	}
+	if err := view.Click("停止錄影 (Ctrl+R)"); err != nil {
+		t.Fatalf("clicking stop failed: %v", err)
+	}
+	waitFor(t, "the stop recording request", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(calls) >= 2
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if calls[0] != (call{http.MethodPost, "/api/record/start"}) {
+		t.Fatalf("first record call = %+v, want POST /api/record/start", calls[0])
+	}
+	if calls[1] != (call{http.MethodPost, "/api/record/stop"}) {
+		t.Fatalf("second record call = %+v, want POST /api/record/stop", calls[1])
+	}
+}

@@ -123,6 +123,10 @@ type apiState struct {
 	// Android is the optional scrcpy session's state. Source is "android"
 	// while that session owns the display.
 	Android *apiAndroid `json:"android,omitempty"`
+
+	// Recording is the screen-recording state. Present when the receiver has
+	// a recorder, whether or not a recording is active.
+	Recording *apiRecording `json:"recording,omitempty"`
 }
 
 // apiNowPlaying mirrors receiver.NowPlayingInfo for the UI.

@@ -171,13 +171,13 @@ func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 	}
 }
 
-// The Android capsule's five navigation controls plus the meta line need
-// ~940 DIP of capsule content, and the capsule is capped at viewW-28, so
-// below 968 DIP they fold into More. Audio=false (Android 10 and older) adds
-// "· 無音訊" and is the widest meta: with the old 940 DIP window threshold,
-// 940–959 DIP kept the dedicated controls and squeezed the tail of the meta
-// (the "· 熄屏" tag) out of the line.
-func TestAndroidBarFoldsNavBelow968(t *testing.T) {
+// The Android capsule's navigation controls (Back, Home, Recents, Rotate,
+// screen-off and recording) plus the meta line need ~970 DIP of capsule
+// content, and the capsule is capped at viewW-28, so below 998 DIP they fold
+// into More. Audio=false (Android 10 and older) adds "· 無音訊" and is the
+// widest meta; below the threshold the dedicated controls would squeeze the
+// tail of the meta (the "· 熄屏" tag) out of the line.
+func TestAndroidBarFoldsControlsBelow998(t *testing.T) {
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
 	a.barVisible = true
@@ -216,24 +216,30 @@ func TestAndroidBarFoldsNavBelow968(t *testing.T) {
 
 	// The whole band below the capsule cap folds the controls into More so
 	// the meta line keeps its natural width.
-	for _, w := range []int{939, 940, 945, 950, 955, 959, 960, 967} {
+	for _, w := range []int{939, 940, 960, 967, 968, 980, 990, 997} {
 		view.SetSize(w, 800)
 		view.Frame()
 		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
-			t.Fatalf("%d DIP: the capsule kept the screen-off button below 968 DIP", w)
+			t.Fatalf("%d DIP: the capsule kept the screen-off button below 998 DIP", w)
+		}
+		if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
+			t.Fatalf("%d DIP: the capsule kept the record button below 998 DIP", w)
 		}
 		if _, ok := view.AccessByRole(ui.RoleButton, "更多"); !ok {
 			t.Fatalf("%d DIP: the folded Android capsule lost its More button: %v", w, view.Texts())
 		}
 		checkNatural(w)
 	}
-	// From 968 DIP the capsule has its ~940 DIP of content: the dedicated
+	// From 998 DIP the capsule has its ~970 DIP of content: the dedicated
 	// controls fit without squeezing the meta line.
-	for _, w := range []int{968, 975, 1024, 1280} {
+	for _, w := range []int{998, 1024, 1280} {
 		view.SetSize(w, 800)
 		view.Frame()
 		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
 			t.Fatalf("%d DIP: the wide capsule lost the screen-off button: %v", w, view.Texts())
+		}
+		if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); !ok {
+			t.Fatalf("%d DIP: the wide capsule lost the record button: %v", w, view.Texts())
 		}
 		checkNatural(w)
 	}
