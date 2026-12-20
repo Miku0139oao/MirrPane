@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -342,5 +343,53 @@ func TestPCM16LEConversion(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("sample %d = %d, want %d", i, got[i], want[i])
 		}
+	}
+}
+
+// A stream that ends on its own must leave phase=error and errMsg in place so
+// /api/state reports the failure; Stop moves the generation on and clears it.
+func TestAndroidNaturalEndKeepsErrorPhase(t *testing.T) {
+	state := newRuntimeState()
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am.mu.Lock()
+	am.gen = 7
+	am.phase = androidLive
+	am.sess = &scrcpy.Session{}
+	am.serial = "R58M12345"
+	am.width, am.height = 1080, 2400
+	am.audio = true
+	am.displayOff = true
+	am.mu.Unlock()
+
+	const reason = "Android \u4e32\u6d41\u7d50\u675f\uff1aEOF"
+	am.fail(7, errors.New(reason))
+	am.finish(7, true)
+	st := am.Status()
+	if st.Phase != androidError || st.Error != reason {
+		t.Fatalf("natural end did not keep the failure state: %+v", st)
+	}
+	if st.DisplayOff || st.Width != 0 || st.Height != 0 || st.Audio {
+		t.Fatalf("natural end left session fields behind: %+v", st)
+	}
+	if am.Active() {
+		t.Fatal("a failed Android session still reports itself active")
+	}
+	am.mu.Lock()
+	leftover := am.sess
+	am.mu.Unlock()
+	if leftover != nil {
+		t.Fatal("finish left the closed session attached")
+	}
+
+	// A newer generation (Stop or a new Connect) is not clobbered by a
+	// stale run finishing late.
+	am.mu.Lock()
+	am.gen = 8
+	am.phase = androidConnecting
+	am.errMsg = ""
+	am.mu.Unlock()
+	am.finish(7, false)
+	if st := am.Status(); st.Phase != androidConnecting {
+		t.Fatalf("a stale generation's finish overwrote the current state: %+v", st)
 	}
 }

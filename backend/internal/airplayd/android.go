@@ -230,11 +230,12 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	}
 
 	m.sink.ResetStream()
+	var streamErr error
 	for {
 		pkt, err := sess.ReadVideo(runCtx)
 		if err != nil {
 			if runCtx.Err() == nil {
-				m.fail(gen, fmt.Errorf("Android 串流結束：%w", err))
+				streamErr = fmt.Errorf("Android 串流結束：%w", err)
 			}
 			break
 		}
@@ -262,7 +263,15 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	if m.speaker != nil {
 		m.speaker.Flush()
 	}
-	m.clear(gen)
+	// Close the session on every exit, not only through Stop: it restores a
+	// blanked panel and removes the adb forward, and Stop's own Close is
+	// idempotent. Closing before finish means the manager never reports the
+	// panel on (displayOff reset) before the restore has been attempted.
+	_ = sess.Close()
+	if streamErr != nil {
+		m.fail(gen, streamErr)
+	}
+	m.finish(gen, streamErr != nil)
 }
 
 // pumpAudio plays scrcpy's raw PCM (48 kHz stereo s16le) through the same
@@ -318,18 +327,27 @@ func (m *androidManager) fail(gen uint64, err error) {
 }
 
 func (m *androidManager) clear(gen uint64) {
+	m.finish(gen, false)
+}
+
+// finish drops the session bookkeeping once the session owned by gen has been
+// closed. keepError preserves the androidError phase and errMsg that fail
+// recorded so the next /api/state poll reports a stream that ended on its
+// own; Stop already moved to a newer generation and is ignored.
+func (m *androidManager) finish(gen uint64, keepError bool) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.gen != gen {
-		m.mu.Unlock()
 		return
 	}
-	m.phase = androidIdle
-	m.reason = ""
+	if !keepError {
+		m.phase = androidIdle
+		m.reason = ""
+	}
 	m.sess = nil
 	m.width, m.height = 0, 0
 	m.audio = false
 	m.displayOff = false
-	m.mu.Unlock()
 }
 
 // Stop ends the session, if any, and returns once its goroutine can no longer
@@ -397,11 +415,14 @@ func (m *androidManager) SetDisplayPower(on bool) error {
 		return errors.New("沒有進行中的 Android 工作階段")
 	}
 	if err := sess.SetDisplayPower(on); err != nil {
-		return fmt.Errorf("切換手機螢幕電源失敗：%w", err)
+		return err
 	}
+	// Copy the session's authoritative flag instead of !on: concurrent
+	// toggles serialise inside the session, and the older request resuming
+	// last must not restore its own stale target over the newer state.
 	m.mu.Lock()
 	if m.sess == sess {
-		m.displayOff = !on
+		m.displayOff = sess.DisplayOff()
 	}
 	m.mu.Unlock()
 	if on {
