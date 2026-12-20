@@ -113,6 +113,11 @@ type Session struct {
 	displayMu  sync.Mutex
 	displayOff atomic.Bool
 
+	// abortMu guards abortErr, which records why a broken control channel
+	// ended the stream; ReadVideo reports it instead of a bare EOF.
+	abortMu  sync.Mutex
+	abortErr error
+
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -286,6 +291,7 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 		procDone:    procDone,
 		drainDone:   make(chan struct{}),
 	}
+	sess.controller.onBroken = sess.abort
 
 	go sess.drainControl(opt.Logf)
 
@@ -304,6 +310,7 @@ func NewSessionWithConns(videoConn, controlConn net.Conn, info Info) *Session {
 		info:        info,
 		drainDone:   make(chan struct{}),
 	}
+	sess.controller.onBroken = sess.abort
 	if controlConn != nil {
 		go sess.drainControl(nil)
 	} else {
@@ -380,9 +387,11 @@ func (s *Session) Control() *Controller {
 // SetDisplayPower blanks or restores the device panel while the session keeps
 // running: video keeps streaming and injected input keeps working with the
 // panel off. The server restores the panel when the session ends, and Close
-// asks for it explicitly as well. The write is bounded (see panelWriteTimeout)
-// so a stalled control socket cannot pin displayMu — and with it Close —
-// forever.
+// asks for it explicitly as well. The write waits for earlier control
+// messages to drain, then is bounded by panelWriteTimeout: the deadline is
+// armed and cleared under the controller's write slot, so it bounds only this
+// message — a slow input write ahead of it is neither timed out nor cut short
+// by the toggle.
 func (s *Session) SetDisplayPower(on bool) error {
 	s.displayMu.Lock()
 	defer s.displayMu.Unlock()
@@ -393,15 +402,7 @@ func (s *Session) SetDisplayPower(on bool) error {
 	if s.controller == nil {
 		return errors.New("scrcpy: session has no control channel")
 	}
-	if s.controlConn != nil {
-		_ = s.controlConn.SetWriteDeadline(time.Now().Add(panelWriteTimeout))
-	}
-	err := s.controller.SetDisplayPower(on)
-	if s.controlConn != nil {
-		// Clear the deadline so ordinary input injection is not bound by it.
-		_ = s.controlConn.SetWriteDeadline(time.Time{})
-	}
-	if err != nil {
+	if err := s.controller.setDisplayPowerAfterSerial(on, panelWriteTimeout); err != nil {
 		return err
 	}
 	s.displayOff.Store(!on)
@@ -411,6 +412,44 @@ func (s *Session) SetDisplayPower(on bool) error {
 // DisplayOff reports whether the session has blanked the device panel.
 func (s *Session) DisplayOff() bool {
 	return s.displayOff.Load()
+}
+
+// abort ends the video stream after the control channel broke: with a torn
+// control message the stream cannot be resynchronised, so the session ends
+// like a dropped stream and ReadVideo reports why instead of a bare EOF.
+func (s *Session) abort(err error) {
+	s.abortMu.Lock()
+	if s.abortErr == nil {
+		s.abortErr = err
+	}
+	s.abortMu.Unlock()
+	if s.videoConn != nil {
+		_ = s.videoConn.Close()
+	}
+}
+
+func (s *Session) abortCause() error {
+	s.abortMu.Lock()
+	defer s.abortMu.Unlock()
+	return s.abortErr
+}
+
+// lockDisplay takes displayMu, giving up after timeout. Close uses it so a
+// toggle stuck behind a wedged control write cannot hold teardown forever.
+func (s *Session) lockDisplay(timeout time.Duration) bool {
+	if s.displayMu.TryLock() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if s.displayMu.TryLock() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // ReadVideo reads the next H.264 packet (config or frame) from the video stream.
@@ -446,7 +485,16 @@ func (s *Session) ReadVideo(ctx context.Context) (VideoPacket, error) {
 		s.infoMu.Unlock()
 	})
 	if err != nil {
-		if s.closed.Load() || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		if s.closed.Load() {
+			return VideoPacket{}, io.EOF
+		}
+		// A broken control channel closes the video socket to end the
+		// session; report the control failure rather than an EOF that looks
+		// like the sender merely stopped streaming.
+		if aerr := s.abortCause(); aerr != nil {
+			return VideoPacket{}, aerr
+		}
+		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			return VideoPacket{}, io.EOF
 		}
 		if ctx != nil && ctx.Err() != nil {
@@ -462,19 +510,33 @@ func (s *Session) ReadVideo(ctx context.Context) (VideoPacket, error) {
 // concurrently with ReadVideo.
 func (s *Session) Close() error {
 	s.closeOnce.Do(func() {
-		s.displayMu.Lock()
+		// Stop new panel toggles at once. A toggle already past this check
+		// finishes (or fails) under displayMu below, so Close still sees the
+		// state it left behind.
 		s.closed.Store(true)
-		// Turn the panel back on before tearing the sockets down. The server's
-		// cleanup process also restores it when the session dies, but asking
-		// first keeps the screen on as soon as the user disconnects. The write
-		// is bounded so a stalled socket cannot block Close indefinitely.
-		if s.displayOff.Swap(false) && s.controller != nil {
-			if s.controlConn != nil {
-				_ = s.controlConn.SetWriteDeadline(time.Now().Add(panelWriteTimeout))
-			}
-			_ = s.controller.SetDisplayPower(true)
+		// A toggle racing teardown is serialised through displayMu. It can
+		// hold that lock while waiting behind an input write on a wedged
+		// socket, though, so wait one write budget and then close the control
+		// socket to unblock it: a wedged socket must never hold Close (and
+		// the receiver's Stop) hostage. The server's cleanup restores the
+		// panel when the session dies, so an abandoned restore loses nothing.
+		locked := s.lockDisplay(panelWriteTimeout)
+		if !locked && s.controller != nil {
+			s.controller.close()
+			s.displayMu.Lock()
+			locked = true
 		}
-		s.displayMu.Unlock()
+		if locked {
+			// Turn the panel back on before tearing the sockets down. The
+			// server's cleanup process also restores it when the session
+			// dies, but asking first keeps the screen on as soon as the user
+			// disconnects. The write is bounded so a stalled socket cannot
+			// block Close indefinitely.
+			if s.displayOff.Swap(false) && s.controller != nil {
+				_ = s.controller.setDisplayPowerWithin(true, panelWriteTimeout)
+			}
+			s.displayMu.Unlock()
+		}
 		if s.controller != nil {
 			s.controller.close()
 		}
