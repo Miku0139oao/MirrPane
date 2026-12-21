@@ -151,7 +151,7 @@ func TestAudioOnlyDisplayMenuAndCompactMoreMenu(t *testing.T) {
 		t.Fatalf("light audio-only canvas fell back to black instead of colGround: %v", got)
 	}
 
-	disp, ok := view.AccessByRole(ui.RoleButton, "畫面調整")
+	disp, ok := view.AccessByRole(ui.RoleMenuButton, "畫面調整")
 	if !ok || disp.Disabled {
 		t.Fatalf("display menu button disabled during audio-only, trapping HUD: %+v", disp)
 	}
@@ -159,12 +159,16 @@ func TestAudioOnlyDisplayMenuAndCompactMoreMenu(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, videoOpt := range []string{"旋轉 90°", "水平翻轉", "填滿視窗"} {
-		el, ok := view.AccessByRole(ui.RoleButton, videoOpt)
+		role := ui.RoleMenuItemCheckBox
+		if videoOpt == "旋轉 90°" {
+			role = ui.RoleMenuItem
+		}
+		el, ok := view.AccessByRole(role, videoOpt)
 		if !ok || !el.Disabled {
 			t.Fatalf("video-only menu item %q should be disabled in audio-only mode: %+v", videoOpt, el)
 		}
 	}
-	hudItem, ok := view.AccessByRole(ui.RoleButton, "效能 HUD")
+	hudItem, ok := view.AccessByRole(ui.RoleMenuItemCheckBox, "效能 HUD")
 	if !ok || hudItem.Disabled {
 		t.Fatalf("HUD menu item should remain clickable in audio-only mode: %+v", hudItem)
 	}
@@ -178,7 +182,7 @@ func TestAudioOnlyDisplayMenuAndCompactMoreMenu(t *testing.T) {
 	a.moreMenuOpen = true
 	compact := ui.NewTester(a.view, 640, 420)
 	compact.Frame()
-	snapBtn, ok := compact.AccessByRole(ui.RoleButton, "截圖")
+	snapBtn, ok := compact.AccessByRole(ui.RoleMenuItem, "截圖")
 	if !ok || !snapBtn.Disabled {
 		t.Fatalf("compact audio-only snapshot item should be disabled: %+v", snapBtn)
 	}
@@ -389,23 +393,41 @@ func TestAndroidKeyIAndPopoverFocus(t *testing.T) {
 		t.Fatal("KeyI did not toggle the HUD back off on Android live")
 	}
 
-	// F10 focuses the bar; Tab then walks the controls.
+	// F10 focuses the bar. Opening a popover moves the focus to its first
+	// enabled item, where the arrow keys walk the items instead of being
+	// forwarded to the phone, and Tab closes the menu and gives the focus back
+	// to its trigger.
 	view.Key(0, ui.KeyF10)
 	if !view.Focused("靜音 (M)") {
 		t.Fatalf("F10 did not focus the Android live toolbar: %v", view.AccessAll())
 	}
-	// A bar popover's items live outside the bar subtree; Tab must still walk
-	// them rather than being claimed by Android key forwarding.
 	if err := view.Click("畫面調整"); err != nil {
 		t.Fatal(err)
 	}
-	view.Key(0, ui.KeyTab)
-	if !view.Focused("旋轉 90°") {
-		t.Fatalf("Tab did not reach the first display-menu item: %v", view.AccessAll())
+	view.Frame()
+	if !a.displayMenuOpen || !view.Focused("旋轉 90°") {
+		t.Fatalf("opening the display menu did not focus its first enabled item: %v", view.AccessAll())
+	}
+	view.Key(0, ui.KeyDown)
+	if !view.Focused("水平翻轉") {
+		t.Fatal("Down did not move to the next display-menu item")
 	}
 	view.Key(0, ui.KeyTab)
-	if !view.Focused("水平翻轉") {
-		t.Fatal("Tab was forwarded to the phone instead of moving focus inside the menu")
+	if a.displayMenuOpen {
+		t.Fatal("Tab did not close the display menu")
+	}
+	if !view.Focused("畫面調整") {
+		t.Fatalf("closing the display menu did not give the focus back to its trigger: %v", view.AccessAll())
+	}
+	view.Key(0, ui.KeyDown)
+	view.Frame()
+	if !a.displayMenuOpen || !view.Focused("旋轉 90°") {
+		t.Fatalf("Down on the focused trigger did not open the display menu on its first item: open=%v", a.displayMenuOpen)
+	}
+	view.Key(0, ui.KeyEscape)
+	view.Frame()
+	if a.displayMenuOpen || !view.Focused("畫面調整") {
+		t.Fatalf("Escape did not close the display menu back to its trigger: open=%v", a.displayMenuOpen)
 	}
 }
 

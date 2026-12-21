@@ -142,10 +142,12 @@ func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 		t.Fatalf("the toggle toast did not expire: %v", view.Texts())
 	}
 
-	// The compact bar folds the navigation controls; the wake action must be
-	// wired there, not merely painted.
+	// A narrower window folds the navigation controls into More; the wake
+	// action must be wired there, not merely painted.
+	view.SetSize(800, 540)
+	view.Frame()
 	if err := view.Click("更多"); err != nil {
-		t.Fatalf("the compact toolbar lost its More button: %v", err)
+		t.Fatalf("the narrow toolbar lost its More button: %v", err)
 	}
 	view.Frame()
 	if err := view.Click("點亮手機螢幕"); err != nil {
@@ -171,13 +173,15 @@ func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 	}
 }
 
-// The Android capsule's navigation controls (Back, Home, Recents, Rotate,
-// screen-off and recording) plus the meta line need ~970 DIP of capsule
-// content, and the capsule is capped at viewW-28, so below 998 DIP they fold
-// into More. Audio=false (Android 10 and older) adds "· 無音訊" and is the
-// widest meta; below the threshold the dedicated controls would squeeze the
-// tail of the meta (the "· 熄屏" tag) out of the line.
-func TestAndroidBarFoldsControlsBelow998(t *testing.T) {
+// The Android capsule's fold is content-driven: the wide layout (five
+// navigation buttons, recording and the meta line) is used only while the
+// capped device name and the full meta line fit inside the viewW-28 capsule
+// cap; below that the navigation and recording fold into More, and below the
+// narrow layout's requirement the compact layout drops the meta line and the
+// window controls. Audio=false (Android 10 and older) adds "· 無音訊" and a
+// blanked panel adds "· 熄屏", the widest meta line; neither tag may ever be
+// squeezed out.
+func TestAndroidBarFoldsNavFromContent(t *testing.T) {
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
 	a.barVisible = true
@@ -194,45 +198,52 @@ func TestAndroidBarFoldsControlsBelow998(t *testing.T) {
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
 
 	meta := "1080x2400 · 60 fps · Android · 無音訊 · 熄屏"
+	measure := func(text, font string, size float32, weight int) float32 {
+		var w float32
+		mv := ui.NewTester(func(c *ui.Context) {
+			w, _ = c.MeasureText(0, ui.Span{Text: text, Font: font, Size: size, Weight: weight})
+			ui.Text(c, "x")
+		}, 400, 300)
+		mv.Frame()
+		return w
+	}
+	senderNat := measure(st.Sender, fontText, 13.5, 600)
+	metaNat := measure(meta, fontMono, 12.5, 0)
+	sepW := measure("·", fontText, 12.5, 0) + 6 // + the separator's MarginStart
+	// needed is the capsule width without its 28 DIP of window margins.
+	needed := func(rest, senderCap float32) float32 {
+		return rest + min(senderNat, senderCap) + sepW + 6 + min(metaNat, 340)
+	}
+	wideMin := int(needed(barRestWideAndroid, 160)) + 29
+	narrowMin := int(needed(barRestNarrowAndroid, 120)) + 29
+	if narrowMin <= 720 || wideMin <= narrowMin || wideMin >= 1280 {
+		t.Fatalf("unexpected content thresholds: narrow from %d, wide from %d", narrowMin, wideMin)
+	}
+
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
 	natural, ok := view.Find(meta)
 	if !ok {
 		t.Fatalf("the wide meta line lost its tags: %v", view.Texts())
 	}
-	if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
-		t.Fatalf("the wide capsule lost the screen-off button: %v", view.Texts())
-	}
 	checkNatural := func(w int) {
 		t.Helper()
 		rect, ok := view.Find(meta)
 		if !ok {
-			t.Fatalf("%d DIP: the meta line lost its tags: %v", w, view.Texts())
+			t.Fatalf("%d DIP: the meta line is missing: %v", w, view.Texts())
 		}
-		if rect.W < natural.W-1 {
-			t.Fatalf("%d DIP: the meta line squeezed to %.1f DIP from %.1f natural", w, rect.W, natural.W)
+		if rect.W < min(metaNat, 340)-1 || rect.W < natural.W-1 {
+			t.Fatalf("%d DIP: the meta line squeezed to %.1f DIP from %.1f natural", w, rect.W, metaNat)
+		}
+		sender, ok := view.Find(st.Sender)
+		if !ok || sender.W < min(senderNat, 120)-1 {
+			t.Fatalf("%d DIP: the sender squeezed to %.1f DIP from %.1f natural", w, sender.W, senderNat)
 		}
 	}
 
-	// The whole band below the capsule cap folds the controls into More so
-	// the meta line keeps its natural width.
-	for _, w := range []int{939, 940, 960, 967, 968, 980, 990, 997} {
-		view.SetSize(w, 800)
-		view.Frame()
-		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
-			t.Fatalf("%d DIP: the capsule kept the screen-off button below 998 DIP", w)
-		}
-		if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
-			t.Fatalf("%d DIP: the capsule kept the record button below 998 DIP", w)
-		}
-		if _, ok := view.AccessByRole(ui.RoleButton, "更多"); !ok {
-			t.Fatalf("%d DIP: the folded Android capsule lost its More button: %v", w, view.Texts())
-		}
-		checkNatural(w)
-	}
-	// From 998 DIP the capsule has its ~970 DIP of content: the dedicated
-	// controls fit without squeezing the meta line.
-	for _, w := range []int{998, 1024, 1280} {
+	// Wide: the dedicated navigation and screen-off buttons fit beside the
+	// natural meta line.
+	for _, w := range []int{wideMin, wideMin + 8, 1280} {
 		view.SetSize(w, 800)
 		view.Frame()
 		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); !ok {
@@ -242,6 +253,39 @@ func TestAndroidBarFoldsControlsBelow998(t *testing.T) {
 			t.Fatalf("%d DIP: the wide capsule lost the record button: %v", w, view.Texts())
 		}
 		checkNatural(w)
+	}
+	// Narrow: the navigation folds into More, the meta line keeps its width.
+	for _, w := range []int{narrowMin, narrowMin + 20, wideMin - 1} {
+		view.SetSize(w, 800)
+		view.Frame()
+		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
+			t.Fatalf("%d DIP: the capsule kept the screen-off button below the wide requirement %d", w, wideMin)
+		}
+		if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
+			t.Fatalf("%d DIP: the narrow capsule kept a dedicated record button below the wide requirement %d", w, wideMin)
+		}
+		if _, ok := view.AccessByRole(ui.RoleMenuButton, "更多"); !ok {
+			t.Fatalf("%d DIP: the narrow Android capsule lost its More button: %v", w, view.Texts())
+		}
+		checkNatural(w)
+	}
+	// Compact: below the narrow requirement the meta line and window controls
+	// fold into More, so neither the device name nor the tags can truncate.
+	for _, w := range []int{720, 800, narrowMin - 1} {
+		view.SetSize(w, 800)
+		view.Frame()
+		if _, ok := view.AccessByRole(ui.RoleButton, "點亮手機螢幕 (Ctrl+O)"); ok {
+			t.Fatalf("%d DIP: the compact capsule kept the screen-off button", w)
+		}
+		if _, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)"); ok {
+			t.Fatalf("%d DIP: the compact capsule kept a dedicated record button", w)
+		}
+		if _, ok := view.AccessByRole(ui.RoleMenuButton, "更多"); !ok {
+			t.Fatalf("%d DIP: the compact Android capsule lost its More button: %v", w, view.Texts())
+		}
+		if view.HasText(meta) {
+			t.Fatalf("%d DIP: the compact capsule kept the meta line: %v", w, view.Texts())
+		}
 	}
 }
 

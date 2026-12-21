@@ -211,6 +211,10 @@ func TestRecordInNarrowAndroidMoreMenu(t *testing.T) {
 	a.barVisible = true
 	a.prefs.BarHideSeconds = 0
 	base := recordTestBase()
+	// The widest Android meta ("無音訊 · 熄屏") keeps the 900 DIP capsule in the
+	// narrow layout, where the navigation and recording fold into More.
+	base.Android.Audio = false
+	base.Android.DisplayOff = true
 	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
 	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 5000}))
 	view := ui.NewTester(a.view, 900, 540)

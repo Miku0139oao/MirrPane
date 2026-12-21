@@ -179,7 +179,7 @@ func mirrpaneTheme(dark bool) *ui.Theme {
 	t.Warning = colWarn
 	t.Success = colOK
 	t.Selection = colAccent.Alpha(0.22)
-	t.Focus = colAccent.Alpha(0.60)
+	t.Focus = colAccent
 	t.FocusRingWidth = 2
 	t.FocusRingOffset = 1
 	// Toasts and tooltips turn the page over: ink ground, the text that
@@ -289,7 +289,7 @@ const pillTintA = 0.09
 
 // pill is a small paper tag: a tinted face, a hairline edge, no glow.
 func pill(c *ui.Context, text string, accent ui.Color) {
-	ui.Text(c, text).FontSize(11).FontWeight(600).TextColor(accent).
+	ui.Text(c, text).FontSize(12.5).FontWeight(600).TextColor(accent).
 		Padding(2, 8).Radius(radiusBadge).Background(accent.Alpha(pillTintA)).
 		Border(1, accent.Alpha(0.22)).SingleLine()
 }
@@ -299,7 +299,7 @@ func statusPill(c *ui.Context, text string, accent ui.Color) {
 	ui.Row(c).Gap(7).AlignItems(ui.Center).Padding(3, 10).Radius(radiusBadge).
 		Background(accent.Alpha(pillTintA)).Border(1, accent.Alpha(0.22)).Children(func() {
 		statusDot(c, accent, 6)
-		ui.Text(c, text).FontSize(12).FontWeight(600).TextColor(accent).SingleLine()
+		ui.Text(c, text).FontSize(12.5).FontWeight(600).TextColor(accent).SingleLine()
 	})
 }
 
@@ -434,15 +434,18 @@ func softButton(c *ui.Context, key any, ic *ui.SVG, label string, danger bool, o
 	hoverBg := colSurfaceHi
 	if danger {
 		fg = colDanger
+		// The tint alphas are capped so colDanger stays >= 4.5:1 on every face
+		// the button can sit on, hover and press included (palette_test.go
+		// measures rest/hover/press over surface, panel, well and stageWell).
 		bg = colDanger.Alpha(0.06)
 		border = colDanger.Alpha(0.28)
-		hoverBg = colDanger.Alpha(0.12)
+		hoverBg = colDanger.Alpha(0.09)
 	}
 	h := progress(b, "hover", b.Hovered(), fadeMotion)
 	b.Background(bg.Mix(hoverBg, h)).Border(1, border).TextColor(fg)
 	if b.Pressed() {
 		if danger {
-			b.Background(colDanger.Alpha(0.18))
+			b.Background(colDanger.Alpha(0.10))
 		} else {
 			b.Background(colSurfacePr)
 		}
@@ -520,6 +523,17 @@ func iconButton(c *ui.Context, key any, ic *ui.SVG, tip string, active, danger b
 	return iconButtonSized(c, key, ic, tip, active, danger, 7)
 }
 
+// iconButtonQuiet is iconButtonSized without the hover tooltip: for dialog
+// chrome that can be reached from the keyboard, where a focus tooltip would
+// swallow the first Esc (mygo closes the tooltip before the dialog sees it).
+// The accessible name and description stay, so the control is still announced.
+func iconButtonQuiet(c *ui.Context, key any, ic *ui.SVG, label string, active, danger bool) ui.Element {
+	b := iconButtonSized(c, key, ic, "", active, danger, 7)
+	b.Label(label)
+	b.Description(label)
+	return b
+}
+
 // iconCaretButton is an icon button with a trailing mini chevron caret, used for
 // the display-adjustment popover trigger on the live capsule.
 func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool, pad float32) ui.Element {
@@ -548,23 +562,70 @@ func iconCaretButton(c *ui.Context, key any, ic *ui.SVG, tip string, active bool
 	return b
 }
 
+// segmentedControl is the app's segmented control built on mygo's
+// SegmentedBase: the same radio-group semantics and keyboard behaviour as
+// ui.Segmented (each segment is a radio button, arrows move the choice,
+// Changed on the returned track reports a new one), with a chosen segment
+// that can be told apart. mygo's built-in chosen face is SurfacePressed over
+// the track — 1.05:1 in light and 1.26:1 in dark — so the chosen segment
+// takes the app's selection look instead: accent tint, accent text and a
+// heavier weight (accentText over the tint stays above 4.5:1 in both palettes).
+// The track is 34 DIP high, above the 28 DIP target floor.
+func segmentedControl(c *ui.Context, key any, selected *int, labels ...string) ui.Element {
+	t := c.Theme()
+	parts := ui.SegmentedBase(c.Key(key), selected, len(labels))
+	track := parts.Track
+	track.AlignItems(ui.Stretch).Height(34).Padding(t.Space(0.5)).Gap(t.Space(0.5)).
+		Radius(t.Radius).Background(t.Surface).Border(1, t.Border)
+	track.Children(func() {
+		for i, label := range labels {
+			s := parts.Segment(i)
+			on := i == *selected
+			h := progress(s, "hover", s.Hovered(), fadeMotion)
+			fg := colMuted.Mix(colInk, h)
+			if on {
+				s.Background(colAccent.Alpha(0.14 + 0.04*h)).TextColor(colAccentText)
+				if s.Pressed() {
+					s.Background(colAccent.Alpha(0.22))
+				}
+				fg = colAccentText
+			} else {
+				s.Background(colSurfaceHi.Alpha(h)).TextColor(fg)
+				if s.Pressed() {
+					s.Background(colSurfacePr)
+				}
+			}
+			s.Padding(t.Space(1), t.Space(3)).Radius(max(t.Radius-t.Space(0.5), 0))
+			s.Children(func() {
+				txt := ui.Text(c, label).FontSize(13).TextColor(fg).SingleLine()
+				if on {
+					txt.FontWeight(600)
+				} else {
+					txt.FontWeight(500)
+				}
+			})
+		}
+	})
+	return track
+}
+
 // idleChrome is the top-right window-control cluster shared by all idle screens.
 func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 	ui.Row(c).Absolute().Top(16).Right(18).Padding(4).Gap(4).Radius(radiusControl).
 		Background(colSurfaceSolid).Border(1, colHairline).ZIndex(80).Children(func() {
-		if iconButton(c, "chrome-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).Clicked() {
+		if iconButton(c, "chrome-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).KeyShortcuts(ui.Ctrl, ui.KeyT).Clicked() {
 			a.toggleAlwaysOnTop()
 		}
-		if iconButton(c, "chrome-fs", icons.fullscreen, fullscreenLabel(a.fullscreen), a.fullscreen, false).Clicked() {
+		if iconButton(c, "chrome-fs", icons.fullscreen, fullscreenLabel(a.fullscreen), a.fullscreen, false).KeyShortcuts(0, ui.KeyF11).Clicked() {
 			a.toggleFullScreen()
 		}
-		if iconButton(c, "chrome-logs", icons.logs, "日誌 (Ctrl+L)", false, false).Clicked() {
+		if iconButton(c, "chrome-logs", icons.logs, "日誌 (Ctrl+L)", false, false).KeyShortcuts(ui.Ctrl, ui.KeyL).Clicked() {
 			a.openLogs()
 		}
-		if iconButton(c, "chrome-help", icons.help, "快捷鍵一覽 (F1)", a.showShortcuts, false).Clicked() {
+		if iconButton(c, "chrome-help", icons.help, "快捷鍵一覽 (F1)", a.showShortcuts, false).KeyShortcuts(0, ui.KeyF1).Clicked() {
 			a.openShortcuts()
 		}
-		if iconButton(c, "chrome-settings", icons.settings, "設定 (Ctrl+K)", false, false).Clicked() {
+		if iconButton(c, "chrome-settings", icons.settings, "設定 (Ctrl+K)", false, false).KeyShortcuts(ui.Ctrl, ui.KeyK).Clicked() {
 			a.openSettings()
 		}
 	})
@@ -576,19 +637,31 @@ func vrule(c *ui.Context) {
 }
 
 // menuPanel styles a popover menu's panel: a paper card just above the page.
+// Assistive technology sees it as a menu, and it is one focus group whose
+// arrow keys, Home and End move among the items.
 func menuPanel(panel ui.Element) {
-	panel.Padding(6).Gap(2).Radius(radiusMenu).Background(colMenuBg).
+	panel.Role(ui.RoleMenu).FocusGroup(ui.Vertical).Padding(6).Gap(2).Radius(radiusMenu).Background(colMenuBg).
 		Border(1, colModalBorder).
 		Shadow(0, 12, 32, 0, colShadowSoft)
 }
 
-// menuItem is one row of a popover menu. Disabled items render muted, reject
-// hover/press/click, and drop out of keyboard focus so unavailable options
-// never masquerade as red danger actions.
-func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, danger, disabled bool, action func()) bool {
+// menuItem is one row of a popover menu. Toggle rows are menu item check
+// boxes carrying their checked state; action rows are plain menu items.
+// Disabled items render muted, reject hover/press/click, and drop out of
+// keyboard focus so unavailable options never masquerade as red danger
+// actions. It returns the row so the caller can AutoFocus the first enabled
+// one when the menu appears.
+func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, toggle, checked, danger, disabled bool, action func()) ui.Element {
 	row := ui.ButtonBase(c.Key(key)).Label(label).FillWidth().Padding(7, 9).Radius(radiusIcon).Gap(9)
+	if toggle {
+		row.Role(ui.RoleMenuItemCheckBox).Checked(checked)
+	} else {
+		row.Role(ui.RoleMenuItem)
+	}
 	if disabled {
-		row.Disabled(true).TextColor(colFaint)
+		// DimDisabled(false): the authored colFaint is the disabled ink; mygo's
+		// default half-opacity fade would halve it to ~2.1:1 on the menu face.
+		row.Disabled(true).DimDisabled(false).TextColor(colFaint)
 	} else {
 		row = pressable(row, 0.98)
 		h := progress(row, "hover", row.Hovered(), fadeMotion)
@@ -604,17 +677,16 @@ func menuItem(c *ui.Context, key any, ic *ui.SVG, label, hint string, checked, d
 		}
 		ui.Text(c, label).FontSize(13).Grow(1).SingleLine()
 		if hint != "" {
-			ui.Text(c, hint).Font(fontMono).FontSize(11).TextColor(colFaint)
+			ui.Text(c, hint).Font(fontMono).FontSize(12.5).TextColor(colFaint)
 		}
 		if checked {
 			ui.Icon(c, icons.check).Width(14).Height(14).TextColor(colorIf(disabled, colFaint, colAccentText))
 		}
 	})
-	clicked := !disabled && row.Clicked()
-	if clicked && action != nil {
+	if !disabled && row.Clicked() && action != nil {
 		action()
 	}
-	return clicked
+	return row
 }
 
 // masthead anchors the app's identity in the console rail or compact top-left.
@@ -624,7 +696,7 @@ func masthead(c *ui.Context, subtitle string) {
 		ui.Column(c).Gap(2).Children(func() {
 			ui.Text(c, "鏡屏").Font(fontDisplay).FontSize(19).Bold().
 				TextColor(colInk).LetterSpacing(0.4).SingleLine()
-			ui.Text(c, subtitle).FontSize(10.5).TextColor(colFaint).SingleLine()
+			ui.Text(c, subtitle).FontSize(12.5).TextColor(colFaint).SingleLine()
 		})
 	})
 }
@@ -639,14 +711,15 @@ func statusLine(c *ui.Context, text string, accent ui.Color) {
 
 // sectionLabel is the small muted overline heading of a section.
 func sectionLabel(c *ui.Context, text string) {
-	ui.Text(c, text).FontSize(10.5).Bold().TextColor(colMuted).LetterSpacing(0.6)
+	ui.Text(c, text).FontSize(12.5).Bold().TextColor(colMuted).LetterSpacing(0.6)
 }
 
 // railItem builds one item inside the left Console Rail or Settings Rail:
 // a 4px radius row with a 2.5px seal-red left bar when selected, never a pill.
 // An item without an action is drawn as a plain selected row, not a button, so
-// the current source is a status, not a dead control.
-func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, activeTint bool, trailing func(), onClick func()) {
+// the current source is a status, not a dead control. It returns the row so
+// callers can add the role and selected state their rail needs.
+func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, activeTint bool, trailing func(), onClick func()) ui.Element {
 	interactive := onClick != nil
 	var row ui.Element
 	if interactive {
@@ -689,6 +762,7 @@ func railItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, active
 	if interactive && row.Clicked() {
 		onClick()
 	}
+	return row
 }
 
 // card is the surface card used by the stage screens: a paper sheet with an
@@ -720,8 +794,13 @@ const toastFade = 200 * time.Millisecond
 // mirrpaneToastViewport replaces mygo's built-in toast look with MirrPane's
 // bordered inverse capsule so light-mode toasts keep crisp edge contrast over
 // black letterbox bars and action buttons always reach the 28 DIP floor. It
-// keeps the built-in fade in and out: ToastParts only exposes Left, so the
-// age is derived from the toast's own Timeout.
+// mirrors the built-in fade in and out (ui/toast.go buildToasts): a toast
+// fades in over its first 200 ms, schedules one frame where its fade-out
+// begins (left - 200 ms), fades out over its last 200 ms, and while the
+// runtime freezes the toast's clock — the pointer rests on the viewport or
+// the keyboard focus is in it and the window is active — it paints whole
+// and asks for no frames. ToastParts exposes only Left, so mirror the
+// runtime's pause condition using the public window-active signal.
 func mirrpaneToastViewport(c *ui.Context) {
 	w, _ := c.Size()
 	maxW := max(240, w-48)
@@ -729,6 +808,7 @@ func mirrpaneToastViewport(c *ui.Context) {
 		if len(toasts) == 0 {
 			return
 		}
+		held := viewport.Hovered() || viewport.FocusWithin() && c.WindowActive()
 		viewport.Bottom(24).AlignItems(ui.Center).Gap(8)
 		for _, ts := range toasts {
 			p := ui.ToastBase(c, ts)
@@ -737,19 +817,18 @@ func mirrpaneToastViewport(c *ui.Context) {
 			if life == 0 {
 				life = 4 * time.Second
 			}
-			if life > 0 {
+			if !held && life > 0 {
 				left := p.Left()
-				if left < life {
-					if age := life - left; age < toastFade {
-						opacity = float32(age) / float32(toastFade)
-						c.AnimationFrame()
-					}
-				}
-				if left > 0 && left < toastFade {
-					if out := float32(left) / float32(toastFade); out < opacity {
-						opacity = out
-					}
+				age := max(life-left, time.Duration(0))
+				switch {
+				case age < toastFade:
+					opacity = float32(age) / float32(toastFade)
 					c.AnimationFrame()
+				case left > 0 && left < toastFade:
+					opacity = float32(left) / float32(toastFade)
+					c.AnimationFrame()
+				case left > 0:
+					c.After(max(left-toastFade, time.Millisecond))
 				}
 			}
 			box := p.Root.Row().AlignItems(ui.Center).Gap(12).
@@ -758,7 +837,7 @@ func mirrpaneToastViewport(c *ui.Context) {
 				TextColor(colInkInverse).Shadow(0, 8, 24, 0, colShadow)
 			box.Opacity(opacity)
 			box.Children(func() {
-				ui.Text(c, ts.Title).FontSize(13).TextColor(colInkInverse)
+				ui.Text(c, ts.Title).FontSize(13).TextColor(colInkInverse).MinWidth(0)
 				if ts.Action == "" {
 					return
 				}

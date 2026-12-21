@@ -226,7 +226,7 @@ func TestUnexpectedExitAfterFirstSuccessReportsFailure(t *testing.T) {
 	}
 	waitFor(t, "failure after unexpected exit", func() bool {
 		sn, ok := col.last()
-		return ok && sn.Phase == PhaseFailed &&
+		return ok && sn.Phase == PhaseFailed && sn.Runtime &&
 			strings.Contains(sn.Error, "意外結束") && strings.Contains(sn.Error, "7")
 	})
 
@@ -362,7 +362,7 @@ func TestExitAfterFailureIsReportedOncePerCause(t *testing.T) {
 		t.Fatalf("exit after first success emitted %d snapshots, want 1", col2.count())
 	}
 	sn, _ := col2.last()
-	if sn.Phase != PhaseFailed || !strings.Contains(sn.Error, "意外結束") {
+	if sn.Phase != PhaseFailed || !sn.Runtime || !strings.Contains(sn.Error, "意外結束") {
 		t.Fatalf("unexpected exit snapshot: %+v", sn)
 	}
 	s2.mu.Lock()
@@ -386,7 +386,7 @@ func TestStartupTimeoutReportedOnceWithoutAPI(t *testing.T) {
 		t.Fatalf("startup timeout emitted %d snapshots, want 1", col.count())
 	}
 	sn, _ := col.last()
-	if sn.Phase != PhaseFailed || sn.Error != "接收器沒有回應" {
+	if sn.Phase != PhaseFailed || sn.Runtime || sn.Error != "接收器沒有回應" {
 		t.Fatalf("unexpected timeout snapshot: %+v", sn)
 	}
 
@@ -423,7 +423,7 @@ func TestUnresponsiveReceiverRecoversAfterFirstSuccessfulPoll(t *testing.T) {
 	s.lastProgress = time.Now().Add(-9 * time.Second)
 	s.handlePollError(s.gen)
 	s.handlePollError(s.gen)
-	if last, _ := col.last(); col.count() != 2 || last.Phase != PhaseFailed {
+	if last, _ := col.last(); col.count() != 2 || last.Phase != PhaseFailed || !last.Runtime {
 		t.Fatalf("expected one outage notification, got %+v (%d)", last, col.count())
 	}
 	s.tick(t.Context())
@@ -433,7 +433,7 @@ func TestUnresponsiveReceiverRecoversAfterFirstSuccessfulPoll(t *testing.T) {
 	s.lastProgress = time.Now().Add(-9 * time.Second)
 	s.handlePollError(s.gen)
 	s.handleExit(s.gen, nil)
-	if last, _ := col.last(); !strings.Contains(last.Error, "意外結束") {
+	if last, _ := col.last(); !last.Runtime || !strings.Contains(last.Error, "意外結束") {
 		t.Fatalf("dead receiver still claims to be reconnecting: %+v", last)
 	}
 }

@@ -80,6 +80,18 @@ func main() {
 	}
 
 	mygo.App.SetName("鏡屏 MirrPane")
+	// Keep window placement with the portable install, not in AppData. Demo
+	// sessions never read or overwrite the receiver's saved placement.
+	stateKey := ""
+	if !*demoFlag {
+		stateDir := filepath.Join(installDir, "config")
+		if err := os.MkdirAll(stateDir, 0o700); err != nil {
+			log.Printf("mirrpane: window placement will not be saved: %v", err)
+		} else {
+			mygo.App.SetPath(mygo.PathUserData, stateDir)
+			stateKey = "main"
+		}
+	}
 	mygo.App.OnWindowAllClosed(func() {
 		mygo.App.Quit()
 	})
@@ -89,11 +101,17 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           "鏡屏 MirrPane",
-			Width:           1280,
-			Height:          800,
-			MinWidth:        640,
-			MinHeight:       420,
+			Title: "鏡屏 MirrPane",
+			// StateKey remembers the window's position, size and maximized and
+			// full-screen state across launches.
+			StateKey: stateKey,
+			Width:    1280,
+			Height:   800,
+			// MinWidth/MinHeight are outer-window DIPs: 656×459 leaves at least
+			// the 640×420 content area the compact layouts are designed and
+			// tested for once the title bar and frame are subtracted.
+			MinWidth:        656,
+			MinHeight:       459,
 			BackgroundColor: "light-dark(#F2EFE7, #16130E)",
 			Content:         ui.View(app.view),
 		})

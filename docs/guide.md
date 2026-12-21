@@ -133,7 +133,7 @@ AirPlay 的聲音會從**Windows 目前的預設播放裝置**播出。若沒有
 | 按住左鍵拖曳 | 滑動（可捲動清單、拉通知欄） |
 | 滾輪 | 捲動 |
 | `Esc` | 返回鍵 |
-| 方向鍵 / `Enter` / `Backspace` / `Tab` | 對應 Android 按鍵 |
+| 方向鍵 / `Enter` / `Backspace` / `Tab` / `Delete` | 對應 Android 按鍵 |
 | 工具列「←」 | 返回 |
 | 工具列「Home」 | 主畫面 |
 | 工具列「▣」 | 最近應用 |
@@ -144,7 +144,7 @@ AirPlay 的聲音會從**Windows 目前的預設播放裝置**播出。若沒有
 - 在 Android 模式下，**雙擊畫面不會切換全螢幕**（避免誤送兩個點擊）；請用 `F11` 或工具列的全螢幕按鈕。視窗較窄時，導覽鍵、熄屏操控與錄影會收進工具列最右側的「更多（⋯）」選單。
 - Android 工作階段同樣可以錄影（工具列錄影鈕或 `Ctrl+R`），詳見[螢幕錄影](#53-螢幕錄影)。
 - Android 的聲音（Android 11 以上）會以 48 kHz 立體聲從 Windows 預設裝置播放，音量、靜音與抗抖動緩衝和 AirPlay 共用。
-- Android 的文字輸入目前只轉送導覽鍵（方向鍵、Enter、Backspace、Tab、Esc），**英文字母與中文 IME 尚未支援**；需要打字時請直接用手機輸入。
+- Android 的文字輸入目前只轉送導覽鍵（方向鍵、Enter、Backspace、Delete、Tab、Esc），**英文字母與中文 IME 尚未支援**；需要打字時請直接用手機輸入。
 - 要結束 Android 連線：工具列最右側的電源鍵，或再開「Android 裝置」按「中斷連線」。
 - AirPlay 與 Android 一次只能有一個：Android 連線中若有 iPhone 要鏡像，Android 會自動讓位；AirPlay 連線中則會拒絕啟動 Android。
 
@@ -160,8 +160,8 @@ AirPlay 的聲音會從**Windows 目前的預設播放裝置**播出。若沒有
 | :--- | :--- |
 | 左側導軌 | 輸入訊號（AirPlay 無線鏡像的狀態列、Android 裝置按鈕）、端點摘要（IP:連接埠、「複製位址」圖示、畫布解析度 · 幀率）、重新廣播（mDNS 廣播消失或改設定後使用）、開啟截圖資料夾；視窗較窄時導軌收起，卡片內改為位址列，維護按鈕排到卡片下方 |
 | 接收名稱 | iPhone / iPad 在「螢幕鏡像輸出」看到的名稱，可在設定修改 |
-| 連線方式 | 卡片內的三步驟：控制中心 → 螢幕鏡像輸出 → 選擇鏡屏（視窗較窄時改為一行指引） |
-| 右上角圖示 | 視窗置頂、全螢幕、日誌、設定 |
+| 連線方式 | 卡片內的一行指引：在 iPhone 或 iPad 的控制中心點「螢幕鏡像輸出」並選擇接收名稱；視窗較窄時改為步驟提示，並在卡片內顯示位址與「複製位址」 |
+| 右上角圖示 | 視窗置頂、全螢幕、日誌、快捷鍵一覽、設定 |
 
 ### 5.2 直播工具列與 HUD
 
@@ -285,6 +285,7 @@ HUD 位置可在設定中改為左上、右上、左下、右下；效能 HUD �
 | 程式 | `%LOCALAPPDATA%\Programs\MirrPane` | 解壓資料夾 |
 | 設定 | 程式資料夾 `config\config.json` | 解壓資料夾 `config\config.json` |
 | 介面偏好 | `config\ui_prefs.json` | 同左 |
+| 視窗位置、大小與全螢幕狀態 | `config\window-state.json` | 同左 |
 | 信任裝置 | `config\trusted_senders.json` | 同左 |
 | 日誌 | `logs\airplayd.log` | 同左 |
 | 截圖 | `screenshots\` | 同左 |
