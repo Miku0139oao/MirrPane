@@ -75,7 +75,7 @@ Mirror in three steps:
 3. **Select “鏡屏”** — On your iPhone or iPad, open **Control Center → Screen Mirroring** and pick **鏡屏**. Paired devices are trusted on first use automatically, so no PC confirmation is needed by default.
 
 - **For Android**: install `adb` with `winget install --id Google.PlatformTools -e`, enable USB or wireless debugging on the phone, and pick it under **Android 裝置** on the waiting screen.
-- **For OBS**: start mirroring first, then add a **Media Source** in OBS, uncheck **Local file**, and paste the URL from **Settings → Recording & OBS → OBS output** (default `http://127.0.0.1:47821/live.flv`, one-click copy; leave Network Buffering at its default). See [User Guide: OBS Output](docs/guide.en.md#55-obs-output-native-quality) for setup and the latency notes.
+- **For OBS**: start mirroring first, then add a **Media Source** in OBS, uncheck **Local file**, and paste the URL from **Settings → Recording & OBS → OBS output** (default `http://127.0.0.1:47821/live.flv`, one-click copy; set Network Buffering to 0 and put `fpsprobesize=0` in FFmpeg Options). See [User Guide: OBS Output](docs/guide.en.md#55-obs-output-native-quality) for setup and the latency notes.
 
 ---
 

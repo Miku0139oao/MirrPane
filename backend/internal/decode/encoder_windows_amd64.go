@@ -70,6 +70,9 @@ type H264Encoder struct {
 	extra   []byte
 	closed  bool
 	flushed bool
+	// forceKey makes the next Encode call emit an IDR picture (see
+	// RequestKeyframe).
+	forceKey bool
 }
 
 // H264EncoderAvailable reports whether the loaded FFmpeg runtime carries the
@@ -213,6 +216,17 @@ func (e *H264Encoder) Dimensions() (width, height int) {
 	return e.width, e.height
 }
 
+// RequestKeyframe makes the next picture encoded an IDR, so a consumer that
+// joins mid-stream can start at once instead of waiting for the encoder's next
+// periodic keyframe. The request applies to the next Encode call only; the
+// encoder's own GOP schedule is unchanged. It is a no-op on a closed encoder.
+func (e *H264Encoder) RequestKeyframe() {
+	if e.closed || e.ctx == nil {
+		return
+	}
+	e.forceKey = true
+}
+
 // Encode feeds one decoded picture to the encoder and returns whatever access
 // units it produced. ptsMs is the picture's timestamp in milliseconds.
 func (e *H264Encoder) Encode(frame SystemFrame, ptsMs int64) ([]EncodedPacket, error) {
@@ -270,6 +284,13 @@ func (e *H264Encoder) Encode(frame SystemFrame, ptsMs int64) ([]EncodedPacket, e
 	runtime.KeepAlive(frame)
 	e.frame.PTS = ptsMs
 	e.frame.Duration = int64(max(1, 1000/e.fps))
+	// h264_mf forces a keyframe when the frame is marked as an I picture;
+	// every other frame carries no picture type.
+	e.frame.PictType = 0
+	if e.forceKey {
+		e.frame.PictType = pictureTypeI
+		e.forceKey = false
+	}
 	return e.send()
 }
 

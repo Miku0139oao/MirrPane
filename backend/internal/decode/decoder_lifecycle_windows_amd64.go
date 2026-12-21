@@ -216,6 +216,7 @@ func (d *Decoder) release() {
 		d.ff.scaleFree(d.scaler)
 		d.scaler = 0
 	}
+	d.releaseBandScalers()
 	if d.software != nil {
 		d.ff.frameFree(&d.software)
 	}
