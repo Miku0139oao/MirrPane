@@ -7,7 +7,6 @@
 package record
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -94,10 +93,18 @@ func ConfigFromSPSPPS(spsList, ppsList [][]byte) (*VideoConfig, error) {
 	if len(spsList) == 0 || len(ppsList) == 0 {
 		return nil, errors.New("record: H.264 parameter sets missing")
 	}
-	sps := uniqueNALs(spsList)
-	pps := uniqueNALs(ppsList)
-	if len(sps) > 31 || len(pps) > 255 {
-		return nil, errors.New("record: too many H.264 parameter sets")
+	// Deduplicate before anything else, in linear time: the lists come straight
+	// from an access unit and a crafted one can carry many parameter-set NALs.
+	sps, err := uniqueNALs(spsList, 31)
+	if err != nil {
+		return nil, err
+	}
+	pps, err := uniqueNALs(ppsList, 255)
+	if err != nil {
+		return nil, err
+	}
+	if len(sps) == 0 || len(pps) == 0 {
+		return nil, errors.New("record: H.264 parameter sets missing")
 	}
 	primary := sps[0]
 	if len(primary) < 4 {
@@ -138,23 +145,27 @@ func ConfigFromSPSPPS(spsList, ppsList [][]byte) (*VideoConfig, error) {
 	return &VideoConfig{Width: info.width, Height: info.height, AvcC: avcc}, nil
 }
 
-func uniqueNALs(list [][]byte) [][]byte {
-	var out [][]byte
+// uniqueNALs drops empty and duplicate units and fails once more than max
+// distinct ones are seen, so the count limit holds before any O(n) work scales
+// with an attacker-sized list.
+func uniqueNALs(list [][]byte, max int) ([][]byte, error) {
+	seen := make(map[string]struct{}, min(len(list), max))
+	out := make([][]byte, 0, min(len(list), max))
 	for _, nal := range list {
-		if !containsNAL(out, nal) {
-			out = append(out, nal)
+		if len(nal) == 0 {
+			continue
 		}
-	}
-	return out
-}
-
-func containsNAL(list [][]byte, nal []byte) bool {
-	for _, have := range list {
-		if bytes.Equal(have, nal) {
-			return true
+		key := string(nal)
+		if _, dup := seen[key]; dup {
+			continue
 		}
+		if len(out) >= max {
+			return nil, errors.New("record: too many H.264 parameter sets")
+		}
+		seen[key] = struct{}{}
+		out = append(out, nal)
 	}
-	return false
+	return out, nil
 }
 
 // AVCCSample converts one Annex-B access unit into the length-prefixed AVC

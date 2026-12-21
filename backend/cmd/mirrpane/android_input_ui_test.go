@@ -5,6 +5,7 @@ import (
 	"image"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -286,6 +287,50 @@ func TestAndroidBarFoldsNavFromContent(t *testing.T) {
 		if view.HasText(meta) {
 			t.Fatalf("%d DIP: the compact capsule kept the meta line: %v", w, view.Texts())
 		}
+	}
+}
+
+// At the smallest window the app allows (656x459), every row of the compact
+// Android More menu — eleven rows once a recording is active — is inside the
+// view, and the last one is clickable.
+func TestCompactAndroidMoreMenuFitsMinimumWindow(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	st := defaultReceiverState()
+	st.Status = "live"
+	st.Source = "android"
+	st.Sender = "Pixel 9"
+	st.Width, st.Height = 1080, 2400
+	st.FPS = 60
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
+		Width: 1080, Height: 2400, Audio: true}
+	st.Recording = &RecordingState{Active: true, Path: filepath.Join(t.TempDir(), "recordings", "r.mkv"), ElapsedMs: 5000}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	view := ui.NewTester(a.view, 656, 459)
+	view.Frame()
+	if err := view.Click("更多"); err != nil {
+		t.Fatalf("the compact Android bar lost its More button: %v", err)
+	}
+	view.Frame()
+	rows := []string{"返回鍵", "主畫面", "最近應用", "旋轉裝置", "熄屏操控", "停止錄影", "截圖", "視窗置頂", "日誌", "快捷鍵一覽"}
+	for _, row := range rows {
+		r, ok := view.Find(row)
+		if !ok {
+			t.Fatalf("the compact Android More menu lost %q: %v", row, view.Texts())
+		}
+		if r.Y < 0 || r.Y+r.H > 459 {
+			t.Fatalf("the %q row at %.0f..%.0f is outside the 459 DIP window", row, r.Y, r.Y+r.H)
+		}
+	}
+	if err := view.Click("快捷鍵一覽"); err != nil {
+		t.Fatalf("the last More row is not clickable: %v", err)
+	}
+	view.Frame()
+	if !a.showShortcuts {
+		t.Fatal("clicking the last More row did not open the shortcuts reference")
 	}
 }
 

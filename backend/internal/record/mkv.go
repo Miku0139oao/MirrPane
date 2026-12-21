@@ -58,6 +58,7 @@ var (
 	idCueTrackPos   = []byte{0xb7}
 	idCueTrack      = []byte{0xf7}
 	idCueClusterPos = []byte{0xf1}
+	idVoid          = []byte{0xec}
 )
 
 // Matroska timecodes are milliseconds (TimestampScale = 1,000,000 ns).
@@ -85,6 +86,10 @@ type VideoSpec struct {
 type Stats struct {
 	DurationMs int64
 	Bytes      uint64
+	// Blocks counts the media blocks written. A writer closed before any block
+	// arrived still leaves a header-only file on disk; callers use this to
+	// discard it instead of reporting an empty recording as saved.
+	Blocks int
 }
 
 type block struct {
@@ -103,10 +108,13 @@ type cue struct {
 // Matroska file. It is not safe for concurrent use; callers serialise access.
 //
 // The header, Info and Tracks are written up front with a valid SeekHead that
-// points at an empty Cues element, the Segment declares unknown size, and each
-// completed cluster is flushed to the file. Close writes the real Cues, patches
-// Duration, the SeekHead and the Segment size — so a file whose process was
-// killed before Close is still playable, losing at most the pending window.
+// names Info and Tracks (the space for the Cues entry is a Void element until
+// then), the Segment declares unknown size, and each completed cluster is
+// flushed to the file. Close writes the single Cues element at the end,
+// rewrites the SeekHead to point at it and patches Duration and the Segment
+// size — so a file whose process was killed before Close is still playable,
+// losing at most the pending window. Tick lets a quiet source reach disk when
+// no new block arrives to drive the flush.
 type Writer struct {
 	f   *os.File
 	bw  *bufio.Writer
@@ -139,6 +147,7 @@ type Writer struct {
 	clusterKeyTS  int64
 
 	cues   []cue
+	blocks int
 	err    error
 	closed bool
 }
@@ -163,12 +172,15 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 	seekLen := len(buildSeekHead(0, 0, 0))
 	info, durOffset := buildInfo()
 	tracks := buildTracks(video, withAudio)
-	emptyCues := appendElem(nil, idCues, nil)
 
 	infoRel := int64(seekLen)
 	tracksRel := infoRel + int64(len(info))
-	emptyCuesRel := tracksRel + int64(len(tracks))
-	seek := buildSeekHead(infoRel, tracksRel, emptyCuesRel)
+	// The open file's SeekHead names Info and Tracks only and keeps the space
+	// for the Cues entry as a Void element. No Cues element exists until Close:
+	// an empty placeholder would be a second Cues (Matroska allows one) and
+	// FFmpeg treats the first, empty one as final and never seeks to the real
+	// index written at the end.
+	seek := buildOpenSeekHead(infoRel, tracksRel)
 	if len(seek) != seekLen {
 		f.Close()
 		return nil, errors.New("record: seek head size changed")
@@ -177,7 +189,7 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 	segmentSizePos := int64(len(ebml)) + int64(len(idSegment))
 	segmentDataStart := segmentSizePos + 8
 
-	header := make([]byte, 0, int(segmentDataStart)+len(seek)+len(info)+len(tracks)+len(emptyCues))
+	header := make([]byte, 0, int(segmentDataStart)+len(seek)+len(info)+len(tracks))
 	header = append(header, ebml...)
 	header = append(header, idSegment...)
 	// Unknown size until Close; a file cut short stays a valid stream.
@@ -185,7 +197,6 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 	header = append(header, seek...)
 	header = append(header, info...)
 	header = append(header, tracks...)
-	header = append(header, emptyCues...)
 
 	w := &Writer{
 		f:                f,
@@ -292,6 +303,23 @@ func (w *Writer) MarkEnd(tsMs int64) {
 	}
 }
 
+// Tick advances the wall clock without a new block. The interleave window and
+// the cluster span are otherwise measured only when a block arrives, so a
+// quiet source (a resting phone screen, a video-only capture) would leave its
+// last blocks and cluster buffered in memory indefinitely and lose them to a
+// hard kill. Tick writes queued blocks older than the interleave window and
+// flushes a cluster that has spanned maxClusterMs.
+func (w *Writer) Tick(nowMs int64) error {
+	if w.closed || w.err != nil {
+		return w.err
+	}
+	w.flushPending(nowMs - interleaveWindowMs)
+	if w.clusterActive && nowMs-w.clusterTS >= maxClusterMs {
+		w.flushCluster()
+	}
+	return w.err
+}
+
 // Bytes reports how many bytes have been handed to the file so far.
 func (w *Writer) Bytes() uint64 {
 	if w == nil {
@@ -385,6 +413,7 @@ func (w *Writer) writeBlock(b block) {
 	w.clusterBuf = appendSize8(w.clusterBuf, uint64(4+len(b.data)))
 	w.clusterBuf = append(w.clusterBuf, header[:]...)
 	w.clusterBuf = append(w.clusterBuf, b.data...)
+	w.blocks++
 	if b.track == 1 && b.key && !w.clusterHasKey {
 		w.clusterHasKey = true
 		w.clusterKeyTS = b.ts
@@ -504,7 +533,7 @@ func (w *Writer) Close() (Stats, error) {
 	if err := w.f.Close(); err != nil && w.err == nil {
 		w.err = err
 	}
-	return Stats{DurationMs: duration, Bytes: uint64(endPos)}, w.err
+	return Stats{DurationMs: duration, Bytes: uint64(endPos), Blocks: w.blocks}, w.err
 }
 
 // ---------- element builders ----------
@@ -570,23 +599,38 @@ func buildTracks(video *VideoSpec, withAudio bool) []byte {
 	return appendElem(nil, idTracks, body)
 }
 
+// buildSeekHead is the finished SeekHead: Info, Tracks and the Cues written at
+// the end of the file. Its length is the fixed slot size Close rewrites.
 func buildSeekHead(infoPos, tracksPos, cuesPos int64) []byte {
-	entries := []struct {
-		id  []byte
-		pos int64
-	}{
-		{idInfo, infoPos},
-		{idTracks, tracksPos},
-		{idCues, cuesPos},
-	}
 	var body []byte
-	for _, e := range entries {
-		var seek []byte
-		seek = appendElem(seek, idSeekID, e.id)
-		seek = appendFixedUint(seek, idSeekPos, uint64(e.pos))
-		body = appendElem(body, idSeek, seek)
+	body = append(body, seekEntry(idInfo, infoPos)...)
+	body = append(body, seekEntry(idTracks, tracksPos)...)
+	body = append(body, seekEntry(idCues, cuesPos)...)
+	return appendElem(nil, idSeekHead, body)
+}
+
+// buildOpenSeekHead is the SeekHead of a file that is still being written: it
+// names Info and Tracks and fills the reserved Cues slot with a Void element
+// so the finished SeekHead can replace it byte for byte. Until Close the file
+// therefore has no Cues element at all.
+func buildOpenSeekHead(infoPos, tracksPos int64) []byte {
+	var body []byte
+	body = append(body, seekEntry(idInfo, infoPos)...)
+	body = append(body, seekEntry(idTracks, tracksPos)...)
+	slot := len(seekEntry(idCues, 0))
+	if payload := slot - len(idVoid) - 8; payload >= 0 {
+		body = append(body, idVoid...)
+		body = appendSize8(body, uint64(payload))
+		body = append(body, make([]byte, payload)...)
 	}
 	return appendElem(nil, idSeekHead, body)
+}
+
+func seekEntry(id []byte, pos int64) []byte {
+	var seek []byte
+	seek = appendElem(seek, idSeekID, id)
+	seek = appendFixedUint(seek, idSeekPos, uint64(pos))
+	return appendElem(nil, idSeek, seek)
 }
 
 func appendElem(dst, id, payload []byte) []byte {

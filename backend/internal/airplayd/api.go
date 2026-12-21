@@ -579,17 +579,23 @@ func apiHandler(
 		}
 		status, reason, _, _ := state.snapshot()
 		liveAirplay := status == receiver.StatusLive
-		liveAndroid := am != nil && am.Status().Phase == androidLive
+		var androidState apiAndroid
+		if am != nil {
+			androidState = am.Status()
+		}
+		liveAndroid := androidState.Phase == androidLive
 		if !liveAirplay && !liveAndroid {
 			http.Error(w, "目前沒有進行中的鏡像，無法開始錄影", http.StatusConflict)
 			return
 		}
 		opt := recordOptions{}
 		if liveAirplay {
+			opt.source = recordSourceAirPlay
 			opt.audioOnly = reason == "audio"
 			opt.withAudio = true
 		} else {
-			opt.withAudio = am.Status().Audio
+			opt.source = recordSourceAndroid
+			opt.withAudio = androidState.Audio
 		}
 		path, err := rec.Start(opt)
 		if err != nil {

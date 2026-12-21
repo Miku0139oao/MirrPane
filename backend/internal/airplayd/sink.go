@@ -104,7 +104,8 @@ func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorde
 // ResetStream runs at a media ownership boundary, serialized with Handle and
 // snapshotPicture. No picture is available until the new owner publishes one.
 // An open recording belongs to the old stream (its H.264 configuration and
-// timeline do not carry over), so it ends here.
+// timeline do not carry over), so it ends here and the cached stream
+// configuration is dropped.
 func (s *frameSink) ResetStream() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,7 +113,7 @@ func (s *frameSink) ResetStream() {
 		return
 	}
 	if s.screen != nil {
-		s.screen.StopAuto("")
+		s.screen.ResetStream()
 	}
 	if s.pub != nil {
 		s.pub.ClearPicture()

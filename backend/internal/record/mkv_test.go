@@ -423,13 +423,20 @@ func TestWriterMKVStructure(t *testing.T) {
 		}
 	}
 
-	// The last Cues element is the real one (the header carries an empty
-	// placeholder so an unclosed file still has a valid index).
+	// A finished file carries exactly one Cues element, after the clusters, and
+	// the rewritten SeekHead points at it (checked above). FFmpeg treats the
+	// first Cues it meets as final, so a header placeholder would hide this one.
 	cuesList := allByID(top, tidCues)
-	if len(cuesList) != 2 || len(cuesList[0].data) != 0 {
-		t.Fatalf("Cues elements = %d, first %d bytes", len(cuesList), len(cuesList[0].data))
+	if len(cuesList) != 1 {
+		t.Fatalf("Cues elements = %d, want 1", len(cuesList))
 	}
-	cues := children(t, cuesList[len(cuesList)-1])
+	if cuesList[0].fileOff <= clusters[len(clusters)-1].fileOff {
+		t.Fatalf("Cues at %d is not after the last cluster at %d", cuesList[0].fileOff, clusters[len(clusters)-1].fileOff)
+	}
+	if stats.Blocks != len(blocks) {
+		t.Fatalf("stats.Blocks = %d, want %d", stats.Blocks, len(blocks))
+	}
+	cues := children(t, cuesList[0])
 	points := allByID(cues, tidCuePoint)
 	if len(points) != 1 {
 		t.Fatalf("CuePoint count = %d, want 1", len(points))
@@ -542,12 +549,27 @@ func TestWriterUnclosedFileIsPlayable(t *testing.T) {
 		t.Fatalf("first flushed video block is %s (of %d blocks), want a keyframe", got, len(blocks))
 	}
 	// The header's SeekHead must still be structurally valid: every target is
-	// a real element. Cues is the empty placeholder until Close.
+	// a real element. Until Close it names Info and Tracks only, with a Void
+	// element holding the reserved Cues slot, so there is no empty Cues
+	// element for a player to mistake for the index.
 	seekHead := findByID(top, tidSeekHead)
 	if seekHead == nil {
 		t.Fatal("unclosed file lost SeekHead")
 	}
-	for _, seek := range allByID(children(t, *seekHead), tidSeek) {
+	if len(allByID(top, tidCues)) != 0 {
+		t.Fatal("unclosed file already carries a Cues element")
+	}
+	seeks := allByID(children(t, *seekHead), tidSeek)
+	if len(seeks) != 2 {
+		t.Fatalf("unclosed SeekHead has %d entries, want Info and Tracks only", len(seeks))
+	}
+	if void := findByID(children(t, *seekHead), 0xec); void == nil {
+		t.Fatal("unclosed SeekHead left no Void filler for the Cues slot")
+	}
+	if int64(len(seekHead.data)) != int64(len(buildSeekHead(0, 0, 0))-12) {
+		t.Fatalf("unclosed SeekHead is %d bytes, want the finished size %d", len(seekHead.data), len(buildSeekHead(0, 0, 0))-12)
+	}
+	for _, seek := range seeks {
 		kids := children(t, seek)
 		idElem := findByID(kids, tidSeekID)
 		posElem := findByID(kids, tidSeekPosition)
@@ -698,5 +720,100 @@ func TestWriterFFmpegDecodesSample(t *testing.T) {
 	}
 	if msg := strings.TrimSpace(stderr.String()); msg != "" {
 		t.Fatalf("ffmpeg reported errors:\n%s", msg)
+	}
+}
+
+// A source that goes quiet (a resting phone screen, a video-only capture) must
+// still reach disk: Tick flushes queued blocks and a cluster that has spanned
+// its maximum span without waiting for another block.
+func TestWriterTickFlushesQuietSource(t *testing.T) {
+	avcc := []byte{1, 0x42, 0xc0, 0x0b, 0xff, 0xe1, 0x00, 0x06, 0x67, 1, 2, 3, 4, 5, 0x01, 0x00, 0x03, 0x68, 9, 8, 7}
+	path := filepath.Join(t.TempDir(), "quiet.mkv")
+	w, err := NewWriter(path, &VideoSpec{Width: 160, Height: 90, AvcC: avcc}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	idr := []byte{0, 0, 0, 4, 0x65, 1, 2, 3}
+	if err := w.AddVideo(0, true, idr); err != nil {
+		t.Fatal(err)
+	}
+
+	clustersOnDisk := func() []tElem {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, seg := topLevel(t, raw)
+		return allByID(children(t, seg), tidCluster)
+	}
+	if got := clustersOnDisk(); len(got) != 0 {
+		t.Fatalf("a block inside the interleave window reached the file before Tick: %d clusters", len(got))
+	}
+	// Past the interleave window the queued IDR is written, but its cluster is
+	// still open and buffered.
+	if err := w.Tick(interleaveWindowMs + 10); err != nil {
+		t.Fatal(err)
+	}
+	if got := clustersOnDisk(); len(got) != 0 {
+		t.Fatalf("cluster flushed before its span elapsed: %d clusters", len(got))
+	}
+	// Once the cluster has spanned maxClusterMs it reaches the file although no
+	// further block ever arrives.
+	if err := w.Tick(maxClusterMs + 10); err != nil {
+		t.Fatal(err)
+	}
+	clusters := clustersOnDisk()
+	if len(clusters) != 1 {
+		t.Fatalf("clusters on disk = %d, want 1", len(clusters))
+	}
+	blocks := collectBlocks(t, clusters)
+	if len(blocks) != 1 || blocks[0].track != 1 || !blocks[0].key || !bytes.Equal(blocks[0].data, idr) {
+		t.Fatalf("flushed blocks = %+v, want the IDR alone", blocks)
+	}
+	// Tick keeps the recording open: the file is playable as-is, and Close
+	// still finishes it normally.
+	stats, err := w.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Blocks != 1 {
+		t.Fatalf("stats.Blocks = %d, want 1", stats.Blocks)
+	}
+}
+
+// Closing a writer that never received a block reports zero blocks, so the
+// recorder can discard the header-only file instead of calling it saved.
+func TestWriterEmptyCloseReportsNoBlocks(t *testing.T) {
+	avcc := []byte{1, 0x42, 0xc0, 0x0b, 0xff, 0xe1, 0x00, 0x06, 0x67, 1, 2, 3, 4, 5, 0x01, 0x00, 0x03, 0x68, 9, 8, 7}
+	path := filepath.Join(t.TempDir(), "empty.mkv")
+	w, err := NewWriter(path, &VideoSpec{Width: 160, Height: 90, AvcC: avcc}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := w.Close()
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if stats.Blocks != 0 {
+		t.Fatalf("stats.Blocks = %d, want 0", stats.Blocks)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Bytes != uint64(len(raw)) {
+		t.Fatalf("stats.Bytes = %d, file = %d", stats.Bytes, len(raw))
+	}
+	_, seg := topLevel(t, raw)
+	top := children(t, seg)
+	if len(allByID(top, tidCluster)) != 0 {
+		t.Fatal("a writer without blocks produced a cluster")
+	}
+	// The finished file still has a single, valid (empty) Cues element.
+	cuesList := allByID(top, tidCues)
+	if len(cuesList) != 1 || len(children(t, cuesList[0])) != 0 {
+		t.Fatalf("empty writer Cues = %d elements", len(cuesList))
 	}
 }

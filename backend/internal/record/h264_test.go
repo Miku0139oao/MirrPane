@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"testing"
@@ -177,5 +178,274 @@ func TestAVCCSample(t *testing.T) {
 	}
 	if len(sample) != 4+len(slice) {
 		t.Fatalf("P-slice sample length = %d, want %d", len(sample), 4+len(slice))
+	}
+}
+
+// spsBuilder writes an SPS RBSP bit by bit so the parser's profile, scaling
+// list, POC and interlacing branches can be exercised with exact inputs.
+type spsBuilder struct {
+	out []byte
+	cur byte
+	n   uint
+}
+
+func (w *spsBuilder) put(val uint32, n uint) {
+	for i := int(n) - 1; i >= 0; i-- {
+		w.cur = w.cur<<1 | byte(val>>uint(i)&1)
+		w.n++
+		if w.n == 8 {
+			w.out = append(w.out, w.cur)
+			w.cur, w.n = 0, 0
+		}
+	}
+}
+
+func (w *spsBuilder) ue(v uint32) {
+	code := v + 1
+	n := uint(bits.Len32(code))
+	w.put(0, n-1)
+	w.put(code, n)
+}
+
+func (w *spsBuilder) se(v int32) {
+	if v <= 0 {
+		w.ue(uint32(-2 * v))
+	} else {
+		w.ue(uint32(2*v - 1))
+	}
+}
+
+// nal finishes the RBSP with the stop bit and returns the SPS NAL unit.
+func (w *spsBuilder) nal() []byte {
+	w.put(1, 1)
+	for w.n != 0 {
+		w.put(0, 1)
+	}
+	return append([]byte{0x67}, w.out...)
+}
+
+type spsSpec struct {
+	profile, chroma uint32
+	bitDepth        uint32 // bit_depth_luma_minus8 (chroma uses the same)
+	separateColour  bool
+	scalingLists    bool // all eight lists present, all deltas zero
+	pocType         uint32
+	pocCycle        []int32
+	frameMbsOnly    uint32
+	widthMbs        uint32 // pic_width_in_mbs_minus1 + 1
+	heightMapUnits  uint32 // pic_height_in_map_units_minus1 + 1
+	cropL, cropR    uint32
+	cropT, cropB    uint32
+}
+
+func (s spsSpec) build() []byte {
+	var w spsBuilder
+	w.put(s.profile, 8)
+	w.put(0, 8) // constraint flags + reserved
+	w.put(0x32, 8)
+	w.ue(0) // seq_parameter_set_id
+	if isHighProfile(s.profile) {
+		w.ue(s.chroma)
+		if s.chroma == 3 {
+			if s.separateColour {
+				w.put(1, 1)
+			} else {
+				w.put(0, 1)
+			}
+		}
+		w.ue(s.bitDepth)
+		w.ue(s.bitDepth)
+		w.put(0, 1) // qpprime_y_zero_transform_bypass_flag
+		if s.scalingLists {
+			w.put(1, 1)
+			count := 8
+			if s.chroma == 3 {
+				count = 12
+			}
+			for i := 0; i < count; i++ {
+				// Present for the first two lists (one of each size); the rest
+				// fall back to the default matrix.
+				if i < 2 {
+					w.put(1, 1)
+					size := 16
+					if i >= 6 {
+						size = 64
+					}
+					for j := 0; j < size; j++ {
+						w.se(0)
+					}
+				} else {
+					w.put(0, 1)
+				}
+			}
+		} else {
+			w.put(0, 1)
+		}
+	}
+	w.ue(0) // log2_max_frame_num_minus4
+	w.ue(s.pocType)
+	switch s.pocType {
+	case 0:
+		w.ue(0)
+	case 1:
+		w.put(0, 1) // delta_pic_order_always_zero_flag
+		w.se(-1)    // offset_for_non_ref_pic
+		w.se(1)     // offset_for_top_to_bottom_field
+		w.ue(uint32(len(s.pocCycle)))
+		for _, v := range s.pocCycle {
+			w.se(v)
+		}
+	}
+	w.ue(1) // max_num_ref_frames
+	w.put(0, 1)
+	w.ue(s.widthMbs - 1)
+	w.ue(s.heightMapUnits - 1)
+	w.put(s.frameMbsOnly, 1)
+	if s.frameMbsOnly == 0 {
+		w.put(1, 1) // mb_adaptive_frame_field_flag
+	}
+	w.put(1, 1) // direct_8x8_inference_flag
+	if s.cropL+s.cropR+s.cropT+s.cropB > 0 {
+		w.put(1, 1)
+		w.ue(s.cropL)
+		w.ue(s.cropR)
+		w.ue(s.cropT)
+		w.ue(s.cropB)
+	} else {
+		w.put(0, 1)
+	}
+	return w.nal()
+}
+
+func TestParseSPSCroppingAndProfileBranches(t *testing.T) {
+	cases := []struct {
+		name       string
+		spec       spsSpec
+		w, h       int
+		chroma, bd int
+	}{
+		{
+			name: "high 4:4:4 10-bit with scaling lists, 1920x1080",
+			spec: spsSpec{profile: 244, chroma: 3, bitDepth: 2, scalingLists: true, frameMbsOnly: 1,
+				widthMbs: 120, heightMapUnits: 68, cropB: 8},
+			w: 1920, h: 1080, chroma: 3, bd: 2,
+		},
+		{
+			name: "high 4:4:4 separate colour plane, 640x480",
+			spec: spsSpec{profile: 100, chroma: 3, separateColour: true, bitDepth: 0, frameMbsOnly: 1,
+				widthMbs: 40, heightMapUnits: 30},
+			w: 640, h: 480, chroma: 3, bd: 0,
+		},
+		{
+			name: "high 4:2:0 interlaced, crop unit 4, 320x312",
+			spec: spsSpec{profile: 100, chroma: 1, frameMbsOnly: 0,
+				widthMbs: 20, heightMapUnits: 10, cropB: 2},
+			w: 320, h: 312, chroma: 1, bd: 0,
+		},
+		{
+			name: "high 4:2:2, crop unit 2x1, 1920x1080",
+			spec: spsSpec{profile: 122, chroma: 2, frameMbsOnly: 1,
+				widthMbs: 120, heightMapUnits: 68, cropB: 8},
+			w: 1920, h: 1080, chroma: 2, bd: 0,
+		},
+		{
+			name: "high 4:2:0 cropped on every side, 1000x500",
+			spec: spsSpec{profile: 100, chroma: 1, frameMbsOnly: 1,
+				widthMbs: 64, heightMapUnits: 32, cropL: 6, cropR: 6, cropT: 2, cropB: 4},
+			w: 1000, h: 500, chroma: 1, bd: 0,
+		},
+		{
+			name: "baseline POC type 1 with a cycle",
+			spec: spsSpec{profile: 66, chroma: 1, pocType: 1, pocCycle: []int32{2, -2, 0}, frameMbsOnly: 1,
+				widthMbs: 80, heightMapUnits: 45},
+			w: 1280, h: 720, chroma: 1, bd: 0,
+		},
+		{
+			name: "baseline POC type 2",
+			spec: spsSpec{profile: 66, chroma: 1, pocType: 2, frameMbsOnly: 1,
+				widthMbs: 40, heightMapUnits: 30},
+			w: 640, h: 480, chroma: 1, bd: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nal := tc.spec.build()
+			info, err := parseSPS(nal)
+			if err != nil {
+				t.Fatalf("parseSPS: %v", err)
+			}
+			if info.width != tc.w || info.height != tc.h {
+				t.Fatalf("dimensions = %dx%d, want %dx%d", info.width, info.height, tc.w, tc.h)
+			}
+			if info.chromaFormatIDC != tc.chroma || info.bitDepthLumaMinus8 != tc.bd || info.bitDepthChromaMinus8 != tc.bd {
+				t.Fatalf("chroma/bit depth = %d/%d/%d, want %d/%d", info.chromaFormatIDC,
+					info.bitDepthLumaMinus8, info.bitDepthChromaMinus8, tc.chroma, tc.bd)
+			}
+		})
+	}
+
+	// The high-profile extension bytes of avcC carry the parsed chroma format
+	// and bit depths.
+	sps := spsSpec{profile: 244, chroma: 3, bitDepth: 2, frameMbsOnly: 1, widthMbs: 120, heightMapUnits: 68, cropB: 8}.build()
+	cfg, err := ConfigFromSPSPPS([][]byte{sps}, [][]byte{mustHex(t, highPPSHex)})
+	if err != nil {
+		t.Fatalf("ConfigFromSPSPPS: %v", err)
+	}
+	ext := cfg.AvcC[len(cfg.AvcC)-4:]
+	if want := []byte{0xff, 0xfa, 0xfa, 0x00}; !bytes.Equal(ext, want) {
+		t.Fatalf("avcC extension = %x, want %x", ext, want)
+	}
+}
+
+// An access unit may carry many parameter-set NALs. Duplicates collapse in
+// linear time and the count limit trips before any large list is walked, so a
+// crafted frame cannot hold the recorder lock.
+func TestUniqueNALsBoundsAndDuplicates(t *testing.T) {
+	nal := func(i int) []byte {
+		return []byte{0x67, byte(i), byte(i >> 8), byte(i >> 16), 0xaa}
+	}
+	dup := nal(1)
+	many := make([][]byte, 50000)
+	for i := range many {
+		many[i] = dup
+	}
+	got, err := uniqueNALs(many, 31)
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], dup) {
+		t.Fatalf("uniqueNALs(duplicates) = %d entries, %v; want the single NAL", len(got), err)
+	}
+	if got, err := uniqueNALs([][]byte{nil, dup, nil, dup}, 31); err != nil || len(got) != 1 {
+		t.Fatalf("uniqueNALs with empties = %d entries, %v", len(got), err)
+	}
+
+	distinct := make([][]byte, 200000)
+	for i := range distinct {
+		distinct[i] = nal(i)
+	}
+	if _, err := uniqueNALs(distinct, 31); err == nil {
+		t.Fatal("uniqueNALs accepted more than the limit")
+	}
+	if _, err := ConfigFromSPSPPS(distinct, [][]byte{mustHex(t, highPPSHex)}); err == nil {
+		t.Fatal("ConfigFromSPSPPS accepted 200000 distinct SPS units")
+	}
+	// Exactly at the limits: 31 SPS and 255 PPS are valid.
+	okSPS := make([][]byte, 31)
+	for i := range okSPS {
+		okSPS[i] = nal(i)
+	}
+	if _, err := uniqueNALs(okSPS, 31); err != nil {
+		t.Fatalf("31 distinct SPS rejected: %v", err)
+	}
+	okPPS := make([][]byte, 255)
+	for i := range okPPS {
+		okPPS[i] = []byte{0x68, byte(i), byte(i >> 8)}
+	}
+	if _, err := uniqueNALs(okPPS, 255); err != nil {
+		t.Fatalf("255 distinct PPS rejected: %v", err)
+	}
+	if _, err := uniqueNALs(append(okPPS, okPPS[0]), 255); err != nil {
+		t.Fatalf("255 distinct PPS with a duplicate rejected: %v", err)
+	}
+	if _, err := uniqueNALs(append(okPPS, []byte{0x68, 0xff, 0xff}), 255); err == nil {
+		t.Fatal("256 distinct PPS accepted")
 	}
 }

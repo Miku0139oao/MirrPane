@@ -429,10 +429,12 @@ func (a *mirrpaneApp) shutdown() {
 	close(a.inputCh)
 	a.workers.Wait()
 	// The sidecar is killed, not asked to quit, so a recording in progress
-	// would lose its pending blocks and its final index. Finish it first so a
-	// normal window close always leaves a complete file.
-	if a.recordingActive() {
-		_ = a.sidecar.StopRecording()
+	// would lose its pending blocks and its final index. Ask the receiver to
+	// finish it first — whether or not the last poll already showed it active:
+	// a recording started a moment ago may not be in the snapshot yet. The
+	// call is bounded so a wedged receiver cannot hold the window open.
+	if !a.demo {
+		_ = a.sidecar.stopRecording(1500 * time.Millisecond)
 	}
 	a.sidecar.Close()
 	a.clearVideoPicture()
@@ -830,14 +832,22 @@ func formatRecordClock(ms int64) string {
 	return fmt.Sprintf("%d:%02d", m, sec)
 }
 
-// formatRecordBytes renders a recording size compactly in binary units.
+// formatRecordBytes renders a recording size compactly in binary units,
+// carrying a value that would round up to 1024 of its unit into the next one
+// (1048575 bytes is 1.0 MiB, not 1024 KiB).
 func formatRecordBytes(n uint64) string {
 	switch {
 	case n >= 1<<30:
 		return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
 	case n >= 1<<20:
+		if n+(1<<19) >= 1<<30 {
+			return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
+		}
 		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
 	case n >= 1<<10:
+		if n+512 >= 1<<20 {
+			return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+		}
 		return fmt.Sprintf("%.0f KiB", float64(n)/(1<<10))
 	default:
 		return fmt.Sprintf("%d B", n)
@@ -1831,6 +1841,19 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 	a.workers.Add(1)
 	go func() {
 		defer a.workers.Done()
+		// The receiver process is killed, not asked to quit: an open recording
+		// would lose its pending blocks and final index, so finish it first.
+		// StopRecording fails with 409 when nothing records; on success the
+		// state still names the saved file. The new receiver starts with Seq 0
+		// and never reports the old recording, so its ending is announced here.
+		var ended *RecordingState
+		if a.sidecar.StopRecording() == nil {
+			if rec, err := a.sidecar.RecordingResult(); err == nil && rec != nil {
+				ended = rec
+			} else {
+				ended = &RecordingState{Note: "接收器已重新啟動"}
+			}
+		}
 		a.sidecar.Stop()
 		if edit != nil {
 			if err := edit(); err != nil {
@@ -1841,6 +1864,10 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 			a.sidecar.Start()
 			a.dispatchUI(func() {
 				a.restarting = false
+				if ended != nil {
+					a.recordingEndedToast(ended)
+					return
+				}
 				a.pendingToast = message
 			})
 		}
@@ -2937,11 +2964,13 @@ func hudMetric(c *ui.Context, label, text string, value, hi float64, levels *ui.
 }
 
 // buildRecordBadge draws the persistent REC pill over the picture: a dot and
-// the elapsed clock on the accent fill. It passes pointer input through so it
-// never blocks the video or Android touches, and takes the other bottom corner
-// when the HUD occupies bottom-right.
+// the elapsed clock on the accent fill. IgnoreInput keeps the whole subtree —
+// not just the outer box — out of hit-testing and focus, so the pill never
+// blocks the video, an AirPlay double-click or Android touches beneath it,
+// while assistive technology still reads the elapsed clock. It takes the other
+// bottom corner when the HUD occupies bottom-right.
 func (a *mirrpaneApp) buildRecordBadge(c *ui.Context, rec *RecordingState) {
-	shell := ui.Box(c).Absolute().Bottom(14).PassThrough().ZIndex(45)
+	shell := ui.Box(c).Absolute().Bottom(14).IgnoreInput(true).ZIndex(45)
 	if a.prefs.ShowHud && a.prefs.HudCorner == "bottomRight" {
 		shell.Left(14)
 	} else {

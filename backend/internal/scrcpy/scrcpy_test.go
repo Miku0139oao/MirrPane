@@ -1106,6 +1106,34 @@ func TestSessionDisplayPowerDoesNotAbortInFlightInput(t *testing.T) {
 	}
 }
 
+// /api/record/start calls RequestKeyframe before it answers; a control socket
+// that stopped draining must fail the request within panelWriteTimeout instead
+// of holding the handler (and the armed recording) forever.
+func TestRequestKeyframeBoundedOnStalledSocket(t *testing.T) {
+	cClient, cServer := net.Pipe()
+	defer cServer.Close()
+	ctrl := newController(cClient)
+	defer ctrl.close()
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- ctrl.RequestKeyframe() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("RequestKeyframe succeeded on a stalled control socket")
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("RequestKeyframe took %v, want it bounded by %v", elapsed, panelWriteTimeout)
+		}
+		if !strings.Contains(err.Error(), "control write failed") {
+			t.Fatalf("RequestKeyframe error = %v, want a control write failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RequestKeyframe blocked on a stalled control socket")
+	}
+}
+
 // A panel write that itself times out leaves a torn message on the stream.
 // The controller must stop accepting writes, the session must end its video
 // stream with the control failure (not a bare EOF), and displayOff must stay

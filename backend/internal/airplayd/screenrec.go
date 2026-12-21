@@ -15,6 +15,19 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
 )
 
+// Recording sources. A recording belongs to the stream that started it, so
+// the stop paths of the other source (AirPlay idle events while Android
+// mirrors, an Android disconnect while AirPlay mirrors) never end it.
+const (
+	recordSourceAirPlay = "airplay"
+	recordSourceAndroid = "android"
+)
+
+// recordTickInterval is how often an open recording's writer is told the wall
+// clock moved, so queued blocks and the current cluster reach the file even
+// when the source sends nothing.
+const recordTickInterval = 500 * time.Millisecond
+
 // apiRecording is the recording half of /api/state. While a recording runs,
 // Path, ElapsedMs and Bytes describe the open file. After it ends they
 // describe the file that was saved, Note explains anything short of a clean
@@ -30,6 +43,7 @@ type apiRecording struct {
 }
 
 type recordOptions struct {
+	source    string
 	audioOnly bool
 	withAudio bool
 }
@@ -49,21 +63,31 @@ type screenRecorder struct {
 	mu     sync.Mutex
 	active atomic.Bool
 
+	// Stream configuration learned from the live stream. It is kept while no
+	// recording runs because AirPlay sends SPS/PPS only when the stream starts
+	// or changes format: a recording armed mid-stream must recognize its first
+	// IDR with the configuration the stream already announced. ResetStream
+	// clears it at media-ownership boundaries.
+	streamSPS, streamPPS [][]byte
+	streamCfg            *record.VideoConfig
+	lastParamsLog        time.Time
+
 	path      string
+	source    string
 	audioOnly bool
 	withAudio bool
 	started   time.Time
 	base      time.Time // timeline origin: the first recorded sample
 	writer    *record.Writer
-
-	sps, pps [][]byte
-	cfg      *record.VideoConfig
+	cfg       *record.VideoConfig // configuration in force for this recording
 
 	lastVideoTS int64
+	lastAudioTS int64
 
-	audioStarted bool
-	audioBaseMs  int64
-	audioFrames  uint64
+	// tickStop ends the wall-clock ticker started with the writer; tickEvery
+	// is zero in tests, which drive tick by hand.
+	tickStop  chan struct{}
+	tickEvery time.Duration
 
 	lastPath      string
 	lastElapsedMs int64
@@ -76,18 +100,23 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &screenRecorder{log: logger, dir: dir, now: time.Now}
+	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval}
 }
 
 // Start arms a recording into a new timestamped file under the recordings
 // directory. The file is created when the first recordable sample arrives (a
 // video IDR frame, or audio for an audio-only session). A video recording
-// waits for an IDR because a Matroska AVC track must open on a keyframe.
+// waits for an IDR because a Matroska AVC track must open on a keyframe; the
+// stream configuration cached from the live stream is carried over, so an
+// AirPlay recording does not need the sender to repeat its SPS/PPS.
 func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.active.Load() {
 		return "", errors.New("已在錄影中")
+	}
+	if opt.source != recordSourceAirPlay && opt.source != recordSourceAndroid {
+		return "", errors.New("未知的錄影來源")
 	}
 	if opt.audioOnly {
 		opt.withAudio = true
@@ -97,27 +126,37 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	}
 	start := r.now()
 	stamp := start.Format("20060102-150405")
-	path := filepath.Join(r.dir, "MirrPane-"+stamp+".mkv")
+	stem := filepath.Join(r.dir, "MirrPane-"+stamp)
+	path := stem + ".mkv"
 	for i := 2; ; i++ {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			break
+		_, err := os.Stat(path)
+		if err == nil {
+			if i > 9999 {
+				return "", errors.New("無法建立錄影檔：同名檔案過多")
+			}
+			path = fmt.Sprintf("%s-%d.mkv", stem, i)
+			continue
 		}
-		path = filepath.Join(r.dir, fmt.Sprintf("MirrPane-%s-%d.mkv", stamp, i))
+		if !errors.Is(err, os.ErrNotExist) {
+			// Anything but "free name" (a permission error, a directory with
+			// the file's name, an invalid path) will not clear by retrying.
+			return "", fmt.Errorf("無法檢查錄影檔：%w", err)
+		}
+		break
 	}
 
 	r.path = path
+	r.source = opt.source
 	r.audioOnly = opt.audioOnly
 	r.withAudio = opt.withAudio
 	r.started = start
 	r.base = time.Time{}
 	r.writer = nil
-	r.sps, r.pps, r.cfg = nil, nil, nil
+	r.cfg = r.streamCfg
 	r.lastVideoTS = 0
-	r.audioStarted = false
-	r.audioBaseMs = 0
-	r.audioFrames = 0
+	r.lastAudioTS = 0
 	r.active.Store(true)
-	r.log.Printf("record: armed %s", path)
+	r.log.Printf("record: armed %s (%s)", path, opt.source)
 	return path, nil
 }
 
@@ -147,27 +186,36 @@ func (r *screenRecorder) Status() apiRecording {
 
 // WriteVideo feeds one access unit from the frame sink. Every unit is passed
 // through, including configuration packets and units that do not produce a
-// picture, because the recorder may be waiting for its first IDR.
+// picture, because the recorder may be waiting for its first IDR. While no
+// recording runs the parameter sets are still cached for the next Start.
 func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
-	if r == nil || !valid || len(data) == 0 || !r.active.Load() {
+	if r == nil || !valid || len(data) == 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.active.Load() || r.audioOnly {
-		return
-	}
 
 	nals := record.SplitAnnexB(data)
 	sps, pps := record.ExtractParameterSets(nals)
 	if len(sps) > 0 || len(pps) > 0 {
-		if r.rememberParameterSets(sps, pps) && r.cfg != nil && r.writer != nil {
-			// A new SPS/PPS mid-stream (rotation or resize) cannot be expressed
-			// as a changed track in the open file: end the recording here with
-			// the reason, so the user can start a fresh file.
-			r.stopLocked("畫面格式變更，已自動結束錄影")
-			return
+		changed := r.rememberParameterSets(sps, pps)
+		if r.active.Load() && !r.audioOnly {
+			if r.writer == nil {
+				// Armed and waiting for its first keyframe: the newest
+				// configuration is the one the coming IDR belongs to.
+				r.cfg = r.streamCfg
+			} else if changed {
+				// A new SPS/PPS mid-stream (rotation or resize) cannot be
+				// expressed as a changed track in the open file: end the
+				// recording here with the reason, so the user can start a
+				// fresh file.
+				r.stopLocked("畫面格式變更，已自動結束錄影")
+				return
+			}
 		}
+	}
+	if !r.active.Load() || r.audioOnly {
+		return
 	}
 
 	sample, keyframe, picture := record.AVCCSample(nals)
@@ -191,9 +239,8 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		r.writer = writer
 		r.base = r.now()
 		r.lastVideoTS = 0
-		r.audioStarted = false
-		r.audioBaseMs = 0
-		r.audioFrames = 0
+		r.lastAudioTS = 0
+		r.startTickerLocked()
 		if err := writer.AddVideo(0, true, sample); err != nil {
 			r.stopLocked("寫入錄影檔失敗：" + err.Error())
 		}
@@ -210,28 +257,33 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 	}
 }
 
-// rememberParameterSets updates the pending stream configuration from the
+// rememberParameterSets updates the cached stream configuration from the
 // parameter sets in one access unit. It reports whether that produced a
-// configuration different from the one already in force.
+// complete, valid configuration different from the one already cached.
 func (r *screenRecorder) rememberParameterSets(sps, pps [][]byte) bool {
 	if len(sps) > 0 {
-		r.sps = cloneNALs(sps)
+		r.streamSPS = cloneNALs(sps)
 	}
 	if len(pps) > 0 {
-		r.pps = cloneNALs(pps)
+		r.streamPPS = cloneNALs(pps)
 	}
-	if len(r.sps) == 0 || len(r.pps) == 0 {
+	if len(r.streamSPS) == 0 || len(r.streamPPS) == 0 {
 		return false
 	}
-	cfg, err := record.ConfigFromSPSPPS(r.sps, r.pps)
+	cfg, err := record.ConfigFromSPSPPS(r.streamSPS, r.streamPPS)
 	if err != nil {
-		r.log.Printf("record: ignoring H.264 parameter sets: %v", err)
+		// A malformed parameter set can repeat on every access unit; log it
+		// once in a while instead of at frame rate.
+		if now := r.now(); now.Sub(r.lastParamsLog) >= 5*time.Second {
+			r.lastParamsLog = now
+			r.log.Printf("record: ignoring H.264 parameter sets: %v", err)
+		}
 		return false
 	}
-	if r.cfg != nil && bytes.Equal(r.cfg.AvcC, cfg.AvcC) {
+	if r.streamCfg != nil && bytes.Equal(r.streamCfg.AvcC, cfg.AvcC) {
 		return false
 	}
-	r.cfg = cfg
+	r.streamCfg = cfg
 	return true
 }
 
@@ -269,29 +321,69 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 			}
 			r.writer = writer
 			r.base = r.now()
-			r.audioBaseMs = 0
-			r.audioFrames = 0
+			r.lastAudioTS = 0
+			r.startTickerLocked()
 		}
-		// 48 PCM frames per millisecond at 48 kHz.
-		ts := int64(r.audioFrames / 48)
-		r.audioFrames += uint64(len(samples) / 2)
-		if err := r.writer.AddAudio(ts, pcm); err != nil {
-			r.stopLocked("寫入錄影檔失敗：" + err.Error())
-		}
-		return
-	}
-
-	if r.writer == nil {
+	} else if r.writer == nil {
 		return // a video recording starts with its first IDR, not with audio
 	}
-	if !r.audioStarted {
-		r.audioStarted = true
-		r.audioBaseMs = r.now().Sub(r.base).Milliseconds()
-		r.audioFrames = 0
+
+	// Audio is stamped from the same wall clock as video. Counting samples
+	// instead would drift ahead of the picture for good whenever packets are
+	// dropped or a gap opens.
+	ts := r.now().Sub(r.base).Milliseconds()
+	if ts < r.lastAudioTS {
+		ts = r.lastAudioTS
 	}
-	ts := r.audioBaseMs + int64(r.audioFrames/48)
-	r.audioFrames += uint64(len(samples) / 2)
+	r.lastAudioTS = ts
 	if err := r.writer.AddAudio(ts, pcm); err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	}
+}
+
+// startTickerLocked starts the wall-clock ticker that drives the writer while
+// the source is quiet. The caller holds r.mu.
+func (r *screenRecorder) startTickerLocked() {
+	if r.tickEvery <= 0 || r.tickStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	r.tickStop = stop
+	every := r.tickEvery
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+				r.tick()
+			}
+		}
+	}()
+}
+
+// stopTickerLocked stops the wall-clock ticker. The caller holds r.mu; a tick
+// already waiting for the lock returns as soon as it sees the recording is no
+// longer active.
+func (r *screenRecorder) stopTickerLocked() {
+	if r.tickStop != nil {
+		close(r.tickStop)
+		r.tickStop = nil
+	}
+}
+
+// tick advances the writer's wall clock while a recording is open: queued
+// blocks and the current cluster reach the file even when the source sends
+// nothing (a resting phone screen, a video-only capture).
+func (r *screenRecorder) tick() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() || r.writer == nil || r.base.IsZero() {
+		return
+	}
+	if err := r.writer.Tick(r.now().Sub(r.base).Milliseconds()); err != nil {
 		r.stopLocked("寫入錄影檔失敗：" + err.Error())
 	}
 }
@@ -311,8 +403,24 @@ func (r *screenRecorder) Stop() error {
 	return nil
 }
 
-// StopAuto ends an active recording because the stream or device it captured
-// went away. It does nothing when no recording is active.
+// StopSource ends an active recording only when it belongs to source. AirPlay
+// state events fire while an Android session records (trust resets,
+// pair-verify closes) and Android stop paths run while AirPlay records, so
+// each source may only end its own recording.
+func (r *screenRecorder) StopSource(source, note string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() || r.source != source {
+		return
+	}
+	r.stopLocked(note)
+}
+
+// StopAuto ends an active recording whatever its source. It does nothing when
+// no recording is active.
 func (r *screenRecorder) StopAuto(note string) {
 	if r == nil || !r.active.Load() {
 		return
@@ -323,6 +431,21 @@ func (r *screenRecorder) StopAuto(note string) {
 		return
 	}
 	r.stopLocked(note)
+}
+
+// ResetStream runs at a media-ownership boundary: the open recording (if any)
+// belongs to the old stream and ends, and the cached SPS/PPS are forgotten
+// because the next stream owner announces its own.
+func (r *screenRecorder) ResetStream() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active.Load() {
+		r.stopLocked("")
+	}
+	r.streamSPS, r.streamPPS, r.streamCfg = nil, nil, nil
 }
 
 // Close finalizes an active recording during orderly process shutdown.
@@ -337,6 +460,7 @@ func (r *screenRecorder) stopLocked(note string) {
 		return
 	}
 	r.active.Store(false)
+	r.stopTickerLocked()
 
 	elapsed := r.now().Sub(r.started).Milliseconds()
 	savedPath := ""
@@ -355,7 +479,7 @@ func (r *screenRecorder) stopLocked(note string) {
 				note += "；" + err.Error()
 			}
 		}
-		if stats.Bytes > 0 {
+		if stats.Blocks > 0 {
 			savedPath = r.path
 			savedBytes = stats.Bytes
 			if info, statErr := os.Stat(r.path); statErr == nil {
@@ -365,7 +489,7 @@ func (r *screenRecorder) stopLocked(note string) {
 				elapsed = stats.DurationMs
 			}
 		} else {
-			// No block ever reached the file: do not leave an empty stub.
+			// No block ever reached the file: do not leave a header-only stub.
 			_ = os.Remove(r.path)
 		}
 	}
@@ -384,15 +508,16 @@ func (r *screenRecorder) stopLocked(note string) {
 		r.log.Printf("record: ended without a file (%s)", note)
 	}
 
-	// Drop the per-recording state so nothing leaks into the next one.
+	// Drop the per-recording state so nothing leaks into the next one. The
+	// cached stream configuration stays: the stream that fed this recording
+	// is still live and the next recording reuses it.
 	r.path = ""
+	r.source = ""
 	r.audioOnly = false
 	r.withAudio = false
 	r.started = time.Time{}
 	r.base = time.Time{}
-	r.sps, r.pps, r.cfg = nil, nil, nil
+	r.cfg = nil
 	r.lastVideoTS = 0
-	r.audioStarted = false
-	r.audioBaseMs = 0
-	r.audioFrames = 0
+	r.lastAudioTS = 0
 }

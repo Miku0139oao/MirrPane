@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -340,8 +341,12 @@ func TestFormatRecordClockAndBytes(t *testing.T) {
 		1023:          "1023 B",
 		1024:          "1 KiB",
 		3 << 10:       "3 KiB",
+		1048575:       "1.0 MiB", // rounds to 1024 KiB: carry into MiB
+		1048064:       "1.0 MiB",
+		1048063:       "1023 KiB",
 		5 << 20:       "5.0 MiB",
 		5<<20 + 1<<19: "5.5 MiB",
+		(1 << 30) - 1: "1.00 GiB", // rounds to 1024.0 MiB: carry into GiB
 		1 << 30:       "1.00 GiB",
 		5<<30 + 1<<28: "5.25 GiB",
 	} {
@@ -447,6 +452,9 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 	a := androidToggleTestApp(t, srv)
 	a.barVisible = true
 	a.prefs.BarHideSeconds = 0
+	// The sidecar goroutines' toasts are queued and applied on the test
+	// goroutine, as the window's Update would apply them on the UI thread.
+	drain := queueTestUI(a)
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
 	if err := view.Click("開始錄影 (Ctrl+R)"); err != nil {
@@ -463,10 +471,7 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	shown := false
 	for time.Now().Before(deadline) {
-		if view.HasText(wantToast) {
-			shown = true
-			break
-		}
+		drain()
 		view.Frame()
 		if view.HasText(wantToast) {
 			shown = true
@@ -506,5 +511,140 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 	}
 	if calls[1] != (call{http.MethodPost, "/api/record/stop"}) {
 		t.Fatalf("second record call = %+v, want POST /api/record/stop", calls[1])
+	}
+}
+
+// The REC pill is a read-out like the HUD: IgnoreInput must keep the whole
+// pill — dot and clock text included — out of hit-testing, so a double click
+// over it still reaches the picture and toggles fullscreen.
+func TestRecordBadgePassesPointerThrough(t *testing.T) {
+	a, view := liveTestApp(t)
+	a.prefs.BarHideSeconds = 0
+	a.barVisible = true
+	a.fullscreen = false
+	base := *a.snap.State
+	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 5000}))
+	view.Frame()
+	badge, ok := view.Find("REC 0:05")
+	if !ok {
+		t.Fatalf("REC badge missing: %v", view.Texts())
+	}
+	bx, by := badge.X+badge.W/2, badge.Y+badge.H/2
+	view.Move(bx, by)
+	view.ClickAt(bx, by)
+	view.ClickAt(bx, by)
+	if !a.fullscreen {
+		t.Fatalf("double-clicking the REC badge at (%.0f,%.0f) did not toggle fullscreen", bx, by)
+	}
+}
+
+// Restarting the receiver kills the sidecar process, so an open recording must
+// be stopped and finalized first, and its ending announced: the new receiver
+// starts at Seq 0 and never reports the old recording.
+func TestRestartReceiverFinalizesRecordingFirst(t *testing.T) {
+	dir := newFakeInstallDir(t)
+	f := installFakeSidecar(t, dir)
+	if err := os.MkdirAll(filepath.Join(dir, "recordings"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "recording"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := newMirrPaneApp(dir, &stillPicture{}, false)
+	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
+	a.sidecar.Start()
+	waitFor(t, "the fake receiver API", func() bool {
+		drain()
+		a.sidecar.mu.Lock()
+		defer a.sidecar.mu.Unlock()
+		return a.sidecar.baseURL != ""
+	})
+	if !a.restartReceiver(nil, "已套用設定") {
+		t.Fatal("restartReceiver refused to start")
+	}
+	waitFor(t, "the restart to finish", func() bool {
+		drain()
+		return !a.restarting
+	})
+	ta := a.pendingToastAction
+	if ta == nil {
+		t.Fatalf("restart with an open recording produced no saved-file toast (pending=%q)", a.pendingToast)
+	}
+	wantName := "MirrPane-fake.mkv"
+	if !strings.Contains(ta.msg, "已儲存錄影："+wantName) {
+		t.Fatalf("restart toast = %q, want the saved recording %q", ta.msg, wantName)
+	}
+	if want := filepath.Join(dir, "recordings"); ta.folder != want {
+		t.Fatalf("restart toast folder = %q, want %q", ta.folder, want)
+	}
+	if n := f.launchesCount(); n != 2 {
+		t.Fatalf("fake sidecar launched %d times, want 2 (start + restart)", n)
+	}
+}
+
+// Without a recording the restart keeps its own message.
+func TestRestartReceiverWithoutRecordingKeepsMessage(t *testing.T) {
+	dir := newFakeInstallDir(t)
+	installFakeSidecar(t, dir)
+	a := newMirrPaneApp(dir, &stillPicture{}, false)
+	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
+	a.sidecar.Start()
+	waitFor(t, "the fake receiver API", func() bool {
+		drain()
+		a.sidecar.mu.Lock()
+		defer a.sidecar.mu.Unlock()
+		return a.sidecar.baseURL != ""
+	})
+	if !a.restartReceiver(nil, "已套用設定") {
+		t.Fatal("restartReceiver refused to start")
+	}
+	waitFor(t, "the restart to finish", func() bool {
+		drain()
+		return !a.restarting
+	})
+	if a.pendingToastAction != nil {
+		t.Fatalf("restart without a recording offered a folder: %+v", a.pendingToastAction)
+	}
+	if a.pendingToast != "已套用設定" {
+		t.Fatalf("restart toast = %q, want the restart message", a.pendingToast)
+	}
+}
+
+// Closing the window right after pressing record (before the next snapshot
+// poll reports it active) must still ask the receiver to finish the file: the
+// sidecar is killed, not asked to quit.
+func TestShutdownFinalizesRecordingBeforeSnapshot(t *testing.T) {
+	var mu sync.Mutex
+	stops := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/record/stop" && r.Method == http.MethodPost {
+			mu.Lock()
+			stops++
+			mu.Unlock()
+			_, _ = io.WriteString(w, `{"ok":true}`)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
+	a.audioSynced = true
+	st := defaultReceiverState()
+	st.Status = "live"
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st}) // no Recording yet
+	a.sidecar.mu.Lock()
+	a.sidecar.baseURL = srv.URL
+	a.sidecar.mu.Unlock()
+	a.shutdown()
+
+	mu.Lock()
+	got := stops
+	mu.Unlock()
+	if got != 1 {
+		t.Fatalf("shutdown sent %d record stop requests, want 1", got)
 	}
 }

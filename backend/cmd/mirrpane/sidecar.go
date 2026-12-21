@@ -1048,9 +1048,26 @@ func (s *Sidecar) StartRecording() (string, error) {
 // StopRecording ends the active recording. The receiver finalizes the file
 // and reports it through the polled RecordingState (Seq changes).
 func (s *Sidecar) StopRecording() error {
-	err := s.requestJSON(http.MethodPost, "/api/record/stop", nil, nil, 5*time.Second)
+	return s.stopRecording(5 * time.Second)
+}
+
+// stopRecording is StopRecording with an explicit timeout, for callers that
+// cannot wait long (window teardown, receiver restart).
+func (s *Sidecar) stopRecording(timeout time.Duration) error {
+	err := s.requestJSON(http.MethodPost, "/api/record/stop", nil, nil, timeout)
 	s.triggerPoll()
 	return err
+}
+
+// RecordingResult reads the receiver's recording state from /api/state. The
+// caller uses it right after StopRecording, before the receiver is restarted
+// or killed, to learn which file was saved.
+func (s *Sidecar) RecordingResult() (*RecordingState, error) {
+	var st ReceiverState
+	if err := s.requestJSON(http.MethodGet, "/api/state", nil, &st, 2*time.Second); err != nil {
+		return nil, err
+	}
+	return st.Recording, nil
 }
 
 // ApproveSender approves a verified pending sender by fingerprint.
