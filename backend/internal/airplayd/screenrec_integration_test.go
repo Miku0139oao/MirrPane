@@ -267,6 +267,15 @@ func TestFrameSinkEncodesAirPlayMidStream(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("file opened before a decoded picture arrived: %v", err)
 	}
+	// The first picture after Start starts the encoder open in the
+	// background; wait for it so the following pictures are encoded.
+	if !sink.Handle(&mirror.Frame{Data: fx.idrOnly, Valid: true}) {
+		t.Fatal("a fixture frame did not decode through the sink")
+	}
+	rec.waitEncoder()
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the encoder open did not create the file: %v", err)
+	}
 	for _, au := range [][]byte{fx.idrOnly, fx.aus[1], fx.aus[2], fx.aus[3]} {
 		if !sink.Handle(&mirror.Frame{Data: au, Valid: true}) {
 			t.Fatal("a fixture frame did not decode through the sink")

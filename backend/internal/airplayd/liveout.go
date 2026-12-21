@@ -65,6 +65,17 @@ type liveOutput struct {
 	picW, picH  int
 	cfg         *record.VideoConfig // configuration of the encoder-driven stream
 	lastVideoTS int64
+	// The H.264 encoder opens in the background — the GPU encoder takes about
+	// half a second to initialize — so pictures are skipped until it is
+	// ready. encGen invalidates an open that a reset, stop or size change
+	// superseded; encDone closes when the in-flight open returns (tests wait
+	// on it).
+	encOpening bool
+	encGen     uint64
+	openW      int
+	openH      int
+	openFormat int32
+	encDone    chan struct{}
 
 	// Audio timeline in 48 kHz stereo samples, counted from the tap's base.
 	aac              liveAACEncoder
@@ -231,6 +242,7 @@ func (o *liveOutput) ResetStream() {
 
 // resetStreamLocked drops the per-stream state. The caller holds o.mu.
 func (o *liveOutput) resetStreamLocked() {
+	o.invalidateEncoderOpenLocked()
 	if o.enc != nil {
 		o.enc.Close()
 		o.enc = nil
@@ -285,6 +297,10 @@ func (o *liveOutput) startTapLocked() {
 	o.base = o.now()
 	o.lastVideoTS = 0
 	o.lastAudioTS = 0
+	o.invalidateEncoderOpenLocked()
+	if o.enc != nil {
+		o.enc.Close()
+	}
 	o.enc = nil
 	o.picW, o.picH = 0, 0
 	o.cfg = nil
@@ -301,6 +317,7 @@ func (o *liveOutput) recomputeEncodeLocked() bool {
 	if want == o.encode {
 		return false
 	}
+	o.invalidateEncoderOpenLocked()
 	if o.enc != nil {
 		o.enc.Close()
 		o.enc = nil
@@ -312,6 +329,7 @@ func (o *liveOutput) recomputeEncodeLocked() bool {
 // stopTapLocked ends tapping after the last subscriber left. The caller holds
 // o.mu.
 func (o *liveOutput) stopTapLocked() {
+	o.invalidateEncoderOpenLocked()
 	if o.enc != nil {
 		o.enc.Close()
 		o.enc = nil
@@ -439,8 +457,9 @@ func (o *liveOutput) WantsPictures() bool {
 }
 
 // WritePicture feeds one decoded picture to an encoding tap. The first
-// picture (and the first after a size change) opens a fresh H.264 encoder
-// whose IDR opens the stream for subscribers.
+// picture (and the first after a size change) starts opening a fresh H.264
+// encoder in the background; its IDR opens the stream for subscribers.
+// Pictures that arrive while the encoder is still opening are skipped.
 func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	if o == nil {
 		return
@@ -455,11 +474,10 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 			o.enc.Close()
 			o.enc = nil
 		}
-		if err := o.openEncoderLocked(frame); err != nil {
-			o.log.Printf("live: H.264 encoder: %v", err)
-			o.encode = false
-			return
+		if !o.encOpening || frame.Width != o.openW || frame.Height != o.openH || frame.Format != o.openFormat {
+			o.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format)
 		}
+		return
 	}
 	ts := o.now().Sub(o.base).Milliseconds()
 	if ts < 0 {
@@ -476,30 +494,66 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	o.broadcastEncodedLocked(packets)
 }
 
-// openEncoderLocked creates the Media Foundation H.264 encoder for frame's
-// size and remembers its decoder configuration. The caller holds o.mu.
-func (o *liveOutput) openEncoderLocked(frame decode.SystemFrame) error {
-	enc, err := decode.NewH264Encoder(decode.H264EncoderOptions{
-		Width:     frame.Width,
-		Height:    frame.Height,
-		Format:    frame.Format,
-		FrameRate: 60,
-		Quality:   liveQuality,
-	})
-	if err != nil {
-		return err
+// invalidateEncoderOpenLocked makes any in-flight encoder open discard its
+// result: the open compares its generation before installing the encoder.
+// The caller holds o.mu.
+func (o *liveOutput) invalidateEncoderOpenLocked() {
+	o.encGen++
+	o.encOpening = false
+	o.openW, o.openH, o.openFormat = 0, 0, 0
+}
+
+// startEncoderOpenLocked opens the Media Foundation H.264 encoder for the
+// given picture format in the background. When it finishes, the encoder is
+// installed under o.mu unless a reset, stop, close or size change superseded
+// this open (encGen moved on), in which case it is closed. The caller holds
+// o.mu.
+func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
+	o.encGen++
+	gen := o.encGen
+	o.encOpening = true
+	o.openW, o.openH, o.openFormat = width, height, format
+	done := make(chan struct{})
+	o.encDone = done
+	go func() {
+		defer close(done)
+		enc, cfg, err := openH264Encoder(width, height, format, liveQuality)
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		if o.encGen != gen {
+			if enc != nil {
+				enc.Close()
+			}
+			return
+		}
+		o.encOpening = false
+		if err != nil {
+			o.log.Printf("live: %v", err)
+			o.encode = false
+			return
+		}
+		o.enc = enc
+		o.picW, o.picH = width, height
+		o.cfg = cfg
+	}()
+}
+
+// waitEncoder blocks until the background encoder open (if any) returns.
+// Tests use it; the frame path never waits.
+func (o *liveOutput) waitEncoder() {
+	for {
+		o.mu.Lock()
+		if !o.encOpening {
+			o.mu.Unlock()
+			return
+		}
+		done := o.encDone
+		o.mu.Unlock()
+		if done == nil {
+			return
+		}
+		<-done
 	}
-	extra := enc.ExtraData()
-	sps, pps := record.ExtractParameterSets(record.SplitAnnexB(extra))
-	cfg, err := record.ConfigFromSPSPPS(sps, pps)
-	if err != nil {
-		enc.Close()
-		return err
-	}
-	o.enc = enc
-	o.picW, o.picH = frame.Width, frame.Height
-	o.cfg = cfg
-	return nil
 }
 
 // broadcastEncodedLocked turns encoder packets (Annex-B) into FLV video tags.
@@ -866,6 +920,7 @@ func (o *liveOutput) Close() {
 		return
 	}
 	o.closed = true
+	o.invalidateEncoderOpenLocked()
 	for sub := range o.subs {
 		delete(o.subs, sub)
 		close(sub.ch)

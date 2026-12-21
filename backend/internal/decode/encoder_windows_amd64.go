@@ -37,6 +37,12 @@ type H264EncoderOptions struct {
 	// GOP is the longest distance between keyframes in frames; 0 picks two
 	// seconds.
 	GOP int
+	// Hardware asks for the Media Foundation hardware encoder (the GPU's
+	// H.264 encoder). It is far lighter than the software encoder — about
+	// 20 MB instead of several hundred megabytes at portrait phone sizes —
+	// and has no lookahead delay. When no hardware encoder is available or
+	// it refuses the stream, the software encoder is used instead.
+	Hardware bool
 }
 
 // EncodedPacket is one H.264 access unit produced by H264Encoder, in Annex-B
@@ -110,16 +116,28 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 	}
 
 	e := &H264Encoder{ff: f, srcW: opts.Width, srcH: opts.Height, width: width, height: height, format: opts.Format, fps: fps}
-	// Prefer High profile (CABAC, 8x8 transform) for sharper screen text; fall
-	// back to Main then Baseline for encoders that refuse it.
+	// Prefer the hardware encoder when asked; fall back to the software one
+	// on any open failure. Within each, prefer High profile (CABAC, 8x8
+	// transform) for sharper screen text, then Main, then Baseline for
+	// encoders that refuse it.
+	var attempts []bool
+	if opts.Hardware {
+		attempts = append(attempts, true)
+	}
+	attempts = append(attempts, false)
 	var lastErr error
-	for _, profile := range []int32{profileHigh, profileMain, profileBaseline} {
-		ctx, err := e.open(codec, profile, int32(gop), opts.Quality)
-		if err == nil {
-			e.ctx = ctx
+	for _, hw := range attempts {
+		for _, profile := range []int32{profileHigh, profileMain, profileBaseline} {
+			ctx, err := e.open(codec, profile, int32(gop), opts.Quality, hw)
+			if err == nil {
+				e.ctx = ctx
+				break
+			}
+			lastErr = err
+		}
+		if e.ctx != nil {
 			break
 		}
-		lastErr = err
 	}
 	if e.ctx == nil {
 		return nil, lastErr
@@ -145,7 +163,9 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 }
 
 // open allocates and opens one encoder context with the given H.264 profile.
-func (e *H264Encoder) open(codec uintptr, profile, gop int32, quality int) (*codecContext, error) {
+// hardware selects the Media Foundation hardware encoder (h264_mf's
+// hw_encoding option) instead of the software one.
+func (e *H264Encoder) open(codec uintptr, profile, gop int32, quality int, hardware bool) (*codecContext, error) {
 	f := e.ff
 	ctx := f.allocContext(codec)
 	if ctx == nil {
@@ -168,6 +188,9 @@ func (e *H264Encoder) open(codec uintptr, profile, gop int32, quality int) (*cod
 	ctx.ColorRange = 1 // AVCOL_RANGE_MPEG: limited range, as H.264 players expect
 	// Best effort tuning: the encoder's private options.
 	if ctx.PrivData != 0 {
+		if hardware {
+			_ = f.optSetInt(ctx.PrivData, "hw_encoding", 1, 0)
+		}
 		_ = f.optSet(ctx.PrivData, "rate_control", "quality", 0)
 		if quality > 0 {
 			_ = f.optSetInt(ctx.PrivData, "quality", int64(quality), 0)

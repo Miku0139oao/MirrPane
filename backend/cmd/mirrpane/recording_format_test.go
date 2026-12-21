@@ -74,7 +74,7 @@ func TestSettingsRecordFormatRow(t *testing.T) {
 	install := t.TempDir()
 	a := newMirrPaneApp(install, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.settingsTab = 0
+	a.settingsTab = 4
 	a.openSettings()
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
@@ -237,7 +237,7 @@ func TestSettingsRecordQualityRow(t *testing.T) {
 	install := t.TempDir()
 	a := newMirrPaneApp(install, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.settingsTab = 0
+	a.settingsTab = 4
 	a.openSettings()
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()

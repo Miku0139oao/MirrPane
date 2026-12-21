@@ -911,11 +911,12 @@ func TestScreenRecorderAirPlayMidStreamEncodes(t *testing.T) {
 
 	const w, h = 160, 90
 	pcm := make([]int16, 1920)
-	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 0)) // opens encoder and file at t=0
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 0)) // starts the encoder open
+	r.waitEncoder()
 	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("the first picture did not open the file: %v", err)
+		t.Fatalf("the encoder open did not create the file: %v", err)
 	}
-	*clock = clock.Add(20 * time.Millisecond)
+	// The first encoded picture starts the timeline at 0.
 	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 9))
 	r.WriteAudio(pcm, 48000, 2)
 	*clock = clock.Add(20 * time.Millisecond)
@@ -957,8 +958,8 @@ func TestScreenRecorderAirPlayMidStreamEncodes(t *testing.T) {
 			t.Fatalf("video timestamps went backwards: %+v", video)
 		}
 	}
-	if len(audio) != 2 || audio[0].ts != 20 || audio[1].ts != 40 {
-		t.Fatalf("audio blocks = %+v, want wall-clock 20 and 40", audio)
+	if len(audio) != 2 || audio[0].ts != 0 || audio[1].ts != 20 {
+		t.Fatalf("audio blocks = %+v, want wall-clock 0 and 20", audio)
 	}
 }
 
@@ -976,6 +977,8 @@ func TestScreenRecorderEncodeStopsOnFormatChange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // starts the encoder open
+		r.waitEncoder()
 		r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
 		*clock = clock.Add(20 * time.Millisecond)
 		r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 5))
@@ -998,6 +1001,8 @@ func TestScreenRecorderEncodeStopsOnFormatChange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
+		r.WritePicture(testSystemFrame(decode.PixelYUV420P, 160, 90, 0)) // starts the encoder open
+		r.waitEncoder()
 		r.WritePicture(testSystemFrame(decode.PixelYUV420P, 160, 90, 0))
 		*clock = clock.Add(20 * time.Millisecond)
 		newConfig := packAnnexB(

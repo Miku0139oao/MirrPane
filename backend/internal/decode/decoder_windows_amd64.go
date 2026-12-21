@@ -436,7 +436,14 @@ func (d *Decoder) systemFrame() (src *avFrame, transferNanos int64, err error) {
 	if d.downloaded {
 		return d.software, 0, nil
 	}
-	d.ff.frameUnref(d.software)
+	// Keep the download buffer across pictures while the size and layout
+	// match: av_hwframe_transfer_data fills an existing frame in place (the
+	// D3D11VA staging texture is cached too), whereas an unref'd frame is
+	// allocated anew on every call — about 3 MB per picture at 994x2160, 60
+	// times a second. Only a new size or pixel format gets fresh buffers.
+	if d.software.Format == pixelNone || d.software.Width != f.Width || d.software.Height != f.Height {
+		d.ff.frameUnref(d.software)
+	}
 	start := qpcNow()
 	ret := d.ff.hwFrameTransfer(d.software, f, 0)
 	transferNanos = qpcElapsedNanos(start)
