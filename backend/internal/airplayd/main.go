@@ -50,6 +50,7 @@ type receiverWiring struct {
 	sink        *frameSink
 	speaker     *audioout.Player
 	recorder    *screenRecorder
+	live        *liveOutput
 	state       *runtimeState
 	android     *androidManager
 	frameCount  *atomic.Uint64
@@ -90,6 +91,7 @@ func (w *receiverWiring) events() receiver.Events {
 		OnAudio: func(f *decode.AudioFrame) {
 			w.speaker.Write(f.Samples)
 			w.recorder.WriteAudio(f.Samples, f.SampleRate, f.Channels)
+			w.live.WriteAudio(f.Samples, f.SampleRate, f.Channels)
 			n := w.audioFrames.Add(1)
 			if !w.chatty {
 				return
@@ -116,6 +118,9 @@ func (w *receiverWiring) handleState(s receiver.Status, reason string) {
 		// for unrelated control events (trust resets, pair-verify closes)
 		// while an Android session is mirroring and recording.
 		w.recorder.StopSource(recordSourceAirPlay, "AirPlay 鏡像已結束")
+		w.live.SourceEnded(recordSourceAirPlay)
+	} else {
+		w.live.SetSource(recordSourceAirPlay, reason == "audio", true)
 	}
 	w.state.set(s, reason)
 	log.Printf("state: %v (%s)", s, reason)
@@ -147,18 +152,19 @@ const SelfExecArg = "--airplayd"
 // parent process exiting. It parses its own flags from os.Args.
 func Main() {
 	var (
-		name    = flag.String("name", "鏡屏", "receiver name shown on iPhone/iPad")
-		dataDir = flag.String("data", "", "folder for settings and keys (default: config beside the executable)")
-		port    = flag.Int("port", 0, "control port (0 prefers 7000, else any free)")
-		apiPort = flag.Int("api-port", 0, "localhost API port for the UI (0 picks a free one)")
-		width   = flag.Int("width", 0, "virtual display width (0 uses config.json)")
-		height  = flag.Int("height", 0, "virtual display height (0 uses config.json)")
-		maxFPS  = flag.Int("fps", 0, "max frames per second announced to the sender (0 uses config.json)")
-		record  = flag.String("record", "", "save the mirrored H.264 stream to this folder for offline replay")
-		shmName = flag.String("shm", `Local\MirrPaneFrames`, "shared-memory section the UI reads frames from")
-		logFile = flag.String("log", "", "also write the log to this file (implies -v)")
-		parent  = flag.Int("parent-pid", 0, "exit when this process exits (set by the UI)")
-		verbose = flag.Bool("v", false, "verbose logging")
+		name     = flag.String("name", "鏡屏", "receiver name shown on iPhone/iPad")
+		dataDir  = flag.String("data", "", "folder for settings and keys (default: config beside the executable)")
+		port     = flag.Int("port", 0, "control port (0 prefers 7000, else any free)")
+		apiPort  = flag.Int("api-port", 0, "localhost API port for the UI (0 picks a free one)")
+		livePort = flag.Int("live-port", defaultLivePort, "localhost port for the OBS live stream (0 picks a free one)")
+		width    = flag.Int("width", 0, "virtual display width (0 uses config.json)")
+		height   = flag.Int("height", 0, "virtual display height (0 uses config.json)")
+		maxFPS   = flag.Int("fps", 0, "max frames per second announced to the sender (0 uses config.json)")
+		record   = flag.String("record", "", "save the mirrored H.264 stream to this folder for offline replay")
+		shmName  = flag.String("shm", `Local\MirrPaneFrames`, "shared-memory section the UI reads frames from")
+		logFile  = flag.String("log", "", "also write the log to this file (implies -v)")
+		parent   = flag.Int("parent-pid", 0, "exit when this process exits (set by the UI)")
+		verbose  = flag.Bool("v", false, "verbose logging")
 	)
 	flag.Parse()
 
@@ -303,20 +309,24 @@ func Main() {
 	note("decode: FFmpeg %s", decode.Version())
 	recorder := newScreenRecorder(log.Default(), filepath.Join(filepath.Dir(dataFolder), "recordings"))
 	defer recorder.Close()
-	sink := newFrameSink(dec, pub, rec, recorder)
+	live := newLiveOutput(log.Default())
+	defer live.Close()
+	sink := newFrameSink(dec, pub, rec, recorder, live)
 	state := newRuntimeState()
 
 	speaker := audioout.NewReceiverPlayer(cfg.AudioBuffer)
 	defer speaker.Close()
 
-	android := newAndroidManager(log.Default(), sink, state, speaker, recorder)
+	android := newAndroidManager(log.Default(), sink, state, speaker, recorder, live)
 	defer android.Stop()
+	live.requestKeyframe = android.RequestKeyframe
 
 	var running atomic.Pointer[receiver.Receiver]
 	wiring := &receiverWiring{
 		sink:        sink,
 		speaker:     speaker,
 		recorder:    recorder,
+		live:        live,
 		state:       state,
 		android:     android,
 		frameCount:  &frameCount,
@@ -373,7 +383,7 @@ func Main() {
 	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -390,6 +400,24 @@ func Main() {
 		Event string `json:"event"`
 		Port  int    `json:"port"`
 	}{"api_ready", apiLn.Addr().(*net.TCPAddr).Port})
+
+	// The native-quality live stream for OBS: a dedicated loopback listener
+	// with a stable preferred port, announced in /api/state so the UI can
+	// show the URL. A taken preferred port falls back to any free one.
+	if liveLn, liveErr := listenLive(*livePort); liveErr != nil {
+		log.Printf("live: %v", liveErr)
+	} else {
+		liveURL := "http://" + liveLn.Addr().String() + "/live.flv"
+		live.SetURL(liveURL)
+		liveSrv := &http.Server{Handler: liveLoopbackOnly(live), ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := liveSrv.Serve(liveLn); err != nil && err != http.ErrServerClosed {
+				log.Printf("live: %v", err)
+			}
+		}()
+		defer liveSrv.Close()
+		note("live: %s", liveURL)
+	}
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)

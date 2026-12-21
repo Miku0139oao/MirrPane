@@ -127,6 +127,12 @@ type apiState struct {
 	// Recording is the screen-recording state. Present when the receiver has
 	// a recorder, whether or not a recording is active.
 	Recording *apiRecording `json:"recording,omitempty"`
+
+	// ObsURL is the localhost FLV live stream carrying the native stream
+	// (for OBS's Media Source) and ObsClients how many consumers are
+	// connected. ObsURL is empty when the listener could not be started.
+	ObsURL     string `json:"obsUrl,omitempty"`
+	ObsClients int    `json:"obsClients,omitempty"`
 }
 
 // apiNowPlaying mirrors receiver.NowPlayingInfo for the UI.

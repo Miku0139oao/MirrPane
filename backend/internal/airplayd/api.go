@@ -95,6 +95,7 @@ func apiHandler(
 	shotsDir string,
 	am *androidManager,
 	rec *screenRecorder,
+	live *liveOutput,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
 	mux := http.NewServeMux()
@@ -227,6 +228,10 @@ func apiHandler(
 		if rec != nil {
 			recording := rec.Status()
 			body.Recording = &recording
+		}
+		if live != nil {
+			body.ObsURL = live.URL()
+			body.ObsClients = live.Clients()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")

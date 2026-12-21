@@ -33,7 +33,7 @@ func TestFrameSinkHandleFeedsScreenRecorder(t *testing.T) {
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
 	rec.encoderAvailable = func() bool { return false } // exercise the passthrough fallback
-	sink := newFrameSink(dec, nil, nil, rec)
+	sink := newFrameSink(dec, nil, nil, rec, nil)
 	defer sink.Close()
 
 	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {
@@ -77,7 +77,7 @@ func TestReceiverWiringFeedsRecorder(t *testing.T) {
 	// The Android manager and the wiring share one sink, as they do in Main:
 	// an idle Android Stop must not reset that sink under an AirPlay stream.
 	sink := &frameSink{screen: rec}
-	am := newAndroidManager(discardLogger(), sink, state, nil, rec)
+	am := newAndroidManager(discardLogger(), sink, state, nil, rec, nil)
 	speaker := audioout.NewReceiverPlayer("")
 	defer speaker.Close()
 	var frames, audio atomic.Uint64
@@ -158,7 +158,7 @@ func TestAndroidStopEndsOwnRecordingOnly(t *testing.T) {
 	fx := loadRecordFixture(t)
 	rec, _ := newTestRecorder(t)
 	state := newRuntimeState()
-	am := newAndroidManager(discardLogger(), nil, state, nil, rec)
+	am := newAndroidManager(discardLogger(), nil, state, nil, rec, nil)
 	am.mu.Lock()
 	am.phase = androidLive
 	am.mu.Unlock()
@@ -198,7 +198,7 @@ func TestAndroidPumpAudioFeedsRecorder(t *testing.T) {
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
 	state := newRuntimeState()
-	am := newAndroidManager(discardLogger(), nil, state, nil, rec)
+	am := newAndroidManager(discardLogger(), nil, state, nil, rec, nil)
 	path, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -251,7 +251,7 @@ func TestFrameSinkEncodesAirPlayMidStream(t *testing.T) {
 	}
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
-	sink := newFrameSink(dec, nil, nil, rec)
+	sink := newFrameSink(dec, nil, nil, rec, nil)
 	defer sink.Close()
 
 	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {

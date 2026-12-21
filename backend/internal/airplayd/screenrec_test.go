@@ -306,7 +306,7 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	rec := newScreenRecorder(log.New(io.Discard, "", 0), t.TempDir())
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, rec)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, rec, nil)
 
 	do := func(method, path string) (int, string) {
 		req := httptest.NewRequest(method, path, nil)

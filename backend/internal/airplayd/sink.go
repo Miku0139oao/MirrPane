@@ -31,6 +31,7 @@ type frameSink struct {
 	pub    *frames.Publisher
 	rec    *streamRecorder
 	screen *screenRecorder
+	live   *liveOutput
 	gate   *frames.ConsumerGate
 
 	frames      atomic.Uint64
@@ -94,11 +95,11 @@ type SinkStats struct {
 	RawDropped      uint64
 }
 
-func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder) *frameSink {
+func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput) *frameSink {
 	if pub != nil {
 		pub.ClearPicture()
 	}
-	return &frameSink{dec: dec, pub: pub, rec: rec, screen: screen, gate: frames.DefaultConsumerGate()}
+	return &frameSink{dec: dec, pub: pub, rec: rec, screen: screen, live: live, gate: frames.DefaultConsumerGate()}
 }
 
 // ResetStream runs at a media ownership boundary, serialized with Handle and
@@ -114,6 +115,9 @@ func (s *frameSink) ResetStream() {
 	}
 	if s.screen != nil {
 		s.screen.ResetStream()
+	}
+	if s.live != nil {
+		s.live.ResetStream()
 	}
 	if s.pub != nil {
 		s.pub.ClearPicture()
@@ -157,6 +161,9 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	if s.screen != nil {
 		s.screen.WriteVideo(f.Data, f.Valid)
 	}
+	if s.live != nil {
+		s.live.WriteVideo(f.Data, f.Valid)
+	}
 	if !f.Valid {
 		return false
 	}
@@ -192,13 +199,21 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	s.width.Store(int64(width))
 	s.height.Store(int64(height))
 
-	// An encoding recording consumes the decoded picture in system memory
-	// (NV12 after a hardware download, or the software decoder's YUV420P).
-	// Feed it before the publish path consumes the frame; the download is
-	// shared with CopyImageTo below, so the picture is not transferred twice.
-	if s.screen != nil && s.screen.WantsPictures() {
+	// An encoding recording or live stream consumes the decoded picture in
+	// system memory (NV12 after a hardware download, or the software decoder's
+	// YUV420P). Feed it before the publish path consumes the frame; the
+	// download is shared with CopyImageTo below, so the picture is not
+	// transferred twice.
+	wantScreen := s.screen != nil && s.screen.WantsPictures()
+	wantLive := s.live != nil && s.live.WantsPictures()
+	if wantScreen || wantLive {
 		if frame, err := s.dec.EncoderFrame(); err == nil {
-			s.screen.WritePicture(frame)
+			if wantScreen {
+				s.screen.WritePicture(frame)
+			}
+			if wantLive {
+				s.live.WritePicture(frame)
+			}
 		} else {
 			s.errRate.printf("video: recorder frame: %v", err)
 		}
