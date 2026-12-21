@@ -1,6 +1,8 @@
 # FFmpeg runtime
 
-MirrPane uses FFmpeg for H.264/AAC-ELD decoding, color conversion and resampling.
+MirrPane uses FFmpeg for H.264/AAC-ELD decoding, color conversion and resampling,
+the Media Foundation H.264 encoder (re-encoded recordings) and the native AAC
+encoder (MP4 recording audio).
 The Go backend calls its shared libraries using [purego](https://github.com/ebitengine/purego)
 and the Windows x64 ABI. The native MyGo UI and the receiver both build with
 `CGO_ENABLED=0`. Packaging needs Go, PowerShell, and the shared runtime DLLs.
