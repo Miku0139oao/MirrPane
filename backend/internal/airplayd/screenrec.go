@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
+	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
 )
 
@@ -57,6 +58,14 @@ func recordQualityTarget(name string) (int, bool) {
 	return 0, false
 }
 
+// recordWorkFileRetryEvery and recordWorkFileRetryFor bound how long a
+// converted MP4 recording keeps trying to delete its Matroska work file while
+// another program holds the file open.
+const (
+	recordWorkFileRetryEvery = 500 * time.Millisecond
+	recordWorkFileRetryFor   = 2 * time.Minute
+)
+
 // recordTickInterval is how often an open recording's writer is told the wall
 // clock moved, so queued blocks and the current cluster reach the file even
 // when the source sends nothing.
@@ -93,6 +102,9 @@ type recordOptions struct {
 	// recordQualityStandard or recordQualitySmall: the H.264 quality target
 	// for recordings the receiver re-encodes.
 	quality string
+	// nameTemplate is the file name template (see package recname) rendered
+	// for this recording; empty uses recname.Default.
+	nameTemplate string
 }
 
 // screenRecorder captures the mirrored stream into an MKV file. Android
@@ -173,6 +185,13 @@ type screenRecorder struct {
 	// convertFn turns the finished Matroska file into the MP4 file; tests
 	// replace it to observe or fail the conversion.
 	convertFn func(mkvPath, mp4Path string) (record.Stats, error)
+	// Removing the Matroska work file after a successful conversion fails
+	// while another program (a player, Explorer's preview pane) still holds
+	// it open, so it is retried every workFileRetryEvery for up to
+	// workFileRetryFor until the file is released. Tests shorten them.
+	workFileRetryEvery time.Duration
+	workFileRetryFor   time.Duration
+	cleanupWG          sync.WaitGroup
 
 	lastPath      string
 	lastElapsedMs int64
@@ -186,7 +205,8 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 		logger = log.Default()
 	}
 	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval,
-		encoderAvailable: decode.H264EncoderAvailable, convertFn: convertRecordingToMP4}
+		encoderAvailable: decode.H264EncoderAvailable, convertFn: convertRecordingToMP4,
+		workFileRetryEvery: recordWorkFileRetryEvery, workFileRetryFor: recordWorkFileRetryFor}
 }
 
 // Start arms a recording into a new timestamped file under the recordings
@@ -239,8 +259,8 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 		return "", fmt.Errorf("無法建立錄影資料夾：%w", err)
 	}
 	start := r.now()
-	stamp := start.Format("20060102-150405")
-	path, workPath, err := freeRecordingPath(filepath.Join(dir, "MirrPane-"+stamp), format)
+	stem := recname.Render(opt.nameTemplate, recname.Values{Time: start, Source: opt.source, Format: format})
+	path, workPath, err := freeRecordingPath(filepath.Join(dir, stem), format)
 	if err != nil {
 		return "", err
 	}
@@ -544,7 +564,7 @@ func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32)
 	r.encDone = done
 	go func() {
 		defer close(done)
-		enc, cfg, err := openH264Encoder(width, height, format, quality)
+		enc, cfg, err := openH264Encoder(width, height, format, quality, 0)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.encGen != gen {
@@ -892,9 +912,41 @@ func (r *screenRecorder) convertRecording(mkvPath, mp4Path string, mkvBytes uint
 		return
 	}
 	if removeErr := os.Remove(mkvPath); removeErr != nil {
-		r.log.Printf("record: could not remove %s after conversion: %v", mkvPath, removeErr)
+		// A player or Explorer's preview pane may still have the Matroska file
+		// open. Keep the MP4 as the result and remove the work file as soon as
+		// the other program lets go of it.
+		r.log.Printf("record: could not remove %s after conversion yet (%v); retrying", mkvPath, removeErr)
+		r.removeWorkFileLater(mkvPath, removeErr)
 	}
 	r.recordSavedLocked(mp4Path, stats.Bytes, stats.DurationMs, note)
+}
+
+// removeWorkFileLater deletes a converted recording's Matroska work file once
+// the program holding it lets go, retrying for a bounded time.
+func (r *screenRecorder) removeWorkFileLater(mkvPath string, firstErr error) {
+	every, total := r.workFileRetryEvery, r.workFileRetryFor
+	if every <= 0 || total <= 0 {
+		return
+	}
+	r.cleanupWG.Add(1)
+	go func() {
+		defer r.cleanupWG.Done()
+		deadline := time.Now().Add(total)
+		lastErr := firstErr
+		for time.Now().Before(deadline) {
+			time.Sleep(every)
+			err := os.Remove(mkvPath)
+			if err == nil {
+				r.log.Printf("record: removed %s after it was released", mkvPath)
+				return
+			}
+			if errors.Is(err, os.ErrNotExist) {
+				return
+			}
+			lastErr = err
+		}
+		r.log.Printf("record: could not remove %s after conversion: %v", mkvPath, lastErr)
+	}()
 }
 
 // recordSavedLocked publishes a finished recording: the file the user gets,

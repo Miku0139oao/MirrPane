@@ -1041,9 +1041,10 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 // empty uses the receiver's default recordings folder beside the program.
 // format is "mp4" (the receiver's default when empty) or "mkv". quality is
 // "high" (the receiver's default when empty), "standard" or "small", used
-// only for re-encoded recordings. The active state and the final result
-// arrive through the polled RecordingState.
-func (s *Sidecar) StartRecording(dir, format, quality string) (string, error) {
+// only for re-encoded recordings. name is the file name template; empty uses
+// the receiver's default MirrPane-{date}-{time}. The active state and the
+// final result arrive through the polled RecordingState.
+func (s *Sidecar) StartRecording(dir, format, quality, name string) (string, error) {
 	var resp struct {
 		Path string `json:"path"`
 	}
@@ -1056,6 +1057,9 @@ func (s *Sidecar) StartRecording(dir, format, quality string) (string, error) {
 	}
 	if quality != "" {
 		payload["quality"] = quality
+	}
+	if name != "" {
+		payload["name"] = name
 	}
 	var body any
 	if len(payload) > 0 {

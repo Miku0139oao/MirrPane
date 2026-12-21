@@ -21,6 +21,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
 )
 
@@ -104,6 +105,10 @@ type mirrpaneApp struct {
 	configDraft   configDraft
 	initialConfig configDraft
 	settingsTab   int
+	// recordNameDraft is the file name template shown in the settings input.
+	// It holds the default template text while the preference is empty and is
+	// committed to the preference as it is edited.
+	recordNameDraft string
 
 	// Popover menus of the live bar and idle chrome.
 	displayMenuOpen bool
@@ -813,6 +818,25 @@ func (a *mirrpaneApp) recordingQuality() string {
 	}
 }
 
+// recordingNameTemplate is the file name template sent with a new recording:
+// the user's template from the settings, or "" for the receiver's default
+// MirrPane-{date}-{time}.
+func (a *mirrpaneApp) recordingNameTemplate() string {
+	return recname.SanitizeTemplate(a.prefs.RecordNameTemplate)
+}
+
+// recordingNamePreview renders the template being edited as the next
+// recording's file name, with the current source and format.
+func (a *mirrpaneApp) recordingNamePreview() string {
+	source := "airplay"
+	if a.androidLive() {
+		source = "android"
+	}
+	format := a.recordingFormat()
+	name := recname.Render(a.recordNameDraft, recname.Values{Time: time.Now(), Source: source, Format: format})
+	return name + "." + format
+}
+
 // toggleRecording starts a recording, or asks the receiver to finish the one
 // in progress. Starting announces the new file here; finishing is announced
 // by the snapshot transition that sees the finished record, so a stop caused
@@ -837,8 +861,9 @@ func (a *mirrpaneApp) toggleRecording() {
 	dir := a.prefs.RecordDir
 	format := a.recordingFormat()
 	quality := a.recordingQuality()
+	name := a.recordingNameTemplate()
 	go func() {
-		path, err := a.sidecar.StartRecording(dir, format, quality)
+		path, err := a.sidecar.StartRecording(dir, format, quality, name)
 		if err != nil {
 			a.toastAsync("開始錄影失敗：" + err.Error())
 			return
@@ -1941,6 +1966,10 @@ func (a *mirrpaneApp) openSettings() {
 	}
 	a.configDraft = draft
 	a.initialConfig = draft
+	a.recordNameDraft = a.prefs.RecordNameTemplate
+	if a.recordNameDraft == "" {
+		a.recordNameDraft = recname.Default
+	}
 	a.showSettings = true
 }
 
@@ -4725,7 +4754,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 	settingsCard(c, func() {
 		sectionLabel(c, "錄影")
 		formatIdx := indexOf(allowedRecordFormats, a.prefs.RecordFormat)
-		if segmentedField(c, "set-rec-format", "格式", "MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM",
+		if segmentedField(c, "set-rec-format", "格式", "MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM（Windows 內建播放器不支援，請用 VLC／MPV）",
 			&formatIdx, "MP4", "MKV") {
 			next := a.prefs
 			next.RecordFormat = allowedRecordFormats[formatIdx]
@@ -4739,6 +4768,20 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 			next.RecordQuality = allowedRecordQualities[qualityIdx]
 			a.savePrefs(next)
 		}
+		settingRow(c, "檔名",
+			"可用參數：{date}、{time}、{datetime}、{source}、{format}；可加格式，如 {date:yyyy-MM-dd}、{time:HH.mm.ss}（yyyy、yy、MM、dd、HH、mm、ss）；{{ 與 }} 代表大括號本身。",
+			func(d ui.Element) {
+				ui.Column(c).Width(236).Gap(4).Children(func() {
+					describe(ui.TextInput(c.Key("set-rec-name"), &a.recordNameDraft).
+						Font(fontMono).FontSize(12.5).FillWidth().Label("錄影檔名範本").
+						OnChange(func() {
+							next := a.prefs
+							next.RecordNameTemplate = a.recordNameDraft
+							a.savePrefs(next)
+						}), d)
+					ui.Text(c, "預覽："+a.recordingNamePreview()).FontSize(12).TextColor(colFaint).SingleLine().TruncateMiddle()
+				})
+			})
 		settingRowPath(c, "儲存位置", a.recordingsDirLabel(), func(ui.Element) {
 			ui.Row(c).Gap(8).Children(func() {
 				if a.prefs.RecordDir != "" {
@@ -4810,7 +4853,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 		} else if obsNote != "" {
 			ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
 		}
-		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼。").
+		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，每 0.5 秒一個關鍵影格。「網路緩衝」保持預設即可：設為 0 會停用緩衝，反而要等關鍵影格。OBS 開始播放前需先讀取約 40 個畫面（約 0.7 秒）分析串流，屬正常現象。").
 			FontSize(12.5).TextColor(colMuted)
 	})
 }

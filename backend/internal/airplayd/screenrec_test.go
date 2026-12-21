@@ -441,6 +441,25 @@ func TestRecordAPIEndpoints(t *testing.T) {
 		t.Fatalf("refused quality left a recording armed: %+v", st.Recording)
 	}
 
+	// The file name template arrives as "name"; its extension follows the
+	// format and placeholders expand from the live source.
+	code, body = doBody("/api/record/start", `{"format":"mkv","name":"clip-{source}-{format}.mkv"}`)
+	if code != http.StatusOK {
+		t.Fatalf("start with name template = %d %s", code, body)
+	}
+	var namedStart struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(body), &namedStart); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Base(namedStart.Path) != "clip-airplay-mkv.mkv" {
+		t.Fatalf("named recording = %q, want clip-airplay-mkv.mkv", namedStart.Path)
+	}
+	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
+		t.Fatalf("stop named recording = %d %s", code, body)
+	}
+
 	// A malformed body is a bad request, and a relative folder is refused by
 	// the recorder without leaving a recording armed.
 	if code, body := doBody("/api/record/start", `{"dir":`); code != http.StatusBadRequest {
