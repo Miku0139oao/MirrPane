@@ -133,7 +133,7 @@ Any of these:
 | Left-button drag | Swipe (scroll lists, pull down the shade) |
 | Wheel | Scroll |
 | `Esc` | Back |
-| Arrow keys / `Enter` / `Backspace` / `Tab` | The matching Android keys |
+| Arrow keys / `Enter` / `Backspace` / `Tab` / `Delete` | The matching Android keys |
 | Toolbar “←” | Back |
 | Toolbar “Home” | Home |
 | Toolbar “▣” | Recents |
@@ -144,7 +144,7 @@ Any of these:
 
 - In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys and screen-off control fold into the **More (⋯)** menu at the far right of the toolbar.
 - Android audio (Android 11+) plays as 48 kHz stereo through the default Windows output; volume, mute and the anti-jitter buffer are shared with AirPlay.
-- Android text input currently forwards only navigation keys (arrows, Enter, Backspace, Tab, Esc); **letters and IME typing are not supported yet**. Type directly on the phone when needed.
+- Android text input currently forwards only navigation keys (arrows, Enter, Backspace, Delete, Tab, Esc); **letters and IME typing are not supported yet**. Type directly on the phone when needed.
 - To end an Android session: the power button at the far right of the toolbar, or **Android 裝置 → Disconnect**.
 - AirPlay and Android are mutually exclusive: if an iPhone starts mirroring while Android is connected, Android yields; while AirPlay is live, Android connections are refused.
 
@@ -160,8 +160,8 @@ Any of these:
 | :--- | :--- |
 | Left rail | Input source (the AirPlay status row and the **Android devices** button), endpoint summary (IP:port, **Copy address**, canvas resolution · frame rate), Re-broadcast (after mDNS changes or when the phone cannot find the PC), and Open screenshots folder; on narrower windows the rail folds away — the address moves into the card and the maintenance buttons sit under it |
 | Receiver name | The name iPhone/iPad show under Screen Mirroring; editable in Settings |
-| Connect guide | Three steps inside the card: Control Center → Screen Mirroring → pick MirrPane (a one-line hint on narrow windows) |
-| Top-right icons | Always on top, fullscreen, logs, settings |
+| Connect guide | One line inside the card: open Control Center on the iPhone or iPad, tap Screen Mirroring and pick the receiver name; on narrow windows it becomes a step hint with the address and **Copy address** inside the card |
+| Top-right icons | Always on top, fullscreen, logs, shortcut reference, settings |
 
 ### 5.2 Live toolbar and HUD
 
@@ -273,6 +273,7 @@ Single-letter shortcuts do not fire while a text field has focus.
 | Program | `%LOCALAPPDATA%\Programs\MirrPane` | The extracted folder |
 | Settings | `config\config.json` in the program folder | `config\config.json` |
 | UI preferences | `config\ui_prefs.json` | same |
+| Window placement, size and fullscreen state | `config\window-state.json` | same |
 | Trusted devices | `config\trusted_senders.json` | same |
 | Logs | `logs\airplayd.log` | same |
 | Screenshots | `screenshots\` | same |

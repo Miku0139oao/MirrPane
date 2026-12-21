@@ -423,7 +423,7 @@ func TestDoubleClickVideoTogglesFullscreen(t *testing.T) {
 	}
 
 	a.fullscreen = false
-	display, ok := view.AccessByRole(ui.RoleButton, "畫面調整")
+	display, ok := view.AccessByRole(ui.RoleMenuButton, "畫面調整")
 	if !ok {
 		t.Fatalf("toolbar control missing: %v", view.Texts())
 	}

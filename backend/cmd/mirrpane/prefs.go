@@ -189,6 +189,54 @@ func ConfigPath(installDir string) string {
 	return filepath.Join(installDir, "config", "config.json")
 }
 
+// LoadConfigDraft reads the saved receiver settings from config/config.json
+// without locking or writing, for the settings dialog when the receiver is
+// not running to report them. Missing, damaged or out-of-range values leave
+// the built-in defaults in place.
+func LoadConfigDraft(installDir string) configDraft {
+	draft := defaultConfigDraft()
+	data, err := os.ReadFile(ConfigPath(installDir))
+	if err != nil {
+		return draft
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil || raw == nil {
+		return draft
+	}
+	if s, ok := raw["name"].(string); ok && strings.TrimSpace(s) != "" {
+		draft.name = strings.TrimSpace(s)
+	}
+	// Match the receiver's config.fill dimension defaults and bounds, including
+	// custom (non-preset) resolutions. Do not rewrite the saved file here.
+	dimension := func(key string, fallback, lo, hi int) int {
+		v, ok := asFloat(raw[key])
+		if !ok || v <= 0 || math.Trunc(v) != v {
+			return fallback
+		}
+		return int(clampFloat(v, float64(lo), float64(hi)))
+	}
+	draft.resKey = fmt.Sprintf("%dx%d", dimension("width", 1920, 640, 4096), dimension("height", 1080, 480, 2304))
+	if v, ok := asFloat(raw["maxFps"]); ok && v == 30 {
+		draft.maxFps = 30
+	}
+	if s, ok := raw["decoderMode"].(string); ok && slices.Contains(decoderModes, s) {
+		draft.decoderMode = s
+	}
+	if s, ok := raw["colorRange"].(string); ok && slices.Contains(colorRanges, s) {
+		draft.colorRange = s
+	}
+	if s, ok := raw["scaleFilter"].(string); ok && slices.Contains(scaleFilters, s) {
+		draft.scaleFilter = s
+	}
+	if s, ok := raw["audioBuffer"].(string); ok && slices.Contains(audioBuffers, s) {
+		draft.audioBuffer = s
+	}
+	if b, ok := raw["requireApproval"].(bool); ok {
+		draft.requireApproval = b
+	}
+	return draft
+}
+
 // SaveConfigPatch merges patch keys into config/config.json, creating the file
 // if it does not exist yet.
 func SaveConfigPatch(installDir string, patch map[string]any) error {

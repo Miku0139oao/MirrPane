@@ -197,6 +197,10 @@ type Snapshot struct {
 	State   *ReceiverState
 	Error   string
 	Message string
+	// Runtime marks a PhaseFailed that happened after the receiver had already
+	// answered: the process that was serving died or stopped responding, so the
+	// screen says 接收器中斷 rather than 啟動失敗.
+	Runtime bool
 }
 
 // startupEvent is one line of the child's machine-readable startup protocol.
@@ -718,9 +722,10 @@ func (s *Sidecar) handlePollError(gen uint64) {
 		return
 	}
 	s.failureReported = true
+	ever := s.everReached
 	msg := s.startupError
 	switch {
-	case s.everReached:
+	case ever:
 		msg = "接收器已停止回應，正在重新連線…"
 	case msg == "" && timedOut && !stalled:
 		msg = "接收器啟動逾時（30 分鐘）"
@@ -728,7 +733,7 @@ func (s *Sidecar) handlePollError(gen uint64) {
 		msg = "接收器沒有回應"
 	}
 	s.mu.Unlock()
-	s.emitFor(gen, Snapshot{Phase: PhaseFailed, Error: msg})
+	s.emitFor(gen, Snapshot{Phase: PhaseFailed, Error: msg, Runtime: ever})
 }
 
 // handleExit turns a child exit into the right UI state. A process that dies
@@ -782,7 +787,7 @@ func (s *Sidecar) handleExit(gen uint64, waitErr error) {
 			msg = fmt.Sprintf("接收器結束了（代碼 %d）", code)
 		}
 	}
-	s.emitFor(deadGen, Snapshot{Phase: PhaseFailed, Error: msg})
+	s.emitFor(deadGen, Snapshot{Phase: PhaseFailed, Error: msg, Runtime: ever})
 }
 
 func phaseFromStatus(status string) Phase {
@@ -1032,6 +1037,26 @@ func (s *Sidecar) LogTail(lines int) []string {
 	if lines <= 0 {
 		lines = 12
 	}
+	all := s.logTailLines()
+	if len(all) == 0 {
+		return nil
+	}
+	if len(all) <= lines {
+		return all
+	}
+	return append([]string(nil), all[len(all)-lines:]...)
+}
+
+// LogTailText returns the whole recent tail of the log — the same last 128 KiB
+// LogTail reads, whole lines only — as one string for the logs dialog's
+// 複製全部, which must not stop at the lines the dialog happens to show.
+func (s *Sidecar) LogTailText() string {
+	return strings.Join(s.logTailLines(), "\r\n")
+}
+
+// logTailLines reads the last 128 KiB of the log, dropping the partial first
+// line when the read starts mid-file, and returns every remaining line.
+func (s *Sidecar) logTailLines() []string {
 	file, err := os.Open(s.LogPath())
 	if err != nil {
 		return nil
@@ -1057,11 +1082,7 @@ func (s *Sidecar) LogTail(lines int) []string {
 	if text == "" {
 		return nil
 	}
-	all := strings.Split(text, "\n")
-	if len(all) <= lines {
-		return all
-	}
-	return append([]string(nil), all[len(all)-lines:]...)
+	return strings.Split(text, "\n")
 }
 
 // Restart stops the sidecar if running and starts a fresh instance. Both steps

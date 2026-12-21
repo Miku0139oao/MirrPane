@@ -76,6 +76,19 @@ jobs:
           go vet ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Check MyGo UI with mygo vet and migrate-ui
+        shell: pwsh
+        working-directory: backend
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Pinned to the mygo version in go.mod; run through go run so go.mod
+          # needs no tool directive.
+          go run github.com/egoist/mygo/cmd/mygo@v0.11.1 vet ./cmd/mirrpane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = go run github.com/egoist/mygo/cmd/mygo@v0.11.1 migrate-ui ./cmd/mirrpane
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($out) { Write-Host $out; throw 'mygo migrate-ui reported files to migrate' }
+
       - name: Package portable build
         shell: pwsh
         run: .\package.ps1 -Version "0.0.0-ci"

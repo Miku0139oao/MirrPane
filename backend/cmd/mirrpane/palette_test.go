@@ -58,6 +58,16 @@ func TestPaletteTextContrast(t *testing.T) {
 		pillFace := func(c ui.Color, under ui.Color) ui.Color {
 			return blend(c.Alpha(pillTintA), under)
 		}
+		// segFace is segmentedControl()'s chosen segment: the accent tint at
+		// 0.14 over the surface track, deepening to 0.18 on hover.
+		segFace := func(alpha float32) ui.Color {
+			return blend(p.accent.Alpha(alpha), surface)
+		}
+		// dangerOn is softButton(danger)'s face: the danger tint at its rest,
+		// hover or press alpha over whatever the button sits on.
+		dangerOn := func(alpha float32, under ui.Color) ui.Color {
+			return blend(p.danger.Alpha(alpha), under)
+		}
 		return []pair{
 			{"ink on surface", p.ink, surface},
 			{"ink on ground", p.ink, p.ground},
@@ -69,6 +79,7 @@ func TestPaletteTextContrast(t *testing.T) {
 			{"muted on ground", p.muted, p.ground},
 			{"muted on well", p.muted, p.well},
 			{"faint on surface", p.faint, surface},
+			{"faint on menu", p.faint, p.menuBg},
 			{"faint on ground", p.faint, p.ground},
 			{"faint on well", p.faint, p.well},
 			{"faint on card", p.faint, p.cardBg},
@@ -84,9 +95,20 @@ func TestPaletteTextContrast(t *testing.T) {
 			{"accent text pill on surface", p.accentText, pillFace(p.accentText, surface)},
 			{"accent text pill on overlay", p.accentText, pillFace(p.accentText, p.overlayBg)},
 			{"accent text pill on well", p.accentText, pillFace(p.accentText, p.well)},
+			{"accent text on chosen segment", p.accentText, segFace(0.14)},
+			{"accent text on hovered chosen segment", p.accentText, segFace(0.18)},
+			{"accent text on pressed chosen segment", p.accentText, segFace(0.22)},
 			{"danger on surface", p.danger, surface},
 			{"danger on ground", p.danger, p.ground},
-			{"danger on danger button", p.danger, blend(p.danger.Alpha(0.06), surface)},
+			{"danger on danger button", p.danger, dangerOn(0.06, surface)},
+			{"danger on danger hover over surface", p.danger, dangerOn(0.09, surface)},
+			{"danger on danger press over surface", p.danger, dangerOn(0.10, surface)},
+			{"danger on danger rest over panel", p.danger, dangerOn(0.06, p.panel)},
+			{"danger on danger hover over panel", p.danger, dangerOn(0.09, p.panel)},
+			{"danger on danger press over panel", p.danger, dangerOn(0.10, p.panel)},
+			{"danger on danger rest over well", p.danger, dangerOn(0.06, p.well)},
+			{"danger on danger hover over well", p.danger, dangerOn(0.09, p.well)},
+			{"danger on danger press over well", p.danger, dangerOn(0.10, p.well)},
 			{"danger pill on well", p.danger, pillFace(p.danger, p.well)},
 			{"warn on surface", p.warn, surface},
 			{"warn on warn banner", p.warn, blend(p.warn.Alpha(0.10), p.panel)},
@@ -101,7 +123,21 @@ func TestPaletteTextContrast(t *testing.T) {
 		name string
 		p    palette
 	}{{"light", lightPalette}, {"dark", darkPalette}} {
-		for _, pr := range pairs(appearance.p) {
+		ps := pairs(appearance.p)
+		if appearance.name == "light" {
+			// The wide settings footer is the only face that lays a danger soft
+			// button over the stage wash, and only in the light palette: the
+			// dark footer is colWell, measured above.
+			stageWellFace := blend(appearance.p.stageWell, appearance.p.panel)
+			for _, a := range []struct {
+				name  string
+				alpha float32
+			}{{"rest", 0.06}, {"hover", 0.09}, {"press", 0.10}} {
+				ps = append(ps, pair{"danger on danger " + a.name + " over stage well", appearance.p.danger,
+					blend(appearance.p.danger.Alpha(a.alpha), stageWellFace)})
+			}
+		}
+		for _, pr := range ps {
 			if r := contrast(pr.fg, pr.bg); r < 4.5 {
 				t.Errorf("%s: %s is %.2f:1, under 4.5:1", appearance.name, pr.name, r)
 			}

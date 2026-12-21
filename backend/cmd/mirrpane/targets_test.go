@@ -51,6 +51,17 @@ func guardScreens() []guardScreen {
 		st := guardLiveState()
 		a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
 	}
+	androidLive := func(a *mirrpaneApp) {
+		st := guardLiveState()
+		st.Status = "live"
+		st.Source = "android"
+		st.Sender = "Pixel 9"
+		st.Width, st.Height = 1080, 2400
+		st.FPS = 60
+		st.Android = &AndroidState{Phase: "live", Serial: "R58M12345", Device: "Pixel 9",
+			Width: 1080, Height: 2400, Audio: false, DisplayOff: true}
+		a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	}
 	settings := func(tab int) func(t *testing.T, a *mirrpaneApp) {
 		return func(t *testing.T, a *mirrpaneApp) {
 			waiting(a)
@@ -146,6 +157,16 @@ func guardScreens() []guardScreen {
 			live(a)
 			a.displayMenuOpen = true
 		}},
+		// Android live: the wide capsule with its five navigation buttons, the
+		// narrow capsule that folds them into More (900 DIP: Pixel 9 and both
+		// status tags fit the narrow layout, not the wide one) and the compact
+		// capsule with its More popover open.
+		{name: "android-live-wide", w: 1280, h: 800, live: true, setup: func(t *testing.T, a *mirrpaneApp) { androidLive(a) }},
+		{name: "android-live-narrow", w: 900, h: 540, live: true, setup: func(t *testing.T, a *mirrpaneApp) { androidLive(a) }},
+		{name: "android-live-compact-more", w: 640, h: 420, live: true, setup: func(t *testing.T, a *mirrpaneApp) {
+			androidLive(a)
+			a.moreMenuOpen = true
+		}},
 		{name: "live-audio", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
 			st := guardLiveState()
 			st.Reason = "audio"
@@ -179,7 +200,8 @@ func guardScreens() []guardScreen {
 // buttons are interactive too even though they are not buttons.
 var interactiveRoles = map[ui.Role]bool{
 	ui.RoleButton: true, ui.RoleToggleButton: true, ui.RoleMenuButton: true,
-	ui.RoleLink: true, ui.RoleCheckBox: true, ui.RoleRadio: true,
+	ui.RoleMenuItem: true, ui.RoleMenuItemCheckBox: true, ui.RoleCheckBox: true,
+	ui.RoleLink: true, ui.RoleRadio: true,
 	ui.RoleSwitch: true, ui.RoleTextField: true, ui.RolePopUpButton: true,
 	ui.RoleDisclosure: true, ui.RoleSlider: true, ui.RoleTab: true,
 }
@@ -306,6 +328,10 @@ func TestIdleScreensRestWithoutFrames(t *testing.T) {
 			if view.FramePending() {
 				t.Fatal("the screen is still asking for frames at rest")
 			}
+			// The pixels must hold too: a spinner- or pulse-like animation drawn
+			// on the runtime's clock without asking this view for frames would
+			// slip past FramePending.
+			rest := view.Image()
 			// FramePending misses a rebuild scheduled through Context.After:
 			// let any such timer fire and require the resting view to hold.
 			settled := *builds
@@ -315,6 +341,10 @@ func TestIdleScreensRestWithoutFrames(t *testing.T) {
 			}
 			if view.FramePending() {
 				t.Fatal("the screen asks for frames again after its timers")
+			}
+			view.Frame()
+			if !sameFrame(rest, view.Image()) {
+				t.Fatal("the resting screen changed pixels over time")
 			}
 		})
 	}
@@ -379,10 +409,10 @@ func TestHoverAndPressFadeThenRest(t *testing.T) {
 	if !view.FramePending() {
 		t.Fatal("the hover fade settled within 40ms; it is not fading")
 	}
-	view.Advance(500 * time.Millisecond)
+	view.Advance(200 * time.Millisecond)
 	view.Frame()
 	if view.FramePending() {
-		t.Fatal("the hover fade is still running after it should have settled")
+		t.Fatal("the hover fade is still running after 240ms; motion is bounded at 240ms")
 	}
 	hovered := view.Image()
 	if sameFrame(mid, hovered) {
@@ -396,10 +426,43 @@ func TestHoverAndPressFadeThenRest(t *testing.T) {
 	if !view.FramePending() {
 		t.Fatal("the press pose did not start an animation")
 	}
-	view.Advance(200 * time.Millisecond)
+	view.Advance(100 * time.Millisecond)
 	view.Frame()
 	if view.FramePending() {
 		t.Fatal("the press pose is still running after it should have settled")
+	}
+	pressed := view.Image()
+	if sameFrame(hovered, pressed) {
+		t.Fatal("the press pose drew nothing")
+	}
+	// The 0.98 press pose shrinks the row a couple of DIPs per side: measure
+	// the drawn extent along the row's centre line. A runaway scale (say 0.3)
+	// would pass a mere "changed" check.
+	extent := func(img *image.RGBA, y int) (int, int) {
+		bg := img.RGBAAt(int(row.X)-12, y)
+		first, last := -1, -1
+		for x := int(row.X) - 8; x <= int(row.X+row.W)+8; x++ {
+			if img.RGBAAt(x, y) != bg {
+				if first < 0 {
+					first = x
+				}
+				last = x
+			}
+		}
+		return first, last
+	}
+	y := int(cy)
+	h0, h1 := extent(hovered, y)
+	p0, p1 := extent(pressed, y)
+	if h0 < 0 || p0 < 0 {
+		t.Fatalf("could not find the row's drawn extent (hovered %d..%d, pressed %d..%d)", h0, h1, p0, p1)
+	}
+	shrink := (p0 - h0) + (h1 - p1)
+	if shrink <= 0 {
+		t.Fatalf("the pressed row did not shrink (hovered %d..%d, pressed %d..%d)", h0, h1, p0, p1)
+	}
+	if width := h1 - h0 + 1; shrink > int(0.06*float32(width))+2 {
+		t.Fatalf("the pressed row shrank by %d px of %d, beyond the 2%% pose", shrink, width)
 	}
 	view.Move(4, 4)
 	view.Release(4, 4)
@@ -416,6 +479,80 @@ func TestHoverAndPressFadeThenRest(t *testing.T) {
 	}
 	if sameFrame(rest, hovered) {
 		t.Fatal("the hovered frame matches the rest frame; the fade never showed")
+	}
+}
+
+// TestCustomSwitchAndSliderShowFocusRing: the switch and slider are drawn by
+// the app's own painters, so their focus rings can be dropped without any
+// other test noticing. Tabbing to each must change the pixels inside its box.
+func TestCustomSwitchAndSliderShowFocusRing(t *testing.T) {
+	t.Cleanup(useLightPalette)
+	for _, tc := range []struct {
+		name  string
+		tab   int
+		role  ui.Role
+		label string
+	}{
+		{"switch", 0, ui.RoleSwitch, "首次連線需人工核准"},
+		{"slider", 2, ui.RoleSlider, "亮度"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+			t.Cleanup(a.shutdown)
+			st := guardWaitingState()
+			a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &st})
+			a.openSettings()
+			a.settingsTab = tc.tab
+			view := ui.NewTester(a.view, 1280, 800)
+			view.Frame()
+			view.Advance(400 * time.Millisecond)
+			view.Frame()
+			before := view.Image()
+			el, ok := view.AccessByRole(tc.role, tc.label)
+			if !ok {
+				t.Fatalf("no %v %q in settings tab %d: %v", tc.role, tc.label, tc.tab, view.AccessAll())
+			}
+			r := el.Bounds
+			reached := false
+			for range 40 {
+				view.Key(0, ui.KeyTab)
+				view.Frame()
+				if cur, ok := view.AccessByRole(tc.role, tc.label); ok && cur.Focused {
+					reached = true
+					break
+				}
+			}
+			if !reached {
+				t.Fatalf("Tab never reached the %s", tc.name)
+			}
+			view.Advance(400 * time.Millisecond)
+			view.Frame()
+			after := view.Image()
+			// Compare pixels inside the control's box, grown 2 DIP for the ring.
+			diff := 0
+			for y := int(r.Y) - 2; y < int(r.Y+r.H)+2; y++ {
+				for x := int(r.X) - 2; x < int(r.X+r.W)+2; x++ {
+					if before.RGBAAt(x, y) != after.RGBAAt(x, y) {
+						diff++
+					}
+				}
+			}
+			if diff == 0 {
+				t.Fatalf("focusing the %s changed no pixels inside its %.0fx%.0f box: the focus ring is missing", tc.name, r.W, r.H)
+			}
+		})
+	}
+}
+
+// TestMotionDurationsStayWithinBound keeps every shared motion at or under
+// 240 ms, the playbook's ceiling: a hover fade slowed past it must fail.
+func TestMotionDurationsStayWithinBound(t *testing.T) {
+	for name, m := range map[string]ui.Animation{
+		"press": pressMotion, "fade": fadeMotion, "quick": quickMotion, "switch": switchMotion,
+	} {
+		if m.Duration <= 0 || m.Duration > 240*time.Millisecond {
+			t.Errorf("%s motion lasts %v, outside (0, 240ms]", name, m.Duration)
+		}
 	}
 }
 

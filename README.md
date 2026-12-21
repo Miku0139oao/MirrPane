@@ -10,7 +10,7 @@
 
 - **授權條款**：[GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **專案儲存庫**：[Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **v0.9.1 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
+- **v0.9.2 正式版** · [Windows 安裝檔（建議）][setup] · [便攜完整版][win64] · [便攜精簡版][lite] · [版本說明][release] · [標籤原始碼][source-tag]
 - **完整使用教學**：[安裝、AirPlay、Android、設定與排錯](docs/guide.md)
 
 ---
@@ -113,7 +113,7 @@ MirrPane/
 2. 確認 Windows 電腦與 iPhone / iPad 位於同一區域網路，並在 Windows 防火牆提示中允許接收器存取私人網路。
 3. 在 iPhone / iPad 開啟「控制中心」→ 點選「螢幕鏡像輸出」→ 選擇接收器名稱（預設為 `鏡屏`）。
 4. 首次連線不需要在電腦上核准：裝置完成配對後會自動加入信任名單，直接開始鏡像。若在設定開啟「首次連線需人工核准」，才需要在電腦上確認裝置名稱並按「允許連線」，再回到 iPhone 或 iPad 選一次「鏡屏」。
-5. 介面提供 `F11` 全螢幕、`Ctrl+T` 置頂、`Ctrl+,`／`Ctrl+K` 設定、`Ctrl+L` 日誌與 `Ctrl+S` 截圖等快捷鍵；設定視窗包含一般、圖形與解碼、渲染、音訊等區段。
+5. 介面提供 `F11` 全螢幕、`Ctrl+T` 置頂、`Ctrl+,`／`Ctrl+K` 設定、`Ctrl+L` 日誌與 `Ctrl+S` 截圖等快捷鍵；設定視窗包含一般、圖形與解碼、畫面、音訊等分頁；按 `F1` 可查看完整快捷鍵一覽。
 6. Android 鏡像：以 `winget install Google.PlatformTools` 安裝 `adb`，在手機開啟「開發人員選項 → USB 偵錯」，於待機頁按「Android 裝置」選擇裝置即可；無線偵錯可輸入配對位址與 6 位數配對碼。Android 工作階段中，滑鼠點按／拖曳／滾輪會轉為觸控與捲動，`Esc` 是返回鍵，工具列提供返回、主畫面、最近應用、旋轉與熄屏操控（`Ctrl+O`）：手機面板熄滅後鏡像與操作不中斷，斷線時自動點亮螢幕。
 
 ---
@@ -261,9 +261,9 @@ Windows 透過 DPAPI 保護接收器的配對金鑰種子，並以檔案權限�
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.9.1
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.9.1
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.9.2
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.9.2

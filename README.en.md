@@ -10,7 +10,7 @@
 
 - **License**: [GPL-3.0 License](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 - **Repository**: [Miku0139oao/MirrPane](https://github.com/Miku0139oao/MirrPane)
-- **Stable release v0.9.1** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
+- **Stable release v0.9.2** · [Windows installer (recommended)][setup] · [Portable, full][win64] · [Portable, lite][lite] · [Release notes][release] · [Tagged source][source-tag]
 - **Full user guide**: [install, AirPlay, Android, settings and troubleshooting](docs/guide.en.md)
 
 ---
@@ -114,7 +114,7 @@ MirrPane/
 2. Connect the Windows PC and your iPhone or iPad to the same local network. Allow the receiver on private networks when Windows Firewall prompts you.
 3. On your iPhone or iPad, open **Control Center → Screen Mirroring**, then select the receiver. Its default name is **鏡屏**.
 4. The first connection needs no approval on the PC: a paired device is added to the trust list automatically and mirroring starts. If you enable **首次連線需人工核准** (Require manual approval) in Settings, confirm the device name on the PC and click **允許連線** (Allow connection), then select the receiver again on the iPhone or iPad.
-5. Keyboard shortcuts include `F11` (full screen), `Ctrl+T` (always on top), `Ctrl+,` / `Ctrl+K` (settings), `Ctrl+L` (logs), and `Ctrl+S` (snapshot). The settings window has general, graphics/decoding, rendering, and audio sections.
+5. Keyboard shortcuts include `F11` (full screen), `Ctrl+T` (always on top), `Ctrl+,` / `Ctrl+K` (settings), `Ctrl+L` (logs), and `Ctrl+S` (snapshot). The settings window has general, graphics/decoding, picture, and audio tabs; press `F1` for the full shortcut reference.
 6. Android mirroring: install `adb` with `winget install Google.PlatformTools`, enable **Developer options → USB debugging** on the phone, then choose it under **Android 裝置** on the waiting screen. Wireless debugging takes the pairing address and its 6-digit code. During a session, clicks, drags and the wheel become touch and scroll, `Esc` is Back, and the toolbar offers Back, Home, Recents, Rotate and screen-off control (`Ctrl+O`): the phone panel blanks while mirroring and input keep working, and lights up again on disconnect.
 
 ---
@@ -262,9 +262,9 @@ This project draws from and benefits from the following open-source projects:
 - [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
 - [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.9.1
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.1/MirrPane-0.9.1-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.9.1
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.9.2
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.9.2/MirrPane-0.9.2-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.9.2
