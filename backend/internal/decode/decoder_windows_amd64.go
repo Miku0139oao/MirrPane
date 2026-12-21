@@ -64,7 +64,10 @@ type Decoder struct {
 	ready                  bool
 	decoded                bool // a picture has been produced by the current codec context
 	frameReady             bool // d.frame holds a picture waiting for CopyImageTo
+	downloaded             bool // d.software holds this picture's hardware download
 	pending                []byte
+	encScaler              uintptr // sws context for EncoderFrame's fallback conversion
+	encBuf                 []byte
 
 	health       hwFailureTracker
 	reason       string // why the decoder is in software mode; "" while D3D11VA is configured
@@ -310,6 +313,7 @@ func (d *Decoder) ReleaseGPUSlot(index int) {
 
 func (d *Decoder) receiveAccessUnit(data []byte) error {
 	d.frameReady = false
+	d.downloaded = false
 	if d.replayParams {
 		// Prepend the complete cache even if this packet supplies only SPS or
 		// PPS. Repeating a parameter set is valid H.264 and keeps both present.
@@ -366,23 +370,10 @@ func (d *Decoder) CopyImageTo(dst []byte, dstStride int) (DecodeTimings, error) 
 
 func (d *Decoder) copyImageTo(dst []byte, dstStride int) (DecodeTimings, error) {
 	var timings DecodeTimings
-	f := d.frame
-	src := f
-	if d.hardwareFormat != pixelNone && f.Format == d.hardwareFormat {
-		if d.software == nil {
-			d.software = d.ff.frameAlloc()
-		}
-		if d.software == nil {
-			return timings, errors.New("decode: allocate hardware transfer frame")
-		}
-		d.ff.frameUnref(d.software)
-		start := qpcNow()
-		ret := d.ff.hwFrameTransfer(d.software, f, 0)
-		timings.TransferNanos = qpcElapsedNanos(start)
-		if ret < 0 {
-			return timings, d.ff.error("download hardware frame", ret)
-		}
-		src = d.software
+	src, transferNanos, err := d.systemFrame()
+	timings.TransferNanos = transferNanos
+	if err != nil {
+		return timings, err
 	}
 	w, h := int(src.Width), int(src.Height)
 	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
@@ -424,6 +415,116 @@ func (d *Decoder) copyImageTo(dst []byte, dstStride int) (DecodeTimings, error) 
 		return timings, fmt.Errorf("decode: converted %d rows, want %d", rows, src.Height)
 	}
 	return timings, nil
+}
+
+// systemFrame returns the received picture in system memory, downloading a
+// D3D11VA surface into the decoder's software frame the first time it is asked
+// for. Later calls for the same picture reuse the download, so feeding the
+// recorder and publishing the picture share one transfer. The frame stays
+// valid until the next access unit.
+func (d *Decoder) systemFrame() (src *avFrame, transferNanos int64, err error) {
+	f := d.frame
+	if d.hardwareFormat == pixelNone || f.Format != d.hardwareFormat {
+		return f, 0, nil
+	}
+	if d.software == nil {
+		d.software = d.ff.frameAlloc()
+		if d.software == nil {
+			return nil, 0, errors.New("decode: allocate hardware transfer frame")
+		}
+	}
+	if d.downloaded {
+		return d.software, 0, nil
+	}
+	d.ff.frameUnref(d.software)
+	start := qpcNow()
+	ret := d.ff.hwFrameTransfer(d.software, f, 0)
+	transferNanos = qpcElapsedNanos(start)
+	if ret < 0 {
+		return nil, transferNanos, d.ff.error("download hardware frame", ret)
+	}
+	d.downloaded = true
+	return d.software, transferNanos, nil
+}
+
+// SystemFrame is one decoded picture in system memory, laid out as planes an
+// encoder consumes directly: NV12 after a hardware download (two planes) or
+// the software decoder's YUV420P (three planes). The slices are views of
+// decoder-owned buffers and stay valid until the next ReceiveAccessUnit,
+// ResetStream or Close call.
+type SystemFrame struct {
+	Width, Height int
+	Format        int32 // pixelNV12 or pixelYUV420P
+	Data          [3][]byte
+	LineSize      [3]int
+}
+
+// EncoderFrame returns the current picture in system memory for re-encoding.
+// A D3D11VA picture is downloaded once and shared with a following
+// CopyImageTo call, so publishing the same frame does not download it twice.
+func (d *Decoder) EncoderFrame() (SystemFrame, error) {
+	var out SystemFrame
+	if d.ctx == nil {
+		return out, errors.New("decode: decoder is closed")
+	}
+	if !d.frameReady || d.frame == nil {
+		return out, errors.New("decode: no received picture")
+	}
+	src, _, err := d.systemFrame()
+	if err != nil {
+		return out, err
+	}
+	w, h := int(src.Width), int(src.Height)
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return out, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	}
+	chromaRows := (h + 1) / 2
+	out.Width, out.Height = w, h
+	switch src.Format {
+	case pixelNV12:
+		out.Format = pixelNV12
+		out.Data[0] = unsafe.Slice(src.Data[0], int(src.LineSize[0])*h)
+		out.Data[1] = unsafe.Slice(src.Data[1], int(src.LineSize[1])*chromaRows)
+		out.LineSize[0] = int(src.LineSize[0])
+		out.LineSize[1] = int(src.LineSize[1])
+		return out, nil
+	case pixelYUV420P:
+		out.Format = pixelYUV420P
+		for i := 0; i < 3; i++ {
+			rows := h
+			if i > 0 {
+				rows = chromaRows
+			}
+			out.Data[i] = unsafe.Slice(src.Data[i], int(src.LineSize[i])*rows)
+			out.LineSize[i] = int(src.LineSize[i])
+		}
+		return out, nil
+	}
+	// Full-range JPEG YUV and any other layout the software decoder picks:
+	// convert once into a decoder-owned NV12 buffer.
+	d.encScaler = d.ff.scaleContext(d.encScaler, src.Width, src.Height, src.Format, src.Width, src.Height, pixelNV12, scaleBilinear, 0, 0, 0)
+	if d.encScaler == 0 {
+		return out, errors.New("decode: allocate encoder color converter")
+	}
+	stride := w
+	need := stride * (h + h/2)
+	if cap(d.encBuf) < need {
+		d.encBuf = make([]byte, need)
+	}
+	buf := d.encBuf[:need]
+	dst := [4]*byte{&buf[0], &buf[stride*h]}
+	dstLines := [4]int32{int32(stride), int32(stride)}
+	srcData := [4]*byte{src.Data[0], src.Data[1], src.Data[2]}
+	srcLines := [4]int32{src.LineSize[0], src.LineSize[1], src.LineSize[2]}
+	rows := d.ff.scale(d.encScaler, &srcData[0], &srcLines[0], 0, src.Height, &dst[0], &dstLines[0])
+	if rows != src.Height {
+		return out, fmt.Errorf("decode: converted %d rows, want %d", rows, src.Height)
+	}
+	out.Format = pixelNV12
+	out.Data[0] = buf[:stride*h]
+	out.Data[1] = buf[stride*h:]
+	out.LineSize[0], out.LineSize[1] = stride, stride
+	return out, nil
 }
 
 // colorConversion uses the frame metadata and the same defaults in both

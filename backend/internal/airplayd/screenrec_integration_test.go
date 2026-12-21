@@ -6,6 +6,8 @@ import (
 	"context"
 	"io"
 	"log"
+	"os"
+	"reflect"
 	"sync/atomic"
 	"testing"
 
@@ -30,6 +32,7 @@ func TestFrameSinkHandleFeedsScreenRecorder(t *testing.T) {
 	}
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
+	rec.encoderAvailable = func() bool { return false } // exercise the passthrough fallback
 	sink := newFrameSink(dec, nil, nil, rec)
 	defer sink.Close()
 
@@ -69,6 +72,7 @@ func TestReceiverWiringFeedsRecorder(t *testing.T) {
 	fx := loadRecordFixture(t)
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
+	rec.encoderAvailable = func() bool { return false } // passthrough ownership test
 	state := newRuntimeState()
 	// The Android manager and the wiring share one sink, as they do in Main:
 	// an idle Android Stop must not reset that sink under an AirPlay stream.
@@ -229,5 +233,57 @@ func TestAndroidPumpAudioFeedsRecorder(t *testing.T) {
 	}
 	if audioBlocks != 2 {
 		t.Fatalf("audio blocks = %d, want 2 (pumpAudio -> recorder)", audioBlocks)
+	}
+}
+
+// An AirPlay recording armed after the stream's opening IDR re-encodes the
+// decoded pictures: the sink hands each decoded frame to the recorder and the
+// file opens on the first one, without waiting for a keyframe the sender will
+// not send.
+func TestFrameSinkEncodesAirPlayMidStream(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	fx := loadRecordFixture(t)
+	dec, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	rec := newScreenRecorder(discardLogger(), t.TempDir())
+	rec.tickEvery = 0
+	sink := newFrameSink(dec, nil, nil, rec)
+	defer sink.Close()
+
+	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {
+		t.Fatal("the fixture IDR did not decode through the sink")
+	}
+	path, err := rec.Start(recordOptions{source: recordSourceAirPlay, withAudio: false})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !rec.encode {
+		t.Fatal("mid-stream AirPlay recording did not choose the encoder")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file opened before a decoded picture arrived: %v", err)
+	}
+	for _, au := range [][]byte{fx.idrOnly, fx.aus[1], fx.aus[2], fx.aus[3]} {
+		if !sink.Handle(&mirror.Frame{Data: au, Valid: true}) {
+			t.Fatal("a fixture frame did not decode through the sink")
+		}
+	}
+	if err := rec.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st := rec.Status()
+	if st.Active || st.Path != path || st.Note != "" || st.Bytes == 0 {
+		t.Fatalf("status after Stop = %+v", st)
+	}
+	parsed := parseRecordingFile(t, path)
+	if !reflect.DeepEqual(parsed.tracks, []uint64{1}) {
+		t.Fatalf("tracks = %v, want [1]", parsed.tracks)
+	}
+	if len(parsed.blocks) < 4 || !parsed.blocks[0].key || parsed.blocks[0].track != 1 || parsed.blocks[0].ts != 0 {
+		t.Fatalf("blocks = %+v, want an encoded keyframe at 0 first", parsed.blocks)
 	}
 }

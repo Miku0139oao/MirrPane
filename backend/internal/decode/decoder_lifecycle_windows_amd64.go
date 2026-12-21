@@ -201,7 +201,13 @@ func (d *Decoder) release() {
 	d.hardwareFormat = pixelNone
 	d.decoded = false
 	d.frameReady = false
+	d.downloaded = false
 	d.replayParams = false
+	if d.encScaler != 0 {
+		d.ff.scaleFree(d.encScaler)
+		d.encScaler = 0
+	}
+	d.encBuf = nil
 	d.gpuRetryAt = time.Time{}
 	d.gpuRetryDelay = 0
 	// A previously published texture can remain current while the FFmpeg

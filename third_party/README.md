@@ -36,7 +36,7 @@ Existing installations are reused without an automatic update on each launch.
 | libswresample | `swresample-7.dll` | 7.7.100 |
 
 The checked-in layouts were generated from the FFmpeg `ae9f4540cb` headers the
-pinned runtime (`N-129166-gae9f4540cb-20261130`) was built from. Matching major
+pinned runtime (`N-129166-gae9f4540cb-20261222`) was built from. Matching major
 versions are required and
 older minor versions are rejected before any native structure is accessed.
 Missing exports and incompatible runtimes return ordinary Go errors. DLLs are

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
 )
 
@@ -46,15 +47,22 @@ type recordOptions struct {
 	source    string
 	audioOnly bool
 	withAudio bool
+	// dir is the destination folder chosen in the settings; empty uses the
+	// default recordings folder beside the program.
+	dir string
 }
 
-// screenRecorder captures the mirrored stream into an MKV file. Video is the
-// already-decrypted H.264 access units the receiver holds —
-// written through without re-encoding, so full quality and no encoder — and
-// audio is the decoded 48 kHz stereo PCM both sources feed to the speaker,
-// captured before mute and volume. Recording lives in the receiver process,
-// so it continues while the UI is minimized and does not depend on the window
-// repainting.
+// screenRecorder captures the mirrored stream into an MKV file. Android
+// streams (scrcpy, which restarts its encoder on request) and an AirPlay
+// recording armed before the stream starts are written through as the
+// already-decrypted H.264 access units the receiver holds — no re-encoding, so
+// full source quality. An AirPlay stream only sends a keyframe when mirroring
+// starts or the picture format changes, so a recording armed mid-stream
+// re-encodes the decoded pictures with the Windows Media Foundation H.264
+// encoder instead. Audio is the decoded 48 kHz stereo PCM both sources feed to
+// the speaker, captured before mute and volume. Recording lives in the
+// receiver process, so it continues while the UI is minimized and does not
+// depend on the window repainting.
 type screenRecorder struct {
 	log *log.Logger
 	dir string
@@ -71,11 +79,22 @@ type screenRecorder struct {
 	streamSPS, streamPPS [][]byte
 	streamCfg            *record.VideoConfig
 	lastParamsLog        time.Time
+	// streamPictures counts picture access units since the last ResetStream:
+	// once it is non-zero the stream has passed its opening keyframe and an
+	// AirPlay recording can only start by re-encoding decoded pictures.
+	streamPictures int
+	// encoderAvailable reports whether the FFmpeg runtime carries the H.264
+	// encoder; tests replace it to exercise the passthrough fallback.
+	encoderAvailable func() bool
 
 	path      string
 	source    string
 	audioOnly bool
 	withAudio bool
+	encode    bool // recording decoded pictures through the H.264 encoder
+	enc       *decode.H264Encoder
+	picW      int
+	picH      int
 	started   time.Time
 	base      time.Time // timeline origin: the first recorded sample
 	writer    *record.Writer
@@ -100,15 +119,18 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval}
+	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval, encoderAvailable: decode.H264EncoderAvailable}
 }
 
 // Start arms a recording into a new timestamped file under the recordings
-// directory. The file is created when the first recordable sample arrives (a
-// video IDR frame, or audio for an audio-only session). A video recording
-// waits for an IDR because a Matroska AVC track must open on a keyframe; the
-// stream configuration cached from the live stream is carried over, so an
-// AirPlay recording does not need the sender to repeat its SPS/PPS.
+// directory (or opt.dir when the user chose another folder). The file is
+// created when the first recordable sample arrives (a video IDR frame, or
+// audio for an audio-only session). A passthrough video recording waits for an
+// IDR because a Matroska AVC track must open on a keyframe; the stream
+// configuration cached from the live stream is carried over, so it does not
+// need the sender to repeat its SPS/PPS. An AirPlay recording armed after the
+// stream's opening keyframe cannot wait for another one (iOS only sends it on
+// rotation) and encodes the decoded pictures instead.
 func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -121,12 +143,19 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	if opt.audioOnly {
 		opt.withAudio = true
 	}
-	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+	dir := r.dir
+	if opt.dir != "" {
+		if !filepath.IsAbs(opt.dir) {
+			return "", errors.New("錄影資料夾必須是絕對路徑")
+		}
+		dir = filepath.Clean(opt.dir)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("無法建立錄影資料夾：%w", err)
 	}
 	start := r.now()
 	stamp := start.Format("20060102-150405")
-	stem := filepath.Join(r.dir, "MirrPane-"+stamp)
+	stem := filepath.Join(dir, "MirrPane-"+stamp)
 	path := stem + ".mkv"
 	for i := 2; ; i++ {
 		_, err := os.Stat(path)
@@ -149,6 +178,10 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.source = opt.source
 	r.audioOnly = opt.audioOnly
 	r.withAudio = opt.withAudio
+	r.encode = !opt.audioOnly && opt.source == recordSourceAirPlay && r.streamPictures > 0 &&
+		r.encoderAvailable != nil && r.encoderAvailable()
+	r.enc = nil
+	r.picW, r.picH = 0, 0
 	r.started = start
 	r.base = time.Time{}
 	r.writer = nil
@@ -156,7 +189,13 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
 	r.active.Store(true)
-	r.log.Printf("record: armed %s (%s)", path, opt.source)
+	mode := "passthrough"
+	if opt.audioOnly {
+		mode = "audio-only"
+	} else if r.encode {
+		mode = "encode"
+	}
+	r.log.Printf("record: armed %s (%s, %s)", path, opt.source, mode)
 	return path, nil
 }
 
@@ -214,13 +253,18 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 			}
 		}
 	}
+	sample, keyframe, picture := record.AVCCSample(nals)
+	if picture && r.streamPictures < 1<<30 {
+		r.streamPictures++
+	}
 	if !r.active.Load() || r.audioOnly {
 		return
 	}
-
-	sample, keyframe, picture := record.AVCCSample(nals)
 	if !picture || len(sample) == 0 {
 		return // parameter sets or delimiters only
+	}
+	if r.encode {
+		return // decoded pictures arrive through WritePicture
 	}
 
 	if r.writer == nil {
@@ -293,6 +337,107 @@ func cloneNALs(in [][]byte) [][]byte {
 		out[i] = append([]byte(nil), in[i]...)
 	}
 	return out
+}
+
+// WantsPictures reports whether an encoding recording needs the decoded
+// pictures: the sink then hands every decoded frame to WritePicture.
+func (r *screenRecorder) WantsPictures() bool {
+	if r == nil || !r.active.Load() {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active.Load() && r.encode
+}
+
+// WritePicture feeds one decoded picture to an encoding recording. The first
+// picture opens the H.264 encoder and the Matroska file; every encoder packet
+// then becomes a video block on the recording's wall clock.
+func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
+	if r == nil || !r.active.Load() {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() || !r.encode || frame.Width <= 0 || frame.Height <= 0 {
+		return
+	}
+	now := r.now()
+	if r.writer == nil {
+		enc, err := decode.NewH264Encoder(decode.H264EncoderOptions{
+			Width:     frame.Width,
+			Height:    frame.Height,
+			Format:    frame.Format,
+			FrameRate: 60,
+			Quality:   75,
+		})
+		if err != nil {
+			r.stopLocked("無法建立 H.264 編碼器：" + err.Error())
+			return
+		}
+		extra := enc.ExtraData()
+		sps, pps := record.ExtractParameterSets(record.SplitAnnexB(extra))
+		cfg, err := record.ConfigFromSPSPPS(sps, pps)
+		if err != nil {
+			enc.Close()
+			r.stopLocked("無法讀取 H.264 編碼器設定：" + err.Error())
+			return
+		}
+		writer, err := record.NewWriter(r.path, &record.VideoSpec{
+			Width:  cfg.Width,
+			Height: cfg.Height,
+			AvcC:   cfg.AvcC,
+		}, r.withAudio)
+		if err != nil {
+			enc.Close()
+			r.stopLocked("無法建立錄影檔：" + err.Error())
+			return
+		}
+		r.enc = enc
+		r.picW, r.picH = frame.Width, frame.Height
+		r.writer = writer
+		r.base = now
+		r.lastVideoTS = 0
+		r.lastAudioTS = 0
+		r.startTickerLocked()
+	} else if frame.Width != r.picW || frame.Height != r.picH {
+		// The phone rotated or the stream resized: one Matroska track cannot
+		// change its picture size, so end here and let the user start again.
+		r.stopLocked("畫面格式變更，已自動結束錄影")
+		return
+	}
+	ts := now.Sub(r.base).Milliseconds()
+	if ts < r.lastVideoTS {
+		ts = r.lastVideoTS
+	}
+	packets, err := r.enc.Encode(frame, ts)
+	if err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+		return
+	}
+	if err := r.appendEncodedLocked(packets); err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	}
+}
+
+// appendEncodedLocked converts encoder packets (Annex-B access units) into
+// Matroska blocks. The caller holds r.mu.
+func (r *screenRecorder) appendEncodedLocked(packets []decode.EncodedPacket) error {
+	for _, p := range packets {
+		sample, key, picture := record.AVCCSample(record.SplitAnnexB(p.Data))
+		if !picture || len(sample) == 0 {
+			continue
+		}
+		ts := p.PTS
+		if ts < r.lastVideoTS {
+			ts = r.lastVideoTS
+		}
+		r.lastVideoTS = ts
+		if err := r.writer.AddVideo(ts, key || p.Keyframe, sample); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // WriteAudio feeds decoded 48 kHz stereo PCM (interleaved signed 16-bit).
@@ -446,6 +591,7 @@ func (r *screenRecorder) ResetStream() {
 		r.stopLocked("")
 	}
 	r.streamSPS, r.streamPPS, r.streamCfg = nil, nil, nil
+	r.streamPictures = 0
 }
 
 // Close finalizes an active recording during orderly process shutdown.
@@ -461,6 +607,20 @@ func (r *screenRecorder) stopLocked(note string) {
 	}
 	r.active.Store(false)
 	r.stopTickerLocked()
+
+	if enc := r.enc; enc != nil {
+		packets, flushErr := enc.Flush()
+		enc.Close()
+		r.enc = nil
+		if flushErr != nil && note == "" {
+			note = "寫入錄影檔失敗：" + flushErr.Error()
+		}
+		if r.writer != nil {
+			if err := r.appendEncodedLocked(packets); err != nil && note == "" {
+				note = "寫入錄影檔失敗：" + err.Error()
+			}
+		}
+	}
 
 	elapsed := r.now().Sub(r.started).Milliseconds()
 	savedPath := ""
@@ -515,6 +675,8 @@ func (r *screenRecorder) stopLocked(note string) {
 	r.source = ""
 	r.audioOnly = false
 	r.withAudio = false
+	r.encode = false
+	r.picW, r.picH = 0, 0
 	r.started = time.Time{}
 	r.base = time.Time{}
 	r.cfg = nil

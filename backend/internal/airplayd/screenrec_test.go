@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
+	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
@@ -239,6 +240,7 @@ func TestScreenRecorderAudioOnly(t *testing.T) {
 
 func TestScreenRecorderStopsWhenFormatChanges(t *testing.T) {
 	r, clock := newTestRecorder(t)
+	r.encoderAvailable = func() bool { return false }
 	fx := loadRecordFixture(t)
 	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
@@ -517,12 +519,13 @@ func parseRecordingFile(t *testing.T, path string) mkvRecording {
 	return rec
 }
 
-// AirPlay sends SPS/PPS only when the stream starts or changes format, and the
-// first IDR arrives long before the user can press record. The recorder must
-// cache the live stream's configuration while idle and open the file on the
-// next IDR without waiting for parameter sets that never come again.
+// Without the H.264 encoder (an older runtime), an AirPlay recording armed
+// mid-stream falls back to the passthrough path: it caches the live stream's
+// configuration while idle and opens the file on the next IDR without waiting
+// for parameter sets that never come again.
 func TestScreenRecorderAirPlayStartsFromCachedConfig(t *testing.T) {
 	r, clock := newTestRecorder(t)
+	r.encoderAvailable = func() bool { return false }
 	fx := loadRecordFixture(t)
 
 	// Stream start while no recording runs: SPS/PPS + IDR are consumed by the
@@ -718,6 +721,206 @@ func TestScreenRecorderTickerFlushesQuietSource(t *testing.T) {
 	}
 	if !r.Status().Active {
 		t.Fatalf("the ticker ended the recording: %+v", r.Status())
+	}
+	r.StopAuto("")
+}
+
+// testSystemFrame builds a moving gradient in the plane layout the decoder
+// hands to the encoder.
+func testSystemFrame(format int32, width, height, shift int) decode.SystemFrame {
+	f := decode.SystemFrame{Width: width, Height: height, Format: format}
+	chromaRows := (height + 1) / 2
+	if format == decode.PixelNV12 {
+		f.LineSize[0] = width + 32
+		f.LineSize[1] = width + 32
+		f.Data[0] = make([]byte, f.LineSize[0]*height)
+		f.Data[1] = make([]byte, f.LineSize[1]*chromaRows)
+		for y := 0; y < height; y++ {
+			for x := 0; x < width; x++ {
+				f.Data[0][y*f.LineSize[0]+x] = byte(x + y + shift)
+			}
+		}
+		for i := range f.Data[1] {
+			f.Data[1][i] = 128
+		}
+		return f
+	}
+	chromaWidth := (width + 1) / 2
+	f.LineSize[0], f.LineSize[1], f.LineSize[2] = width, chromaWidth, chromaWidth
+	f.Data[0] = make([]byte, width*height)
+	f.Data[1] = make([]byte, chromaWidth*chromaRows)
+	f.Data[2] = make([]byte, chromaWidth*chromaRows)
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			f.Data[0][y*width+x] = byte(x + y + shift)
+		}
+	}
+	for i := range f.Data[1] {
+		f.Data[1][i] = 128
+		f.Data[2][i] = 128
+	}
+	return f
+}
+
+// AirPlay only sends a keyframe when the stream starts or the picture format
+// changes, so a recording armed mid-stream encodes the decoded pictures from
+// the first one on. Audio joins on the same wall clock.
+func TestScreenRecorderAirPlayMidStreamEncodes(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	r.WriteVideo(fx.aus[0], true) // the stream's opening IDR passed while idle
+
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !r.encode || !r.WantsPictures() {
+		t.Fatalf("mid-stream AirPlay recording did not choose the encoder: encode=%v", r.encode)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file was created before a decoded picture arrived: %v", err)
+	}
+
+	const w, h = 160, 90
+	pcm := make([]int16, 1920)
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 0)) // opens encoder and file at t=0
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the first picture did not open the file: %v", err)
+	}
+	*clock = clock.Add(20 * time.Millisecond)
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 9))
+	r.WriteAudio(pcm, 48000, 2)
+	*clock = clock.Add(20 * time.Millisecond)
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 18))
+	r.WriteAudio(pcm, 48000, 2)
+	if st := r.Status(); !st.Active || st.Bytes == 0 {
+		t.Fatalf("active status = %+v", st)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st := r.Status()
+	if st.Active || st.Path != path || st.Note != "" || st.Bytes == 0 || st.ElapsedMs <= 0 {
+		t.Fatalf("finished status = %+v", st)
+	}
+	if r.WantsPictures() {
+		t.Fatal("WantsPictures is still true after Stop")
+	}
+	rec := parseRecordingFile(t, path)
+	if !reflect.DeepEqual(rec.tracks, []uint64{1, 2}) {
+		t.Fatalf("tracks = %v, want [1 2]", rec.tracks)
+	}
+	var video, audio []mkvBlock
+	for _, b := range rec.blocks {
+		if b.track == 1 {
+			video = append(video, b)
+		} else {
+			audio = append(audio, b)
+		}
+	}
+	if len(video) < 2 {
+		t.Fatalf("video blocks = %+v, want the encoded frames", video)
+	}
+	if video[0].ts != 0 || !video[0].key {
+		t.Fatalf("first video block = %+v, want a keyframe at 0", video[0])
+	}
+	for i := 1; i < len(video); i++ {
+		if video[i].ts < video[i-1].ts {
+			t.Fatalf("video timestamps went backwards: %+v", video)
+		}
+	}
+	if len(audio) != 2 || audio[0].ts != 20 || audio[1].ts != 40 {
+		t.Fatalf("audio blocks = %+v, want wall-clock 20 and 40", audio)
+	}
+}
+
+// An encoding recording ends with the reason when the picture size or the
+// stream's SPS/PPS changes: one Matroska track cannot change format.
+func TestScreenRecorderEncodeStopsOnFormatChange(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	fx := loadRecordFixture(t)
+	t.Run("picture size", func(t *testing.T) {
+		r, clock := newTestRecorder(t)
+		r.WriteVideo(fx.aus[0], true)
+		path, err := r.Start(recordOptions{source: recordSourceAirPlay})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+		*clock = clock.Add(20 * time.Millisecond)
+		r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 5))
+		*clock = clock.Add(20 * time.Millisecond)
+		r.WritePicture(testSystemFrame(decode.PixelNV12, 128, 72, 0))
+		st := r.Status()
+		if st.Active || st.Path != path || !strings.Contains(st.Note, "格式變更") || st.Bytes == 0 {
+			t.Fatalf("format change status = %+v", st)
+		}
+		// Later pictures do not reopen the file.
+		r.WritePicture(testSystemFrame(decode.PixelNV12, 128, 72, 3))
+		if st2 := r.Status(); st2.Seq != 1 || st2.Active {
+			t.Fatalf("status after a late picture = %+v", st2)
+		}
+	})
+	t.Run("stream parameter sets", func(t *testing.T) {
+		r, clock := newTestRecorder(t)
+		r.WriteVideo(fx.aus[0], true)
+		path, err := r.Start(recordOptions{source: recordSourceAirPlay})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		r.WritePicture(testSystemFrame(decode.PixelYUV420P, 160, 90, 0))
+		*clock = clock.Add(20 * time.Millisecond)
+		newConfig := packAnnexB(
+			mustHexBytes(t, "67640032acd94044012de5f0110000030001000003003c0f183196"),
+			mustHexBytes(t, "68ebe3cb22c0"),
+		)
+		r.WriteVideo(newConfig, true)
+		st := r.Status()
+		if st.Active || st.Path != path || !strings.Contains(st.Note, "格式變更") || st.Bytes == 0 {
+			t.Fatalf("SPS change status = %+v", st)
+		}
+	})
+}
+
+// The destination folder can be chosen per recording; the default folder
+// stays in use when none is chosen, and a relative path is refused.
+func TestScreenRecorderCustomDirectory(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	dir := filepath.Join(t.TempDir(), "nested", "clips")
+	path, err := r.Start(recordOptions{source: recordSourceAndroid, dir: dir})
+	if err != nil {
+		t.Fatalf("Start with dir: %v", err)
+	}
+	if filepath.Dir(path) != dir {
+		t.Fatalf("recording path %q is not under %q", path, dir)
+	}
+	r.WriteVideo(fx.aus[0], true)
+	*clock = clock.Add(33 * time.Millisecond)
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if st := r.Status(); st.Path != path || st.Note != "" {
+		t.Fatalf("status = %+v", st)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("recording not in the chosen folder: %v", err)
+	}
+	if _, err := r.Start(recordOptions{source: recordSourceAndroid, dir: filepath.Join("relative", "clips")}); err == nil {
+		t.Fatal("Start accepted a relative recording folder")
+	}
+	*clock = clock.Add(time.Second)
+	path2, err := r.Start(recordOptions{source: recordSourceAndroid})
+	if err != nil {
+		t.Fatalf("Start with default dir: %v", err)
+	}
+	if filepath.Dir(path2) == dir || filepath.Dir(path2) != r.dir {
+		t.Fatalf("default Start wrote %q, want under %q", path2, r.dir)
 	}
 	r.StopAuto("")
 }

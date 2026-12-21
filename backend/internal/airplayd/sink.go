@@ -192,6 +192,18 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	s.width.Store(int64(width))
 	s.height.Store(int64(height))
 
+	// An encoding recording consumes the decoded picture in system memory
+	// (NV12 after a hardware download, or the software decoder's YUV420P).
+	// Feed it before the publish path consumes the frame; the download is
+	// shared with CopyImageTo below, so the picture is not transferred twice.
+	if s.screen != nil && s.screen.WantsPictures() {
+		if frame, err := s.dec.EncoderFrame(); err == nil {
+			s.screen.WritePicture(frame)
+		} else {
+			s.errRate.printf("video: recorder frame: %v", err)
+		}
+	}
+
 	if !live {
 		s.countPicture(width, height)
 		s.refreshMode(true)

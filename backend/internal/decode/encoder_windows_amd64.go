@@ -13,11 +13,20 @@ import (
 // armed mid-stream cannot start from the passthrough H.264 stream and is
 // re-encoded from the decoded pictures instead.
 
+// Picture layouts SystemFrame and H264Encoder work with.
+const (
+	PixelYUV420P = pixelYUV420P
+	PixelNV12    = pixelNV12
+)
+
 // H264EncoderOptions configures a Media Foundation H.264 encoder.
 type H264EncoderOptions struct {
 	// Width and Height are the source picture size. An odd dimension is
 	// rounded down to even, as 4:2:0 needs even sizes.
 	Width, Height int
+	// Format is the input picture layout: pixelNV12 or pixelYUV420P, the two
+	// layouts the decoder's SystemFrame produces and h264_mf accepts.
+	Format int32
 	// FrameRate is the nominal rate written into the stream headers and used
 	// to size the GOP. Frame timestamps come from each call to Encode, so a
 	// variable-rate source is not forced to this rate.
@@ -46,9 +55,11 @@ type H264Encoder struct {
 	ctx     *codecContext
 	frame   *avFrame
 	packet  *avPacket
-	scaler  uintptr
+	srcW    int
+	srcH    int
 	width   int
 	height  int
+	format  int32
 	fps     int
 	extra   []byte
 	closed  bool
@@ -66,9 +77,9 @@ func H264EncoderAvailable() bool {
 	return f.findEncoder("h264_mf") != 0
 }
 
-// NewH264Encoder opens a Media Foundation H.264 encoder for width×height RGBA
-// pictures. ExtraData returns the SPS/PPS it announces, which the recorder
-// needs for the Matroska track before the first frame arrives.
+// NewH264Encoder opens a Media Foundation H.264 encoder for the given source
+// picture format. ExtraData returns the SPS/PPS it announces, which the
+// recorder needs for the Matroska track before the first frame arrives.
 func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 	f, err := loadFFmpeg()
 	if err != nil {
@@ -81,8 +92,11 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 	if codec == 0 {
 		return nil, errors.New("encode: the Media Foundation H.264 encoder is not available")
 	}
+	if opts.Format != pixelNV12 && opts.Format != pixelYUV420P {
+		return nil, fmt.Errorf("encode: unsupported picture format %d", opts.Format)
+	}
 	width, height := opts.Width&^1, opts.Height&^1
-	if width < 16 || height < 16 || width > 8192 || height > 8192 {
+	if opts.Width < 16 || opts.Height < 16 || width > 8192 || height > 8192 {
 		return nil, fmt.Errorf("encode: unsupported picture size %dx%d", opts.Width, opts.Height)
 	}
 	fps := opts.FrameRate
@@ -95,7 +109,7 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 		gop = 2 * fps
 	}
 
-	e := &H264Encoder{ff: f, width: width, height: height, fps: fps}
+	e := &H264Encoder{ff: f, srcW: opts.Width, srcH: opts.Height, width: width, height: height, format: opts.Format, fps: fps}
 	// Prefer High profile (CABAC, 8x8 transform) for sharper screen text; fall
 	// back to Main then Baseline for encoders that refuse it.
 	var lastErr error
@@ -122,20 +136,10 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 	}
 	e.frame.Width = int32(width)
 	e.frame.Height = int32(height)
-	e.frame.Format = pixelNV12
+	e.frame.Format = opts.Format
 	if ret := f.frameGetBuffer(e.frame, 32); ret < 0 {
 		e.Close()
 		return nil, f.error("allocate picture buffer", ret)
-	}
-	e.scaler = f.scaleContext(0, int32(width), int32(height), pixelRGBA, int32(width), int32(height), pixelNV12, scaleBilinear, 0, 0, 0)
-	if e.scaler == 0 {
-		e.Close()
-		return nil, errors.New("encode: allocate color converter")
-	}
-	coeff := f.scaleCoefficients(matrixBT709)
-	if ret := f.scaleColorspace(e.scaler, coeff, 1, coeff, 0, 0, 1<<16, 1<<16); ret < 0 {
-		e.Close()
-		return nil, f.error("set color range", ret)
 	}
 	return e, nil
 }
@@ -153,7 +157,7 @@ func (e *H264Encoder) open(codec uintptr, profile, gop int32, quality int) (*cod
 	}
 	ctx.Width = int32(e.width)
 	ctx.Height = int32(e.height)
-	ctx.PixFmt = pixelNV12
+	ctx.PixFmt = e.format
 	ctx.TimeBase = rational{Num: 1, Den: 1000} // timestamps are milliseconds
 	ctx.FrameRate = rational{Num: int32(e.fps), Den: 1}
 	ctx.GopSize = gop
@@ -186,29 +190,61 @@ func (e *H264Encoder) Dimensions() (width, height int) {
 	return e.width, e.height
 }
 
-// Encode converts one RGBA picture (stride bytes per row) to NV12 and feeds it
-// to the encoder, returning whatever access units the encoder produced.
-// ptsMs is the picture's timestamp in milliseconds.
-func (e *H264Encoder) Encode(pixels []byte, stride, width, height int, ptsMs int64) ([]EncodedPacket, error) {
+// Encode feeds one decoded picture to the encoder and returns whatever access
+// units it produced. ptsMs is the picture's timestamp in milliseconds.
+func (e *H264Encoder) Encode(frame SystemFrame, ptsMs int64) ([]EncodedPacket, error) {
 	if e.closed || e.ctx == nil {
 		return nil, errors.New("encode: encoder is closed")
 	}
 	if e.flushed {
 		return nil, errors.New("encode: encoder is already flushed")
 	}
-	if width != e.width || height != e.height {
-		return nil, fmt.Errorf("encode: picture is %dx%d, encoder is %dx%d", width, height, e.width, e.height)
+	if frame.Format != e.format {
+		return nil, fmt.Errorf("encode: picture format %d, encoder expects %d", frame.Format, e.format)
 	}
-	if stride < width*4 || len(pixels) < (height-1)*stride+width*4 {
-		return nil, errors.New("encode: picture buffer is too small")
+	if frame.Width != e.srcW || frame.Height != e.srcH {
+		return nil, fmt.Errorf("encode: picture is %dx%d, encoder is %dx%d", frame.Width, frame.Height, e.srcW, e.srcH)
 	}
-	src := [4]*byte{&pixels[0]}
-	srcLines := [4]int32{int32(stride)}
-	rows := e.ff.scale(e.scaler, &src[0], &srcLines[0], 0, int32(height), &e.frame.Data[0], &e.frame.LineSize[0])
-	runtime.KeepAlive(pixels)
-	if rows != int32(height) {
-		return nil, fmt.Errorf("encode: converted %d rows, want %d", rows, height)
+	planes := 2
+	if e.format == pixelYUV420P {
+		planes = 3
 	}
+	chromaRows := (e.srcH + 1) / 2
+	for i := 0; i < planes; i++ {
+		rows := e.srcH
+		srcRowBytes := e.srcW
+		if i > 0 {
+			rows = chromaRows
+			if e.format == pixelNV12 {
+				srcRowBytes = e.srcW // interleaved U/V: two bytes per chroma sample pair
+			} else {
+				srcRowBytes = (e.srcW + 1) / 2
+			}
+		}
+		dstRowBytes := int(e.frame.LineSize[i])
+		if i == 0 {
+			dstRowBytes = e.width
+		} else if e.format == pixelNV12 {
+			dstRowBytes = e.width
+		} else {
+			dstRowBytes = e.width / 2
+		}
+		if len(frame.Data[i]) < frame.LineSize[i]*(rows-1)+srcRowBytes {
+			return nil, errors.New("encode: picture plane is too small")
+		}
+		// Only the even part of the source is kept when a dimension was odd.
+		copyRows := e.height
+		if i > 0 {
+			copyRows = e.height / 2
+		}
+		copyBytes := min(srcRowBytes, dstRowBytes)
+		for row := 0; row < copyRows; row++ {
+			src := unsafe.Slice(&frame.Data[i][row*frame.LineSize[i]], copyBytes)
+			dst := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(e.frame.Data[i]), row*int(e.frame.LineSize[i]))), copyBytes)
+			copy(dst, src)
+		}
+	}
+	runtime.KeepAlive(frame)
 	e.frame.PTS = ptsMs
 	e.frame.Duration = int64(max(1, 1000/e.fps))
 	return e.send()
@@ -240,7 +276,7 @@ func (e *H264Encoder) send() ([]EncodedPacket, error) {
 	for {
 		ret := f.sendFrame(e.ctx, frame)
 		if ret == errorAgain {
-			packets, err := e.drain(false)
+			packets, err := e.drain()
 			out = append(out, packets...)
 			if err != nil {
 				return out, err
@@ -250,23 +286,20 @@ func (e *H264Encoder) send() ([]EncodedPacket, error) {
 		if ret < 0 && ret != errorEOF {
 			return out, f.error("send picture to H.264 encoder", ret)
 		}
-		packets, err := e.drain(e.flushed)
+		packets, err := e.drain()
 		out = append(out, packets...)
 		return out, err
 	}
 }
 
-// drain receives every ready packet. In final mode it reads until the encoder
-// reports EOF, which happens after a flush; otherwise it stops at EAGAIN.
-func (e *H264Encoder) drain(final bool) ([]EncodedPacket, error) {
+// drain receives every ready packet, stopping at EAGAIN or at EOF after a
+// flush.
+func (e *H264Encoder) drain() ([]EncodedPacket, error) {
 	f := e.ff
 	var out []EncodedPacket
 	for {
 		ret := f.receivePacket(e.ctx, e.packet)
-		if ret == errorAgain {
-			return out, nil
-		}
-		if ret == errorEOF {
+		if ret == errorAgain || ret == errorEOF {
 			return out, nil
 		}
 		if ret < 0 {
@@ -294,10 +327,6 @@ func (e *H264Encoder) Close() {
 	f := e.ff
 	if f == nil {
 		return
-	}
-	if e.scaler != 0 {
-		f.scaleFree(e.scaler)
-		e.scaler = 0
 	}
 	if e.frame != nil {
 		f.frameFree(&e.frame)
