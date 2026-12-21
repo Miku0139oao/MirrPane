@@ -228,6 +228,7 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 - Connection info: LAN address, current decoder, AirPlay version.
 - Updates: automatic new-version checks (can be turned off), get or skip a new version, check now (see section 9).
 - Recording: format (MP4 by default, H.264 + AAC; MKV for lossless PCM audio), quality (高 / 標準 / 精簡; affects re-encoded recordings only) and save location (defaults to `recordings\` in the program folder; **變更…** picks another folder, **恢復預設** restores the default, **開啟** opens the current folder; all apply to the next recording).
+- OBS output: the local native-quality FLV stream URL, **複製網址** and connection status (see 5.5).
 - Maintenance: open screenshots folder, program folder, clear trusted devices, reset pairing identity (every phone pairs again on its next connection).
 - Android mirroring: Keep the phone awake while connected (on by default; prevents the screen timeout from sleeping the phone while mirroring; the change applies to the next Android connection).
 
@@ -255,6 +256,19 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 
 - Volume and mute (M)
 - Anti-jitter buffer (needs restart): low latency / balanced / stable. Low latency reacts fastest, keeping about 50 ms queued on the device; it deepens itself automatically (up to 70 ms) if playback underruns or the device responds slowly, and relaxes back to 50 ms once playback stays clean. Stable absorbs Wi-Fi bursts with a larger buffer.
+
+### 5.5 OBS output (native quality)
+
+Capturing MirrPane with OBS's Window Capture or Display Capture gives OBS a scaled, re-encoded picture (possibly with the toolbar in it), which looks worse than the original stream. While mirroring, MirrPane therefore serves a **local HTTP-FLV live stream** that OBS reads through a Media Source and receives the same original H.264 bitstream and AAC audio as the mirror itself.
+
+- **URL**: Settings → General → OBS output shows the current URL (default `http://127.0.0.1:47821/live.flv`; **複製網址** copies it) and the connection status (waiting for OBS / OBS connected). Pass `--live-port` to the receiver to change the listening port; if the default port is taken, a free one is picked automatically, and Settings always shows the actual address.
+- **OBS setup**: start mirroring first (AirPlay or Android), then in OBS choose Sources → + → Media Source, untick **Local file**, paste the URL into **Input**, and optionally lower **Network Buffering** (for example 0–1 MB) for lower latency; the other options can stay at their defaults. OBS decodes it as a normal live stream and does not re-encode the picture again.
+- **Quality**: Android video and a stream started before AirPlay's first picture pass the **original H.264 through** without re-encoding, keeping the source resolution and quality. When OBS connects in the middle of an AirPlay stream, the decoded picture is re-encoded with the Windows Media Foundation H.264 encoder at the high quality target (the same as recording quality 高), at the stream's resolution. The AirPlay stream resolution follows Settings → Resolution (see the quality note in 5.3).
+- **Audio**: 48 kHz stereo PCM is encoded to AAC-LC at 192 kbps with the AAC encoder built into the FFmpeg runtime and muxed into the FLV alongside the video; AirPlay audio-only sessions work too.
+- **Only runs when needed**: with no OBS (or player) connected, MirrPane does no extra encoding or sending and costs no CPU; OBS starts playing from the next keyframe once connected (Android is asked to send a fresh keyframe immediately, so a resting phone appears at once), and the stream returns to idle when OBS stops or switches scenes.
+- **Multiple clients**: several connections can watch at once (for example OBS and VLC or ffplay); a slow client does not hold up the others, and one that falls too far behind is dropped and restarts from a keyframe.
+- **Loopback only**: it listens on `127.0.0.1` and rejects non-local requests, so other devices on the LAN cannot connect and no password is needed. OBS must run on the same computer as MirrPane.
+- **Recording at the same time**: OBS output and screen recording do not interfere; you can stream to OBS and record at once.
 
 ---
 
