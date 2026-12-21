@@ -457,25 +457,46 @@ func TestFakeSidecarChild(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 	// A "recording" file in dir makes the fake receiver report an active
 	// recording that /api/record/stop finishes; the finished record stays in
-	// /api/state, as the real receiver keeps it.
+	// /api/state, as the real receiver keeps it. A "convert" file reports a
+	// finished MP4 recording whose background conversion is still running; once
+	// the file is removed the conversion is done and /api/state reports the
+	// converted .mp4 with the next Seq.
 	recPath := filepath.Join(dir, "recordings", "MirrPane-fake.mkv")
+	mp4Path := filepath.Join(dir, "recordings", "MirrPane-fake.mp4")
 	recordingOn := func() bool {
 		_, err := os.Stat(filepath.Join(dir, "recording"))
+		return err == nil
+	}
+	convertingOn := func() bool {
+		_, err := os.Stat(filepath.Join(dir, "convert"))
 		return err == nil
 	}
 	var recMu sync.Mutex
 	recStopped := false
 	recSeq := uint64(0)
+	convSeen, convDone := false, false
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		recMu.Lock()
+		converting := convertingOn()
+		if converting {
+			convSeen = true
+		} else if convSeen && !convDone {
+			convDone = true
+			recSeq++
+		}
 		active := recordingOn() && !recStopped
 		seq := recSeq
+		done := convDone
 		recMu.Unlock()
 		var rec map[string]any
 		switch {
+		case converting:
+			rec = map[string]any{"converting": true, "path": mp4Path, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
 		case active:
 			rec = map[string]any{"active": true, "path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+		case done:
+			rec = map[string]any{"path": mp4Path, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
 		case seq > 0:
 			rec = map[string]any{"path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
 		default:

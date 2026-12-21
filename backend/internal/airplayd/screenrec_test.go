@@ -96,7 +96,7 @@ func TestScreenRecorderCapturesVideoAndAudio(t *testing.T) {
 	r, clock := newTestRecorder(t)
 	fx := loadRecordFixture(t)
 
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestScreenRecorderCapturesVideoAndAudio(t *testing.T) {
 	// A fresh Start after the clock moved gets a different file name; stopping
 	// before any sample leaves no file and explains why.
 	*clock = clock.Add(time.Second)
-	path2, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path2, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("second Start: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestScreenRecorderCapturesVideoAndAudio(t *testing.T) {
 
 func TestScreenRecorderAudioOnly(t *testing.T) {
 	r, clock := newTestRecorder(t)
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, audioOnly: true})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, audioOnly: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestScreenRecorderStopsWhenFormatChanges(t *testing.T) {
 	r, clock := newTestRecorder(t)
 	r.encoderAvailable = func() bool { return false }
 	fx := loadRecordFixture(t)
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestScreenRecorderStopsWhenFormatChanges(t *testing.T) {
 
 	// A configuration change before the first IDR is simply adopted.
 	*clock = clock.Add(time.Second)
-	if _, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true}); err != nil {
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true}); err != nil {
 		t.Fatalf("Start after format change: %v", err)
 	}
 	r.WriteVideo(newConfig, true)
@@ -287,7 +287,7 @@ func TestScreenRecorderStopsWhenFormatChanges(t *testing.T) {
 func TestSinkResetEndsRecording(t *testing.T) {
 	r, _ := newTestRecorder(t)
 	fx := loadRecordFixture(t)
-	if _, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true}); err != nil {
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	r.WriteVideo(fx.aus[0], true)
@@ -348,6 +348,9 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &started); err != nil || started.Path == "" {
 		t.Fatalf("start response = %q (%v)", body, err)
 	}
+	if filepath.Ext(started.Path) != ".mp4" {
+		t.Fatalf("default recording path = %q, want an .mp4", started.Path)
+	}
 	st := getState()
 	if st.Recording == nil || !st.Recording.Active || st.Recording.Path != started.Path {
 		t.Fatalf("active recording state = %+v", st.Recording)
@@ -399,6 +402,43 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	}
 	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
 		t.Fatalf("stop chosen-folder recording = %d %s", code, body)
+	}
+
+	// The format arrives in the same body: "mkv" keeps the lossless Matroska
+	// capture and is matched case-insensitively; an unknown format is refused
+	// before anything is armed.
+	code, body = doBody("/api/record/start", `{"format":"MKV"}`)
+	if code != http.StatusOK {
+		t.Fatalf("start with mkv = %d %s", code, body)
+	}
+	var mkvStart struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(body), &mkvStart); err != nil || filepath.Ext(mkvStart.Path) != ".mkv" {
+		t.Fatalf("mkv start response = %q (%v), want an .mkv path", body, err)
+	}
+	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
+		t.Fatalf("stop mkv recording = %d %s", code, body)
+	}
+	if code, body := doBody("/api/record/start", `{"format":"avi"}`); code != http.StatusConflict || !strings.Contains(body, "未知的錄影格式") {
+		t.Fatalf("start with unknown format = %d %s, want 409 naming the format rule", code, body)
+	}
+	if st := getState(); st.Recording == nil || st.Recording.Active {
+		t.Fatalf("refused format left a recording armed: %+v", st.Recording)
+	}
+
+	// The quality level travels in the same body; an unknown level is refused.
+	if code, body := doBody("/api/record/start", `{"format":"mkv","quality":"small"}`); code != http.StatusOK {
+		t.Fatalf("start with small quality = %d %s", code, body)
+	}
+	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
+		t.Fatalf("stop small-quality recording = %d %s", code, body)
+	}
+	if code, body := doBody("/api/record/start", `{"quality":"ultra"}`); code != http.StatusConflict || !strings.Contains(body, "未知的錄影品質") {
+		t.Fatalf("start with unknown quality = %d %s, want 409 naming the quality rule", code, body)
+	}
+	if st := getState(); st.Recording == nil || st.Recording.Active {
+		t.Fatalf("refused quality left a recording armed: %+v", st.Recording)
 	}
 
 	// A malformed body is a bad request, and a relative folder is refused by
@@ -584,7 +624,7 @@ func TestScreenRecorderAirPlayStartsFromCachedConfig(t *testing.T) {
 	*clock = clock.Add(33 * time.Millisecond)
 	r.WriteVideo(fx.aus[1], true)
 
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: false})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: false})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -618,7 +658,7 @@ func TestScreenRecorderResetStreamForgetsCachedConfig(t *testing.T) {
 	fx := loadRecordFixture(t)
 	r.WriteVideo(fx.aus[0], true) // learn the configuration while idle
 	r.ResetStream()
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -641,7 +681,7 @@ func TestScreenRecorderResetStreamForgetsCachedConfig(t *testing.T) {
 func TestScreenRecorderTickFlushesQuietSource(t *testing.T) {
 	r, clock := newTestRecorder(t)
 	fx := loadRecordFixture(t)
-	path, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: false})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: false})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -674,7 +714,7 @@ func TestScreenRecorderTickFlushesQuietSource(t *testing.T) {
 func TestScreenRecorderAudioFollowsWallClock(t *testing.T) {
 	r, clock := newTestRecorder(t)
 	fx := loadRecordFixture(t)
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -706,7 +746,7 @@ func TestScreenRecorderAudioFollowsWallClock(t *testing.T) {
 func TestScreenRecorderStopSourceOwnership(t *testing.T) {
 	r, clock := newTestRecorder(t)
 	fx := loadRecordFixture(t)
-	if _, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: false}); err != nil {
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: false}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	r.WriteVideo(fx.aus[0], true)
@@ -726,11 +766,46 @@ func TestScreenRecorderStopSourceOwnership(t *testing.T) {
 // would own.
 func TestScreenRecorderStartRequiresKnownSource(t *testing.T) {
 	r, _ := newTestRecorder(t)
-	if _, err := r.Start(recordOptions{withAudio: true}); err == nil {
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, withAudio: true}); err == nil {
 		t.Fatal("Start accepted an empty source")
 	}
 	if st := r.Status(); st.Active {
 		t.Fatalf("a refused Start armed the recorder: %+v", st)
+	}
+}
+
+// The recording quality level selects the H.264 quality target used when the
+// receiver re-encodes a mid-stream AirPlay recording; passthrough recordings
+// ignore it, and an unknown level is refused before anything is armed.
+func TestScreenRecorderStartQuality(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"", 90},
+		{recordQualityHigh, 90},
+		{recordQualityStandard, 75},
+		{recordQualitySmall, 50},
+	} {
+		if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, quality: tc.name}); err != nil {
+			t.Fatalf("Start quality %q: %v", tc.name, err)
+		}
+		if r.quality != tc.want {
+			t.Fatalf("quality %q -> %d, want %d", tc.name, r.quality, tc.want)
+		}
+		if err := r.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if r.quality != 0 {
+			t.Fatalf("quality survived Stop: %d", r.quality)
+		}
+	}
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, quality: "ultra"}); err == nil || !strings.Contains(err.Error(), "未知的錄影品質") {
+		t.Fatalf("Start with unknown quality: %v", err)
+	}
+	if st := r.Status(); st.Active {
+		t.Fatalf("refused quality armed the recorder: %+v", st)
 	}
 }
 
@@ -744,7 +819,7 @@ func TestScreenRecorderTickerFlushesQuietSource(t *testing.T) {
 	clock.Store(time.Unix(1700000000, 0).UnixNano())
 	r.now = func() time.Time { return time.Unix(0, clock.Load()) }
 	r.tickEvery = 5 * time.Millisecond
-	path, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: false})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: false})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -823,7 +898,7 @@ func TestScreenRecorderAirPlayMidStreamEncodes(t *testing.T) {
 	fx := loadRecordFixture(t)
 	r.WriteVideo(fx.aus[0], true) // the stream's opening IDR passed while idle
 
-	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -897,7 +972,7 @@ func TestScreenRecorderEncodeStopsOnFormatChange(t *testing.T) {
 	t.Run("picture size", func(t *testing.T) {
 		r, clock := newTestRecorder(t)
 		r.WriteVideo(fx.aus[0], true)
-		path, err := r.Start(recordOptions{source: recordSourceAirPlay})
+		path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay})
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
@@ -919,7 +994,7 @@ func TestScreenRecorderEncodeStopsOnFormatChange(t *testing.T) {
 	t.Run("stream parameter sets", func(t *testing.T) {
 		r, clock := newTestRecorder(t)
 		r.WriteVideo(fx.aus[0], true)
-		path, err := r.Start(recordOptions{source: recordSourceAirPlay})
+		path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay})
 		if err != nil {
 			t.Fatalf("Start: %v", err)
 		}
@@ -943,7 +1018,7 @@ func TestScreenRecorderCustomDirectory(t *testing.T) {
 	r, clock := newTestRecorder(t)
 	fx := loadRecordFixture(t)
 	dir := filepath.Join(t.TempDir(), "nested", "clips")
-	path, err := r.Start(recordOptions{source: recordSourceAndroid, dir: dir})
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, dir: dir})
 	if err != nil {
 		t.Fatalf("Start with dir: %v", err)
 	}
@@ -961,11 +1036,11 @@ func TestScreenRecorderCustomDirectory(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("recording not in the chosen folder: %v", err)
 	}
-	if _, err := r.Start(recordOptions{source: recordSourceAndroid, dir: filepath.Join("relative", "clips")}); err == nil {
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, dir: filepath.Join("relative", "clips")}); err == nil {
 		t.Fatal("Start accepted a relative recording folder")
 	}
 	*clock = clock.Add(time.Second)
-	path2, err := r.Start(recordOptions{source: recordSourceAndroid})
+	path2, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid})
 	if err != nil {
 		t.Fatalf("Start with default dir: %v", err)
 	}

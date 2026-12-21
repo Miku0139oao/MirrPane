@@ -37,12 +37,12 @@ const (
 	// published as an immutable release in this repository. Packaging
 	// cross-checks the dated ABI build ID against assetName and releaseTag.
 	// Update with the decode layouts.
-	buildID     = "N-129166-gae9f4540cb-20261222"
-	releaseTag  = "ffmpeg-runtime-ae9f4540cb-20261222"
+	buildID     = "N-129166-gae9f4540cb-20261223"
+	releaseTag  = "ffmpeg-runtime-ae9f4540cb-20261223"
 	releaseURL  = "https://api.github.com/repos/Miku0139oao/MirrPane/releases/tags/" + releaseTag
-	assetName   = "MirrPane-ffmpeg-N-129166-gae9f4540cb-20261222-win64.zip"
+	assetName   = "MirrPane-ffmpeg-N-129166-gae9f4540cb-20261223-win64.zip"
 	assetURL    = "https://github.com/Miku0139oao/MirrPane/releases/download/" + releaseTag + "/" + assetName
-	assetSHA256 = "ed805bcd4f1d79d3c6667ee7a6b107bb875c46fa880461e945f85146ed5ec1dd"
+	assetSHA256 = "85ea358948ccb072c6359af87b762355885227c83cadc6bcfb0cce2cfbb3dda7"
 	maxArchive  = 512 << 20
 
 	// manifestName records the SHA-256 of every extracted file. A cache entry

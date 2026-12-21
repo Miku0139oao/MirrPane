@@ -56,11 +56,12 @@ func TestEqualRecordingStateSecondGranularity(t *testing.T) {
 		t.Fatal("the elapsed clock crossing a second did not rebuild the window")
 	}
 	for name, mutate := range map[string]func(*RecordingState){
-		"active": func(r *RecordingState) { r.Active = false },
-		"path":   func(r *RecordingState) { r.Path = "other.mkv" },
-		"bytes":  func(r *RecordingState) { r.Bytes = 101 },
-		"note":   func(r *RecordingState) { r.Note = "沒有收到可錄製的內容" },
-		"seq":    func(r *RecordingState) { r.Seq = 3 },
+		"active":     func(r *RecordingState) { r.Active = false },
+		"converting": func(r *RecordingState) { r.Converting = true },
+		"path":       func(r *RecordingState) { r.Path = "other.mkv" },
+		"bytes":      func(r *RecordingState) { r.Bytes = 101 },
+		"note":       func(r *RecordingState) { r.Note = "沒有收到可錄製的內容" },
+		"seq":        func(r *RecordingState) { r.Seq = 3 },
 	} {
 		changed := *rec
 		mutate(&changed)
@@ -136,6 +137,90 @@ func TestRecordBadgeAndToolbarButton(t *testing.T) {
 	view.Frame()
 	if !view.HasText("REC 1:01:01") {
 		t.Fatalf("an hourly recording clock rendered wrong: %v", view.Texts())
+	}
+	if !view.HasText("1:01:01") {
+		t.Fatalf("an active recording toolbar pill lost its elapsed clock: %v", view.Texts())
+	}
+	if !view.HasText("2 KiB") || !view.HasText(filepath.Base(recPath)) {
+		t.Fatalf("an active recording badge lost size or filename: %v", view.Texts())
+	}
+
+	// Compact windows keep the REC clock and file size while omitting the
+	// filename row so the badge stays small over the picture.
+	view.SetSize(640, 420)
+	view.Frame()
+	if !view.HasText("REC 1:01:01") || !view.HasText("2 KiB") {
+		t.Fatalf("compact recording badge lost clock or size: %v", view.Texts())
+	}
+	if view.HasText(filepath.Base(recPath)) {
+		t.Fatalf("compact recording badge should omit the filename row: %v", view.Texts())
+	}
+}
+
+// While recording, the expanded live-rec pill keeps the toolbar height steady
+// and Android still folds navigation into More instead of squeezing the meta
+// line or device name.
+func TestRecordingPillHeightAndAndroidFold(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	a.barVisible = true
+	a.prefs.BarHideSeconds = 0
+	base := recordTestBase()
+	base.Sender = "Pixel 9 Pro XL"
+	base.Android.Device = base.Sender
+	base.Android.Audio = false
+	base.Android.DisplayOff = true
+	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261222-030112.mp4")
+
+	a.applySnapshot(recordSnap(base, &RecordingState{}))
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+	idleBtn, ok := view.AccessByRole(ui.RoleButton, "開始錄影 (Ctrl+R)")
+	if !ok {
+		t.Fatalf("idle Android bar lost record button: %v", view.Texts())
+	}
+
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 3661000, Bytes: 5 << 20}))
+	view.Frame()
+	recBtn, ok := view.AccessByRole(ui.RoleButton, "停止錄影 (Ctrl+R)")
+	if !ok {
+		t.Fatalf("active Android bar lost stop pill: %v", view.Texts())
+	}
+	if recBtn.Bounds.H < 28 || recBtn.Bounds.H != idleBtn.Bounds.H {
+		t.Fatalf("recording pill height = %.1f, want %.1f (>= 28)", recBtn.Bounds.H, idleBtn.Bounds.H)
+	}
+	if !view.HasText("1:01:01") || !view.HasText("REC 1:01:01") || !view.HasText("5.0 MiB") {
+		t.Fatalf("active recording lost clock or size: %v", view.Texts())
+	}
+
+	// Just wide enough for idle wide Android, too tight once the 1:01:01 pill
+	// expands: Android must fold into More rather than truncating the meta line.
+	meta := "1080x2400 · 60 fps · Android · 無音訊 · 熄屏"
+	measure := func(text, font string, size float32, weight int) float32 {
+		var w float32
+		mv := ui.NewTester(func(c *ui.Context) {
+			w, _ = c.MeasureText(0, ui.Span{Text: text, Font: font, Size: size, Weight: weight})
+			ui.Text(c, "x")
+		}, 400, 300)
+		mv.Frame()
+		return w
+	}
+	senderNat := measure(base.Sender, fontText, 13.5, 600)
+	metaNat := measure(meta, fontMono, 12.5, 0)
+	sepW := measure("·", fontText, 12.5, 0) + 6
+	idleWideMin := int(barRestWideAndroid+min(senderNat, 160)+sepW+6+min(metaNat, 340)) + 29
+	view.SetSize(idleWideMin, 800)
+	view.Frame()
+	if _, ok := view.AccessByRole(ui.RoleMenuButton, "更多"); !ok {
+		t.Fatalf("%d DIP: recording pill did not fold Android nav into More", idleWideMin)
+	}
+	metaRect, ok := view.Find(meta)
+	if !ok || metaRect.W < min(metaNat, 340)-1 {
+		t.Fatalf("%d DIP: meta line squeezed while recording: ok=%v rect=%+v natural=%.1f", idleWideMin, ok, metaRect, metaNat)
+	}
+	if !view.HasText("REC 1:01:01") || !view.HasText("5.0 MiB") {
+		t.Fatalf("%d DIP: folded recording lost persistent badge: %v", idleWideMin, view.Texts())
 	}
 }
 
@@ -380,7 +465,7 @@ func TestSidecarRecordRequests(t *testing.T) {
 	s.baseURL = srv.URL
 	s.mu.Unlock()
 
-	path, err := s.StartRecording("")
+	path, err := s.StartRecording("", "", "")
 	if err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
@@ -391,8 +476,21 @@ func TestSidecarRecordRequests(t *testing.T) {
 		t.Fatalf("StopRecording: %v", err)
 	}
 	// A folder chosen in the settings travels in the JSON body.
-	if _, err := s.StartRecording(`D:\rec`); err != nil {
+	if _, err := s.StartRecording(`D:\rec`, "", ""); err != nil {
 		t.Fatalf("StartRecording with folder: %v", err)
+	}
+	// The chosen format and quality travel beside the folder; any subset is fine.
+	if _, err := s.StartRecording(`D:\rec`, "mkv", ""); err != nil {
+		t.Fatalf("StartRecording with folder and format: %v", err)
+	}
+	if _, err := s.StartRecording("", "mp4", ""); err != nil {
+		t.Fatalf("StartRecording with format: %v", err)
+	}
+	if _, err := s.StartRecording("", "", "standard"); err != nil {
+		t.Fatalf("StartRecording with quality: %v", err)
+	}
+	if _, err := s.StartRecording(`D:\rec`, "mp4", "small"); err != nil {
+		t.Fatalf("StartRecording with folder, format and quality: %v", err)
 	}
 
 	// A receiver refusal reaches the caller as the receiver's message.
@@ -405,19 +503,23 @@ func TestSidecarRecordRequests(t *testing.T) {
 	mu.Lock()
 	status, reply = http.StatusOK, `{}`
 	mu.Unlock()
-	if _, err := s.StartRecording(""); err == nil {
+	if _, err := s.StartRecording("", "", ""); err == nil {
 		t.Fatal("StartRecording accepted a response without a path")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 5 {
-		t.Fatalf("sidecar made %d record calls, want 5: %+v", len(calls), calls)
+	if len(calls) != 9 {
+		t.Fatalf("sidecar made %d record calls, want 9: %+v", len(calls), calls)
 	}
 	for i, want := range []call{
 		{http.MethodPost, "/api/record/start", ""},
 		{http.MethodPost, "/api/record/stop", ""},
 		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec"}`},
+		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mkv"}`},
+		{http.MethodPost, "/api/record/start", `{"format":"mp4"}`},
+		{http.MethodPost, "/api/record/start", `{"quality":"standard"}`},
+		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mp4","quality":"small"}`},
 		{http.MethodPost, "/api/record/stop", ""},
 		{http.MethodPost, "/api/record/start", ""},
 	} {
@@ -513,9 +615,9 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantBody, _ := json.Marshal(map[string]string{"dir": chosenDir})
+	wantBody, _ := json.Marshal(map[string]string{"dir": chosenDir, "format": "mp4", "quality": "high"})
 	if calls[0] != (call{http.MethodPost, "/api/record/start", string(wantBody)}) {
-		t.Fatalf("first record call = %+v, want POST /api/record/start with dir %s", calls[0], wantBody)
+		t.Fatalf("first record call = %+v, want POST /api/record/start with dir+format+quality %s", calls[0], wantBody)
 	}
 	if calls[1] != (call{http.MethodPost, "/api/record/stop", ""}) {
 		t.Fatalf("second record call = %+v, want POST /api/record/stop", calls[1])
@@ -530,20 +632,27 @@ func TestRecordBadgePassesPointerThrough(t *testing.T) {
 	a.prefs.BarHideSeconds = 0
 	a.barVisible = true
 	a.fullscreen = false
+	// The REC pill is a read-out like the HUD: IgnoreInput must keep the whole
+	// badge — dot, clock, size and filename — out of hit-testing, so a double
+	// click over any part still reaches the picture and toggles fullscreen.
 	base := *a.snap.State
 	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
-	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 5000}))
+	a.applySnapshot(recordSnap(base, &RecordingState{Active: true, Path: recPath, ElapsedMs: 5000, Bytes: 4096}))
 	view.Frame()
-	badge, ok := view.Find("REC 0:05")
-	if !ok {
-		t.Fatalf("REC badge missing: %v", view.Texts())
-	}
-	bx, by := badge.X+badge.W/2, badge.Y+badge.H/2
-	view.Move(bx, by)
-	view.ClickAt(bx, by)
-	view.ClickAt(bx, by)
-	if !a.fullscreen {
-		t.Fatalf("double-clicking the REC badge at (%.0f,%.0f) did not toggle fullscreen", bx, by)
+	for _, part := range []string{"REC 0:05", "4 KiB", "MirrPane-20261221-120000.mkv"} {
+		a.fullscreen = false
+		view.Frame()
+		rect, ok := view.Find(part)
+		if !ok {
+			t.Fatalf("REC badge part %q missing: %v", part, view.Texts())
+		}
+		bx, by := rect.X+rect.W/2, rect.Y+rect.H/2
+		view.Move(bx, by)
+		view.ClickAt(bx, by)
+		view.ClickAt(bx, by)
+		if !a.fullscreen {
+			t.Fatalf("double-clicking the REC badge %q at (%.0f,%.0f) did not toggle fullscreen", part, bx, by)
+		}
 	}
 }
 

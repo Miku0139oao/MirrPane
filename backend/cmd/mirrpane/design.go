@@ -209,6 +209,7 @@ var icons = struct {
 	phone, backArrow, homeIcon, recents, androidNav *ui.SVG
 	screenOff                                       *ui.SVG
 	record, recordStop                              *ui.SVG
+	hide                                            *ui.SVG
 	help                                            *ui.SVG
 }{
 	volume:     svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M17.8 6.6a8 8 0 0 1 0 10.8"/>`),
@@ -246,7 +247,9 @@ var icons = struct {
 	// Recording: a dot to start, a stopped square while recording.
 	record:     svgIcon(`<circle cx="12" cy="12" r="8.4"/><circle cx="12" cy="12" r="4.2" fill="currentColor" stroke="none"/>`),
 	recordStop: svgIcon(`<circle cx="12" cy="12" r="8.4"/><rect x="8.4" y="8.4" width="7.2" height="7.2" rx="1.3" fill="currentColor" stroke="none"/>`),
-	help:       svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
+	// An eye struck through: hides the toolbar.
+	hide: svgIcon(`<path d="M3.5 12s3.2-6 8.5-6 8.5 6 8.5 6-3.2 6-8.5 6-8.5-6-8.5-6z"/><circle cx="12" cy="12" r="2.7"/><path d="M4.4 4.4l15.2 15.2"/>`),
+	help: svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
 }
 
 // ---------- shared building blocks ----------

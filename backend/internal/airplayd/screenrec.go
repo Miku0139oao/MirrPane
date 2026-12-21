@@ -24,6 +24,39 @@ const (
 	recordSourceAndroid = "android"
 )
 
+// Recording formats. A recording is always captured to Matroska first (the
+// writer is crash-safe and the PCM soundtrack is lossless); with the MP4
+// format the finished file is converted to MP4 — H.264 copied unchanged, PCM
+// encoded to AAC — and the Matroska file removed. An empty format means MP4.
+const (
+	recordFormatMP4 = "mp4"
+	recordFormatMKV = "mkv"
+)
+
+// Recording quality levels for recordings the receiver re-encodes (an AirPlay
+// recording started mid-stream; passthrough recordings copy the source stream
+// unchanged and ignore this). Each maps onto the Media Foundation H.264
+// encoder's quality target (0-100).
+const (
+	recordQualityHigh     = "high"     // 90, the default
+	recordQualityStandard = "standard" // 75, the original fixed target
+	recordQualitySmall    = "small"    // 50, smaller files
+)
+
+// recordQualityTarget maps a quality level name onto the Media Foundation
+// encoder's quality target. An empty name picks high, the product default.
+func recordQualityTarget(name string) (int, bool) {
+	switch name {
+	case "", recordQualityHigh:
+		return 90, true
+	case recordQualityStandard:
+		return 75, true
+	case recordQualitySmall:
+		return 50, true
+	}
+	return 0, false
+}
+
 // recordTickInterval is how often an open recording's writer is told the wall
 // clock moved, so queued blocks and the current cluster reach the file even
 // when the source sends nothing.
@@ -35,12 +68,16 @@ const recordTickInterval = 500 * time.Millisecond
 // save, and Seq counts finished recordings so the UI announces each ending
 // exactly once.
 type apiRecording struct {
-	Active    bool   `json:"active"`
-	Path      string `json:"path,omitempty"`
-	ElapsedMs int64  `json:"elapsedMs,omitempty"`
-	Bytes     uint64 `json:"bytes,omitempty"`
-	Note      string `json:"note,omitempty"`
-	Seq       uint64 `json:"seq,omitempty"`
+	Active bool `json:"active"`
+	// Converting is true after an MP4 recording stopped while the Matroska
+	// capture is still being converted: Path names the MP4 being written and
+	// Seq advances once the conversion finishes.
+	Converting bool   `json:"converting,omitempty"`
+	Path       string `json:"path,omitempty"`
+	ElapsedMs  int64  `json:"elapsedMs,omitempty"`
+	Bytes      uint64 `json:"bytes,omitempty"`
+	Note       string `json:"note,omitempty"`
+	Seq        uint64 `json:"seq,omitempty"`
 }
 
 type recordOptions struct {
@@ -50,6 +87,12 @@ type recordOptions struct {
 	// dir is the destination folder chosen in the settings; empty uses the
 	// default recordings folder beside the program.
 	dir string
+	// format is recordFormatMP4 (the default when empty) or recordFormatMKV.
+	format string
+	// quality is recordQualityHigh (the default when empty),
+	// recordQualityStandard or recordQualitySmall: the H.264 quality target
+	// for recordings the receiver re-encodes.
+	quality string
 }
 
 // screenRecorder captures the mirrored stream into an MKV file. Android
@@ -87,12 +130,15 @@ type screenRecorder struct {
 	// encoder; tests replace it to exercise the passthrough fallback.
 	encoderAvailable func() bool
 
-	path      string
+	path      string // final recording path reported to the user
+	workPath  string // where the Matroska writer writes (== path for MKV)
+	format    string // recordFormatMP4 or recordFormatMKV
 	source    string
 	audioOnly bool
 	withAudio bool
 	encode    bool // recording decoded pictures through the H.264 encoder
 	enc       *decode.H264Encoder
+	quality   int // H.264 quality target (0-100) for the re-encoding path
 	picW      int
 	picH      int
 	started   time.Time
@@ -108,6 +154,18 @@ type screenRecorder struct {
 	tickStop  chan struct{}
 	tickEvery time.Duration
 
+	// MP4 conversion of a finished Matroska recording runs in the background;
+	// Status reports it as Converting until it completes.
+	converting       bool
+	convertPath      string
+	convertElapsedMs int64
+	convertBytes     uint64
+	convertNote      string
+	convertWG        sync.WaitGroup
+	// convertFn turns the finished Matroska file into the MP4 file; tests
+	// replace it to observe or fail the conversion.
+	convertFn func(mkvPath, mp4Path string) (record.Stats, error)
+
 	lastPath      string
 	lastElapsedMs int64
 	lastBytes     uint64
@@ -119,7 +177,8 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval, encoderAvailable: decode.H264EncoderAvailable}
+	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval,
+		encoderAvailable: decode.H264EncoderAvailable, convertFn: convertRecordingToMP4}
 }
 
 // Start arms a recording into a new timestamped file under the recordings
@@ -131,14 +190,32 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 // need the sender to repeat its SPS/PPS. An AirPlay recording armed after the
 // stream's opening keyframe cannot wait for another one (iOS only sends it on
 // rotation) and encodes the decoded pictures instead.
+//
+// With the MP4 format (the default) Start returns the .mp4 path the recording
+// will be saved as; the capture itself is written to a .mkv file of the same
+// name and converted when it stops.
 func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.active.Load() {
 		return "", errors.New("已在錄影中")
 	}
+	if r.converting {
+		return "", errors.New("上一段錄影正在轉換為 MP4，請稍候")
+	}
 	if opt.source != recordSourceAirPlay && opt.source != recordSourceAndroid {
 		return "", errors.New("未知的錄影來源")
+	}
+	format := opt.format
+	if format == "" {
+		format = recordFormatMP4
+	}
+	if format != recordFormatMP4 && format != recordFormatMKV {
+		return "", errors.New("未知的錄影格式")
+	}
+	quality, ok := recordQualityTarget(opt.quality)
+	if !ok {
+		return "", errors.New("未知的錄影品質")
 	}
 	if opt.audioOnly {
 		opt.withAudio = true
@@ -155,32 +232,21 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	}
 	start := r.now()
 	stamp := start.Format("20060102-150405")
-	stem := filepath.Join(dir, "MirrPane-"+stamp)
-	path := stem + ".mkv"
-	for i := 2; ; i++ {
-		_, err := os.Stat(path)
-		if err == nil {
-			if i > 9999 {
-				return "", errors.New("無法建立錄影檔：同名檔案過多")
-			}
-			path = fmt.Sprintf("%s-%d.mkv", stem, i)
-			continue
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			// Anything but "free name" (a permission error, a directory with
-			// the file's name, an invalid path) will not clear by retrying.
-			return "", fmt.Errorf("無法檢查錄影檔：%w", err)
-		}
-		break
+	path, workPath, err := freeRecordingPath(filepath.Join(dir, "MirrPane-"+stamp), format)
+	if err != nil {
+		return "", err
 	}
 
 	r.path = path
+	r.workPath = workPath
+	r.format = format
 	r.source = opt.source
 	r.audioOnly = opt.audioOnly
 	r.withAudio = opt.withAudio
 	r.encode = !opt.audioOnly && opt.source == recordSourceAirPlay && r.streamPictures > 0 &&
 		r.encoderAvailable != nil && r.encoderAvailable()
 	r.enc = nil
+	r.quality = quality
 	r.picW, r.picH = 0, 0
 	r.started = start
 	r.base = time.Time{}
@@ -193,10 +259,59 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	if opt.audioOnly {
 		mode = "audio-only"
 	} else if r.encode {
-		mode = "encode"
+		mode = fmt.Sprintf("encode q%d", r.quality)
 	}
-	r.log.Printf("record: armed %s (%s, %s)", path, opt.source, mode)
+	r.log.Printf("record: armed %s (%s, %s, %s)", path, opt.source, mode, format)
 	return path, nil
+}
+
+// freeRecordingPath picks the first free file name for a recording with the
+// given stem. An MP4 recording also needs its Matroska work file free, so
+// neither name collides with an existing file.
+func freeRecordingPath(stem, format string) (path, workPath string, err error) {
+	for i := 1; i <= 9999; i++ {
+		suffix := ""
+		if i > 1 {
+			suffix = fmt.Sprintf("-%d", i)
+		}
+		path = stem + suffix + "." + format
+		workPath = path
+		if format == recordFormatMP4 {
+			workPath = stem + suffix + ".mkv"
+		}
+		pathFree, err := recordingPathFree(path)
+		if err != nil {
+			return "", "", err
+		}
+		if !pathFree {
+			continue
+		}
+		if workPath != path {
+			workFree, err := recordingPathFree(workPath)
+			if err != nil {
+				return "", "", err
+			}
+			if !workFree {
+				continue
+			}
+		}
+		return path, workPath, nil
+	}
+	return "", "", errors.New("無法建立錄影檔：同名檔案過多")
+}
+
+// recordingPathFree reports whether path does not exist yet. Anything but
+// "free name" (a permission error, a directory with the file's name, an
+// invalid path) will not clear by retrying and is returned as an error.
+func recordingPathFree(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	return false, fmt.Errorf("無法檢查錄影檔：%w", err)
 }
 
 // Status reports the current or most recently finished recording.
@@ -213,6 +328,15 @@ func (r *screenRecorder) Status() apiRecording {
 			written = r.writer.Bytes()
 		}
 		return apiRecording{Active: true, Path: r.path, ElapsedMs: elapsed, Bytes: written, Seq: r.seq}
+	}
+	if r.converting {
+		return apiRecording{
+			Converting: true,
+			Path:       r.convertPath,
+			ElapsedMs:  r.convertElapsedMs,
+			Bytes:      r.convertBytes,
+			Seq:        r.seq,
+		}
 	}
 	return apiRecording{
 		Path:      r.lastPath,
@@ -271,7 +395,7 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		if !keyframe || r.cfg == nil {
 			return // wait for an IDR with a complete decoder configuration
 		}
-		writer, err := record.NewWriter(r.path, &record.VideoSpec{
+		writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
 			Width:  r.cfg.Width,
 			Height: r.cfg.Height,
 			AvcC:   r.cfg.AvcC,
@@ -369,7 +493,7 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 			Height:    frame.Height,
 			Format:    frame.Format,
 			FrameRate: 60,
-			Quality:   75,
+			Quality:   r.quality,
 		})
 		if err != nil {
 			r.stopLocked("無法建立 H.264 編碼器：" + err.Error())
@@ -383,7 +507,7 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 			r.stopLocked("無法讀取 H.264 編碼器設定：" + err.Error())
 			return
 		}
-		writer, err := record.NewWriter(r.path, &record.VideoSpec{
+		writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
 			Width:  cfg.Width,
 			Height: cfg.Height,
 			AvcC:   cfg.AvcC,
@@ -459,7 +583,7 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 
 	if r.audioOnly {
 		if r.writer == nil {
-			writer, err := record.NewWriter(r.path, nil, true)
+			writer, err := record.NewWriter(r.workPath, nil, true)
 			if err != nil {
 				r.stopLocked("無法建立錄影檔：" + err.Error())
 				return
@@ -594,13 +718,16 @@ func (r *screenRecorder) ResetStream() {
 	r.streamPictures = 0
 }
 
-// Close finalizes an active recording during orderly process shutdown.
+// Close finalizes an active recording during orderly process shutdown and
+// waits for an MP4 conversion already under way so the file is complete.
 func (r *screenRecorder) Close() {
 	r.StopAuto("")
+	r.convertWG.Wait()
 }
 
 // stopLocked finalizes the open file, records the outcome and disarms. The
-// caller holds r.mu.
+// caller holds r.mu. An MP4 recording hands the finished Matroska file to a
+// background conversion; Seq advances once the conversion finishes.
 func (r *screenRecorder) stopLocked(note string) {
 	if !r.active.Load() {
 		return
@@ -640,9 +767,9 @@ func (r *screenRecorder) stopLocked(note string) {
 			}
 		}
 		if stats.Blocks > 0 {
-			savedPath = r.path
+			savedPath = r.workPath
 			savedBytes = stats.Bytes
-			if info, statErr := os.Stat(r.path); statErr == nil {
+			if info, statErr := os.Stat(r.workPath); statErr == nil {
 				savedBytes = uint64(info.Size())
 			}
 			if stats.DurationMs > 0 {
@@ -650,36 +777,85 @@ func (r *screenRecorder) stopLocked(note string) {
 			}
 		} else {
 			// No block ever reached the file: do not leave a header-only stub.
-			_ = os.Remove(r.path)
+			_ = os.Remove(r.workPath)
 		}
 	}
-	if savedPath == "" && note == "" {
-		note = "沒有收到可錄製的內容"
-	}
 
-	r.lastPath = savedPath
-	r.lastBytes = savedBytes
-	r.lastElapsedMs = elapsed
-	r.lastNote = note
-	r.seq++
-	if savedPath != "" {
-		r.log.Printf("record: saved %s (%d ms, %d bytes)", savedPath, elapsed, savedBytes)
-	} else {
-		r.log.Printf("record: ended without a file (%s)", note)
-	}
-
+	format, finalPath := r.format, r.path
 	// Drop the per-recording state so nothing leaks into the next one. The
 	// cached stream configuration stays: the stream that fed this recording
 	// is still live and the next recording reuses it.
 	r.path = ""
+	r.workPath = ""
+	r.format = ""
 	r.source = ""
 	r.audioOnly = false
 	r.withAudio = false
 	r.encode = false
+	r.quality = 0
 	r.picW, r.picH = 0, 0
 	r.started = time.Time{}
 	r.base = time.Time{}
 	r.cfg = nil
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
+
+	if savedPath != "" && format == recordFormatMP4 {
+		r.converting = true
+		r.convertPath = finalPath
+		r.convertElapsedMs = elapsed
+		r.convertBytes = savedBytes
+		r.convertNote = note
+		r.convertWG.Add(1)
+		go r.convertRecording(savedPath, finalPath, savedBytes, elapsed, note)
+		r.log.Printf("record: converting %s to MP4", finalPath)
+		return
+	}
+	if savedPath == "" && note == "" {
+		note = "沒有收到可錄製的內容"
+	}
+	r.recordSavedLocked(savedPath, savedBytes, elapsed, note)
+}
+
+// convertRecording runs the background MP4 conversion of a finished
+// Matroska recording and publishes the result.
+func (r *screenRecorder) convertRecording(mkvPath, mp4Path string, mkvBytes uint64, mkvElapsedMs int64, note string) {
+	defer r.convertWG.Done()
+	convert := r.convertFn
+	if convert == nil {
+		convert = convertRecordingToMP4
+	}
+	stats, err := convert(mkvPath, mp4Path)
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.converting = false
+	if err != nil {
+		// Keep the Matroska recording: the user still gets a playable file.
+		if note != "" {
+			note += "；"
+		}
+		r.recordSavedLocked(mkvPath, mkvBytes, mkvElapsedMs, note+"無法轉換為 MP4："+err.Error())
+		return
+	}
+	if removeErr := os.Remove(mkvPath); removeErr != nil {
+		r.log.Printf("record: could not remove %s after conversion: %v", mkvPath, removeErr)
+	}
+	r.recordSavedLocked(mp4Path, stats.Bytes, stats.DurationMs, note)
+}
+
+// recordSavedLocked publishes a finished recording: the file the user gets,
+// its size and duration, any note, and the sequence number that makes the UI
+// announce it once. The caller holds r.mu.
+func (r *screenRecorder) recordSavedLocked(path string, bytes uint64, elapsedMs int64, note string) {
+	r.lastPath = path
+	r.lastBytes = bytes
+	r.lastElapsedMs = elapsedMs
+	r.lastNote = note
+	r.seq++
+	if path != "" {
+		r.log.Printf("record: saved %s (%d ms, %d bytes)", path, elapsedMs, bytes)
+	} else {
+		r.log.Printf("record: ended without a file (%s)", note)
+	}
 }

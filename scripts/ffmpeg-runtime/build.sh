@@ -1,7 +1,8 @@
 # Builds the pinned minimal FFmpeg shared runtime that MirrPane loads:
 # H.264 decode (D3D11VA hardware and software fallback), the H.264 parser, AAC
 # decode, the Media Foundation H.264 encoder (h264_mf, used to record an
-# AirPlay stream that cannot start from a keyframe), swscale and swresample.
+# AirPlay stream that cannot start from a keyframe), the native AAC encoder
+# (recording MP4 audio), swscale and swresample.
 # No other codecs, filters, programs or network components are compiled in,
 # which keeps the four DLLs at ~6 MB instead of the ~129 MB of a full build.
 #
@@ -45,7 +46,7 @@ fi
   --disable-avdevice --disable-avfilter --disable-avformat \
   --enable-d3d11va --enable-decoder=h264 --enable-decoder=aac --enable-parser=h264 \
   --enable-hwaccel=h264_d3d11va --enable-hwaccel=h264_d3d11va2 \
-  --enable-mediafoundation --enable-encoder=h264_mf \
+  --enable-mediafoundation --enable-encoder=h264_mf --enable-encoder=aac \
   --enable-shared --disable-static --enable-w32threads \
   --extra-ldflags=-static-libgcc
 
@@ -67,6 +68,12 @@ fi
 # Recording an AirPlay stream mid-GOP re-encodes through h264_mf.
 if ! grep -q '^#define CONFIG_H264_MF_ENCODER 1$' config_components.h; then
   echo "h264_mf encoder is not enabled" >&2
+  exit 1
+fi
+
+# MP4 recordings encode their PCM soundtrack to AAC with the native encoder.
+if ! grep -q '^#define CONFIG_AAC_ENCODER 1$' config_components.h; then
+  echo "native AAC encoder is not enabled" >&2
   exit 1
 fi
 

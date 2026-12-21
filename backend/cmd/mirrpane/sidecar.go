@@ -124,14 +124,17 @@ type ReceiverState struct {
 // RecordingState mirrors the receiver's apiRecording payload. While a
 // recording runs, Path, ElapsedMs and Bytes describe the open file; once it
 // ends they describe the saved file, Note carries a failure or reason, and Seq
-// counts finished recordings so each ending is announced once.
+// counts finished recordings so each ending is announced once. Converting is
+// set after an MP4 recording stopped while the finished capture is still being
+// converted: Path names the MP4 being written and Seq advances when it ends.
 type RecordingState struct {
-	Active    bool   `json:"active"`
-	Path      string `json:"path,omitempty"`
-	ElapsedMs int64  `json:"elapsedMs,omitempty"`
-	Bytes     uint64 `json:"bytes,omitempty"`
-	Note      string `json:"note,omitempty"`
-	Seq       uint64 `json:"seq,omitempty"`
+	Active     bool   `json:"active"`
+	Converting bool   `json:"converting,omitempty"`
+	Path       string `json:"path,omitempty"`
+	ElapsedMs  int64  `json:"elapsedMs,omitempty"`
+	Bytes      uint64 `json:"bytes,omitempty"`
+	Note       string `json:"note,omitempty"`
+	Seq        uint64 `json:"seq,omitempty"`
 }
 
 // NowPlayingState mirrors the receiver's apiNowPlaying payload.
@@ -1027,19 +1030,32 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 	return resp.Path, nil
 }
 
-// StartRecording begins saving the live mirror stream to an MKV file and
-// returns that file's path. dir is the folder chosen in the settings; empty
-// uses the receiver's default recordings folder beside the program. The
-// active state and the final result arrive through the polled RecordingState.
-func (s *Sidecar) StartRecording(dir string) (string, error) {
+// StartRecording begins saving the live mirror stream and returns the path
+// the recording will be saved as. dir is the folder chosen in the settings;
+// empty uses the receiver's default recordings folder beside the program.
+// format is "mp4" (the receiver's default when empty) or "mkv". quality is
+// "high" (the receiver's default when empty), "standard" or "small", used
+// only for re-encoded recordings. The active state and the final result
+// arrive through the polled RecordingState.
+func (s *Sidecar) StartRecording(dir, format, quality string) (string, error) {
 	var resp struct {
 		Path string `json:"path"`
 	}
-	var payload any
+	payload := map[string]string{}
 	if dir != "" {
-		payload = map[string]string{"dir": dir}
+		payload["dir"] = dir
 	}
-	err := s.requestJSON(http.MethodPost, "/api/record/start", payload, &resp, 5*time.Second)
+	if format != "" {
+		payload["format"] = format
+	}
+	if quality != "" {
+		payload["quality"] = quality
+	}
+	var body any
+	if len(payload) > 0 {
+		body = payload
+	}
+	err := s.requestJSON(http.MethodPost, "/api/record/start", body, &resp, 5*time.Second)
 	s.triggerPoll()
 	if err != nil {
 		return "", err
@@ -1073,6 +1089,33 @@ func (s *Sidecar) RecordingResult() (*RecordingState, error) {
 		return nil, err
 	}
 	return st.Recording, nil
+}
+
+// waitRecordingSettled waits until the receiver reports no running MP4
+// conversion (or timeout passes) and returns the last state it saw. Callers
+// use it before killing the receiver, so a conversion finishes instead of
+// being cut off and leaving the Matroska file behind.
+func (s *Sidecar) waitRecordingSettled(timeout time.Duration) *RecordingState {
+	deadline := time.Now().Add(timeout)
+	var last *RecordingState
+	failures := 0
+	for {
+		rec, err := s.RecordingResult()
+		if err == nil {
+			failures = 0
+			last = rec
+			if rec == nil || !rec.Converting {
+				return rec
+			}
+		} else if failures++; failures >= 3 {
+			// The receiver stopped answering; do not sit out the whole wait.
+			return last
+		}
+		if !time.Now().Before(deadline) {
+			return last
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // ApproveSender approves a verified pending sender by fingerprint.

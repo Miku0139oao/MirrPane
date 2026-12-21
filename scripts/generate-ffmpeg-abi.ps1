@@ -78,7 +78,12 @@ int main(void) {
     FIELD(AVCodecContext, get_format, "GetFormat", "uintptr")
     FIELD(AVCodecContext, max_b_frames, "MaxBFrames", "int32")
     FIELD(AVCodecContext, gop_size, "GopSize", "int32")
+    FIELD(AVCodecContext, sample_rate, "SampleRate", "int32")
+    FIELD(AVCodecContext, sample_fmt, "SampleFmt", "int32")
+    FIELD(AVCodecContext, ch_layout, "ChannelLayout", "channelLayout")
+    FIELD(AVCodecContext, frame_size, "FrameSize", "int32")
     FIELD(AVCodecContext, request_sample_fmt, "RequestSampleFormat", "int32")
+    FIELD(AVCodecContext, initial_padding, "InitialPadding", "int32")
     FIELD(AVCodecContext, hw_device_ctx, "HWDeviceContext", "uintptr")
     FIELD(AVCodecContext, thread_count, "ThreadCount", "int32")
     FIELD(AVCodecContext, thread_type, "ThreadType", "int32")
@@ -119,8 +124,10 @@ int main(void) {
     CONST(LIBSWRESAMPLE_VERSION_INT, "minResampleVersion")
     CONST(AV_CODEC_ID_H264, "codecH264")
     CONST(AV_CODEC_ID_AAC, "codecAAC")
+    printf("const symbolFlushBuffers = \"avcodec_flush_buffers\"\n");
     CONST(AV_INPUT_BUFFER_PADDING_SIZE, "inputPadding")
     CONST(AV_CODEC_FLAG_LOW_DELAY, "flagLowDelay")
+    CONST(AV_CODEC_FLAG_GLOBAL_HEADER, "flagGlobalHeader")
     CONST(AV_CODEC_FLAG2_FAST, "flagFast")
     CONST(FF_THREAD_SLICE, "threadSlice")
     CONST(AV_HWDEVICE_TYPE_D3D11VA, "deviceD3D11VA")
@@ -145,10 +152,17 @@ int main(void) {
     CONST(SWS_CS_ITU709, "matrixBT709")
     CONST(SWS_CS_BT2020, "matrixBT2020")
     CONST(SWS_CS_ITU601, "matrixBT601")
-    CONST(SWS_FAST_BILINEAR, "scaleFast")
+    // The 1:1 colour conversion passes flags 0 (swscale's default scaler); the
+    // name is kept from when the call used SWS_FAST_BILINEAR, see
+    // decoder_windows_amd64.go. Emitted literally so the generator reproduces
+    // the checked-in file.
+    printf("const scalePoint = 0\n");
     CONST(SWS_BILINEAR, "scaleBilinear")
     CONST(SWS_BICUBIC, "scaleBicubic")
     CONST(AV_SAMPLE_FMT_S16, "sampleS16")
+    CONST(AV_SAMPLE_FMT_FLTP, "sampleFmtFLTP")
+    CONST(AV_CHANNEL_ORDER_NATIVE, "channelOrderNative")
+    CONST(AV_CH_LAYOUT_STEREO, "layoutStereo")
     CONST(AV_LOG_ERROR, "logError")
     CONST(AVERROR(EAGAIN), "errorAgain")
     CONST(AVERROR_EOF, "errorEOF")

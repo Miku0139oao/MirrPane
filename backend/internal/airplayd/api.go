@@ -575,10 +575,15 @@ func apiHandler(
 			return
 		}
 		// The body is optional: {"dir": "D:\\Recordings"} picks the folder
-		// chosen in the settings, and an empty body uses the receiver's
-		// default recordings folder.
+		// chosen in the settings, {"format": "mkv"} keeps the lossless
+		// Matroska file instead of converting to MP4, and {"quality": "small"}
+		// picks the H.264 quality target for re-encoded recordings (high by
+		// default); an empty body uses the receiver's default recordings
+		// folder, the MP4 format and high quality.
 		var req struct {
-			Dir string `json:"dir"`
+			Dir     string `json:"dir"`
+			Format  string `json:"format"`
+			Quality string `json:"quality"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
@@ -599,7 +604,11 @@ func apiHandler(
 			http.Error(w, "目前沒有進行中的鏡像，無法開始錄影", http.StatusConflict)
 			return
 		}
-		opt := recordOptions{dir: strings.TrimSpace(req.Dir)}
+		opt := recordOptions{
+			dir:     strings.TrimSpace(req.Dir),
+			format:  strings.ToLower(strings.TrimSpace(req.Format)),
+			quality: strings.ToLower(strings.TrimSpace(req.Quality)),
+		}
 		if liveAirplay {
 			opt.source = recordSourceAirPlay
 			opt.audioOnly = reason == "audio"
