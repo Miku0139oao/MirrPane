@@ -7,6 +7,17 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
 )
 
+// liveVideoEncoder is the H.264 encoder the live stream drives;
+// *decode.H264Encoder implements it and tests substitute a deterministic fake.
+type liveVideoEncoder interface {
+	// RequestKeyframe makes the next picture an IDR.
+	RequestKeyframe()
+	// Encode encodes one picture and returns the access units it produced.
+	Encode(frame decode.SystemFrame, ptsMs int64) ([]decode.EncodedPacket, error)
+	// Close releases the encoder.
+	Close()
+}
+
 // liveEncoder owns the live stream's Media Foundation H.264 encoder on its own
 // goroutine. Encoding used to run on the frame sink's goroutine, where a 4K
 // picture costs about 16 ms on top of decode, download and the UI conversion —
@@ -18,23 +29,20 @@ import (
 // a latency queue. Every input picture is encoded independently, so skipping
 // one costs a little smoothness, never correctness.
 type liveEncoder struct {
-	raw *decode.H264Encoder
+	raw liveVideoEncoder
 	cfg *record.VideoConfig
 	// deliver hands encoded packets back to the live output on the worker
-	// goroutine; it is called before the worker reports itself idle.
-	deliver func(le *liveEncoder, packets []decode.EncodedPacket, err error)
+	// goroutine; it is called before the worker reports itself idle. ts and
+	// forced describe the picture that was encoded (forced: it was asked to be
+	// a keyframe).
+	deliver func(le *liveEncoder, ts int64, forced bool, packets []decode.EncodedPacket, err error)
 
 	mu      sync.Mutex
 	cond    *sync.Cond
 	pending *encPicture
 	busy    bool
-	// keyInFlight reports that the picture being encoded was forced to be a
-	// keyframe. A picture submitted while that IDR is still encoding follows
-	// it directly and needs no keyframe of its own: forcing one would double
-	// the periodic keyframe and the keyframe for a joining subscriber.
-	keyInFlight bool
-	closed      bool
-	free        []*encPicture
+	closed  bool
+	free    []*encPicture
 }
 
 // encPicture is one picture handed to the encoder worker: a copy of the
@@ -46,7 +54,7 @@ type encPicture struct {
 	forceKey bool
 }
 
-func newLiveEncoder(raw *decode.H264Encoder, cfg *record.VideoConfig, deliver func(*liveEncoder, []decode.EncodedPacket, error)) *liveEncoder {
+func newLiveEncoder(raw liveVideoEncoder, cfg *record.VideoConfig, deliver func(*liveEncoder, int64, bool, []decode.EncodedPacket, error)) *liveEncoder {
 	le := &liveEncoder{raw: raw, cfg: cfg, deliver: deliver}
 	le.cond = sync.NewCond(&le.mu)
 	go le.loop()
@@ -66,23 +74,22 @@ func (le *liveEncoder) loop() {
 		p := le.pending
 		le.pending = nil
 		le.busy = true
-		le.keyInFlight = p.forceKey
 		le.mu.Unlock()
 
-		if p.forceKey {
+		ts, forced := p.ts, p.forceKey
+		if forced {
 			le.raw.RequestKeyframe()
 		}
-		packets, err := le.raw.Encode(p.frame, p.ts)
+		packets, err := le.raw.Encode(p.frame, ts)
 
 		le.mu.Lock()
 		le.recycleLocked(p)
 		le.mu.Unlock()
 
-		le.deliver(le, packets, err)
+		le.deliver(le, ts, forced, packets, err)
 
 		le.mu.Lock()
 		le.busy = false
-		le.keyInFlight = false
 		le.cond.Broadcast()
 		le.mu.Unlock()
 	}
@@ -96,9 +103,6 @@ func (le *liveEncoder) submit(frame decode.SystemFrame, ts int64, forceKey bool)
 	defer le.mu.Unlock()
 	if le.closed {
 		return
-	}
-	if forceKey && le.keyInFlight {
-		forceKey = false
 	}
 	var p *encPicture
 	if n := len(le.free); n > 0 {

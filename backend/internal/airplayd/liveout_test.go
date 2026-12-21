@@ -1482,15 +1482,144 @@ func TestLiveOutputAudioResumesAfterSilenceFill(t *testing.T) {
 	expectNoLiveTag(t, sub)
 }
 
+// fakeLiveVideo stands in for the Media Foundation encoder in the live-output
+// tests. Like the hardware encoder it returns one packet per picture: an IDR
+// when RequestKeyframe was called (or for the first picture) and a P frame
+// otherwise. The software MF encoder, used where no hardware encoder exists,
+// holds back 16 pictures before its first output; the timing tests drive this
+// fake so keyframe decisions can be asserted exactly on any machine.
+type fakeLiveVideo struct {
+	mu       sync.Mutex
+	idr, p   []byte
+	force    bool
+	requests int
+	pts      []int64
+	closed   bool
+	// gate, when set, makes the next Encode call signal entered and wait for
+	// the channel to close before returning; tests use it to keep a picture
+	// in flight while they submit another.
+	gate    chan struct{}
+	entered chan struct{}
+}
+
+func newFakeLiveVideo(idr, p []byte) *fakeLiveVideo {
+	return &fakeLiveVideo{idr: idr, p: p}
+}
+
+func (f *fakeLiveVideo) RequestKeyframe() {
+	f.mu.Lock()
+	f.force = true
+	f.requests++
+	f.mu.Unlock()
+}
+
+func (f *fakeLiveVideo) Encode(frame decode.SystemFrame, ptsMs int64) ([]decode.EncodedPacket, error) {
+	f.mu.Lock()
+	gate, entered := f.gate, f.entered
+	f.gate, f.entered = nil, nil
+	f.mu.Unlock()
+	if gate != nil {
+		close(entered)
+		<-gate
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return nil, errors.New("fake encoder is closed")
+	}
+	key := f.force || len(f.pts) == 0
+	f.force = false
+	f.pts = append(f.pts, ptsMs)
+	data := f.p
+	if key {
+		data = f.idr
+	}
+	return []decode.EncodedPacket{{Data: data, PTS: ptsMs, Keyframe: key}}, nil
+}
+
+func (f *fakeLiveVideo) Close() {
+	f.mu.Lock()
+	f.closed = true
+	f.mu.Unlock()
+}
+
+// state reports how many keyframes were requested and the timestamps of the
+// pictures encoded so far.
+func (f *fakeLiveVideo) state() (requests int, pts []int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.requests, append([]int64(nil), f.pts...)
+}
+
+// holdNext makes the next Encode call block until the returned release
+// function is called; the returned entered channel closes when Encode starts.
+func (f *fakeLiveVideo) holdNext() (entered <-chan struct{}, release func()) {
+	gate := make(chan struct{})
+	enteredCh := make(chan struct{})
+	f.mu.Lock()
+	f.gate, f.entered = gate, enteredCh
+	f.mu.Unlock()
+	return enteredCh, func() { close(gate) }
+}
+
+// newTestLiveOutputWithFakeEncoder is newTestLiveOutput with the H.264 encoder
+// replaced by fakeLiveVideo, producing the fixture's IDR and P access units.
+// The returned function reports the encoder opened most recently.
+func newTestLiveOutputWithFakeEncoder(t *testing.T) (*liveOutput, *liveClock, func() *fakeLiveVideo) {
+	t.Helper()
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	var mu sync.Mutex
+	var opened []*fakeLiveVideo
+	live.openEncoder = func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+		f := newFakeLiveVideo(fx.aus[0], fx.aus[1])
+		mu.Lock()
+		opened = append(opened, f)
+		mu.Unlock()
+		return f, cfg, nil
+	}
+	latest := func() *fakeLiveVideo {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(opened) == 0 {
+			return nil
+		}
+		return opened[len(opened)-1]
+	}
+	return live, clock, latest
+}
+
+// drainKeyframes reads every queued tag of sub and returns the timestamps of
+// the video keyframes (NALU tags, not sequence headers).
+func drainKeyframes(t *testing.T, sub *liveSubscriber) []uint32 {
+	t.Helper()
+	var keys []uint32
+	for {
+		select {
+		case b, ok := <-sub.ch:
+			if !ok {
+				t.Fatal("subscriber dropped")
+			}
+			tag := decodeLiveTag(t, b)
+			if tag.typ == 9 && tag.data[0] == 0x17 && tag.data[1] == 1 {
+				keys = append(keys, tag.ts)
+			}
+		default:
+			return keys
+		}
+	}
+}
+
 // A consumer joining an encoding tap gets an IDR on the next encoded picture
 // instead of waiting for the periodic keyframe, and the periodic keyframe
 // follows wall-clock time (half a second), not a frame count: at 34 fps a
 // 30-frame GOP would last almost a second.
 func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
-	if !decode.H264EncoderAvailable() {
-		t.Skip("FFmpeg runtime has no h264_mf encoder")
-	}
-	live, clock := newTestLiveOutput(t)
+	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
 	fx := loadRecordFixture(t)
 	live.SetSource(recordSourceAirPlay, false, true)
 	live.WriteVideo(fx.aus[1], true) // past the opening keyframe
@@ -1501,39 +1630,25 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	// Open the encoder.
 	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
 	live.waitEncoder()
+	if _, pts := fake().state(); len(pts) != 0 {
+		t.Fatalf("the picture that opened the encoder was encoded: %v", pts)
+	}
 
 	// Feed pictures at 29 ms (34 fps) and record every video keyframe tag.
-	var keyTimes []uint32
-	drain := func(sub *liveSubscriber, record bool) int {
-		n := 0
-		for {
-			select {
-			case b, ok := <-sub.ch:
-				if !ok {
-					t.Fatal("subscriber dropped")
-				}
-				tag := decodeLiveTag(t, b)
-				if tag.typ == 9 && tag.data[0] == 0x17 && tag.data[1] == 1 {
-					if record {
-						keyTimes = append(keyTimes, tag.ts)
-					}
-					n++
-				}
-			default:
-				return n
-			}
-		}
-	}
 	for i := 1; i <= 20; i++ {
 		clock.advance(29 * time.Millisecond)
 		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
 		live.waitEncoder()
 	}
-	// First picture (IDR of the fresh encoder) at 29 ms, then the wall-clock
-	// keyframe once 500 ms have passed: frame 19 at 551 ms, not frame 30.
-	drain(first, true)
+	// First picture at 29 ms gets the IDR for the joining subscriber, then the
+	// wall-clock keyframe once 500 ms have passed: frame 19 at 551 ms, not
+	// frame 30.
+	keyTimes := drainKeyframes(t, first)
 	if len(keyTimes) != 2 || keyTimes[0] != 29 || keyTimes[1] != 551 {
 		t.Fatalf("keyframe timestamps = %v, want [29 551] (wall-clock interval at 34 fps)", keyTimes)
+	}
+	if requests, _ := fake().state(); requests != 2 {
+		t.Fatalf("encoder keyframe requests = %d, want 2 (join and interval)", requests)
 	}
 
 	// A late subscriber starts on the very next picture, not at the next
@@ -1548,11 +1663,11 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	}
 	lateKey := takeLiveTag(t, late)
 	expectVideoTag(t, lateKey, 609, true)
-	if n := drain(first, true); n != 1 {
-		t.Fatalf("first subscriber saw %d keyframes for the join, want the forced IDR", n)
+	if keys := drainKeyframes(t, first); len(keys) != 1 || keys[0] != 609 {
+		t.Fatalf("first subscriber saw keyframes %v for the join, want the forced IDR at 609", keys)
 	}
-	if keyTimes[len(keyTimes)-1] != 609 {
-		t.Fatalf("forced keyframe ts = %d, want 609", keyTimes[len(keyTimes)-1])
+	if requests, _ := fake().state(); requests != 3 {
+		t.Fatalf("encoder keyframe requests = %d, want 3 (join, interval, late join)", requests)
 	}
 }
 
@@ -1561,10 +1676,7 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 // joining subscriber and the periodic interval produce exactly one keyframe
 // each.
 func TestLiveOutputEncoderNoDuplicateKeyframe(t *testing.T) {
-	if !decode.H264EncoderAvailable() {
-		t.Skip("FFmpeg runtime has no h264_mf encoder")
-	}
-	live, clock := newTestLiveOutput(t)
+	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
 	fx := loadRecordFixture(t)
 	live.SetSource(recordSourceAirPlay, false, true)
 	live.WriteVideo(fx.aus[1], true)
@@ -1572,33 +1684,59 @@ func TestLiveOutputEncoderNoDuplicateKeyframe(t *testing.T) {
 	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // opens the encoder
 	live.waitEncoder()
 	// 600 ms later the wall-clock interval forces a keyframe; the next picture
-	// is submitted before that IDR has finished encoding.
+	// is submitted while that IDR is still being encoded.
+	f := fake()
+	entered, release := f.holdNext()
 	clock.advance(600 * time.Millisecond)
 	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 1))
+	<-entered
 	clock.advance(29 * time.Millisecond)
 	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 2))
+	release()
 	live.waitEncoder()
-	var keys []uint32
-	for {
-		select {
-		case b, ok := <-sub.ch:
-			if !ok {
-				t.Fatal("subscriber dropped")
-			}
-			tag := decodeLiveTag(t, b)
-			if tag.typ == 9 && tag.data[0] == 0x17 && tag.data[1] == 1 {
-				keys = append(keys, tag.ts)
-			}
-			continue
-		default:
-		}
-		break
-	}
 	// The first picture opened the encoder (not encoded); the IDR at 600 ms is
 	// forced by the wall-clock interval, and the picture queued behind it is a
 	// plain P frame.
-	if len(keys) != 1 || keys[0] != 600 {
+	if keys := drainKeyframes(t, sub); len(keys) != 1 || keys[0] != 600 {
 		t.Fatalf("keyframe timestamps = %v, want [600]", keys)
+	}
+	if requests, pts := f.state(); requests != 1 || len(pts) != 2 || pts[0] != 600 || pts[1] != 629 {
+		t.Fatalf("encoder requests=%d pictures=%v, want 1 request and pictures [600 629]", requests, pts)
+	}
+}
+
+// A slow encoder that holds its first output back (the software Media
+// Foundation encoder buffers about 16 pictures) must not turn every picture
+// into an IDR while the subscriber is still waiting for its first keyframe.
+func TestLiveOutputEncoderSlowFirstOutput(t *testing.T) {
+	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[1], true)
+	sub, _ := live.addSub()
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // opens the encoder
+	live.waitEncoder()
+	// Hold the first picture inside the encoder for a while, as the software
+	// encoder does, and feed more pictures meanwhile.
+	f := fake()
+	entered, release := f.holdNext()
+	clock.advance(29 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 1))
+	<-entered
+	for i := 2; i <= 10; i++ {
+		clock.advance(29 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
+	}
+	release()
+	live.waitEncoder()
+	if keys := drainKeyframes(t, sub); len(keys) != 1 || keys[0] != 29 {
+		t.Fatalf("keyframe timestamps = %v, want only the opening IDR at 29", keys)
+	}
+	// Only the first picture was forced; the later submissions replaced each
+	// other while the encoder was busy, so just the newest one (290 ms) was
+	// encoded after it, without a keyframe request of its own.
+	if requests, pts := f.state(); requests != 1 || len(pts) != 2 || pts[0] != 29 || pts[1] != 290 {
+		t.Fatalf("encoder requests=%d pictures=%v, want 1 request and pictures [29 290]", requests, pts)
 	}
 }
 
@@ -1608,10 +1746,7 @@ func TestLiveOutputEncoderNoDuplicateKeyframe(t *testing.T) {
 // for the subscriber and survives a disconnect for the grace period, so a
 // reconnect is just as fast.
 func TestLiveOutputPreopensEncoderForMidStreamAirPlay(t *testing.T) {
-	if !decode.H264EncoderAvailable() {
-		t.Skip("FFmpeg runtime has no h264_mf encoder")
-	}
-	live, clock := newTestLiveOutput(t)
+	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
 	fx := loadRecordFixture(t)
 	live.SetSource(recordSourceAirPlay, false, true)
 	live.WriteVideo(fx.aus[0], true) // opening keyframe
@@ -1625,6 +1760,13 @@ func TestLiveOutputPreopensEncoderForMidStreamAirPlay(t *testing.T) {
 	warmEnc := live.enc
 	if warmEnc == nil {
 		t.Fatal("warm-up did not open the encoder")
+	}
+	f := fake()
+	if f == nil {
+		t.Fatal("warm-up did not call the encoder opener")
+	}
+	if _, pts := f.state(); len(pts) != 0 {
+		t.Fatalf("warm-up encoded pictures: %v", pts)
 	}
 	if live.WantsPictures() {
 		t.Fatal("WantsPictures stayed true with a warm encoder and no subscriber")
@@ -1671,5 +1813,71 @@ func TestLiveOutputPreopensEncoderForMidStreamAirPlay(t *testing.T) {
 	// Timestamps continue from the tap's clock, not from zero.
 	if key2.typ != 9 || key2.data[0] != 0x17 || key2.ts != 2062 {
 		t.Fatalf("reconnect keyframe = type %d data % x ts %d, want an IDR at 2062 ms", key2.typ, key2.data[:2], key2.ts)
+	}
+	if fake() != f {
+		t.Fatal("reconnect opened a new encoder")
+	}
+	if requests, pts := f.state(); requests != 2 || len(pts) != 2 || pts[0] != 33 || pts[1] != 2062 {
+		t.Fatalf("encoder requests=%d pictures=%v, want 2 requests and pictures [33 2062]", requests, pts)
+	}
+}
+
+// The real Media Foundation encoder driven through the live output: the
+// pre-opened encoder serves the subscriber and the stream opens on a keyframe
+// followed by encoded pictures. The software encoder (used where no hardware
+// encoder exists) holds its output back by about 16 pictures, so the test
+// feeds enough pictures for either encoder to deliver.
+func TestLiveOutputRealEncoderStreams(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[0], true)
+	clock.advance(33 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true) // warm-up starts the encoder open
+	if !live.WantsPictures() {
+		t.Fatal("mid-stream AirPlay stream did not request a picture for the warm-up")
+	}
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	live.waitEncoder()
+	if live.enc == nil {
+		t.Fatal("warm-up did not open the encoder")
+	}
+	sub, _ := live.addSub()
+	for i := 1; i <= 40; i++ {
+		clock.advance(29 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
+		live.waitEncoder()
+	}
+	var video []liveTag
+	for len(sub.ch) > 0 {
+		if tag := decodeLiveTag(t, <-sub.ch); tag.typ == 9 {
+			video = append(video, tag)
+		}
+	}
+	// The sequence header, then the opening keyframe and its pictures.
+	if len(video) < 4 {
+		t.Fatalf("encoder delivered %d video tags, want a sequence header, a keyframe and pictures", len(video))
+	}
+	if video[0].data[1] != 0 {
+		t.Fatalf("first video tag is not the AVC sequence header: % x", video[0].data[:2])
+	}
+	if video[1].data[0] != 0x17 || video[1].data[1] != 1 {
+		t.Fatalf("stream did not open on an encoder keyframe: % x", video[1].data[:2])
+	}
+	pictures, keys := 0, 0
+	for _, tag := range video[1:] {
+		if tag.data[1] != 1 {
+			continue
+		}
+		pictures++
+		if tag.data[0] == 0x17 {
+			keys++
+		}
+	}
+	if pictures < 2 || keys == 0 || keys == pictures {
+		t.Fatalf("encoder stream has %d pictures and %d keyframes, want pictures with at least one keyframe and one P frame", pictures, keys)
 	}
 }

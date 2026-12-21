@@ -49,6 +49,11 @@ type liveOutput struct {
 	encoderAvailable func() bool
 	// newAAC opens the AAC encoder; tests replace it with a fake.
 	newAAC func() (liveAACEncoder, error)
+	// openEncoder opens the H.264 encoder for the live stream; tests replace it
+	// with a fake. The software Media Foundation encoder (used where no
+	// hardware encoder exists) holds back about 16 pictures before its first
+	// output; the hardware encoder returns one packet per picture.
+	openEncoder func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error)
 
 	mu sync.Mutex
 
@@ -89,6 +94,12 @@ type liveOutput struct {
 	// lastKeyTS is the timestamp of the last keyframe of the encoder-driven
 	// stream, for the wall-clock keyframe interval.
 	lastKeyTS int64
+	// keyPending reports that a picture forced to be a keyframe was submitted
+	// and its output has not come back yet. While it is set no further keyframe
+	// is requested: the IDR in flight will start every waiting subscriber, and
+	// a slow (software) encoder would otherwise turn every picture into an IDR
+	// until its first output arrives.
+	keyPending bool
 	// videoStarted is set once a video tag has reached a subscriber on this
 	// tap; the audio track starts with the first picture.
 	videoStarted bool
@@ -207,6 +218,13 @@ func newLiveOutput(logger *log.Logger) *liveOutput {
 				Channels:   2,
 				BitRate:    liveAudioBitRate,
 			})
+		},
+		openEncoder: func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+			enc, cfg, err := openH264Encoder(width, height, format, quality, gop)
+			if err != nil {
+				return nil, nil, err
+			}
+			return enc, cfg, nil
 		},
 	}
 }
@@ -407,6 +425,7 @@ func (o *liveOutput) retireEncoderLocked() {
 		o.enc = nil
 	}
 	o.picW, o.picH = 0, 0
+	o.keyPending = false
 }
 
 // stopTapLocked ends tapping after the last subscriber left. The caller holds
@@ -630,21 +649,33 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	if ts < o.lastVideoTS {
 		ts = o.lastVideoTS
 	}
-	forceKey := ts-o.lastKeyTS >= liveKeyframeIntervalMs
-	if !forceKey {
-		for sub := range o.subs {
-			if !sub.started {
-				forceKey = true
-				break
+	// One keyframe request at a time: a picture submitted while a forced
+	// picture is still inside the encoder needs no request of its own (the IDR
+	// in flight opens the stream and starts waiting subscribers), and asking
+	// again would double the keyframe or, with a slow encoder, turn every
+	// picture into an IDR.
+	forceKey := false
+	if !o.keyPending {
+		if ts-o.lastKeyTS >= liveKeyframeIntervalMs {
+			forceKey = true
+		} else {
+			for sub := range o.subs {
+				if !sub.started {
+					forceKey = true
+					break
+				}
 			}
 		}
+	}
+	if forceKey {
+		o.keyPending = true
 	}
 	o.enc.submit(frame, ts, forceKey)
 }
 
 // onEncoded receives the encoder worker's output. Packets from an encoder
 // that was retired or replaced in the meantime are dropped.
-func (o *liveOutput) onEncoded(le *liveEncoder, packets []decode.EncodedPacket, err error) {
+func (o *liveOutput) onEncoded(le *liveEncoder, ts int64, forced bool, packets []decode.EncodedPacket, err error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed || o.enc != le {
@@ -652,7 +683,16 @@ func (o *liveOutput) onEncoded(le *liveEncoder, packets []decode.EncodedPacket, 
 	}
 	if err != nil {
 		o.log.Printf("live: encode picture: %v", err)
+		if forced {
+			o.keyPending = false
+		}
 		return
+	}
+	if forced {
+		// The forced picture came back. If it carried a keyframe,
+		// broadcastEncodedLocked records it; if the encoder ignored the request
+		// the flag is cleared here so the next picture asks again.
+		o.keyPending = false
 	}
 	o.broadcastEncodedLocked(le.cfg, packets)
 }
@@ -680,7 +720,7 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
 	o.encDone = done
 	go func() {
 		defer close(done)
-		enc, cfg, err := openH264Encoder(width, height, format, liveQuality, liveGOP)
+		enc, cfg, err := o.openEncoder(width, height, format, liveQuality, liveGOP)
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		if o.encGen != gen {
@@ -740,6 +780,7 @@ func (o *liveOutput) broadcastEncodedLocked(cfg *record.VideoConfig, packets []d
 		o.lastVideoTS = ts
 		if key || p.Keyframe {
 			o.lastKeyTS = ts
+			o.keyPending = false
 		}
 		o.broadcastVideoLocked(ts, key || p.Keyframe, sample, cfg)
 	}
