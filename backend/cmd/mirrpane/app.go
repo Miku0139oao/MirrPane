@@ -2835,6 +2835,60 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		metaMax = 340
 	}
 
+	compact := viewW < 720
+	rec := a.recordingState()
+	recActive := rec != nil && rec.Active
+	recConverting := rec != nil && !recActive && rec.Converting
+	recIcon := icons.record
+	recLabel := "開始錄影 (Ctrl+R)"
+	recTip := recLabel
+	recMenuLabel := "開始錄影"
+	recClock := ""
+	recExtra := float32(0)
+	if recActive {
+		recIcon = icons.recordStop
+		recLabel = "停止錄影 (Ctrl+R)"
+		recTip = recLabel
+		if rec.Bytes > 0 {
+			recTip += " · " + formatRecordBytes(rec.Bytes)
+		}
+		if rec.Path != "" {
+			recTip += " · " + filepath.Base(rec.Path)
+		}
+		recMenuLabel = "停止錄影"
+		recClock = formatRecordClock(rec.ElapsedMs)
+	} else if recConverting {
+		// The previous recording is still being converted to MP4; the button
+		// stays visible and a press explains why it cannot start yet.
+		recLabel = "正在轉換為 MP4…"
+		recTip = recLabel
+		recMenuLabel = recLabel
+	}
+	// When recording or converting, the toolbar button expands from a bare
+	// icon into a compact pill showing the elapsed clock or "轉換中". Measure
+	// its extra width so Android layout folding and the capsule cap account
+	// for it without altering the idle barRestWideAndroid constant.
+	if !compact && (recActive || recConverting) {
+		pillText := recClock
+		pillFont := fontMono
+		borderExtra := float32(0)
+		if recConverting {
+			pillText = "轉換中"
+			pillFont = fontText
+			borderExtra = 2
+		}
+		textW, _ := c.MeasureText(0, ui.Span{Text: pillText, Font: pillFont, Size: 12.5, Weight: 600})
+		pad := float32(7)
+		if android {
+			pad = 6
+		}
+		pillW := (pad+2)*2 + 15 + 5 + textW + borderExtra
+		baseW := 17 + pad*2
+		if pillW > baseW {
+			recExtra = pillW - baseW + 2
+		}
+	}
+
 	// The capsule is capped at viewW-28 (14 DIP margins each side). Below 720
 	// DIP the compact layout drops the meta line and the window controls. On
 	// Android the wide and narrow capsules are sized from their real content:
@@ -2844,7 +2898,6 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	// keeps "· 熄屏" and "· 無音訊" from ever being squeezed out and never
 	// truncates the device name.
 	avail := max(float32(280), viewW-28)
-	compact := viewW < 720
 	// Six navigation controls (Back, Home, Recents, Rotate, screen-off and
 	// recording) plus the meta text need more than the capsule's cap at small
 	// widths, so the layout is chosen from the measured content: wide only
@@ -2863,7 +2916,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 			return rest + min(senderNat, senderCap) + sepW + 6 + min(metaNat, metaCap)
 		}
 		switch {
-		case needs(barRestWideAndroid, 160, metaMax) <= avail:
+		case needs(barRestWideAndroid+recExtra, 160, metaMax) <= avail:
 			// Wide: every control has its own button.
 		case needs(barRestNarrowAndroid, 120, metaMax) <= avail:
 			narrowAndroid = true
@@ -2878,25 +2931,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		// threshold closes it.
 		a.moreMenuOpen = false
 	}
-	recActive := a.recordingActive()
-	recIcon := icons.record
-	recTip := "開始錄影 (Ctrl+R)"
-	recMenuLabel := "開始錄影"
-	if recActive {
-		recIcon = icons.recordStop
-		recTip = "停止錄影 (Ctrl+R)"
-		recMenuLabel = "停止錄影"
-	} else if a.recordingConverting() {
-		// The previous recording is still being converted to MP4; the button
-		// stays visible and a press explains why it cannot start yet.
-		recTip = "正在轉換為 MP4…"
-		recMenuLabel = "正在轉換為 MP4…"
-	}
 
 	// A paper strip resting on the video: an opaque face with a warm shadow,
 	// small corners, no blur. The Android capsule may take the whole cap: its
 	// layout was chosen to fit inside it.
-	maxBarW := min(float32(840), avail)
+	maxBarW := min(float32(840)+recExtra, avail)
 	if android {
 		maxBarW = avail
 	}
@@ -3017,8 +3056,19 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					a.takeSnapshot()
 				}
 				if !showMore {
-					if barBtn("live-rec", recIcon, recTip, recActive, false).Clicked() {
-						a.toggleRecording()
+					switch {
+					case recActive:
+						if barRecordButton(c, "live-rec", recIcon, recClock, recLabel, recTip, true, iconPad).Clicked() {
+							a.toggleRecording()
+						}
+					case recConverting:
+						if barRecordButton(c, "live-rec", recIcon, "轉換中", recLabel, recTip, false, iconPad).Clicked() {
+							a.toggleRecording()
+						}
+					default:
+						if barBtn("live-rec", recIcon, recTip, false, false).Clicked() {
+							a.toggleRecording()
+						}
 					}
 				}
 			}
@@ -3206,31 +3256,122 @@ func hudMetric(c *ui.Context, label, text string, value, hi float64, levels *ui.
 	})
 }
 
-// buildRecordBadge draws the persistent REC pill over the picture: a dot and
-// the elapsed clock on the accent fill, or "轉換為 MP4…" while a stopped
-// recording is converted in the background. IgnoreInput keeps the whole subtree —
-// not just the outer box — out of hit-testing and focus, so the pill never
-// blocks the video, an AirPlay double-click or Android touches beneath it,
-// while assistive technology still reads the elapsed clock. It takes the other
-// bottom corner when the HUD occupies bottom-right.
+// barRecordButton draws the expanded live-rec toolbar pill while a recording
+// runs (seal-red stop button + mono elapsed clock) or converts to MP4
+// (accent-tinted status pill + "轉換中"). Its height matches iconButtonSized
+// at the same iconPad so starting or stopping a recording never shifts the
+// capsule vertically, while Tooltip and Label preserve the control's full
+// accessible name.
+func barRecordButton(c *ui.Context, key any, ic *ui.SVG, text, label, tip string, active bool, iconPad float32) ui.Element {
+	h := 17 + iconPad*2
+	b := pressable(ui.ButtonBase(c.Key(key)).Height(h).PaddingX(iconPad+2).Gap(5).Radius(radiusIcon).Shrink(0), 0.92)
+	hov := progress(b, "hover", b.Hovered(), fadeMotion)
+	fg := colAccentInk
+	textFont := fontMono
+	if active {
+		// Darken slightly on hover/press so colAccentInk stays >= 4.5:1 over
+		// colAccentFill in both light and dark palettes.
+		bg := colAccentFill.Mix(ui.Hex("#000000"), 0.12*hov)
+		if b.Pressed() {
+			bg = colAccentFill.Mix(ui.Hex("#000000"), 0.20)
+		}
+		b.Background(bg).TextColor(fg)
+	} else {
+		fg = colWarn
+		textFont = fontText
+		b.Background(colWarn.Alpha(0.10+0.06*hov)).
+			Border(1, colWarn.Alpha(0.35)).TextColor(fg)
+		if b.Pressed() {
+			b.Background(colWarn.Alpha(0.18))
+		}
+	}
+	b.Tooltip(tip)
+	b.Label(label)
+	b.Children(func() {
+		ui.Icon(c, ic).Width(15).Height(15)
+		ui.Text(c, text).Font(textFont).FontSize(12.5).FontWeight(600).
+			TextColor(fg).FontFeatures("tnum").SingleLine()
+	})
+	return b
+}
+
+// buildRecordBadge draws the persistent recording indicator over the picture:
+// while recording, a seal-red REC clock stamp joined to the live file size (and
+// file name on normal windows) on an opaque paper strip; while converting to
+// MP4, a calmer amber-dotted "轉換為 MP4…" card with size and target file name.
+// IgnoreInput keeps the whole subtree — not just the outer box — out of
+// hit-testing and focus, so the card never blocks the video, an AirPlay
+// double-click or Android touches beneath it, while assistive technology still
+// reads every value. It takes the other bottom corner when the HUD occupies
+// bottom-right.
 func (a *mirrpaneApp) buildRecordBadge(c *ui.Context, rec *RecordingState) {
+	viewW, _ := c.Size()
 	shell := ui.Box(c).Absolute().Bottom(14).IgnoreInput(true).ZIndex(45)
 	if a.prefs.ShowHud && a.prefs.HudCorner == "bottomRight" {
 		shell.Left(14)
 	} else {
 		shell.Right(14)
 	}
+	base := ""
+	if rec.Path != "" {
+		base = filepath.Base(rec.Path)
+	}
+	showName := base != "" && viewW >= 720
+	shell.Radius(radiusMenu).Shadow(0, 8, 22, 0, colShadow)
+
 	shell.Children(func() {
-		label := "REC " + formatRecordClock(rec.ElapsedMs)
 		if rec.Converting {
-			label = "轉換為 MP4…"
+			ui.Column(c).Radius(radiusMenu).Background(colOverlayBg).
+				Border(1, colWarn.Alpha(0.45)).AlignItems(ui.Stretch).Clip().Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(7).Padding(6, 10).Children(func() {
+						statusDot(c, colWarn, 7)
+						ui.Text(c, "轉換為 MP4…").
+							FontSize(12.5).FontWeight(600).TextColor(colInk).SingleLine()
+					})
+					if rec.Bytes > 0 {
+						ui.Box(c).Width(1).Height(14).Background(colHairline)
+						ui.Box(c).Padding(6, 10).Children(func() {
+							ui.Text(c, formatRecordBytes(rec.Bytes)).
+								Font(fontMono).FontSize(12.5).TextColor(colMuted).
+								FontFeatures("tnum").SingleLine()
+						})
+					}
+				})
+				if showName {
+					ui.Box(c).FillWidth().Height(1).Background(colHairline)
+					ui.Box(c).Padding(4, 10).Background(colPanel).Children(func() {
+						ui.Text(c, base).Font(fontMono).FontSize(12.5).
+							TextColor(colMuted).SingleLine().TruncateMiddle().MaxWidth(240)
+					})
+				}
+			})
+			return
 		}
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(5, 10).Radius(radiusMenu).
-			Background(colAccentFill).Children(func() {
-			statusDot(c, colAccentInk, 7)
-			ui.Text(c, label).
-				Font(fontMono).FontSize(11).FontWeight(600).
-				TextColor(colAccentInk).FontFeatures("tnum")
+
+		ui.Column(c).Radius(radiusMenu).Background(colOverlayBg).
+			Border(1, colModalBorder).AlignItems(ui.Stretch).Clip().Children(func() {
+			ui.Row(c).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(7).Padding(6, 10).
+					Background(colAccentFill).Children(func() {
+					statusDot(c, colAccentInk, 7)
+					ui.Text(c, "REC "+formatRecordClock(rec.ElapsedMs)).
+						Font(fontMono).FontSize(12.5).FontWeight(600).
+						TextColor(colAccentInk).FontFeatures("tnum").SingleLine()
+				})
+				ui.Box(c).Padding(6, 11).Children(func() {
+					ui.Text(c, formatRecordBytes(rec.Bytes)).
+						Font(fontMono).FontSize(12.5).FontWeight(500).
+						TextColor(colInk).FontFeatures("tnum").SingleLine()
+				})
+			})
+			if showName {
+				ui.Box(c).FillWidth().Height(1).Background(colHairline)
+				ui.Box(c).Padding(4, 10).Background(colPanel).Children(func() {
+					ui.Text(c, base).Font(fontMono).FontSize(12.5).
+						TextColor(colMuted).SingleLine().TruncateMiddle().MaxWidth(240)
+				})
+			}
 		})
 	})
 }

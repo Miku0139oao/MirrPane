@@ -427,6 +427,20 @@ func TestRecordAPIEndpoints(t *testing.T) {
 		t.Fatalf("refused format left a recording armed: %+v", st.Recording)
 	}
 
+	// The quality level travels in the same body; an unknown level is refused.
+	if code, body := doBody("/api/record/start", `{"format":"mkv","quality":"small"}`); code != http.StatusOK {
+		t.Fatalf("start with small quality = %d %s", code, body)
+	}
+	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
+		t.Fatalf("stop small-quality recording = %d %s", code, body)
+	}
+	if code, body := doBody("/api/record/start", `{"quality":"ultra"}`); code != http.StatusConflict || !strings.Contains(body, "未知的錄影品質") {
+		t.Fatalf("start with unknown quality = %d %s, want 409 naming the quality rule", code, body)
+	}
+	if st := getState(); st.Recording == nil || st.Recording.Active {
+		t.Fatalf("refused quality left a recording armed: %+v", st.Recording)
+	}
+
 	// A malformed body is a bad request, and a relative folder is refused by
 	// the recorder without leaving a recording armed.
 	if code, body := doBody("/api/record/start", `{"dir":`); code != http.StatusBadRequest {
@@ -757,6 +771,41 @@ func TestScreenRecorderStartRequiresKnownSource(t *testing.T) {
 	}
 	if st := r.Status(); st.Active {
 		t.Fatalf("a refused Start armed the recorder: %+v", st)
+	}
+}
+
+// The recording quality level selects the H.264 quality target used when the
+// receiver re-encodes a mid-stream AirPlay recording; passthrough recordings
+// ignore it, and an unknown level is refused before anything is armed.
+func TestScreenRecorderStartQuality(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{"", 90},
+		{recordQualityHigh, 90},
+		{recordQualityStandard, 75},
+		{recordQualitySmall, 50},
+	} {
+		if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, quality: tc.name}); err != nil {
+			t.Fatalf("Start quality %q: %v", tc.name, err)
+		}
+		if r.quality != tc.want {
+			t.Fatalf("quality %q -> %d, want %d", tc.name, r.quality, tc.want)
+		}
+		if err := r.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if r.quality != 0 {
+			t.Fatalf("quality survived Stop: %d", r.quality)
+		}
+	}
+	if _, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, quality: "ultra"}); err == nil || !strings.Contains(err.Error(), "未知的錄影品質") {
+		t.Fatalf("Start with unknown quality: %v", err)
+	}
+	if st := r.Status(); st.Active {
+		t.Fatalf("refused quality armed the recorder: %+v", st)
 	}
 }
 

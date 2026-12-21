@@ -209,6 +209,12 @@ func TestConvertingStateToastBadgeAndToolbar(t *testing.T) {
 	if _, ok := view.AccessByRole(ui.RoleButton, "正在轉換為 MP4…"); !ok {
 		t.Fatalf("converting state toolbar lacks the converting button: %v", view.Texts())
 	}
+	if !view.HasText("轉換中") {
+		t.Fatalf("converting state toolbar lost its 轉換中 label: %v", view.Texts())
+	}
+	if !view.HasText("2 KiB") || !view.HasText(name) {
+		t.Fatalf("converting state badge lost size or filename: %v", view.Texts())
+	}
 	if _, ok := view.AccessByRole(ui.RoleButton, "停止錄影 (Ctrl+R)"); ok {
 		t.Fatalf("converting state still offered stop: %v", view.Texts())
 	}

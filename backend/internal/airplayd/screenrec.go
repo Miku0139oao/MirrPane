@@ -33,6 +33,30 @@ const (
 	recordFormatMKV = "mkv"
 )
 
+// Recording quality levels for recordings the receiver re-encodes (an AirPlay
+// recording started mid-stream; passthrough recordings copy the source stream
+// unchanged and ignore this). Each maps onto the Media Foundation H.264
+// encoder's quality target (0-100).
+const (
+	recordQualityHigh     = "high"     // 90, the default
+	recordQualityStandard = "standard" // 75, the original fixed target
+	recordQualitySmall    = "small"    // 50, smaller files
+)
+
+// recordQualityTarget maps a quality level name onto the Media Foundation
+// encoder's quality target. An empty name picks high, the product default.
+func recordQualityTarget(name string) (int, bool) {
+	switch name {
+	case "", recordQualityHigh:
+		return 90, true
+	case recordQualityStandard:
+		return 75, true
+	case recordQualitySmall:
+		return 50, true
+	}
+	return 0, false
+}
+
 // recordTickInterval is how often an open recording's writer is told the wall
 // clock moved, so queued blocks and the current cluster reach the file even
 // when the source sends nothing.
@@ -65,6 +89,10 @@ type recordOptions struct {
 	dir string
 	// format is recordFormatMP4 (the default when empty) or recordFormatMKV.
 	format string
+	// quality is recordQualityHigh (the default when empty),
+	// recordQualityStandard or recordQualitySmall: the H.264 quality target
+	// for recordings the receiver re-encodes.
+	quality string
 }
 
 // screenRecorder captures the mirrored stream into an MKV file. Android
@@ -110,6 +138,7 @@ type screenRecorder struct {
 	withAudio bool
 	encode    bool // recording decoded pictures through the H.264 encoder
 	enc       *decode.H264Encoder
+	quality   int // H.264 quality target (0-100) for the re-encoding path
 	picW      int
 	picH      int
 	started   time.Time
@@ -184,6 +213,10 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	if format != recordFormatMP4 && format != recordFormatMKV {
 		return "", errors.New("未知的錄影格式")
 	}
+	quality, ok := recordQualityTarget(opt.quality)
+	if !ok {
+		return "", errors.New("未知的錄影品質")
+	}
 	if opt.audioOnly {
 		opt.withAudio = true
 	}
@@ -213,6 +246,7 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.encode = !opt.audioOnly && opt.source == recordSourceAirPlay && r.streamPictures > 0 &&
 		r.encoderAvailable != nil && r.encoderAvailable()
 	r.enc = nil
+	r.quality = quality
 	r.picW, r.picH = 0, 0
 	r.started = start
 	r.base = time.Time{}
@@ -225,7 +259,7 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	if opt.audioOnly {
 		mode = "audio-only"
 	} else if r.encode {
-		mode = "encode"
+		mode = fmt.Sprintf("encode q%d", r.quality)
 	}
 	r.log.Printf("record: armed %s (%s, %s, %s)", path, opt.source, mode, format)
 	return path, nil
@@ -459,7 +493,7 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 			Height:    frame.Height,
 			Format:    frame.Format,
 			FrameRate: 60,
-			Quality:   75,
+			Quality:   r.quality,
 		})
 		if err != nil {
 			r.stopLocked("無法建立 H.264 編碼器：" + err.Error())
@@ -758,6 +792,7 @@ func (r *screenRecorder) stopLocked(note string) {
 	r.audioOnly = false
 	r.withAudio = false
 	r.encode = false
+	r.quality = 0
 	r.picW, r.picH = 0, 0
 	r.started = time.Time{}
 	r.base = time.Time{}
