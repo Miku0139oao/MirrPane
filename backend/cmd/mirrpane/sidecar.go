@@ -116,6 +116,12 @@ type ReceiverState struct {
 	// builds that expose it.
 	Recording *RecordingState `json:"recording,omitempty"`
 
+	// ObsURL is the localhost FLV live stream carrying the native stream (for
+	// OBS's Media Source) and ObsClients is how many consumers are connected.
+	// ObsURL is empty when the listener could not be started.
+	ObsURL     string `json:"obsUrl"`
+	ObsClients int    `json:"obsClients"`
+
 	// NowPlaying is the track an audio sender announced. The picture itself is
 	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
 	NowPlaying *NowPlayingState `json:"nowPlaying,omitempty"`

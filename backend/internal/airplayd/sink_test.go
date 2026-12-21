@@ -32,7 +32,7 @@ func TestSessionSnapshotsAreFreshAndUnique(t *testing.T) {
 		}
 	}
 	publish(27)
-	sink := newFrameSink(nil, pub, nil, nil)
+	sink := newFrameSink(nil, pub, nil, nil, nil)
 	defer sink.Close()
 	dir := t.TempDir()
 	if _, err := sink.SnapshotPNG(dir); err == nil {
@@ -111,7 +111,7 @@ func TestLandscape2KNativeReceiverPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sink := newFrameSink(dec, pub, nil, nil)
+	sink := newFrameSink(dec, pub, nil, nil, nil)
 	defer sink.Close()
 	var seq uint64
 	for i := range 12 {
@@ -194,7 +194,7 @@ func TestFrameSinkGPUZeroCopySnapshotAndConsumerFallback(t *testing.T) {
 		t.Fatalf("NewDecoder: %v", err)
 	}
 
-	sink := newFrameSink(dec, pub, nil, nil)
+	sink := newFrameSink(dec, pub, nil, nil, nil)
 	defer sink.Close()
 
 	// Advertise a GPU-capable consumer through consumer_pid and consumer_flags.

@@ -42,6 +42,7 @@ type androidManager struct {
 	state   *runtimeState
 	speaker *audioout.Player
 	rec     *screenRecorder
+	live    *liveOutput
 
 	mu     sync.Mutex
 	client *adb.Client
@@ -83,11 +84,11 @@ type apiAndroid struct {
 	DisplayOff bool `json:"displayOff"`
 }
 
-func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder) *androidManager {
+func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder, live *liveOutput) *androidManager {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, rec: rec, phase: androidIdle}
+	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, rec: rec, live: live, phase: androidIdle}
 }
 
 func (m *androidManager) androidClient() (*adb.Client, error) {
@@ -231,6 +232,9 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	}
 
 	m.sink.ResetStream()
+	if m.live != nil {
+		m.live.SetSource(recordSourceAndroid, false, audioOK)
+	}
 	var streamErr error
 	for {
 		pkt, err := sess.ReadVideo(runCtx)
@@ -304,6 +308,9 @@ func (m *androidManager) pumpAudio(ctx context.Context, sess androidAudioReader)
 		if m.rec != nil {
 			m.rec.WriteAudio(samples, 48000, 2)
 		}
+		if m.live != nil {
+			m.live.WriteAudio(samples, 48000, 2)
+		}
 	}
 }
 
@@ -354,8 +361,8 @@ func (m *androidManager) clear(gen uint64) {
 // own; Stop already moved to a newer generation and is ignored.
 func (m *androidManager) finish(gen uint64, keepError bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.gen != gen {
+		m.mu.Unlock()
 		return
 	}
 	if !keepError {
@@ -366,6 +373,10 @@ func (m *androidManager) finish(gen uint64, keepError bool) {
 	m.width, m.height = 0, 0
 	m.audio = false
 	m.displayOff = false
+	m.mu.Unlock()
+	if m.live != nil {
+		m.live.SourceEnded(recordSourceAndroid)
+	}
 }
 
 // Stop ends the session, if any, and returns once its goroutine can no longer
@@ -406,6 +417,9 @@ func (m *androidManager) Stop() {
 	}
 	if m.sink != nil {
 		m.sink.ResetStream()
+	}
+	if m.live != nil {
+		m.live.SourceEnded(recordSourceAndroid)
 	}
 }
 
