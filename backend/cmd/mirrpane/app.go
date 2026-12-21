@@ -556,6 +556,8 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		!equalPendingSender(a.PendingSender, b.PendingSender) ||
 		!equalAndroidState(a.Android, b.Android) ||
 		!equalRecordingState(a.Recording, b.Recording) ||
+		a.ObsURL != b.ObsURL ||
+		a.ObsClients != b.ObsClients ||
 		!equalNowPlaying(a.NowPlaying, b.NowPlaying) {
 		return true
 	}
@@ -4102,10 +4104,10 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 		builder := func() {
 			// The general tab carries the most sections; a slightly tighter
 			// rhythm keeps every one of them on screen at the default window
-			// height when the receiver reports its connection info.
+			// height when the receiver reports its connection info and OBS URL.
 			gap := float32(10)
 			if a.settingsTab == 0 {
-				gap = 6
+				gap = 3
 			}
 			ui.Column(c).FillWidth().Gap(gap).Children(func() {
 				switch a.settingsTab {
@@ -4128,7 +4130,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 				// colWell rather than a wash over the panel: the wash made the
 				// face under the danger 放棄並關閉 button too dark for its
 				// colDanger text to reach 4.5:1.
-				row.Padding(13, 24).Background(colorIf(a.darkMode, colWell, colStageWell))
+				row.Padding(10, 24).Background(colorIf(a.darkMode, colWell, colStageWell))
 			}
 			row.Children(func() {
 				if a.settingsDiscardConfirm && dirty {
@@ -4210,7 +4212,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 
 				// Right body column: header, scrollable form, footer bar.
 				ui.Column(c).Grow(1).FillHeight().Children(func() {
-					ui.Row(c).FillWidth().Padding(16, 24, 12, 24).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).FillWidth().Padding(13, 24, 9, 24).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, settingsTabHeadTitles[a.settingsTab]).Font(fontDisplay).
 							FontSize(15).FontWeight(600).TextColor(colInk)
 						ui.Spacer(c)
@@ -4219,7 +4221,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 						}
 					})
 					ui.Box(c).FillWidth().Height(1).Background(colHairline)
-					ui.Scroll(c).Grow(1).FillWidth().Padding(12, 24).TrackScroll(&a.settingsScroll).Children(builder)
+					ui.Scroll(c).Grow(1).FillWidth().Padding(8, 24).TrackScroll(&a.settingsScroll).Children(builder)
 					ui.Box(c).FillWidth().Height(1).Background(colHairline)
 					renderFooter(true)
 				})
@@ -4353,10 +4355,16 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	sectionLabel(c, "連線資訊")
 	if st := a.snap.State; st != nil {
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			infoRow(c, "區域網路位址", fmt.Sprintf("%s:%d", nonEmpty(st.IP, "-"), st.Port))
-			infoRow(c, "當前解碼引擎", nonEmpty(st.Decoder, "待機"))
-			infoRow(c, "協定版本", "AirPlay "+nonEmpty(st.Version, "-"))
+		ui.Row(c).FillWidth().Gap(16).Wrap().Children(func() {
+			compactInfo := func(label, value string) {
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					ui.Text(c, label).FontSize(12.5).TextColor(colMuted).SingleLine()
+					ui.Text(c, value).Font(fontMono).FontSize(12.5).TextColor(colInk).FontFeatures("tnum").SingleLine()
+				})
+			}
+			compactInfo("區域網路位址", fmt.Sprintf("%s:%d", nonEmpty(st.IP, "-"), st.Port))
+			compactInfo("當前解碼引擎", nonEmpty(st.Decoder, "待機"))
+			compactInfo("協定版本", "AirPlay "+nonEmpty(st.Version, "-"))
 		})
 	}
 
@@ -4428,6 +4436,48 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 			if softButton(c, "set-rec-choose", nil, "變更…", false, a.chooseRecordingsDir) {
 			}
 		})
+	})
+
+	ui.Box(c).FillWidth().Height(1).Background(colHairline)
+	ui.Column(c).FillWidth().Gap(3).Children(func() {
+		obsURL, obsClients := "", 0
+		if st := a.snap.State; st != nil {
+			obsURL = st.ObsURL
+			obsClients = st.ObsClients
+		}
+		obsStatus, obsDot, obsTextCol := "OBS 輸出未啟動", colFaint, colMuted
+		if obsURL != "" {
+			if obsClients > 0 {
+				obsDot, obsTextCol = colOK, colOK
+				if obsClients == 1 {
+					obsStatus = "OBS 已連線"
+				} else {
+					obsStatus = fmt.Sprintf("OBS 已連線（%d）", obsClients)
+				}
+			} else {
+				obsStatus, obsDot, obsTextCol = "等待 OBS 連線", colMuted, colMuted
+			}
+		}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			sectionLabel(c, "OBS 輸出")
+			ui.Spacer(c)
+			statusDot(c, obsDot, 6)
+			ui.Text(c, obsStatus).FontSize(12.5).TextColor(obsTextCol).SingleLine()
+		})
+		if obsURL != "" {
+			well(c).Row().FillWidth().Padding(3, 5, 3, 10).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Text(c, obsURL).Font(fontMono).FontSize(12.5).TextColor(colInk).
+					FontFeatures("tnum").Grow(1).SingleLine().TruncateMiddle().Selectable().Tooltip(obsURL)
+				softButton(c, "obs-copy-url", icons.copy, "複製網址", false, func() {
+					c.WriteClipboard(obsURL)
+					c.Toast("已複製 " + obsURL)
+				})
+			})
+		} else {
+			ui.Text(c, "本機 FLV 串流監聽未啟動，請查看接收器日誌或重啟接收器。").FontSize(12.5).TextColor(colMuted)
+		}
+		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。取得原始 H.264 + AAC 串流；AirPlay 中途開始時以高品質重編碼。").
+			FontSize(12.5).TextColor(colMuted)
 	})
 
 	ui.Box(c).FillWidth().Height(1).Background(colHairline)
