@@ -7,13 +7,13 @@
 **把 Windows 電腦變成 iPhone / iPad 的無線外接螢幕，也能鏡像並用滑鼠鍵盤操作 Android 手機。**
 
 ![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D4?style=flat-square)
-[![Release v0.10.2](https://img.shields.io/badge/Release-v0.10.2-2DA44E?style=flat-square)][release]
+[![Release v0.10.3](https://img.shields.io/badge/Release-v0.10.3-2DA44E?style=flat-square)][release]
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mirrpane)
 
 **繁體中文** | [English](README.en.md)
 
-**[下載安裝檔 v0.10.2（建議）][setup]** · [便攜完整版][win64] · [便攜精簡版][lite] · [完整使用教學](docs/guide.md) · [版本說明][release]
+**[下載安裝檔 v0.10.3（建議）][setup]** · [便攜完整版][win64] · [便攜精簡版][lite] · [完整使用教學](docs/guide.md) · [版本說明][release]
 
 <sub>免管理員權限 · 便攜版不寫登錄檔 · 硬體加速低延遲 · 開源免費</sub>
 
@@ -51,8 +51,8 @@
       <br><sub><b>Android 裝置</b> — USB 狀態一覽與無線偵錯配對</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/images/settings.png" alt="設定視窗：包含一般、圖形與解碼、畫面、音訊四個分頁">
-      <br><sub><b>設定視窗</b> — 一般、圖形與解碼、畫面、音訊四個分頁</sub>
+      <img src="docs/images/settings.png" alt="設定視窗：包含一般、圖形與解碼、畫面、音訊、錄影與 OBS 五個分頁">
+      <br><sub><b>設定視窗</b> — 一般、圖形與解碼、畫面、音訊、錄影與 OBS 五個分頁</sub>
     </td>
   </tr>
 </table>
@@ -62,7 +62,7 @@
   <br><sub><b>鏡像懸浮工具列</b> — 含 Android 返回、主畫面、最近應用與旋轉鈕（畫面為內建 Demo 測試圖樣）</sub>
 </p>
 
-<sub>※ 截圖拍自先前版本的真實介面，最新版本的錄影、熄屏操控、更新與 OBS 輸出選項見[使用教學](docs/guide.md)。</sub>
+<sub>※ 截圖取自 v0.10.3 的真實介面；鏡像畫面為內建 Demo 測試圖樣。</sub>
 
 ---
 
@@ -75,7 +75,7 @@
 3. **選擇「鏡屏」開始鏡像** — 在 iPhone / iPad 開啟「控制中心 → 螢幕鏡像輸出」，點選「**鏡屏**」。已配對的裝置預設會自動加入信任名單，不必再到電腦按核准。
 
 - **接 Android 手機**：先用 `winget install --id Google.PlatformTools -e` 安裝 `adb`，開啟手機 USB 或無線偵錯，在待機頁按「**Android 裝置**」選擇手機即可。
-- **接到 OBS 直播或錄影**：鏡像開始後，在 OBS 新增「媒體來源」、取消勾選「本機檔案」，貼上「設定 → 一般 → OBS 輸出」顯示的網址（預設 `http://127.0.0.1:47821/live.flv`，可一鍵複製；建議將網路緩衝調小至 0～1 MB）。詳細步驟見[使用教學：OBS 輸出](docs/guide.md#55-obs-輸出原生畫質)。
+- **接到 OBS 直播或錄影**：鏡像開始後，在 OBS 新增「媒體來源」、取消勾選「本機檔案」，貼上「設定 → 錄影與 OBS → OBS 輸出」顯示的網址（預設 `http://127.0.0.1:47821/live.flv`，可一鍵複製；建議將網路緩衝調小至 0～1 MB）。詳細步驟見[使用教學：OBS 輸出](docs/guide.md#55-obs-輸出原生畫質)。
 
 ---
 
@@ -83,11 +83,11 @@
 
 | 版本 | 檔案 | 適合情境 |
 | :--- | :--- | :--- |
-| **Windows 安裝檔（建議）** | [`MirrPane-0.10.2-setup.exe`][setup] | 大多數使用者。免管理員權限，安裝到 `%LOCALAPPDATA%\Programs\MirrPane`，附開始功能表捷徑與解除安裝項目。 |
-| **便攜完整版** | [`MirrPane-0.10.2-win64.zip`][win64] | 免安裝、不寫登錄檔。已內附 FFmpeg runtime，解壓即可離線啟動。 |
-| **便攜精簡版** | [`MirrPane-0.10.2-win64-lite.zip`][lite] | 檔案最小（約 8 MB）。首次啟動會自動連網下載並以 SHA-256 驗證固定版 FFmpeg runtime，之後可離線使用。 |
+| **Windows 安裝檔（建議）** | [`MirrPane-0.10.3-setup.exe`][setup] | 大多數使用者。免管理員權限，安裝到 `%LOCALAPPDATA%\Programs\MirrPane`，附開始功能表捷徑與解除安裝項目。 |
+| **便攜完整版** | [`MirrPane-0.10.3-win64.zip`][win64] | 免安裝、不寫登錄檔。已內附 FFmpeg runtime，解壓即可離線啟動。 |
+| **便攜精簡版** | [`MirrPane-0.10.3-win64-lite.zip`][lite] | 檔案最小（約 8 MB）。首次啟動會自動連網下載並以 SHA-256 驗證固定版 FFmpeg runtime，之後可離線使用。 |
 
-<sub>驗證下載：將 `Get-FileHash` 算出的 SHA-256 與下載檔旁的 `.sha256` 校驗檔比對（例如完整版校驗檔 [`MirrPane-0.10.2-win64.zip.sha256`][checksum]）。想查看本次變更或原始碼，請前往 [v0.10.2 版本說明][release] 或 [v0.10.2 標籤原始碼][source-tag]。</sub>
+<sub>驗證下載：將 `Get-FileHash` 算出的 SHA-256 與下載檔旁的 `.sha256` 校驗檔比對（例如完整版校驗檔 [`MirrPane-0.10.3-win64.zip.sha256`][checksum]）。想查看本次變更或原始碼，請前往 [v0.10.3 版本說明][release] 或 [v0.10.3 標籤原始碼][source-tag]。</sub>
 
 ---
 
@@ -321,9 +321,9 @@ MirrPane/
 - **主要依賴**：[`mygo`](https://github.com/egoist/mygo)、[`purego`](https://github.com/ebitengine/purego)、[`zeroconf`](https://github.com/grandcat/zeroconf)、`howett.net/plist`、`golang.org/x/sys`、`github.com/google/uuid`、內嵌 [scrcpy](https://github.com/Genymobile/scrcpy) v5.0.1 server jar（Apache-2.0）
 - **致謝**：[UxPlay](https://github.com/FDH2/UxPlay)、[FFmpeg](https://ffmpeg.org/)、[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)、[scrcpy](https://github.com/Genymobile/scrcpy)、[MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.2
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.10.2
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.3
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.3/MirrPane-0.10.3-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.3/MirrPane-0.10.3-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.3/MirrPane-0.10.3-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.3/MirrPane-0.10.3-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.10.3
