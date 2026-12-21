@@ -23,30 +23,64 @@ var _ [unsafe.Offsetof(channelLayout{}.Mask) - 8]byte
 var _ [16 - unsafe.Offsetof(channelLayout{}.Opaque)]byte
 var _ [unsafe.Offsetof(channelLayout{}.Opaque) - 16]byte
 
+type rational struct {
+	Num int32
+	Den int32
+}
+
+var _ [8 - unsafe.Sizeof(rational{})]byte
+var _ [unsafe.Sizeof(rational{}) - 8]byte
+var _ [0 - unsafe.Offsetof(rational{}.Num)]byte
+var _ [unsafe.Offsetof(rational{}.Num) - 0]byte
+var _ [4 - unsafe.Offsetof(rational{}.Den)]byte
+var _ [unsafe.Offsetof(rational{}.Den) - 4]byte
+
 type codecContext struct {
-	_                   [48]byte
-	Opaque              uintptr
+	_                   [32]byte
+	PrivData            uintptr
 	_                   [8]byte
+	Opaque              uintptr
+	BitRate             int64
 	Flags               int32
 	Flags2              int32
 	ExtraData           *byte
 	ExtraDataSize       int32
-	_                   [108]byte
+	TimeBase            rational
+	_                   [8]byte
+	FrameRate           rational
+	_                   [4]byte
+	Width               int32
+	Height              int32
+	_                   [16]byte
+	PixFmt              int32
+	_                   [12]byte
+	ColorSpace          int32
+	ColorRange          int32
+	_                   [32]byte
 	GetFormat           uintptr
-	_                   [192]byte
+	MaxBFrames          int32
+	_                   [128]byte
+	GopSize             int32
+	_                   [56]byte
 	RequestSampleFormat int32
 	_                   [164]byte
 	HWDeviceContext     uintptr
 	_                   [88]byte
 	ThreadCount         int32
 	ThreadType          int32
-	_                   [208]byte
+	_                   [24]byte
+	Profile             int32
+	_                   [180]byte
 }
 
 var _ [872 - unsafe.Sizeof(codecContext{})]byte
 var _ [unsafe.Sizeof(codecContext{}) - 872]byte
+var _ [32 - unsafe.Offsetof(codecContext{}.PrivData)]byte
+var _ [unsafe.Offsetof(codecContext{}.PrivData) - 32]byte
 var _ [48 - unsafe.Offsetof(codecContext{}.Opaque)]byte
 var _ [unsafe.Offsetof(codecContext{}.Opaque) - 48]byte
+var _ [56 - unsafe.Offsetof(codecContext{}.BitRate)]byte
+var _ [unsafe.Offsetof(codecContext{}.BitRate) - 56]byte
 var _ [64 - unsafe.Offsetof(codecContext{}.Flags)]byte
 var _ [unsafe.Offsetof(codecContext{}.Flags) - 64]byte
 var _ [68 - unsafe.Offsetof(codecContext{}.Flags2)]byte
@@ -55,8 +89,26 @@ var _ [72 - unsafe.Offsetof(codecContext{}.ExtraData)]byte
 var _ [unsafe.Offsetof(codecContext{}.ExtraData) - 72]byte
 var _ [80 - unsafe.Offsetof(codecContext{}.ExtraDataSize)]byte
 var _ [unsafe.Offsetof(codecContext{}.ExtraDataSize) - 80]byte
+var _ [84 - unsafe.Offsetof(codecContext{}.TimeBase)]byte
+var _ [unsafe.Offsetof(codecContext{}.TimeBase) - 84]byte
+var _ [100 - unsafe.Offsetof(codecContext{}.FrameRate)]byte
+var _ [unsafe.Offsetof(codecContext{}.FrameRate) - 100]byte
+var _ [112 - unsafe.Offsetof(codecContext{}.Width)]byte
+var _ [unsafe.Offsetof(codecContext{}.Width) - 112]byte
+var _ [116 - unsafe.Offsetof(codecContext{}.Height)]byte
+var _ [unsafe.Offsetof(codecContext{}.Height) - 116]byte
+var _ [136 - unsafe.Offsetof(codecContext{}.PixFmt)]byte
+var _ [unsafe.Offsetof(codecContext{}.PixFmt) - 136]byte
+var _ [152 - unsafe.Offsetof(codecContext{}.ColorSpace)]byte
+var _ [unsafe.Offsetof(codecContext{}.ColorSpace) - 152]byte
+var _ [156 - unsafe.Offsetof(codecContext{}.ColorRange)]byte
+var _ [unsafe.Offsetof(codecContext{}.ColorRange) - 156]byte
 var _ [192 - unsafe.Offsetof(codecContext{}.GetFormat)]byte
 var _ [unsafe.Offsetof(codecContext{}.GetFormat) - 192]byte
+var _ [200 - unsafe.Offsetof(codecContext{}.MaxBFrames)]byte
+var _ [unsafe.Offsetof(codecContext{}.MaxBFrames) - 200]byte
+var _ [332 - unsafe.Offsetof(codecContext{}.GopSize)]byte
+var _ [unsafe.Offsetof(codecContext{}.GopSize) - 332]byte
 var _ [392 - unsafe.Offsetof(codecContext{}.RequestSampleFormat)]byte
 var _ [unsafe.Offsetof(codecContext{}.RequestSampleFormat) - 392]byte
 var _ [560 - unsafe.Offsetof(codecContext{}.HWDeviceContext)]byte
@@ -65,6 +117,8 @@ var _ [656 - unsafe.Offsetof(codecContext{}.ThreadCount)]byte
 var _ [unsafe.Offsetof(codecContext{}.ThreadCount) - 656]byte
 var _ [660 - unsafe.Offsetof(codecContext{}.ThreadType)]byte
 var _ [unsafe.Offsetof(codecContext{}.ThreadType) - 660]byte
+var _ [688 - unsafe.Offsetof(codecContext{}.Profile)]byte
+var _ [unsafe.Offsetof(codecContext{}.Profile) - 688]byte
 
 type avFrame struct {
 	Data          [8]*byte
@@ -74,7 +128,9 @@ type avFrame struct {
 	Height        int32
 	Samples       int32
 	Format        int32
-	_             [60]byte
+	_             [16]byte
+	PTS           int64
+	_             [36]byte
 	SampleRate    int32
 	_             [96]byte
 	ColorRange    int32
@@ -82,7 +138,8 @@ type avFrame struct {
 	ColorSpace    int32
 	_             [88]byte
 	ChannelLayout channelLayout
-	_             [16]byte
+	Duration      int64
+	_             [8]byte
 }
 
 var _ [424 - unsafe.Sizeof(avFrame{})]byte
@@ -101,6 +158,8 @@ var _ [112 - unsafe.Offsetof(avFrame{}.Samples)]byte
 var _ [unsafe.Offsetof(avFrame{}.Samples) - 112]byte
 var _ [116 - unsafe.Offsetof(avFrame{}.Format)]byte
 var _ [unsafe.Offsetof(avFrame{}.Format) - 116]byte
+var _ [136 - unsafe.Offsetof(avFrame{}.PTS)]byte
+var _ [unsafe.Offsetof(avFrame{}.PTS) - 136]byte
 var _ [180 - unsafe.Offsetof(avFrame{}.SampleRate)]byte
 var _ [unsafe.Offsetof(avFrame{}.SampleRate) - 180]byte
 var _ [280 - unsafe.Offsetof(avFrame{}.ColorRange)]byte
@@ -109,14 +168,18 @@ var _ [292 - unsafe.Offsetof(avFrame{}.ColorSpace)]byte
 var _ [unsafe.Offsetof(avFrame{}.ColorSpace) - 292]byte
 var _ [384 - unsafe.Offsetof(avFrame{}.ChannelLayout)]byte
 var _ [unsafe.Offsetof(avFrame{}.ChannelLayout) - 384]byte
+var _ [408 - unsafe.Offsetof(avFrame{}.Duration)]byte
+var _ [unsafe.Offsetof(avFrame{}.Duration) - 408]byte
 
 type avPacket struct {
-	_    [8]byte
-	PTS  int64
-	_    [8]byte
-	Data *byte
-	Size int32
-	_    [68]byte
+	_     [8]byte
+	PTS   int64
+	_     [8]byte
+	Data  *byte
+	Size  int32
+	_     [4]byte
+	Flags int32
+	_     [60]byte
 }
 
 var _ [104 - unsafe.Sizeof(avPacket{})]byte
@@ -127,6 +190,8 @@ var _ [24 - unsafe.Offsetof(avPacket{}.Data)]byte
 var _ [unsafe.Offsetof(avPacket{}.Data) - 24]byte
 var _ [32 - unsafe.Offsetof(avPacket{}.Size)]byte
 var _ [unsafe.Offsetof(avPacket{}.Size) - 32]byte
+var _ [40 - unsafe.Offsetof(avPacket{}.Flags)]byte
+var _ [unsafe.Offsetof(avPacket{}.Flags) - 40]byte
 
 type hwConfig struct {
 	PixelFormat int32
@@ -171,6 +236,12 @@ const pixelNone = -1
 const pixelRGBA = 26
 const pixelYUVJ420P = 12
 const pixelFlagHardware = 8
+const pixelNV12 = 23
+const pixelYUV420P = 0
+const packetFlagKey = 1
+const profileBaseline = 66
+const profileMain = 77
+const profileHigh = 100
 const colorFull = 2
 const spaceBT709 = 1
 const spaceBT2020NCL = 9

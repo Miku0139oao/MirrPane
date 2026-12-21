@@ -1,8 +1,9 @@
 # Builds the pinned minimal FFmpeg shared runtime that MirrPane loads:
 # H.264 decode (D3D11VA hardware and software fallback), the H.264 parser, AAC
-# decode, swscale and swresample. No other codecs, filters, programs or
-# network components are compiled in, which keeps the four DLLs at ~6 MB
-# instead of the ~129 MB of a full BtbN build.
+# decode, the Media Foundation H.264 encoder (h264_mf, used to record an
+# AirPlay stream that cannot start from a keyframe), swscale and swresample.
+# No other codecs, filters, programs or network components are compiled in,
+# which keeps the four DLLs at ~6 MB instead of the ~129 MB of a full build.
 #
 # Run under MSYS2 MINGW64 (CI uses msys2/setup-msys2 with
 # mingw-w64-x86_64-gcc, mingw-w64-x86_64-nasm, git, make and sed).
@@ -44,6 +45,7 @@ fi
   --disable-avdevice --disable-avfilter --disable-avformat \
   --enable-d3d11va --enable-decoder=h264 --enable-decoder=aac --enable-parser=h264 \
   --enable-hwaccel=h264_d3d11va --enable-hwaccel=h264_d3d11va2 \
+  --enable-mediafoundation --enable-encoder=h264_mf \
   --enable-shared --disable-static --enable-w32threads \
   --extra-ldflags=-static-libgcc
 
@@ -59,6 +61,12 @@ fi
 # HW_DEVICE_CTX); the legacy h264_d3d11va alone forces software decoding.
 if ! grep -q '^#define CONFIG_H264_D3D11VA2_HWACCEL 1$' config_components.h; then
   echo "h264_d3d11va2 hwaccel is not enabled" >&2
+  exit 1
+fi
+
+# Recording an AirPlay stream mid-GOP re-encodes through h264_mf.
+if ! grep -q '^#define CONFIG_H264_MF_ENCODER 1$' config_components.h; then
+  echo "h264_mf encoder is not enabled" >&2
   exit 1
 fi
 
@@ -84,8 +92,9 @@ done
 # libraries, the UCRT/MSVCRT runtime and its own sibling avutil are allowed.
 for dll in "${dlls[@]}"; do
   while IFS= read -r import; do
-    case "$import" in
-      KERNEL32.dll|USER32.dll|OLE32.dll|ADVAPI32.dll|bcrypt.dll|msvcrt.dll|d3d11.dll|dxgi.dll|api-ms-win-crt-*.dll|avutil-61.dll) ;;
+    lower="$(printf '%s' "$import" | tr 'A-Z' 'a-z')"
+    case "$lower" in
+      kernel32.dll|user32.dll|ole32.dll|oleaut32.dll|advapi32.dll|bcrypt.dll|msvcrt.dll|d3d11.dll|dxgi.dll|mfplat.dll|mf.dll|mfreadwrite.dll|shlwapi.dll|propsys.dll|cfgmgr32.dll|api-ms-win-crt-*.dll|avutil-61.dll) ;;
       *) echo "$dll imports unexpected $import" >&2; exit 1 ;;
     esac
   done < <(objdump -p "$dll" | sed -n 's/^[[:space:]]*DLL Name: //p')

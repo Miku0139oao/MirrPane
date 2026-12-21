@@ -59,6 +59,16 @@ type ffmpegAPI struct {
 	resampleFree      func(*uintptr)
 	resampleConvert   func(uintptr, **byte, int32, **byte, int32) int32
 	formatCallback    uintptr
+
+	// Encoder entry points. They are optional: a runtime built without the
+	// Media Foundation encoder still decodes, and H264EncoderAvailable reports
+	// whether recording can re-encode through it.
+	findEncoder    func(string) uintptr
+	sendFrame      func(*codecContext, *avFrame) int32
+	receivePacket  func(*codecContext, *avPacket) int32
+	optSet         func(uintptr, string, string, int32) int32
+	optSetInt      func(uintptr, string, int64, int32) int32
+	frameGetBuffer func(*avFrame, int32) int32
 }
 
 var native struct {
@@ -197,6 +207,17 @@ func openFFmpeg(dir string) (_ *ffmpegAPI, err error) {
 			return nil, err
 		}
 	}
+	optional := func(dll, name string, target any) {
+		if symbol, err := windows.GetProcAddress(libs[dll], name); err == nil {
+			purego.RegisterFunc(target, symbol)
+		}
+	}
+	optional("avcodec-63.dll", "avcodec_find_encoder_by_name", &f.findEncoder)
+	optional("avcodec-63.dll", "avcodec_send_frame", &f.sendFrame)
+	optional("avcodec-63.dll", "avcodec_receive_packet", &f.receivePacket)
+	optional("avutil-61.dll", "av_opt_set", &f.optSet)
+	optional("avutil-61.dll", "av_opt_set_int", &f.optSetInt)
+	optional("avutil-61.dll", "av_frame_get_buffer", &f.frameGetBuffer)
 	f.logSetLevel(logError)
 	// One callback for the process, not one per connection: Windows callbacks
 	// cannot be released. Opaque holds an integer pixel-format tag, never a Go

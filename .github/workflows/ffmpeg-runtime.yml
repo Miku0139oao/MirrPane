@@ -1,7 +1,8 @@
 name: FFmpeg runtime
 
 # Builds and publishes the pinned minimal FFmpeg shared runtime that MirrPane
-# loads (H.264 + AAC decode, D3D11VA, swscale, swresample). A published runtime
+# loads (H.264 + AAC decode, D3D11VA, Media Foundation H.264 encode, swscale,
+# swresample). A published runtime
 # release is immutable: changing FFMPEG_COMMIT, BUILD_ID, RUNTIME_TAG or
 # ASSET_NAME means a new tag, and backend/internal/ffmpeg/runtime.go must be
 # updated in a pull request before the app can use it.
@@ -13,12 +14,12 @@ permissions:
 
 env:
   FFMPEG_COMMIT: ae9f4540cb6a549118aacef8361dc2f8da9d5f4a
-  BUILD_ID: N-129166-gae9f4540cb-20261130
-  RUNTIME_TAG: ffmpeg-runtime-ae9f4540cb-20261130
+  BUILD_ID: N-129166-gae9f4540cb-20261222
+  RUNTIME_TAG: ffmpeg-runtime-ae9f4540cb-20261222
   # The archive root is the runtime directory the app installs as-is: the
   # four DLLs plus LICENSE.txt and COPYING at the top level, exactly how
   # runtime.go's extract() expects a shared build.
-  ASSET_NAME: MirrPane-ffmpeg-N-129166-gae9f4540cb-20261130-win64.zip
+  ASSET_NAME: MirrPane-ffmpeg-N-129166-gae9f4540cb-20261222-win64.zip
 
 jobs:
   build:
@@ -76,6 +77,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
 
+      - name: Verify the Media Foundation encoder against this runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:MIRRPANE_FFMPEG_DIR = Join-Path $env:GITHUB_WORKSPACE 'out\bin'
+          Push-Location backend
+          $out = go test -v -count=1 -run 'TestH264Encoder' ./internal/decode/ 2>&1 | Out-String
+          $out | Write-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($out -match '--- SKIP') { throw 'the Media Foundation H.264 encoder is unavailable in this runtime' }
+          Pop-Location
+
       - name: Assemble the release asset
         shell: pwsh
         run: |
@@ -96,8 +109,8 @@ jobs:
           FFmpeg source: https://github.com/FFmpeg/FFmpeg/tree/$env:FFMPEG_COMMIT
           Built by: https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/.github/workflows/ffmpeg-runtime.yml
           Build script: https://github.com/$env:GITHUB_REPOSITORY/blob/$env:GITHUB_SHA/scripts/ffmpeg-runtime/build.sh
-          Configure: --arch=x86_64 --target-os=mingw32 --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect --disable-avdevice --disable-avfilter --disable-avformat --enable-d3d11va --enable-decoder=h264 --enable-decoder=aac --enable-parser=h264 --enable-hwaccel=h264_d3d11va --enable-hwaccel=h264_d3d11va2 --enable-shared --disable-static --enable-w32threads --extra-ldflags=-static-libgcc
-          Components: H.264 decoder and parser (D3D11VA and software), AAC decoder, swscale, swresample
+          Configure: --arch=x86_64 --target-os=mingw32 --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect --disable-avdevice --disable-avfilter --disable-avformat --enable-d3d11va --enable-decoder=h264 --enable-decoder=aac --enable-parser=h264 --enable-hwaccel=h264_d3d11va --enable-hwaccel=h264_d3d11va2 --enable-mediafoundation --enable-encoder=h264_mf --enable-shared --disable-static --enable-w32threads --extra-ldflags=-static-libgcc
+          Components: H.264 decoder and parser (D3D11VA and software), Media Foundation H.264 encoder (h264_mf), AAC decoder, swscale, swresample
           License: LGPL version 2.1 or later (see COPYING)
           Toolchain: MSYS2 MINGW64 (mingw-w64-x86_64-gcc, nasm), built $([DateTime]::UtcNow.ToString('yyyy-MM-dd'))
           "@
@@ -147,7 +160,7 @@ jobs:
           Pinned minimal FFmpeg shared runtime for MirrPane.
 
           - FFmpeg source: FFmpeg/FFmpeg@$env:FFMPEG_COMMIT (LGPL version 2.1 or later)
-          - Components: H.264 decoder and parser (D3D11VA and software), AAC decoder, swscale, swresample
+          - Components: H.264 decoder and parser (D3D11VA and software), Media Foundation H.264 encoder (h264_mf), AAC decoder, swscale, swresample
           - Built by .github/workflows/ffmpeg-runtime.yml; published assets are immutable.
 
           The app pins this asset by SHA-256 in backend/internal/ffmpeg/runtime.go and verifies it again on every download.
