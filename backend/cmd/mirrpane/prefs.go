@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
+	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 )
 
 // UIPrefs holds the desktop settings stored in config/ui_prefs.json.
@@ -43,6 +44,9 @@ type UIPrefs struct {
 	// "high" (the default), "standard" or "small". Direct stream-copy
 	// recordings keep the original bitstream regardless of this setting.
 	RecordQuality string `json:"recordQuality"`
+	// RecordNameTemplate is the file name template for new recordings (see
+	// package recname); empty uses the default MirrPane-{date}-{time}.
+	RecordNameTemplate string `json:"recordNameTemplate"`
 }
 
 var (
@@ -107,6 +111,7 @@ func (p UIPrefs) Sanitize() UIPrefs {
 	if !slices.Contains(allowedRecordQualities, p.RecordQuality) {
 		p.RecordQuality = "high"
 	}
+	p.RecordNameTemplate = recname.SanitizeTemplate(p.RecordNameTemplate)
 	return p
 }
 
@@ -216,6 +221,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["recordQuality"].(string); ok {
 		p.RecordQuality = v
+	}
+	if v, ok := raw["recordNameTemplate"].(string); ok {
+		p.RecordNameTemplate = v
 	}
 	return p.Sanitize()
 }

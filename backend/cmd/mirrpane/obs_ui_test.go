@@ -77,7 +77,7 @@ func hasExactText(view *ui.Tester, want string) bool {
 
 func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 	const obsURL = "http://127.0.0.1:47821/live.flv"
-	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼。"
+	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，每 0.5 秒一個關鍵影格。「網路緩衝」保持預設即可：設為 0 會停用緩衝，反而要等關鍵影格。OBS 開始播放前需先讀取約 40 個畫面（約 0.7 秒）分析串流，屬正常現象。"
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)

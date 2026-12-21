@@ -465,7 +465,7 @@ func TestSidecarRecordRequests(t *testing.T) {
 	s.baseURL = srv.URL
 	s.mu.Unlock()
 
-	path, err := s.StartRecording("", "", "")
+	path, err := s.StartRecording("", "", "", "")
 	if err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
@@ -476,21 +476,25 @@ func TestSidecarRecordRequests(t *testing.T) {
 		t.Fatalf("StopRecording: %v", err)
 	}
 	// A folder chosen in the settings travels in the JSON body.
-	if _, err := s.StartRecording(`D:\rec`, "", ""); err != nil {
+	if _, err := s.StartRecording(`D:\rec`, "", "", ""); err != nil {
 		t.Fatalf("StartRecording with folder: %v", err)
 	}
 	// The chosen format and quality travel beside the folder; any subset is fine.
-	if _, err := s.StartRecording(`D:\rec`, "mkv", ""); err != nil {
+	if _, err := s.StartRecording(`D:\rec`, "mkv", "", ""); err != nil {
 		t.Fatalf("StartRecording with folder and format: %v", err)
 	}
-	if _, err := s.StartRecording("", "mp4", ""); err != nil {
+	if _, err := s.StartRecording("", "mp4", "", ""); err != nil {
 		t.Fatalf("StartRecording with format: %v", err)
 	}
-	if _, err := s.StartRecording("", "", "standard"); err != nil {
+	if _, err := s.StartRecording("", "", "standard", ""); err != nil {
 		t.Fatalf("StartRecording with quality: %v", err)
 	}
-	if _, err := s.StartRecording(`D:\rec`, "mp4", "small"); err != nil {
+	if _, err := s.StartRecording(`D:\rec`, "mp4", "small", ""); err != nil {
 		t.Fatalf("StartRecording with folder, format and quality: %v", err)
+	}
+	// A custom file name template travels as "name"; empty leaves it out.
+	if _, err := s.StartRecording(`D:\rec`, "mp4", "small", "clip-{date}"); err != nil {
+		t.Fatalf("StartRecording with name template: %v", err)
 	}
 
 	// A receiver refusal reaches the caller as the receiver's message.
@@ -503,14 +507,14 @@ func TestSidecarRecordRequests(t *testing.T) {
 	mu.Lock()
 	status, reply = http.StatusOK, `{}`
 	mu.Unlock()
-	if _, err := s.StartRecording("", "", ""); err == nil {
+	if _, err := s.StartRecording("", "", "", ""); err == nil {
 		t.Fatal("StartRecording accepted a response without a path")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 9 {
-		t.Fatalf("sidecar made %d record calls, want 9: %+v", len(calls), calls)
+	if len(calls) != 10 {
+		t.Fatalf("sidecar made %d record calls, want 10: %+v", len(calls), calls)
 	}
 	for i, want := range []call{
 		{http.MethodPost, "/api/record/start", ""},
@@ -520,6 +524,7 @@ func TestSidecarRecordRequests(t *testing.T) {
 		{http.MethodPost, "/api/record/start", `{"format":"mp4"}`},
 		{http.MethodPost, "/api/record/start", `{"quality":"standard"}`},
 		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mp4","quality":"small"}`},
+		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mp4","name":"clip-{date}","quality":"small"}`},
 		{http.MethodPost, "/api/record/stop", ""},
 		{http.MethodPost, "/api/record/start", ""},
 	} {

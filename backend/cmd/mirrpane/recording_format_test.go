@@ -82,7 +82,7 @@ func TestSettingsRecordFormatRow(t *testing.T) {
 	if !view.HasText("格式") {
 		t.Fatalf("settings lost the 格式 row: %v", view.Texts())
 	}
-	if !view.HasText("MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM") {
+	if !view.HasText("MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM（Windows 內建播放器不支援，請用 VLC／MPV）") {
 		t.Fatalf("settings lost the format description: %v", view.Texts())
 	}
 	mp4, ok := view.AccessByRole(ui.RoleRadio, "MP4")

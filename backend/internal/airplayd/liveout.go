@@ -105,6 +105,14 @@ const (
 	defaultLivePort = 47821
 	// liveQuality is the H.264 quality target for the re-encoded AirPlay path.
 	liveQuality = 90
+	// liveGOP is the longest distance between keyframes of the re-encoded
+	// live stream, in frames: half a second at the encoder's 60 fps. A
+	// consumer that does not buffer the frames FFmpeg reads while probing
+	// the stream (OBS's Media Source with network buffering 0 sets
+	// AVFMT_FLAG_NOBUFFER) starts at the next keyframe, so a short GOP bounds
+	// the wait for the first picture; it also shortens recovery after a
+	// dropped connection.
+	liveGOP = 30
 	// liveAudioBitRate is the AAC-LC bit rate of the live audio track.
 	liveAudioBitRate = 192000
 	// liveSubscriberBuffer is how many FLV tags a slow consumer may fall
@@ -517,7 +525,7 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
 	o.encDone = done
 	go func() {
 		defer close(done)
-		enc, cfg, err := openH264Encoder(width, height, format, liveQuality)
+		enc, cfg, err := openH264Encoder(width, height, format, liveQuality, liveGOP)
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		if o.encGen != gen {
