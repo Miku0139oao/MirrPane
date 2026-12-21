@@ -1033,9 +1033,11 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 // StartRecording begins saving the live mirror stream and returns the path
 // the recording will be saved as. dir is the folder chosen in the settings;
 // empty uses the receiver's default recordings folder beside the program.
-// format is "mp4" (the receiver's default when empty) or "mkv". The active
-// state and the final result arrive through the polled RecordingState.
-func (s *Sidecar) StartRecording(dir, format string) (string, error) {
+// format is "mp4" (the receiver's default when empty) or "mkv". quality is
+// "high" (the receiver's default when empty), "standard" or "small", used
+// only for re-encoded recordings. The active state and the final result
+// arrive through the polled RecordingState.
+func (s *Sidecar) StartRecording(dir, format, quality string) (string, error) {
 	var resp struct {
 		Path string `json:"path"`
 	}
@@ -1045,6 +1047,9 @@ func (s *Sidecar) StartRecording(dir, format string) (string, error) {
 	}
 	if format != "" {
 		payload["format"] = format
+	}
+	if quality != "" {
+		payload["quality"] = quality
 	}
 	var body any
 	if len(payload) > 0 {

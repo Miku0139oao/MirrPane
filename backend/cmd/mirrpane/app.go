@@ -797,6 +797,17 @@ func (a *mirrpaneApp) recordingFormat() string {
 	return "mp4"
 }
 
+// recordingQuality is the encoder quality target for re-encoded recordings:
+// the user's choice from the settings, "high" by default.
+func (a *mirrpaneApp) recordingQuality() string {
+	switch a.prefs.RecordQuality {
+	case "high", "standard", "small":
+		return a.prefs.RecordQuality
+	default:
+		return "high"
+	}
+}
+
 // toggleRecording starts a recording, or asks the receiver to finish the one
 // in progress. Starting announces the new file here; finishing is announced
 // by the snapshot transition that sees the finished record, so a stop caused
@@ -820,8 +831,9 @@ func (a *mirrpaneApp) toggleRecording() {
 	}
 	dir := a.prefs.RecordDir
 	format := a.recordingFormat()
+	quality := a.recordingQuality()
 	go func() {
-		path, err := a.sidecar.StartRecording(dir, format)
+		path, err := a.sidecar.StartRecording(dir, format, quality)
 		if err != nil {
 			a.toastAsync("開始錄影失敗：" + err.Error())
 			return
@@ -4066,7 +4078,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 	}
 
 	dialogOpen := a.showSettings
-	a.modalOverlay(c.Key("settings-panel"), "設定", &dialogOpen, 770, 740, pad, gap, wide, func() {
+	a.modalOverlay(c.Key("settings-panel"), "設定", &dialogOpen, 770, 768, pad, gap, wide, func() {
 		if !dialogOpen {
 			a.requestCloseSettings()
 			if !a.showSettings {
@@ -4338,7 +4350,7 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 		"關閉時，已配對的裝置第一次連線就自動加入信任名單", &a.configDraft.requireApproval) {
 	}
 
-	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	sectionLabel(c, "連線資訊")
 	if st := a.snap.State; st != nil {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
@@ -4348,7 +4360,7 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 		})
 	}
 
-	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	sectionLabel(c, "更新")
 	auto := a.prefs.CheckUpdates
 	if switchRow(c, "set-update-auto", "自動檢查更新",
@@ -4384,13 +4396,21 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 		}
 	})
 
-	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	sectionLabel(c, "錄影")
 	formatIdx := indexOf(allowedRecordFormats, a.prefs.RecordFormat)
 	if segmentedField(c, "set-rec-format", "格式", "MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM",
 		&formatIdx, "MP4", "MKV") {
 		next := a.prefs
 		next.RecordFormat = allowedRecordFormats[formatIdx]
+		a.savePrefs(next)
+	}
+	qualityIdx := indexOf(allowedRecordQualities, a.prefs.RecordQuality)
+	if segmentedField(c, "set-rec-quality", "品質",
+		"僅影響重編碼（AirPlay 中途開始）的 H.264 品質；Android 與串流前直通錄影保留原始位元流",
+		&qualityIdx, "高", "標準", "精簡") {
+		next := a.prefs
+		next.RecordQuality = allowedRecordQualities[qualityIdx]
 		a.savePrefs(next)
 	}
 	settingRowPath(c, "儲存位置", a.recordingsDirLabel(), func(ui.Element) {
@@ -4410,7 +4430,7 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 		})
 	})
 
-	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	sectionLabel(c, "維護")
 	ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
 		if softButton(c, "set-open-shots", icons.image, "截圖資料夾", false, a.openScreenshots) {
@@ -4463,7 +4483,7 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 		})
 	}
 
-	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	sectionLabel(c, "Android 鏡像")
 	keepAwake := a.prefs.AndroidKeepAwake
 	if switchRow(c, "set-keep-awake", "連線期間保持手機清醒",

@@ -168,7 +168,168 @@ func TestToggleRecordingPassesFormat(t *testing.T) {
 			mu.Lock()
 			got := calls[0]
 			mu.Unlock()
-			wantBody, _ := json.Marshal(map[string]string{"dir": dir, "format": tc.want})
+			wantBody, _ := json.Marshal(map[string]string{"dir": dir, "format": tc.want, "quality": "high"})
+			if got.method != http.MethodPost || got.path != "/api/record/start" || got.body != string(wantBody) {
+				t.Fatalf("record start call = %+v, want POST /api/record/start %s", got, wantBody)
+			}
+		})
+	}
+}
+
+// TestUIPrefsRecordQuality guards the recording quality preference: high is
+// the default, standard and small are the other choices, and anything else
+// falls back to high.
+func TestUIPrefsRecordQuality(t *testing.T) {
+	if got := DefaultUIPrefs().RecordQuality; got != "high" {
+		t.Fatalf("default RecordQuality = %q, want high", got)
+	}
+	if got := UIPrefsFromMap(nil).RecordQuality; got != "high" {
+		t.Fatalf("missing recordQuality = %q, want high", got)
+	}
+	for _, tc := range []struct{ raw, want string }{
+		{"high", "high"},
+		{"standard", "standard"},
+		{"small", "small"},
+		{" STANDARD ", "standard"},
+		{"Small", "small"},
+	} {
+		if got := UIPrefsFromMap(map[string]any{"recordQuality": tc.raw}).RecordQuality; got != tc.want {
+			t.Fatalf("recordQuality %q = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+	for _, bad := range []any{"ultra", "low", "", "s mall", 3, nil, true} {
+		if got := UIPrefsFromMap(map[string]any{"recordQuality": bad}).RecordQuality; got != "high" {
+			t.Fatalf("recordQuality %v sanitized to %q, want high", bad, got)
+		}
+	}
+	if got := (UIPrefs{}).Sanitize().RecordQuality; got != "high" {
+		t.Fatalf("Sanitize of empty RecordQuality = %q, want high", got)
+	}
+	if got := (UIPrefs{RecordQuality: " STANDARD "}).Sanitize().RecordQuality; got != "standard" {
+		t.Fatalf("Sanitize of padded STANDARD = %q, want standard", got)
+	}
+
+	install := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(install, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prefs := DefaultUIPrefs()
+	prefs.RecordQuality = "small"
+	if err := prefs.Save(install); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if got := LoadUIPrefs(install).RecordQuality; got != "small" {
+		t.Fatalf("reloaded RecordQuality = %q, want small", got)
+	}
+	data, err := os.ReadFile(UIPrefsPath(install))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"recordQuality": "small"`) {
+		t.Fatalf("saved preferences lack recordQuality: %s", data)
+	}
+}
+
+// TestSettingsRecordQualityRow guards the 品質 row in the recordings section:
+// 高 is preselected, choosing 標準 or 精簡 stores and persists it immediately,
+// and choosing 高 switches back.
+func TestSettingsRecordQualityRow(t *testing.T) {
+	install := t.TempDir()
+	a := newMirrPaneApp(install, &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.settingsTab = 0
+	a.openSettings()
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+
+	if !view.HasText("品質") {
+		t.Fatalf("settings lost the 品質 row: %v", view.Texts())
+	}
+	if !view.HasText("僅影響重編碼（AirPlay 中途開始）的 H.264 品質；Android 與串流前直通錄影保留原始位元流") {
+		t.Fatalf("settings lost the quality description: %v", view.Texts())
+	}
+	high, ok := view.AccessByRole(ui.RoleRadio, "高")
+	if !ok || !high.Checked {
+		t.Fatalf("高 is not the preselected quality: ok=%v info=%+v", ok, high)
+	}
+	for _, label := range []string{"標準", "精簡"} {
+		opt, ok := view.AccessByRole(ui.RoleRadio, label)
+		if !ok || opt.Checked {
+			t.Fatalf("%s should be an unchecked option: ok=%v info=%+v", label, ok, opt)
+		}
+	}
+
+	for _, tc := range []struct{ label, want string }{
+		{"標準", "standard"},
+		{"精簡", "small"},
+		{"高", "high"},
+	} {
+		if err := view.Click(tc.label); err != nil {
+			t.Fatalf("clicking %s: %v", tc.label, err)
+		}
+		if a.prefs.RecordQuality != tc.want {
+			t.Fatalf("clicking %s set RecordQuality = %q, want %q", tc.label, a.prefs.RecordQuality, tc.want)
+		}
+		waitFor(t, "the "+tc.want+" quality to persist", func() bool {
+			return LoadUIPrefs(install).RecordQuality == tc.want
+		})
+		view.Frame()
+		if chosen, ok := view.AccessByRole(ui.RoleRadio, tc.label); !ok || !chosen.Checked {
+			t.Fatalf("%s is not checked after choosing it: ok=%v info=%+v", tc.label, ok, chosen)
+		}
+	}
+}
+
+// TestToggleRecordingPassesQuality guards that the toolbar toggle sends the
+// chosen quality (high when unset or invalid) with folder and format.
+func TestToggleRecordingPassesQuality(t *testing.T) {
+	type call struct{ method, path, body string }
+	var mu sync.Mutex
+	var calls []call
+	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261222-120000.mp4")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
+		mu.Unlock()
+		if r.URL.Path == "/api/record/start" {
+			resp, _ := json.Marshal(map[string]string{"path": recPath})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(resp)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct{ pref, want string }{
+		{"", "high"},
+		{"high", "high"},
+		{"standard", "standard"},
+		{"small", "small"},
+		{"invalid", "high"},
+	} {
+		t.Run("pref="+tc.pref, func(t *testing.T) {
+			a := androidToggleTestApp(t, srv)
+			drain := queueTestUI(a)
+			a.prefs.RecordFormat = "mp4"
+			a.prefs.RecordQuality = tc.pref
+			dir := filepath.Join(t.TempDir(), "clips")
+			a.prefs.RecordDir = dir
+			mu.Lock()
+			calls = nil
+			mu.Unlock()
+			a.toggleRecording()
+			waitFor(t, "the start recording request", func() bool {
+				drain()
+				mu.Lock()
+				defer mu.Unlock()
+				return len(calls) >= 1
+			})
+			mu.Lock()
+			got := calls[0]
+			mu.Unlock()
+			wantBody, _ := json.Marshal(map[string]string{"dir": dir, "format": "mp4", "quality": tc.want})
 			if got.method != http.MethodPost || got.path != "/api/record/start" || got.body != string(wantBody) {
 				t.Fatalf("record start call = %+v, want POST /api/record/start %s", got, wantBody)
 			}

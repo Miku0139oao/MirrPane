@@ -39,6 +39,10 @@ type UIPrefs struct {
 	// RecordFormat is the container new recordings are saved in: "mp4" (the
 	// default, H.264 video with AAC audio) or "mkv" (lossless PCM audio).
 	RecordFormat string `json:"recordFormat"`
+	// RecordQuality is the encoder quality target for re-encoded recordings:
+	// "high" (the default), "standard" or "small". Direct stream-copy
+	// recordings keep the original bitstream regardless of this setting.
+	RecordQuality string `json:"recordQuality"`
 }
 
 var (
@@ -47,6 +51,7 @@ var (
 	allowedHudCorners      = []string{"topLeft", "topRight", "bottomLeft", "bottomRight"}
 	allowedBarHideSeconds  = []int{0, 2, 4}
 	allowedRecordFormats   = []string{"mp4", "mkv"}
+	allowedRecordQualities = []string{"high", "standard", "small"}
 )
 
 // DefaultUIPrefs returns the canonical default frontend preferences.
@@ -67,6 +72,7 @@ func DefaultUIPrefs() UIPrefs {
 		CheckUpdates:     true,
 		AndroidKeepAwake: true,
 		RecordFormat:     "mp4",
+		RecordQuality:    "high",
 	}
 }
 
@@ -96,6 +102,10 @@ func (p UIPrefs) Sanitize() UIPrefs {
 	p.RecordFormat = strings.ToLower(strings.TrimSpace(p.RecordFormat))
 	if !slices.Contains(allowedRecordFormats, p.RecordFormat) {
 		p.RecordFormat = "mp4"
+	}
+	p.RecordQuality = strings.ToLower(strings.TrimSpace(p.RecordQuality))
+	if !slices.Contains(allowedRecordQualities, p.RecordQuality) {
+		p.RecordQuality = "high"
 	}
 	return p
 }
@@ -203,6 +213,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["recordFormat"].(string); ok {
 		p.RecordFormat = v
+	}
+	if v, ok := raw["recordQuality"].(string); ok {
+		p.RecordQuality = v
 	}
 	return p.Sanitize()
 }
