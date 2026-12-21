@@ -7,13 +7,13 @@
 **把 Windows 電腦變成 iPhone / iPad 的無線外接螢幕，也能鏡像並用滑鼠鍵盤操作 Android 手機。**
 
 ![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D4?style=flat-square)
-[![Release v0.10.1](https://img.shields.io/badge/Release-v0.10.1-2DA44E?style=flat-square)][release]
+[![Release v0.10.2](https://img.shields.io/badge/Release-v0.10.2-2DA44E?style=flat-square)][release]
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mirrpane)
 
 **繁體中文** | [English](README.en.md)
 
-**[下載安裝檔 v0.10.1（建議）][setup]** · [便攜完整版][win64] · [便攜精簡版][lite] · [完整使用教學](docs/guide.md) · [版本說明][release]
+**[下載安裝檔 v0.10.2（建議）][setup]** · [便攜完整版][win64] · [便攜精簡版][lite] · [完整使用教學](docs/guide.md) · [版本說明][release]
 
 <sub>免管理員權限 · 便攜版不寫登錄檔 · 硬體加速低延遲 · 開源免費</sub>
 
@@ -83,11 +83,11 @@
 
 | 版本 | 檔案 | 適合情境 |
 | :--- | :--- | :--- |
-| **Windows 安裝檔（建議）** | [`MirrPane-0.10.1-setup.exe`][setup] | 大多數使用者。免管理員權限，安裝到 `%LOCALAPPDATA%\Programs\MirrPane`，附開始功能表捷徑與解除安裝項目。 |
-| **便攜完整版** | [`MirrPane-0.10.1-win64.zip`][win64] | 免安裝、不寫登錄檔。已內附 FFmpeg runtime，解壓即可離線啟動。 |
-| **便攜精簡版** | [`MirrPane-0.10.1-win64-lite.zip`][lite] | 檔案最小（約 8 MB）。首次啟動會自動連網下載並以 SHA-256 驗證固定版 FFmpeg runtime，之後可離線使用。 |
+| **Windows 安裝檔（建議）** | [`MirrPane-0.10.2-setup.exe`][setup] | 大多數使用者。免管理員權限，安裝到 `%LOCALAPPDATA%\Programs\MirrPane`，附開始功能表捷徑與解除安裝項目。 |
+| **便攜完整版** | [`MirrPane-0.10.2-win64.zip`][win64] | 免安裝、不寫登錄檔。已內附 FFmpeg runtime，解壓即可離線啟動。 |
+| **便攜精簡版** | [`MirrPane-0.10.2-win64-lite.zip`][lite] | 檔案最小（約 8 MB）。首次啟動會自動連網下載並以 SHA-256 驗證固定版 FFmpeg runtime，之後可離線使用。 |
 
-<sub>驗證下載：將 `Get-FileHash` 算出的 SHA-256 與下載檔旁的 `.sha256` 校驗檔比對（例如完整版校驗檔 [`MirrPane-0.10.1-win64.zip.sha256`][checksum]）。想查看本次變更或原始碼，請前往 [v0.10.1 版本說明][release] 或 [v0.10.1 標籤原始碼][source-tag]。</sub>
+<sub>驗證下載：將 `Get-FileHash` 算出的 SHA-256 與下載檔旁的 `.sha256` 校驗檔比對（例如完整版校驗檔 [`MirrPane-0.10.2-win64.zip.sha256`][checksum]）。想查看本次變更或原始碼，請前往 [v0.10.2 版本說明][release] 或 [v0.10.2 標籤原始碼][source-tag]。</sub>
 
 ---
 
@@ -321,9 +321,9 @@ MirrPane/
 - **主要依賴**：[`mygo`](https://github.com/egoist/mygo)、[`purego`](https://github.com/ebitengine/purego)、[`zeroconf`](https://github.com/grandcat/zeroconf)、`howett.net/plist`、`golang.org/x/sys`、`github.com/google/uuid`、內嵌 [scrcpy](https://github.com/Genymobile/scrcpy) v5.0.1 server jar（Apache-2.0）
 - **致謝**：[UxPlay](https://github.com/FDH2/UxPlay)、[FFmpeg](https://ffmpeg.org/)、[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)、[scrcpy](https://github.com/Genymobile/scrcpy)、[MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.1
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.1/MirrPane-0.10.1-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.1/MirrPane-0.10.1-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.1/MirrPane-0.10.1-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.1/MirrPane-0.10.1-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.10.1
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.2
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.2/MirrPane-0.10.2-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.10.2
