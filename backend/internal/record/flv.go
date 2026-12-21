@@ -27,13 +27,14 @@ const (
 
 // FLVFileHeader returns the FLV file header followed by the initial
 // PreviousTagSize0: 13 bytes that start every FLV stream. hasAudio and
-// hasVideo set the header flags; the data itself decides which tracks exist.
+// hasVideo set the header flags (the FLV header byte is 0x01 for video and
+// 0x04 for audio); the data itself decides which tracks exist.
 func FLVFileHeader(hasAudio, hasVideo bool) []byte {
 	flags := byte(0)
-	if hasAudio {
+	if hasVideo {
 		flags |= 0x01
 	}
-	if hasVideo {
+	if hasAudio {
 		flags |= 0x04
 	}
 	header := make([]byte, 13)
@@ -45,10 +46,18 @@ func FLVFileHeader(hasAudio, hasVideo bool) []byte {
 	return header
 }
 
+// flvMaxTagData is the largest tag body the 24-bit FLV data size can carry.
+const flvMaxTagData = 0xffffff
+
 // flvTag appends one complete FLV tag to dst: the 11-byte tag header (type,
 // 24-bit data size, 24-bit timestamp plus 8-bit extension, stream id 0), the
-// data, and the trailing 32-bit PreviousTagSize.
+// data, and the trailing 32-bit PreviousTagSize. A payload that does not fit
+// the 24-bit size field yields nil so callers can skip the tag instead of
+// writing a wrapped size.
 func flvTag(dst []byte, tagType byte, tsMs uint32, data []byte) []byte {
+	if len(data) > flvMaxTagData {
+		return nil
+	}
 	dst = append(dst, tagType,
 		byte(len(data)>>16), byte(len(data)>>8), byte(len(data)),
 		byte(tsMs>>16), byte(tsMs>>8), byte(tsMs), byte(tsMs>>24),

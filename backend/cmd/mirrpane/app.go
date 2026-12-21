@@ -293,6 +293,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 		// session so the video surface and its overlays are exercised.
 		st := defaultReceiverState()
 		st.Name = "鏡屏"
+		st.ObsURL = "http://127.0.0.1:47821/live.flv"
 		switch {
 		case a.demoWaiting || a.demoDevices:
 			st.Status = "idle"
@@ -311,6 +312,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 			}
 		case a.demoAndroid:
 			st.Status = "live"
+			st.ObsClients = 1
 			st.Source = "android"
 			st.Sender = "Pixel 9"
 			st.Width, st.Height = 1920, 1080
@@ -322,6 +324,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 			a.snap = Snapshot{Phase: PhaseLive, State: &st}
 		default:
 			st.Status = "live"
+			st.ObsClients = 1
 			st.Name = "鏡屏 (Demo 預覽)"
 			st.Sender = "Demo 訊號源"
 			st.Width, st.Height = 2560, 1178
@@ -4441,22 +4444,38 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	ui.Box(c).FillWidth().Height(1).Background(colHairline)
 	ui.Column(c).FillWidth().Gap(3).Children(func() {
 		obsURL, obsClients := "", 0
+		mirroring := a.snap.Phase == PhaseLive
 		if st := a.snap.State; st != nil {
 			obsURL = st.ObsURL
 			obsClients = st.ObsClients
+			mirroring = mirroring || st.Status == "live"
 		}
 		obsStatus, obsDot, obsTextCol := "OBS 輸出未啟動", colFaint, colMuted
-		if obsURL != "" {
-			if obsClients > 0 {
-				obsDot, obsTextCol = colOK, colOK
-				if obsClients == 1 {
-					obsStatus = "OBS 已連線"
-				} else {
-					obsStatus = fmt.Sprintf("OBS 已連線（%d）", obsClients)
-				}
+		obsNote := "本機 FLV 串流監聽未啟動，請查看接收器日誌或重啟接收器。"
+		switch {
+		case a.snap.State == nil && a.snap.Phase == PhaseBooting:
+			obsStatus, obsNote = "接收器啟動中…", ""
+		case a.snap.State == nil:
+			obsStatus, obsNote = "接收器未啟動", "接收器就緒後會顯示 OBS 輸出網址。"
+		case obsURL == "":
+			// Receiver is running but the listener could not start.
+		case obsClients > 0 && mirroring:
+			obsDot, obsTextCol = colOK, colOK
+			if obsClients == 1 {
+				obsStatus = "OBS 已連線"
 			} else {
-				obsStatus, obsDot, obsTextCol = "等待 OBS 連線", colMuted, colMuted
+				obsStatus = fmt.Sprintf("OBS 已連線（%d）", obsClients)
 			}
+		case obsClients > 0:
+			// OBS connected while nothing is mirrored: the stream is idle.
+			obsDot, obsTextCol = colWarn, colMuted
+			if obsClients == 1 {
+				obsStatus = "OBS 已連線・等待鏡像"
+			} else {
+				obsStatus = fmt.Sprintf("OBS 已連線（%d）・等待鏡像", obsClients)
+			}
+		default:
+			obsStatus, obsDot, obsTextCol = "等待 OBS 連線", colMuted, colMuted
 		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			sectionLabel(c, "OBS 輸出")
@@ -4473,10 +4492,10 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 					c.Toast("已複製 " + obsURL)
 				})
 			})
-		} else {
-			ui.Text(c, "本機 FLV 串流監聽未啟動，請查看接收器日誌或重啟接收器。").FontSize(12.5).TextColor(colMuted)
+		} else if obsNote != "" {
+			ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
 		}
-		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。取得原始 H.264 + AAC 串流；AirPlay 中途開始時以高品質重編碼。").
+		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼。").
 			FontSize(12.5).TextColor(colMuted)
 	})
 

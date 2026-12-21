@@ -70,8 +70,44 @@ func TestFLVFileHeader(t *testing.T) {
 	if got := binary.BigEndian.Uint32(header[9:13]); got != 0 {
 		t.Fatalf("PreviousTagSize0 = %d, want 0", got)
 	}
-	if FLVFileHeader(true, false)[4] != 0x01 || FLVFileHeader(false, true)[4] != 0x04 {
+	// The FLV header byte is 0x01 for video and 0x04 for audio.
+	if FLVFileHeader(true, false)[4] != 0x04 || FLVFileHeader(false, true)[4] != 0x01 {
 		t.Fatal("audio/video flags wrong")
+	}
+	if FLVFileHeader(false, false)[4] != 0x00 {
+		t.Fatal("empty header flags should be 0")
+	}
+}
+
+func TestFLVTimestampExtension(t *testing.T) {
+	const ts = uint32(0x01020304) // above the 24-bit range, so the extension byte is non-zero
+	tag := FLVVideoTag(ts, true, []byte{0, 0, 0, 1, 0x65}, 0)
+	if len(tag) < 11 {
+		t.Fatalf("tag too short: %d bytes", len(tag))
+	}
+	// Timestamp: low 24 bits big-endian, then the 8-bit extension.
+	if got := tag[4:8]; !bytes.Equal(got, []byte{0x02, 0x03, 0x04, 0x01}) {
+		t.Fatalf("timestamp bytes = % x, want 02 03 04 01", got)
+	}
+	tags := splitFLVTags(t, append(FLVFileHeader(true, true), tag...))
+	if len(tags) != 1 || tags[0].ts != ts {
+		t.Fatalf("parsed timestamp = %+v, want %#x", tags, ts)
+	}
+}
+
+func TestFLVTagTooLargeIsDropped(t *testing.T) {
+	big := make([]byte, flvMaxTagData+1)
+	if tag := FLVVideoTag(0, true, big, 0); tag != nil {
+		t.Fatalf("oversized video sample produced a %d-byte tag, want nil", len(tag))
+	}
+	if tag := FLVAudioTag(0, big); tag != nil {
+		t.Fatalf("oversized audio frame produced a %d-byte tag, want nil", len(tag))
+	}
+	// A payload that just fits still encodes with a full 24-bit size field.
+	ok := make([]byte, flvMaxTagData-5)
+	tag := FLVVideoTag(0, true, ok, 0)
+	if len(tag) != 11+flvMaxTagData+4 {
+		t.Fatalf("max-size tag = %d bytes, want %d", len(tag), 11+flvMaxTagData+4)
 	}
 }
 

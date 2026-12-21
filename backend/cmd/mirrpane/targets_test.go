@@ -30,12 +30,14 @@ func guardWaitingState() ReceiverState {
 	st.TargetWidth, st.TargetHeight, st.MaxFPS = 2560, 1440, 60
 	st.Decoder = "D3D11VA"
 	st.Version = "220.68"
+	st.ObsURL = "http://127.0.0.1:47821/live.flv"
 	return st
 }
 
 func guardLiveState() ReceiverState {
 	st := guardWaitingState()
 	st.Status = "live"
+	st.ObsClients = 1
 	st.Sender = "Miku 的 iPhone"
 	st.Width, st.Height = 2560, 1178
 	st.FPS = 59.8
