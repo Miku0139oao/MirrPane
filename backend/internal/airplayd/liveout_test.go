@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -202,13 +204,80 @@ func expectMetadata(t *testing.T, tag liveTag, wantVideo, wantAudio bool) {
 	if tag.typ != 18 {
 		t.Fatalf("tag type = %d, want script (18)", tag.typ)
 	}
-	hasVideo := bytes.Contains(tag.data, []byte("videocodecid"))
-	hasAudio := bytes.Contains(tag.data, []byte("audiocodecid"))
+	if !bytes.HasPrefix(tag.data, []byte{0x02, 0x00, 0x0a, 'o', 'n', 'M', 'e', 't', 'a', 'D', 'a', 't', 'a', 0x08}) {
+		t.Fatalf("metadata does not start with an onMetaData ECMA array: % x", tag.data[:16])
+	}
+	nums, bools := parseLiveMetadata(t, tag.data)
+	_, hasVideo := nums["videocodecid"]
+	_, hasAudio := nums["audiocodecid"]
 	if hasVideo != wantVideo || hasAudio != wantAudio {
 		t.Fatalf("metadata video=%v audio=%v, want video=%v audio=%v", hasVideo, hasAudio, wantVideo, wantAudio)
 	}
-	if !bytes.HasPrefix(tag.data, []byte{0x02, 0x00, 0x0a, 'o', 'n', 'M', 'e', 't', 'a', 'D', 'a', 't', 'a', 0x08}) {
-		t.Fatalf("metadata does not start with an onMetaData ECMA array: % x", tag.data[:16])
+	if wantVideo {
+		if nums["videocodecid"] != 7 || nums["width"] <= 0 || nums["height"] <= 0 {
+			t.Fatalf("video metadata = %v, want AVC with a positive size", nums)
+		}
+	}
+	if wantAudio {
+		if nums["audiocodecid"] != 10 || nums["audiosamplerate"] != 48000 || !bools["stereo"] {
+			t.Fatalf("audio metadata = %v %v, want AAC 48 kHz stereo", nums, bools)
+		}
+	}
+}
+
+// parseLiveMetadata reads the numeric and boolean properties of an
+// onMetaData ECMA array (AMF0 subset the metadata tag uses).
+func parseLiveMetadata(t *testing.T, data []byte) (map[string]float64, map[string]bool) {
+	t.Helper()
+	pos := 13 // 0x02 + u16 len + "onMetaData"
+	if data[pos] != 0x08 {
+		t.Fatalf("metadata array marker = %#x, want 8", data[pos])
+	}
+	count := int(binary.BigEndian.Uint32(data[pos+1 : pos+5]))
+	pos += 5
+	nums := map[string]float64{}
+	bools := map[string]bool{}
+	for i := 0; i < count; i++ {
+		if pos+2 > len(data) {
+			t.Fatalf("metadata truncated at %d", pos)
+		}
+		n := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		pos += 2
+		if pos+n >= len(data) {
+			t.Fatalf("metadata key runs past the tag")
+		}
+		key := string(data[pos : pos+n])
+		pos += n
+		switch data[pos] {
+		case 0x00:
+			if pos+9 > len(data) {
+				t.Fatalf("metadata number %q runs past the tag", key)
+			}
+			nums[key] = math.Float64frombits(binary.BigEndian.Uint64(data[pos+1 : pos+9]))
+			pos += 9
+		case 0x01:
+			if pos+2 > len(data) {
+				t.Fatalf("metadata boolean %q runs past the tag", key)
+			}
+			bools[key] = data[pos+1] != 0
+			pos += 2
+		default:
+			t.Fatalf("metadata %q has unexpected AMF0 type %#x", key, data[pos])
+		}
+	}
+	if pos+3 != len(data) || data[pos] != 0 || data[pos+1] != 0 || data[pos+2] != 9 {
+		t.Fatalf("metadata does not end with the object end marker at %d/%d", pos, len(data))
+	}
+	return nums, bools
+}
+
+// expectVideoSample checks the AVCC payload of a video tag against the access
+// unit it was built from.
+func expectVideoSample(t *testing.T, tag liveTag, au []byte) {
+	t.Helper()
+	sample, _, _ := record.AVCCSample(record.SplitAnnexB(au))
+	if len(tag.data) < 5 || !bytes.Equal(tag.data[5:], sample) {
+		t.Fatalf("video tag payload = %d bytes, want the %d-byte AVCC sample of the access unit", len(tag.data)-5, len(sample))
 	}
 }
 
@@ -265,30 +334,92 @@ func TestLiveOutputPassthroughVideoAndAudio(t *testing.T) {
 	}
 }
 
-// A subscriber joining mid-stream receives nothing until the next keyframe,
-// while the subscriber that was already watching keeps getting every picture.
+// A subscriber joining a passthrough stream (Android) receives nothing until
+// the next keyframe, while the subscriber that was already watching keeps
+// getting every picture.
 func TestLiveOutputLateSubscriberStartsAtKeyframe(t *testing.T) {
 	live, clock := newTestLiveOutput(t)
 	fx := loadRecordFixture(t)
-	live.SetSource(recordSourceAirPlay, false, true)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	live.SetSource(recordSourceAndroid, false, true)
 	first, _ := live.addSub()
 	live.WriteVideo(fx.aus[0], true)
-	takeLiveTag(t, first) // metadata
-	takeLiveTag(t, first) // config
-	expectVideoTag(t, takeLiveTag(t, first), 0, true)
+	expectMetadata(t, takeLiveTag(t, first), true, true)
+	expectVideoConfig(t, takeLiveTag(t, first), cfg.AvcC)
+	firstKey := takeLiveTag(t, first)
+	expectVideoTag(t, firstKey, 0, true)
+	expectVideoSample(t, firstKey, fx.aus[0])
 
 	late, _ := live.addSub()
 	clock.advance(16 * time.Millisecond)
 	live.WriteVideo(fx.aus[1], true) // P frame
-	expectVideoTag(t, takeLiveTag(t, first), 16, false)
+	pTag := takeLiveTag(t, first)
+	expectVideoTag(t, pTag, 16, false)
+	expectVideoSample(t, pTag, fx.aus[1])
 	expectNoLiveTag(t, late)
 
 	clock.advance(16 * time.Millisecond)
 	live.WriteVideo(fx.aus[0], true) // next keyframe
 	expectVideoTag(t, takeLiveTag(t, first), 32, true)
 	expectMetadata(t, takeLiveTag(t, late), true, true)
-	expectVideoConfig(t, takeLiveTag(t, late), live.streamCfg.AvcC)
-	expectVideoTag(t, takeLiveTag(t, late), 32, true)
+	expectVideoConfig(t, takeLiveTag(t, late), cfg.AvcC)
+	lateKey := takeLiveTag(t, late)
+	expectVideoTag(t, lateKey, 32, true)
+	expectVideoSample(t, lateKey, fx.aus[0])
+}
+
+// A late subscriber on a passthrough AirPlay tap that is already past its
+// first picture cannot wait for the phone's next keyframe (rotation only):
+// the tap switches to re-encoding so the encoder's IDR starts it at once.
+func TestLiveOutputLateAirPlaySubscriberSwitchesToEncode(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	first, _ := live.addSub()
+	live.WriteVideo(fx.aus[0], true) // first picture: still passthrough
+	takeLiveTag(t, first)            // metadata
+	takeLiveTag(t, first)            // config
+	takeLiveTag(t, first)            // keyframe
+	if live.encode {
+		t.Fatal("tap started encoding before the first picture passed")
+	}
+
+	late, _ := live.addSub()
+	if !live.encode || !live.WantsPictures() {
+		t.Fatalf("late AirPlay subscriber did not switch the tap to encoding: encode=%v wants=%v", live.encode, live.WantsPictures())
+	}
+	for i := 0; i < 30 && len(late.ch) == 0; i++ {
+		clock.advance(16 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*5))
+	}
+	expectMetadata(t, takeLiveTag(t, late), true, true)
+	cfgTag := takeLiveTag(t, late)
+	if cfgTag.typ != 9 || cfgTag.data[1] != 0 {
+		t.Fatalf("late subscriber did not get the encoder's sequence header: % x", cfgTag.data[:5])
+	}
+	key := takeLiveTag(t, late)
+	if key.typ != 9 || key.data[0] != 0x17 || key.data[1] != 1 {
+		t.Fatalf("late subscriber did not start on the encoder's IDR: % x", key.data[:5])
+	}
+	// The first subscriber is switched to the new configuration too: it gets
+	// the new sequence header before the next keyframe, never the old stream's
+	// frames after the encoder took over.
+	sawConfig := false
+	for len(first.ch) > 0 {
+		tag := decodeLiveTag(t, <-first.ch)
+		if tag.typ == 9 && tag.data[1] == 0 {
+			sawConfig = true
+		}
+	}
+	if !sawConfig {
+		t.Fatal("first subscriber did not get the encoder's sequence header")
+	}
 }
 
 // Android passthrough needs a fresh keyframe when a consumer arrives: the tap
@@ -300,6 +431,10 @@ func TestLiveOutputAndroidRequestsKeyframe(t *testing.T) {
 	requested := make(chan struct{}, 4)
 	live.requestKeyframe = func() { requested <- struct{}{} }
 
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
 	live.SetSource(recordSourceAndroid, false, true)
 	sub, _ := live.addSub()
 	select {
@@ -309,9 +444,17 @@ func TestLiveOutputAndroidRequestsKeyframe(t *testing.T) {
 	}
 	live.WriteVideo(fx.aus[0], true)
 	expectMetadata(t, takeLiveTag(t, sub), true, true)
-	expectVideoConfig(t, takeLiveTag(t, sub), live.streamCfg.AvcC)
-	expectVideoTag(t, takeLiveTag(t, sub), 0, true)
+	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
+	key := takeLiveTag(t, sub)
+	expectVideoTag(t, key, 0, true)
+	expectVideoSample(t, key, fx.aus[0])
 	live.removeSub(sub)
+	live.SourceEnded(recordSourceAndroid)
+	select {
+	case <-requested:
+		t.Fatal("unexpected keyframe request after the session ended")
+	default:
+	}
 
 	// A subscriber waiting before the session starts gets the request when
 	// the source goes live.
@@ -328,6 +471,17 @@ func TestLiveOutputAndroidRequestsKeyframe(t *testing.T) {
 		t.Fatal("session going live did not request a keyframe for the waiting subscriber")
 	}
 	live.removeSub(waiting)
+
+	// An AirPlay source never asks the Android session for a keyframe.
+	live.SetSource(recordSourceAirPlay, false, true)
+	ap, _ := live.addSub()
+	live.SetSource(recordSourceAirPlay, false, true)
+	select {
+	case <-requested:
+		t.Fatal("an AirPlay source requested an Android keyframe")
+	default:
+	}
+	live.removeSub(ap)
 }
 
 // An audio-only AirPlay session streams AAC without any video tags and starts
@@ -375,10 +529,16 @@ func TestLiveOutputResetStreamContinuesTimeline(t *testing.T) {
 	live.ResetStream()
 	live.WriteVideo(fx.aus[1], true) // P frame of the old stream: dropped
 	expectNoLiveTag(t, sub)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
 	live.WriteVideo(fx.aus[0], true) // new stream keyframe
 	expectMetadata(t, takeLiveTag(t, sub), true, true)
-	expectVideoConfig(t, takeLiveTag(t, sub), live.streamCfg.AvcC)
-	expectVideoTag(t, takeLiveTag(t, sub), 1000, true)
+	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
+	resetKey := takeLiveTag(t, sub)
+	expectVideoTag(t, resetKey, 1000, true)
+	expectVideoSample(t, resetKey, fx.aus[0])
 
 	clock.advance(20 * time.Millisecond)
 	live.WriteAudio(make([]int16, 2048*2), 48000, 2)
@@ -430,11 +590,39 @@ func TestLiveOutputMidStreamEncode(t *testing.T) {
 	if key.typ != 9 || !bytes.Equal(key.data[:2], []byte{0x17, 0x01}) {
 		t.Fatalf("second encoder tag is not a keyframe: % x", key.data[:5])
 	}
+	firstKeyTS := key.ts
 
-	// Drain whatever else the first encoder produced, then rotate the picture.
-	for len(sub.ch) > 0 {
-		<-sub.ch
+	// Source access units are never passed through while the tap encodes:
+	// only the encoder's packets reach the subscribers.
+	live.WriteVideo(fx.aus[0], true)
+	expectNoLiveTag(t, sub)
+
+	// Audio is encoded on the same wall clock while the tap encodes.
+	clock.advance(100 * time.Millisecond)
+	live.WriteAudio(make([]int16, 4800*2), 48000, 2)
+	audioCfg := takeLiveTag(t, sub)
+	if audioCfg.typ != 8 || audioCfg.data[0] != 0xAF || audioCfg.data[1] != 0x00 || !bytes.Equal(audioCfg.data[2:], newFakeLiveAAC().asc) {
+		t.Fatalf("encode-mode audio sequence header = % x", audioCfg.data)
 	}
+	var prevAudioTS uint32
+	audioFrames := 0
+	for len(sub.ch) > 0 {
+		tag := decodeLiveTag(t, <-sub.ch)
+		if tag.typ != 8 || tag.data[1] != 0x01 {
+			t.Fatalf("unexpected tag in encode-mode audio drain: type %d data % x", tag.typ, tag.data[:2])
+		}
+		if audioFrames > 0 && tag.ts <= prevAudioTS {
+			t.Fatalf("encode-mode audio timestamps went backwards: %d after %d", tag.ts, prevAudioTS)
+		}
+		prevAudioTS = tag.ts
+		audioFrames++
+	}
+	if audioFrames == 0 {
+		t.Fatal("encode-mode stream produced no audio frames")
+	}
+
+	// Rotate the picture: the encoder reopens with a new sequence header and
+	// keyframe whose timestamps keep moving forward.
 	feed(128, 72)
 	var sawConfig, sawKey bool
 	for i := 0; i < 10 && (!sawConfig || !sawKey); i++ {
@@ -448,6 +636,9 @@ func TestLiveOutputMidStreamEncode(t *testing.T) {
 		case 0x01:
 			if tag.data[0] != 0x17 {
 				t.Fatalf("new stream did not open on a keyframe: % x", tag.data[:2])
+			}
+			if tag.ts < firstKeyTS {
+				t.Fatalf("keyframe after the size change has ts %d, before the first keyframe's %d", tag.ts, firstKeyTS)
 			}
 			sawKey = true
 		}
@@ -465,34 +656,71 @@ func TestLiveOutputMidStreamEncode(t *testing.T) {
 	}
 }
 
-// A consumer that stops reading is dropped once its queue fills; the tap
-// keeps working for nobody and the closed channel is never written to again.
+// A consumer that stops reading is dropped at the queue boundary, exactly
+// when one more tag than liveSubscriberBuffer is queued; a second consumer
+// that keeps reading is unaffected and the tap stays active for it.
 func TestLiveOutputDropsSlowConsumer(t *testing.T) {
 	live, _ := newTestLiveOutput(t)
 	fx := loadRecordFixture(t)
-	live.SetSource(recordSourceAirPlay, false, true)
-	sub, _ := live.addSub()
-	live.WriteVideo(fx.aus[0], true)
-	for i := 0; i < liveSubscriberBuffer+20; i++ {
-		live.WriteVideo(fx.aus[1], true)
-	}
-	if live.Clients() != 0 {
-		t.Fatalf("slow consumer was not dropped: %d clients", live.Clients())
-	}
-	// Drain until the closed channel reports it.
-	closed := false
-	for !closed {
-		select {
-		case _, ok := <-sub.ch:
-			if !ok {
-				closed = true
+	live.SetSource(recordSourceAndroid, false, true)
+	slow, _ := live.addSub()
+	live.WriteVideo(fx.aus[0], true) // metadata + config + keyframe = 3 tags for slow
+	fast, _ := live.addSub()
+	drainFast := func() int {
+		n := 0
+		for {
+			select {
+			case _, ok := <-fast.ch:
+				if !ok {
+					t.Fatalf("fast consumer was dropped after %d tags", n)
+				}
+				n++
+			default:
+				return n
 			}
-		default:
-			t.Fatal("dropped consumer's queue was not closed")
 		}
 	}
-	if !live.base.IsZero() || live.encode {
-		t.Fatalf("tap still active after the slow consumer was dropped: base=%v encode=%v", live.base, live.encode)
+	live.WriteVideo(fx.aus[0], true) // starts fast: metadata + config + keyframe
+	if n := drainFast(); n != 3 {
+		t.Fatalf("fast consumer got %d opening tags, want 3", n)
+	}
+	if queued := len(slow.ch); queued != 4 {
+		t.Fatalf("slow consumer queued %d tags, want 4", queued)
+	}
+	// Fill the slow queue to exactly liveSubscriberBuffer tags.
+	for i := 0; i < liveSubscriberBuffer-4; i++ {
+		live.WriteVideo(fx.aus[1], true)
+		if n := drainFast(); n != 1 {
+			t.Fatalf("fast consumer got %d tags for one picture, want 1", n)
+		}
+	}
+	if len(slow.ch) != liveSubscriberBuffer {
+		t.Fatalf("slow queue = %d, want the %d-tag buffer", len(slow.ch), liveSubscriberBuffer)
+	}
+	if live.Clients() != 2 {
+		t.Fatalf("a consumer at the buffer boundary was dropped: %d clients", live.Clients())
+	}
+	// One more tag overflows the queue: only the slow consumer goes.
+	live.WriteVideo(fx.aus[1], true)
+	if live.Clients() != 1 {
+		t.Fatalf("slow consumer was not dropped at the boundary: %d clients", live.Clients())
+	}
+	if n := drainFast(); n != 1 {
+		t.Fatalf("fast consumer got %d tags after the slow one was dropped, want 1", n)
+	}
+	if live.base.IsZero() || live.encode {
+		t.Fatalf("tap stopped with a consumer still connected: base=%v encode=%v", live.base, live.encode)
+	}
+	// The dropped consumer's queue drains to a closed channel.
+	for range slow.ch {
+	}
+	if _, ok := <-slow.ch; ok {
+		t.Fatal("dropped consumer's channel was not closed")
+	}
+	// The tap ends once the surviving consumer leaves.
+	live.removeSub(fast)
+	if !live.base.IsZero() || live.encode || live.aac != nil {
+		t.Fatalf("tap state survived the last subscriber: base=%v encode=%v aac=%v", live.base, live.encode, live.aac)
 	}
 }
 
@@ -512,6 +740,26 @@ func TestLiveOutputHTTP(t *testing.T) {
 	srv.Config.Handler.ServeHTTP(rec, foreign)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("foreign Host status = %d, want 403", rec.Code)
+	}
+	// A page on another site must not be able to embed the stream.
+	crossSite := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:47821/live.flv", nil)
+	crossSite.Host = "127.0.0.1:47821"
+	crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	srv.Config.Handler.ServeHTTP(rec, crossSite)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site fetch status = %d, want 403", rec.Code)
+	}
+	badOrigin := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:47821/live.flv", nil)
+	badOrigin.Host = "127.0.0.1:47821"
+	badOrigin.Header.Set("Origin", "http://evil.example")
+	rec = httptest.NewRecorder()
+	srv.Config.Handler.ServeHTTP(rec, badOrigin)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign Origin status = %d, want 403", rec.Code)
+	}
+	if live.Clients() != 0 {
+		t.Fatalf("a rejected request started the tap: %d clients", live.Clients())
 	}
 	post := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/live.flv", nil)
 	post.Host = "127.0.0.1:47821"
@@ -559,33 +807,64 @@ func TestLiveOutputHTTP(t *testing.T) {
 		t.Fatalf("HTTP stream did not start with the AVC sequence header: %+v", cfgTag)
 	}
 	expectVideoTag(t, readTag(), 0, true)
+	if live.Clients() != 1 {
+		t.Fatalf("Clients while streaming = %d, want 1", live.Clients())
+	}
+
+	// Closing the connection unregisters the consumer and releases the tap
+	// and its encoders.
+	resp.Body.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for live.Clients() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if live.Clients() != 0 {
+		t.Fatalf("Clients after the response closed = %d, want 0", live.Clients())
+	}
+	live.mu.Lock()
+	base, aac := live.base, live.aac
+	live.mu.Unlock()
+	if !base.IsZero() || aac != nil {
+		t.Fatalf("tap survived the HTTP disconnect: base=%v aac=%v", base, aac)
+	}
 }
 
 // /api/state reports the live stream's URL and consumer count for the UI.
 func TestLiveOutputReportedInAPIState(t *testing.T) {
 	live, _ := newTestLiveOutput(t)
 	live.SetURL("http://127.0.0.1:47821/live.flv")
+	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
+	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
+	query := func(h http.Handler) apiState {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+		req.Host = "127.0.0.1:54321"
+		req.RemoteAddr = "127.0.0.1:54321"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("state status = %d", rec.Code)
+		}
+		var body apiState
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("decode state: %v", err)
+		}
+		return body
+	}
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live)
+	if body := query(h); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 0 {
+		t.Fatalf("live fields with no consumer = url %q clients %d, want the URL and 0", body.ObsURL, body.ObsClients)
+	}
 	live.SetSource(recordSourceAndroid, false, true)
 	sub, _ := live.addSub()
 	defer live.removeSub(sub)
-
-	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
-	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live)
-	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:54321"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("state status = %d", rec.Code)
+	if body := query(h); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 1 {
+		t.Fatalf("live fields with one consumer = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
-	var body apiState
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode state: %v", err)
-	}
-	if body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 1 {
-		t.Fatalf("live fields = url %q clients %d", body.ObsURL, body.ObsClients)
+	// Without a live output the fields are omitted.
+	noLive := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil)
+	if body := query(noLive); body.ObsURL != "" || body.ObsClients != 0 {
+		t.Fatalf("live fields without a live output = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
 }
 
@@ -696,5 +975,371 @@ func TestLiveOutputFLVPlaysWithFFmpeg(t *testing.T) {
 	text := string(probe)
 	if !strings.Contains(text, "Video: h264") || !strings.Contains(text, "Audio: aac") {
 		t.Fatalf("ffmpeg did not see both streams:\n%s", text)
+	}
+}
+
+// SourceEnded only ends the source it names: an AirPlay idle event while
+// Android mirrors leaves the live stream alone, and the owning source's end
+// drops the per-stream configuration while connected subscribers stay.
+func TestLiveOutputSourceEndedOwnership(t *testing.T) {
+	live, _ := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAndroid, false, true)
+	sub, _ := live.addSub()
+	live.WriteVideo(fx.aus[0], true)
+	takeLiveTag(t, sub) // metadata
+	takeLiveTag(t, sub) // config
+	takeLiveTag(t, sub) // keyframe
+
+	live.SourceEnded(recordSourceAirPlay) // another source's event: ignored
+	if live.source != recordSourceAndroid || live.streamCfg == nil || live.streamPictures == 0 {
+		t.Fatalf("foreign SourceEnded reset the Android tap: source=%q cfg=%v pictures=%d", live.source, live.streamCfg != nil, live.streamPictures)
+	}
+	live.WriteVideo(fx.aus[1], true) // the stream keeps flowing
+	expectVideoTag(t, takeLiveTag(t, sub), 0, false)
+
+	live.SourceEnded(recordSourceAndroid)
+	if live.source != "" || live.streamCfg != nil || live.streamPictures != 0 {
+		t.Fatalf("SourceEnded left stream state: source=%q cfg=%v pictures=%d", live.source, live.streamCfg != nil, live.streamPictures)
+	}
+	if live.Clients() != 1 || sub.started {
+		t.Fatalf("subscriber after SourceEnded: clients=%d started=%v, want connected and waiting for the new stream", live.Clients(), sub.started)
+	}
+	live.WriteVideo(fx.aus[0], true) // no source owns the display
+	expectNoLiveTag(t, sub)
+}
+
+// With no consumer connected nothing is encoded, but the stream configuration
+// is still remembered so a passthrough fallback (no H.264 encoder available)
+// can start a subscriber that connects after the stream's first picture.
+func TestLiveOutputIdleWithoutConsumers(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[0], true)
+	clock.advance(33 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true)
+	live.WriteAudio(make([]int16, 4800*2), 48000, 2)
+	if live.aac != nil || live.enc != nil || !live.base.IsZero() || live.WantsPictures() {
+		t.Fatalf("work happened with no consumer: aac=%v enc=%v base=%v wants=%v", live.aac != nil, live.enc != nil, live.base, live.WantsPictures())
+	}
+	if live.streamCfg == nil || live.streamPictures != 2 {
+		t.Fatalf("idle tap did not track the stream: cfg=%v pictures=%d", live.streamCfg != nil, live.streamPictures)
+	}
+
+	live.encoderAvailable = func() bool { return false } // no h264_mf: passthrough fallback
+	sub, _ := live.addSub()
+	if live.encode {
+		t.Fatal("encode mode without an available encoder")
+	}
+	live.WriteVideo(fx.aus[0], true)
+	expectMetadata(t, takeLiveTag(t, sub), true, true)
+	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
+	key := takeLiveTag(t, sub)
+	expectVideoTag(t, key, 0, true) // the tap's clock starts when the consumer connects
+	expectVideoSample(t, key, fx.aus[0])
+}
+
+// When the AAC encoder cannot be opened the audio track is dropped (once)
+// instead of failing the tap or retrying on every block.
+func TestLiveOutputAACOpenFailure(t *testing.T) {
+	live, _ := newTestLiveOutput(t)
+	opens := 0
+	live.newAAC = func() (liveAACEncoder, error) {
+		opens++
+		return nil, errors.New("no aac encoder")
+	}
+	live.SetSource(recordSourceAirPlay, true, true)
+	sub, _ := live.addSub()
+	live.WriteAudio(make([]int16, 4800*2), 48000, 2)
+	if live.withAudio || live.aac != nil {
+		t.Fatalf("failed AAC open left audio state: withAudio=%v aac=%v", live.withAudio, live.aac != nil)
+	}
+	live.WriteAudio(make([]int16, 4800*2), 48000, 2)
+	if opens != 1 {
+		t.Fatalf("AAC encoder opened %d times after a failure, want 1", opens)
+	}
+	expectNoLiveTag(t, sub)
+}
+
+// Resetting the stream while the tap encodes releases the encoder and returns
+// the new stream to passthrough.
+func TestLiveOutputResetWhileEncoding(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[1], true) // past the first picture
+	sub, _ := live.addSub()
+	if !live.encode {
+		t.Fatal("mid-stream AirPlay tap did not start encoding")
+	}
+	for i := 0; i < 30 && len(sub.ch) == 0; i++ {
+		clock.advance(16 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*3))
+	}
+	for len(sub.ch) > 0 {
+		<-sub.ch
+	}
+	if live.enc == nil {
+		t.Fatal("encoder was not opened")
+	}
+	live.ResetStream()
+	if live.enc != nil || live.encode || live.streamPictures != 0 || live.streamCfg != nil {
+		t.Fatalf("reset in encode mode left state: enc=%v encode=%v pictures=%d cfg=%v", live.enc != nil, live.encode, live.streamPictures, live.streamCfg != nil)
+	}
+	wantTS := uint32(clock.now().Sub(live.base).Milliseconds())
+	live.WriteVideo(fx.aus[0], true)
+	expectMetadata(t, takeLiveTag(t, sub), true, true)
+	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
+	expectVideoTag(t, takeLiveTag(t, sub), wantTS, true)
+}
+
+// A new SPS/PPS mid-stream is withheld from subscribers until the keyframe
+// that opens the new configuration; the keyframe is preceded by the new
+// sequence header.
+func TestLiveOutputMidStreamConfigChange(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	newSPS := mustHexBytes(t, "67640032acd94044012de5f0110000030001000003003c0f183196")
+	newPPS := mustHexBytes(t, "68ebe3cb22c0")
+	newCfg, err := record.ConfigFromSPSPPS([][]byte{newSPS}, [][]byte{newPPS})
+	if err != nil {
+		t.Fatalf("new config: %v", err)
+	}
+	live.SetSource(recordSourceAndroid, false, true)
+	sub, _ := live.addSub()
+	live.WriteVideo(fx.aus[0], true)
+	takeLiveTag(t, sub) // metadata
+	takeLiveTag(t, sub) // config
+	takeLiveTag(t, sub) // keyframe
+
+	// The parameter sets arrive without a picture: the configuration is
+	// updated but nothing is sent yet.
+	live.WriteVideo(packAnnexB(newSPS, newPPS), true)
+	expectNoLiveTag(t, sub)
+	// A picture of the old configuration is withheld until a keyframe with the
+	// new one arrives.
+	clock.advance(16 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true)
+	expectNoLiveTag(t, sub)
+
+	nals := record.SplitAnnexB(fx.aus[0])
+	keyWithNewConfig := packAnnexB(newSPS, newPPS, nals[len(nals)-1])
+	clock.advance(16 * time.Millisecond)
+	live.WriteVideo(keyWithNewConfig, true)
+	cfgTag := takeLiveTag(t, sub)
+	if cfgTag.typ != 9 || cfgTag.data[1] != 0 {
+		t.Fatalf("expected the new sequence header, got % x", cfgTag.data[:5])
+	}
+	expectVideoConfig(t, cfgTag, newCfg.AvcC)
+	expectVideoTag(t, takeLiveTag(t, sub), 32, true)
+	expectNoLiveTag(t, sub)
+
+	// Pictures after the new keyframe use the new configuration and flow again.
+	clock.advance(16 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true)
+	expectVideoTag(t, takeLiveTag(t, sub), 48, false)
+}
+
+// A pause longer than liveAudioMaxGapSamples restarts the audio timeline at
+// the current wall clock instead of encoding the whole gap as silence, and
+// the timestamps keep moving forward.
+func TestLiveOutputLongAudioGapRestartsTimeline(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	live.SetSource(recordSourceAirPlay, true, true)
+	sub, _ := live.addSub()
+	pcm := make([]int16, 4800*2)
+	clock.advance(100 * time.Millisecond)
+	live.WriteAudio(pcm, 48000, 2)
+	drain := func() []liveTag {
+		var tags []liveTag
+		for len(sub.ch) > 0 {
+			tags = append(tags, decodeLiveTag(t, <-sub.ch))
+		}
+		return tags
+	}
+	if tags := drain(); len(tags) < 5 {
+		t.Fatalf("first audio block produced %d tags, want metadata, config and frames", len(tags))
+	}
+
+	clock.advance(5 * time.Second)
+	live.WriteAudio(pcm, 48000, 2)
+	tags := drain()
+	if len(tags) != 4 {
+		t.Fatalf("5 s gap produced %d tags, want 4 audio frames (timeline restarted, no silence burst)", len(tags))
+	}
+	wantTS := []uint32{5100, 5121, 5142, 5164}
+	for i, tag := range tags {
+		expectAudioTag(t, tag, wantTS[i], i)
+	}
+}
+
+// A slow consumer dropped while the tap fills an audio gap with silence must
+// not leave WriteAudio encoding on a released AAC encoder (which panicked).
+func TestLiveOutputDropDuringSilenceDoesNotPanic(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	live.SetSource(recordSourceAirPlay, true, true)
+	sub, _ := live.addSub()
+	pcm := make([]int16, 4800*2)
+	for i := 0; i < 400 && live.Clients() > 0 && len(sub.ch) < liveSubscriberBuffer-6; i++ {
+		clock.advance(100 * time.Millisecond)
+		live.WriteAudio(pcm, 48000, 2)
+	}
+	if live.Clients() != 1 {
+		t.Fatalf("consumer dropped while filling the queue: %d clients", live.Clients())
+	}
+	// A 500 ms gap fills 24 silent frames; the queue overflows inside the
+	// silence backfill and the last subscriber is dropped there.
+	clock.advance(500 * time.Millisecond)
+	live.WriteAudio(pcm, 48000, 2)
+	if live.Clients() != 0 {
+		t.Fatalf("slow consumer survived the overflow: %d clients", live.Clients())
+	}
+	if live.aac != nil || !live.base.IsZero() {
+		t.Fatalf("tap state survived the drop: aac=%v base=%v", live.aac != nil, live.base.IsZero())
+	}
+	// A later block is ignored cleanly.
+	live.WriteAudio(pcm, 48000, 2)
+}
+
+// avccSampleToAnnexB converts a length-prefixed AVC sample back into Annex-B
+// NAL units for the in-process decoder.
+func avccSampleToAnnexB(sample []byte) []byte {
+	var out []byte
+	for len(sample) >= 4 {
+		n := int(binary.BigEndian.Uint32(sample[:4]))
+		if n <= 0 || 4+n > len(sample) {
+			return out
+		}
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, sample[4:4+n]...)
+		sample = sample[4+n:]
+	}
+	return out
+}
+
+// The live FLV stream decodes in-process with the pinned FFmpeg runtime (no
+// external ffmpeg needed, so this runs in CI): the passthrough H.264 pictures
+// decode through our video decoder and the real AAC encoder's frames decode
+// through our AAC decoder with the expected AudioSpecificConfig.
+func TestLiveOutputFLVDecodesInProcess(t *testing.T) {
+	if !decode.AACEncoderAvailable() {
+		t.Skip("FFmpeg runtime has no AAC encoder")
+	}
+	live := newLiveOutput(discardLogger())
+	clock := &liveClock{t: time.Unix(1700000000, 0)}
+	live.now = clock.now
+	t.Cleanup(live.Close)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	sub, ok := live.addSub()
+	if !ok {
+		t.Fatal("addSub refused")
+	}
+	var tags []liveTag
+	collect := func() {
+		for len(sub.ch) > 0 {
+			tags = append(tags, decodeLiveTag(t, <-sub.ch))
+		}
+	}
+	for _, au := range fx.aus {
+		clock.advance(33 * time.Millisecond)
+		live.WriteVideo(au, true)
+		collect()
+	}
+	tone := testToneSamples(4800)
+	for off := 0; off < 4800; off += 960 {
+		clock.advance(20 * time.Millisecond)
+		live.WriteAudio(tone[off*2:(off+960)*2], 48000, 2)
+		collect()
+	}
+	live.Close()
+
+	// Video: rebuild Annex-B from the avcC's parameter sets and each sample.
+	var avcC []byte
+	dec, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	defer dec.Close()
+	videoTags, pictures := 0, 0
+	for _, tag := range tags {
+		if tag.typ != 9 {
+			continue
+		}
+		switch tag.data[1] {
+		case 0: // sequence header
+			avcC = tag.data[5:]
+		case 1: // NALU
+			if avcC == nil {
+				t.Fatal("video sample before the AVC sequence header")
+			}
+			annexB := avccSampleToAnnexB(tag.data[5:])
+			if videoTags == 0 {
+				annexB = append(packAnnexB(fx.sps, fx.pps), annexB...)
+			}
+			img, err := dec.DecodeAccessUnit(annexB)
+			if err != nil && !errors.Is(err, decode.ErrNoFrame) {
+				t.Fatalf("decoding live FLV video tag %d: %v", videoTags, err)
+			}
+			if err == nil && img != nil && img.Width > 0 && img.Height > 0 {
+				pictures++
+			}
+			videoTags++
+		}
+	}
+	if videoTags != len(fx.aus) || pictures == 0 {
+		t.Fatalf("decoded %d of %d live FLV pictures (tags %d)", pictures, len(fx.aus), videoTags)
+	}
+
+	// Audio: the sequence header must be AAC-LC 48 kHz stereo and every frame
+	// must decode.
+	var asc []byte
+	audioDec, frames := (*decode.AudioDecoder)(nil), 0
+	for _, tag := range tags {
+		if tag.typ != 8 || len(tag.data) < 2 || tag.data[0] != 0xAF {
+			continue
+		}
+		switch tag.data[1] {
+		case 0: // sequence header
+			asc = tag.data[2:]
+			if len(asc) < 2 || asc[0] != 0x11 || asc[1] != 0x90 {
+				t.Fatalf("live FLV AudioSpecificConfig = % x, want 11 90 (AAC-LC, 48 kHz, stereo)", asc)
+			}
+			audioDec, err = decode.NewAudioDecoder(asc)
+			if err != nil {
+				t.Fatalf("NewAudioDecoder: %v", err)
+			}
+			defer audioDec.Close()
+		case 1: // raw AAC frame
+			if audioDec == nil {
+				t.Fatal("audio frame before the AAC sequence header")
+			}
+			frame, err := audioDec.Decode(tag.data[2:])
+			if errors.Is(err, decode.ErrNoFrame) {
+				continue
+			}
+			if err != nil {
+				t.Fatalf("decoding live FLV AAC frame %d: %v", frames, err)
+			}
+			if len(frame.Samples) == 0 {
+				t.Fatalf("live FLV AAC frame %d decoded to no samples", frames)
+			}
+			frames++
+		}
+	}
+	if frames == 0 {
+		t.Fatal("live FLV stream carried no decodable AAC frames")
 	}
 }

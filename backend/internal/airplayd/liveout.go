@@ -99,6 +99,13 @@ const (
 	// liveSubscriberBuffer is how many FLV tags a slow consumer may fall
 	// behind before it is disconnected.
 	liveSubscriberBuffer = 512
+	// liveAudioMaxGapSamples is the longest pause in the audio timeline that
+	// is filled with encoded silence; a longer gap restarts the timeline at
+	// the current wall clock instead of encoding a burst of silent frames.
+	liveAudioMaxGapSamples = 48000 // 1 s
+	// liveWriteTimeout bounds one blocked write to a consumer that stopped
+	// reading, so its HTTP handler cannot hang forever.
+	liveWriteTimeout = 15 * time.Second
 )
 
 // liveSubscriber is one connected HTTP consumer. All fields except ch are
@@ -359,12 +366,15 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	if picture && o.streamPictures < 1<<30 {
 		o.streamPictures++
 	}
-	if len(o.subs) == 0 || o.audioOnly || o.source == "" {
-		return
-	}
+	// Parameter sets are cached even while nobody is watching: an AirPlay tap
+	// that has to fall back to passthrough (no H.264 encoder available) needs
+	// the stream configuration the moment a consumer connects.
 	sps, pps := record.ExtractParameterSets(nals)
 	if len(sps) > 0 || len(pps) > 0 {
 		o.rememberParameterSetsLocked(sps, pps)
+	}
+	if len(o.subs) == 0 || o.audioOnly || o.source == "" {
+		return
 	}
 	if o.encode || !picture {
 		return // decoded pictures arrive through WritePicture
@@ -519,6 +529,11 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 		return
 	}
 	ut := uint32(ts)
+	cfgTag := record.FLVVideoConfigTag(ut, cfg.AvcC)
+	videoTag := record.FLVVideoTag(ut, keyframe, sample, 0)
+	if cfgTag == nil || videoTag == nil {
+		return // payload does not fit a 24-bit FLV tag size
+	}
 	for sub := range o.subs {
 		if !sub.started {
 			if !keyframe {
@@ -530,7 +545,7 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 				}
 				sub.metaSent = true
 			}
-			if !o.sendToLocked(sub, record.FLVVideoConfigTag(ut, cfg.AvcC)) {
+			if !o.sendToLocked(sub, cfgTag) {
 				continue
 			}
 			sub.avcSent = true
@@ -540,13 +555,13 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 			if !keyframe {
 				continue // wait for the keyframe the new configuration opens
 			}
-			if !o.sendToLocked(sub, record.FLVVideoConfigTag(ut, cfg.AvcC)) {
+			if !o.sendToLocked(sub, cfgTag) {
 				continue
 			}
 			sub.avcSent = true
 			sub.avc = cfg.AvcC
 		}
-		o.sendToLocked(sub, record.FLVVideoTag(ut, keyframe, sample, 0))
+		o.sendToLocked(sub, videoTag)
 	}
 }
 
@@ -578,6 +593,22 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 	if o.closed || len(o.subs) == 0 || !o.withAudio || o.source == "" {
 		return
 	}
+	ts := o.now().Sub(o.base).Milliseconds()
+	if ts < 0 {
+		ts = 0
+	}
+	if ts < o.lastAudioTS {
+		ts = o.lastAudioTS
+	}
+	o.lastAudioTS = ts
+	target := ts * (48000 / 1000)
+	// A pause longer than liveAudioMaxGapSamples restarts the audio timeline
+	// at the current wall clock instead of encoding seconds of silence in one
+	// burst; shorter gaps (and a late first block) are filled with silence so
+	// the AAC timeline stays in step with the picture.
+	if target > o.audioNext+liveAudioMaxGapSamples {
+		o.resetAudioLocked(target)
+	}
 	if o.aac == nil {
 		enc, err := o.newAAC()
 		if err != nil {
@@ -589,15 +620,6 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 		o.audioPadding = int64(enc.InitialPadding())
 		o.audioBaseSamples = o.audioNext
 	}
-	ts := o.now().Sub(o.base).Milliseconds()
-	if ts < 0 {
-		ts = 0
-	}
-	if ts < o.lastAudioTS {
-		ts = o.lastAudioTS
-	}
-	o.lastAudioTS = ts
-	target := ts * (48000 / 1000)
 	if !o.audioStarted {
 		o.audioStarted = true
 		if target > o.audioNext {
@@ -611,6 +633,9 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 			o.log.Printf("live: AAC encode: %v", err)
 			return
 		}
+	}
+	if o.aac == nil {
+		return // the last subscriber was dropped while filling silence
 	}
 	o.audioNext += int64(len(samples) / 2)
 	packets, err := o.aac.Encode(samples)
@@ -627,6 +652,9 @@ func (o *liveOutput) silenceLocked(n int64) error {
 	const chunk = 4800 // 100 ms
 	zeros := make([]int16, chunk*2)
 	for n > 0 {
+		if o.aac == nil {
+			return nil // the last subscriber was dropped mid-fill
+		}
 		c := min(n, int64(chunk))
 		o.audioNext += c
 		packets, err := o.aac.Encode(zeros[:c*2])
@@ -647,7 +675,7 @@ func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
 	if len(packets) == 0 || o.aac == nil {
 		return
 	}
-	asc := o.aac.ExtraData()
+	asc := append([]byte(nil), o.aac.ExtraData()...)
 	base, padding := o.audioBaseSamples, o.audioPadding
 	pts := func(p decode.EncodedPacket) uint32 {
 		sample := base + p.PTS + padding
@@ -677,7 +705,8 @@ func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
 			sub.aac = asc
 		}
 		for _, p := range packets {
-			if !o.sendToLocked(sub, record.FLVAudioTag(pts(p), p.Data)) {
+			tag := record.FLVAudioTag(pts(p), p.Data)
+			if tag == nil || !o.sendToLocked(sub, tag) {
 				break
 			}
 		}
@@ -729,6 +758,12 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 	o.subs[sub] = struct{}{}
 	if len(o.subs) == 1 {
 		o.startTapLocked()
+	} else {
+		// A late subscriber on a passthrough AirPlay tap that is already past
+		// its first picture would otherwise wait for the device's next
+		// keyframe (rotation only); switch the tap to re-encoding so the
+		// encoder's IDR starts it at once.
+		o.recomputeEncodeLocked()
 	}
 	request := o.source == recordSourceAndroid && !o.audioOnly && !o.encode && o.requestKeyframe != nil
 	n := len(o.subs)
@@ -779,10 +814,15 @@ func (o *liveOutput) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer o.removeSub(sub)
 
+	hasAudio, hasVideo := o.headerFlags()
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(liveWriteTimeout))
 	w.Header().Set("Content-Type", "video/x-flv")
 	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(record.FLVFileHeader(true, true))
+	if _, err := w.Write(record.FLVFileHeader(hasAudio, hasVideo)); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	ctx := r.Context()
@@ -794,12 +834,25 @@ func (o *liveOutput) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !open {
 				return
 			}
+			_ = rc.SetWriteDeadline(time.Now().Add(liveWriteTimeout))
 			if _, err := w.Write(tag); err != nil {
 				return
 			}
 			flusher.Flush()
 		}
 	}
+}
+
+// headerFlags reports whether the stream currently carries audio and video,
+// for the FLV file header. A connection that arrives before the source is
+// known advertises both.
+func (o *liveOutput) headerFlags() (hasAudio, hasVideo bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.source == "" {
+		return true, true
+	}
+	return o.withAudio, !o.audioOnly
 }
 
 // Close ends every consumer's stream and releases the encoders.
@@ -841,14 +894,26 @@ func listenLive(port int) (net.Listener, error) {
 	return net.Listen("tcp", "127.0.0.1:0")
 }
 
-// liveLoopbackOnly rejects requests whose Host header is not a loopback name,
-// so a DNS-rebinding page cannot read the mirrored picture from the live
-// listener. The stream carries no CORS header either.
+// liveLoopbackOnly rejects requests whose Host header is not a loopback name
+// and browser requests that come from another site, so a web page cannot
+// embed the mirrored picture (and a DNS-rebinding page cannot read it). The
+// stream carries no CORS header either. OBS and ffmpeg send neither an Origin
+// nor a Sec-Fetch-Site header.
 func liveLoopbackOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isAllowedAPIHost(r.Host) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
+		}
+		if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if origins := r.Header.Values("Origin"); len(origins) > 0 {
+			if len(origins) > 1 || !isAllowedAPIOrigin(origins[0]) {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})

@@ -232,9 +232,14 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	}
 
 	m.sink.ResetStream()
-	if m.live != nil {
+	// Claim the live stream only if this session still owns the display: Stop
+	// (for example an AirPlay session taking over) may have run since the
+	// generation check above, and its SourceEnded must not be undone here.
+	m.mu.Lock()
+	if m.gen == gen && m.phase == androidLive && m.live != nil {
 		m.live.SetSource(recordSourceAndroid, false, audioOK)
 	}
+	m.mu.Unlock()
 	var streamErr error
 	for {
 		pkt, err := sess.ReadVideo(runCtx)
