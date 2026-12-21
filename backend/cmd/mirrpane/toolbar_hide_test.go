@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -194,6 +195,11 @@ func TestToolbarNoAutoHideSettingRevealsHiddenBar(t *testing.T) {
 	view.Frame()
 	a.openSettings()
 	a.settingsTab = 2
+	view.Frame()
+	// The picture tab scrolls at 540 DIP window height; bring the toolbar
+	// controls into view before clicking.
+	view.Scroll(450, 270, 0, 400)
+	view.Advance(300 * time.Millisecond)
 	view.Frame()
 	if err := view.Click("不隱藏"); err != nil {
 		t.Fatalf("settings lost the 工具列自動隱藏 control: %v", err)

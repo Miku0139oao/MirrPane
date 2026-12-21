@@ -64,7 +64,7 @@ func TestSettingsRecordingFolder(t *testing.T) {
 	install := t.TempDir()
 	a := newMirrPaneApp(install, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.settingsTab = 0
+	a.settingsTab = 4
 	a.openSettings()
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
@@ -206,7 +206,7 @@ func TestSettingsOpenButtonOpensRecordingsFolder(t *testing.T) {
 	next := a.prefs
 	next.RecordDir = chosen
 	a.prefs = next
-	a.settingsTab = 0
+	a.settingsTab = 4
 	a.openSettings()
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
@@ -223,8 +223,8 @@ func TestSettingsOpenButtonOpensRecordingsFolder(t *testing.T) {
 
 // TestSettingsGeneralFitsDefaultWindow guards the default 1280×800 window:
 // with a receiver state populating the connection info, the whole general tab
-// — the recording folder row, 維護 and the Android switch included — stays on
-// screen without scrolling.
+// — 維護 and the Android switch included — stays on screen without scrolling,
+// and the recordings tab keeps its folder row visible too.
 func TestSettingsGeneralFitsDefaultWindow(t *testing.T) {
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
@@ -233,7 +233,7 @@ func TestSettingsGeneralFitsDefaultWindow(t *testing.T) {
 	a.openSettings()
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
-	for _, name := range []string{"開啟", "變更…", "截圖資料夾", "清除信任裝置", "重設配對身分"} {
+	for _, name := range []string{"截圖資料夾", "清除信任裝置", "重設配對身分"} {
 		info, ok := view.AccessByRole(ui.RoleButton, name)
 		if !ok || info.Bounds.H < 34 {
 			t.Fatalf("%q is clipped in the default window: ok=%v bounds=%+v", name, ok, info.Bounds)
@@ -245,6 +245,14 @@ func TestSettingsGeneralFitsDefaultWindow(t *testing.T) {
 	}
 	if r, ok := view.Find("Android 鏡像"); !ok || r.H < 16 {
 		t.Fatalf("the Android section header is clipped in the default window: ok=%v rect=%+v", ok, r)
+	}
+	a.settingsTab = 4
+	view.Frame()
+	for _, name := range []string{"開啟", "變更…"} {
+		info, ok := view.AccessByRole(ui.RoleButton, name)
+		if !ok || info.Bounds.H < 34 {
+			t.Fatalf("%q is clipped in the recordings tab: ok=%v bounds=%+v", name, ok, info.Bounds)
+		}
 	}
 }
 

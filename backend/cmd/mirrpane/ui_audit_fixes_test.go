@@ -600,7 +600,8 @@ func TestToastFadesAndHoldsWhileHovered(t *testing.T) {
 		}
 		return d(got.R, want.R) <= 2 && d(got.G, want.G) <= 2 && d(got.B, want.B) <= 2
 	}
-	opaque := color.RGBA{34, 31, 26, 255} // colInk
+	ink := lightPalette.ink
+	opaque := color.RGBA{ink.R, ink.G, ink.B, 255} // colInk
 
 	if got := view.Image().RGBAAt(sx, sy); near(got, opaque) {
 		t.Fatalf("the toast popped in opaque on its first frame: %v", got)

@@ -81,7 +81,7 @@ func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.settingsTab = 0
+	a.settingsTab = 4
 	a.openSettings()
 
 	// Receiver running but the listener failed: not started, no copy button.
@@ -183,10 +183,19 @@ func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 	// Populated OBS URL still fits the default 1280×800 settings dialog without clipping.
 	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &waiting})
 	view.Frame()
-	for _, name := range []string{"複製網址", "開啟", "變更…", "截圖資料夾", "清除信任裝置", "重設配對身分"} {
+	for _, name := range []string{"複製網址", "開啟", "變更…"} {
 		info, ok := view.AccessByRole(ui.RoleButton, name)
 		if !ok || info.Bounds.H < 30 {
 			t.Fatalf("%q is clipped with obsUrl populated: ok=%v bounds=%+v", name, ok, info.Bounds)
+		}
+	}
+	// The general tab keeps its own actions and the Android switch on screen.
+	a.settingsTab = 0
+	view.Frame()
+	for _, name := range []string{"截圖資料夾", "清除信任裝置", "重設配對身分"} {
+		info, ok := view.AccessByRole(ui.RoleButton, name)
+		if !ok || info.Bounds.H < 30 {
+			t.Fatalf("%q is clipped in the general tab: ok=%v bounds=%+v", name, ok, info.Bounds)
 		}
 	}
 	sw, ok := view.AccessByRole(ui.RoleSwitch, "連線期間保持手機清醒")

@@ -99,6 +99,9 @@ func TestRenderUIPreviews(t *testing.T) {
 
 	render := func(name string, w, h int, setup func(a *mirrpaneApp)) {
 		t.Helper()
+		// A dark scene rendered earlier leaves the dark palette active until
+		// its cleanup runs; light scenes always start from the light palette.
+		useLightPalette()
 		a := newMirrPaneApp(t.TempDir(), NewSyntheticFrameSource(1920, 1080), true)
 		a.demo = true
 		a.barVisible = true
@@ -109,6 +112,7 @@ func TestRenderUIPreviews(t *testing.T) {
 	// the headless compositor.
 	renderBlank := func(name string, w, h int, setup func(a *mirrpaneApp)) {
 		t.Helper()
+		useLightPalette()
 		a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 		a.demo = true
 		a.barVisible = true
@@ -249,7 +253,7 @@ func TestRenderUIPreviews(t *testing.T) {
 		a.snap = Snapshot{Phase: PhaseLive, State: &st}
 	})
 
-	// The dark appearance: the same screens in the 墨紙 inversion.
+	// The dark appearance: the same screens on charcoal.
 	renderDark := func(name string, w, h int, setup func(a *mirrpaneApp)) {
 		t.Helper()
 		a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
@@ -286,6 +290,55 @@ func TestRenderUIPreviews(t *testing.T) {
 	renderDark("28-live-dark-mid", 960, 640, func(a *mirrpaneApp) {
 		st := liveState()
 		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+	recState := func() ReceiverState {
+		st := liveState()
+		st.Recording = &RecordingState{
+			Active: true, Path: `C:\Users\mirrpane\Videos\MirrPane\MirrPane-20261222-043228.mp4`,
+			ElapsedMs: 12_400, Bytes: 48 << 20,
+		}
+		return st
+	}
+	render("29-recording", 1280, 800, func(a *mirrpaneApp) {
+		st := recState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+	renderDark("30-recording-dark", 1280, 800, func(a *mirrpaneApp) {
+		st := recState()
+		a.snap = Snapshot{Phase: PhaseLive, State: &st}
+	})
+	render("31-settings-recording", 1280, 800, func(a *mirrpaneApp) {
+		st := waitingState()
+		st.ObsURL = "http://127.0.0.1:47821/live.flv"
+		st.ObsClients = 1
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+		a.openSettings()
+		a.settingsTab = 4
+	})
+	renderDark("32-settings-recording-dark", 1280, 800, func(a *mirrpaneApp) {
+		st := waitingState()
+		st.ObsURL = "http://127.0.0.1:47821/live.flv"
+		st.ObsClients = 1
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+		a.openSettings()
+		a.settingsTab = 4
+	})
+	render("33-settings-graphics", 1280, 800, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+		a.openSettings()
+		a.settingsTab = 1
+	})
+	render("34-settings-audio", 1280, 800, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+		a.openSettings()
+		a.settingsTab = 3
+	})
+	render("35-settings-compact", 640, 420, func(a *mirrpaneApp) {
+		st := waitingState()
+		a.snap = Snapshot{Phase: PhaseWaiting, State: &st}
+		a.openSettings()
 	})
 }
 
