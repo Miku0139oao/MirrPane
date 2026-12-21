@@ -368,6 +368,56 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	if code, _ := do(http.MethodGet, "/api/record/start"); code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET start = %d, want 405", code)
 	}
+
+	doBody := func(path, body string) (int, string) {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Host = "127.0.0.1:54321"
+		req.RemoteAddr = "127.0.0.1:1234"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code, rr.Body.String()
+	}
+
+	// A folder chosen in the settings arrives in the request body and moves
+	// the recording there, creating the folder when needed.
+	chosen := filepath.Join(t.TempDir(), "chosen", "clips")
+	code, body = doBody("/api/record/start", `{"dir":`+jsonString(chosen)+`}`)
+	if code != http.StatusOK {
+		t.Fatalf("start in chosen folder = %d %s", code, body)
+	}
+	var chosenStart struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(body), &chosenStart); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(chosenStart.Path) != chosen {
+		t.Fatalf("chosen-folder recording = %q, want inside %q", chosenStart.Path, chosen)
+	}
+	if fi, err := os.Stat(chosen); err != nil || !fi.IsDir() {
+		t.Fatalf("chosen recordings folder was not created: %v", err)
+	}
+	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
+		t.Fatalf("stop chosen-folder recording = %d %s", code, body)
+	}
+
+	// A malformed body is a bad request, and a relative folder is refused by
+	// the recorder without leaving a recording armed.
+	if code, body := doBody("/api/record/start", `{"dir":`); code != http.StatusBadRequest {
+		t.Fatalf("start with malformed body = %d %s, want 400", code, body)
+	}
+	if code, body := doBody("/api/record/start", `{"dir":"relative\\clips"}`); code != http.StatusConflict || !strings.Contains(body, "絕對路徑") {
+		t.Fatalf("start with relative folder = %d %s, want 409 naming the absolute-path rule", code, body)
+	}
+	if st := getState(); st.Recording == nil || st.Recording.Active {
+		t.Fatalf("refused start left a recording armed: %+v", st.Recording)
+	}
+}
+
+// jsonString quotes s as a JSON string.
+func jsonString(s string) string {
+	data, _ := json.Marshal(s)
+	return string(data)
 }
 
 // ---------- a compact EBML reader for the recording files ----------

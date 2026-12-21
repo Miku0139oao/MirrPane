@@ -775,8 +775,9 @@ func (a *mirrpaneApp) toggleRecording() {
 		}()
 		return
 	}
+	dir := a.prefs.RecordDir
 	go func() {
-		path, err := a.sidecar.StartRecording()
+		path, err := a.sidecar.StartRecording(dir)
 		if err != nil {
 			a.toastAsync("開始錄影失敗：" + err.Error())
 			return
@@ -1486,6 +1487,82 @@ func (a *mirrpaneApp) openInstallDir() {
 	if err := openFolder(a.installDir); err != nil {
 		a.pendingToast = "無法開啟程式資料夾：" + err.Error()
 	}
+}
+
+// recordingsDir is where the receiver saves recordings: the folder chosen in
+// the settings, or the default recordings folder beside the program.
+func (a *mirrpaneApp) recordingsDir() string {
+	if dir := sanitizeRecordDir(a.prefs.RecordDir); dir != "" {
+		return dir
+	}
+	return filepath.Join(a.installDir, "recordings")
+}
+
+// recordingsDirLabel describes the recordings folder in the settings row.
+func (a *mirrpaneApp) recordingsDirLabel() string {
+	if dir := sanitizeRecordDir(a.prefs.RecordDir); dir != "" {
+		return dir
+	}
+	return filepath.Join(a.installDir, "recordings") + "（預設）"
+}
+
+// openRecordings creates the recordings folder first and reports a failure
+// to create or open it instead of doing nothing.
+func (a *mirrpaneApp) openRecordings() {
+	dir := a.recordingsDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		a.pendingToast = "無法建立錄影資料夾：" + err.Error()
+		return
+	}
+	if err := openFolder(dir); err != nil {
+		a.pendingToast = "無法開啟錄影資料夾：" + err.Error()
+	}
+}
+
+// pickFolder shows the system folder picker starting in start and returns the
+// chosen folder, or "" when the user cancels. Tests replace it so they never
+// open a native dialog.
+var pickFolder = func(parent *mygo.Window, title, start string) (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      parent,
+		Title:       title,
+		DefaultPath: start,
+		Directory:   true,
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+// chooseRecordingsDir lets the user pick the recordings folder in the native
+// folder picker and stores the choice. Cancelling leaves the setting alone.
+func (a *mirrpaneApp) chooseRecordingsDir() {
+	start := a.recordingsDir()
+	// Open the picker inside the current folder. A folder that cannot be
+	// created (a disconnected drive, say) is left to the picker, which falls
+	// back to its parent.
+	_ = os.MkdirAll(start, 0o755)
+	dir, err := pickFolder(a.uiWindow(), "選擇錄影儲存位置", start)
+	if err != nil {
+		a.pendingToast = "無法開啟資料夾選擇器：" + err.Error()
+		return
+	}
+	if dir == "" {
+		return
+	}
+	next := a.prefs
+	next.RecordDir = sanitizeRecordDir(dir)
+	// Picking the default folder stores the empty value, so the default keeps
+	// following the program folder.
+	if next.RecordDir == filepath.Join(a.installDir, "recordings") {
+		next.RecordDir = ""
+	}
+	if next.RecordDir == a.prefs.RecordDir {
+		return
+	}
+	a.savePrefs(next)
+	a.pendingToast = "錄影將儲存到：" + a.recordingsDir()
 }
 
 // barShown reports whether the live top bar is on screen. It is shared by the
@@ -3677,7 +3754,7 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 	}
 
 	dialogOpen := a.showSettings
-	a.modalOverlay(c.Key("settings-panel"), "設定", &dialogOpen, 770, 590, pad, gap, wide, func() {
+	a.modalOverlay(c.Key("settings-panel"), "設定", &dialogOpen, 770, 712, pad, gap, wide, func() {
 		if !dialogOpen {
 			a.requestCloseSettings()
 			if !a.showSettings {
@@ -3699,7 +3776,14 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 		}
 
 		builder := func() {
-			ui.Column(c).FillWidth().Gap(10).Children(func() {
+			// The general tab carries the most sections; a slightly tighter
+			// rhythm keeps every one of them on screen at the default window
+			// height when the receiver reports its connection info.
+			gap := float32(10)
+			if a.settingsTab == 0 {
+				gap = 8
+			}
+			ui.Column(c).FillWidth().Gap(gap).Children(func() {
 				switch a.settingsTab {
 				case 0:
 					a.buildSettingsGeneral(c)
@@ -3869,6 +3953,22 @@ func describe(el, desc ui.Element) ui.Element {
 	return el
 }
 
+// settingRowPath is settingRow for a description that is a filesystem path:
+// the path stays on one line and is cut in the middle when it does not fit,
+// so the drive and the folder name both stay readable, with the full path as
+// its tooltip. A wrapped path would change the row's height with the folder
+// name.
+func settingRowPath(c *ui.Context, label, desc string, control func(desc ui.Element)) {
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
+		var descEl ui.Element
+		ui.Column(c).Grow(1).Gap(2).Children(func() {
+			ui.Text(c, label).FontSize(13).TextColor(colInk)
+			descEl = ui.Text(c, desc).FontSize(12.5).TextColor(colMuted).SingleLine().TruncateMiddle().Tooltip(desc)
+		})
+		control(descEl)
+	})
+}
+
 // switchRow is a settingRow with a switch.
 func switchRow(c *ui.Context, key any, label, desc string, v *bool) bool {
 	changed := false
@@ -3929,10 +4029,11 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
 	sectionLabel(c, "連線資訊")
 	if st := a.snap.State; st != nil {
-		infoRow(c, "區域網路位址", fmt.Sprintf("%s:%d", nonEmpty(st.IP, "-"), st.Port))
-		infoRow(c, "當前解碼引擎", nonEmpty(st.Decoder, "待機"))
-
-		infoRow(c, "協定版本", "AirPlay "+nonEmpty(st.Version, "-"))
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			infoRow(c, "區域網路位址", fmt.Sprintf("%s:%d", nonEmpty(st.IP, "-"), st.Port))
+			infoRow(c, "當前解碼引擎", nonEmpty(st.Decoder, "待機"))
+			infoRow(c, "協定版本", "AirPlay "+nonEmpty(st.Version, "-"))
+		})
 	}
 
 	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
@@ -3969,6 +4070,25 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 			if softButton(c, "set-update-now", icons.refresh, "立即檢查", false, func() { a.runUpdateCheck(true) }) {
 			}
 		}
+	})
+
+	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
+	sectionLabel(c, "錄影")
+	settingRowPath(c, "儲存位置", a.recordingsDirLabel(), func(ui.Element) {
+		ui.Row(c).Gap(8).Children(func() {
+			if a.prefs.RecordDir != "" {
+				if softButton(c, "set-rec-default", nil, "恢復預設", false, func() {
+					next := a.prefs
+					next.RecordDir = ""
+					a.savePrefs(next)
+				}) {
+				}
+			}
+			if softButton(c, "set-rec-open", icons.folder, "開啟", false, a.openRecordings) {
+			}
+			if softButton(c, "set-rec-choose", nil, "變更…", false, a.chooseRecordingsDir) {
+			}
+		})
 	})
 
 	ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(2)
@@ -4520,7 +4640,9 @@ func shortFingerprint(fp string) string {
 	return fp[:8] + "…" + fp[len(fp)-8:]
 }
 
-func openFolder(dir string) error {
+// openFolder opens dir in the system file manager. Tests replace it so they
+// never launch Explorer.
+var openFolder = func(dir string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":

@@ -359,19 +359,19 @@ func TestFormatRecordClockAndBytes(t *testing.T) {
 // The sidecar's recording calls use POST on the receiver's record endpoints
 // and surface receiver refusals as errors.
 func TestSidecarRecordRequests(t *testing.T) {
-	type call struct{ method, path string }
+	type call struct{ method, path, body string }
 	var mu sync.Mutex
 	var calls []call
 	status := http.StatusOK
 	reply := `{"path":"C:\\rec\\MirrPane-20261221-120000.mkv"}`
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path})
-		code, body := status, reply
+		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
+		code, reply := status, reply
 		mu.Unlock()
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte(body))
+		_, _ = w.Write([]byte(reply))
 	}))
 	defer srv.Close()
 
@@ -380,7 +380,7 @@ func TestSidecarRecordRequests(t *testing.T) {
 	s.baseURL = srv.URL
 	s.mu.Unlock()
 
-	path, err := s.StartRecording()
+	path, err := s.StartRecording("")
 	if err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
@@ -389,6 +389,10 @@ func TestSidecarRecordRequests(t *testing.T) {
 	}
 	if err := s.StopRecording(); err != nil {
 		t.Fatalf("StopRecording: %v", err)
+	}
+	// A folder chosen in the settings travels in the JSON body.
+	if _, err := s.StartRecording(`D:\rec`); err != nil {
+		t.Fatalf("StartRecording with folder: %v", err)
 	}
 
 	// A receiver refusal reaches the caller as the receiver's message.
@@ -401,20 +405,21 @@ func TestSidecarRecordRequests(t *testing.T) {
 	mu.Lock()
 	status, reply = http.StatusOK, `{}`
 	mu.Unlock()
-	if _, err := s.StartRecording(); err == nil {
+	if _, err := s.StartRecording(""); err == nil {
 		t.Fatal("StartRecording accepted a response without a path")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 4 {
-		t.Fatalf("sidecar made %d record calls, want 4: %+v", len(calls), calls)
+	if len(calls) != 5 {
+		t.Fatalf("sidecar made %d record calls, want 5: %+v", len(calls), calls)
 	}
 	for i, want := range []call{
-		{http.MethodPost, "/api/record/start"},
-		{http.MethodPost, "/api/record/stop"},
-		{http.MethodPost, "/api/record/stop"},
-		{http.MethodPost, "/api/record/start"},
+		{http.MethodPost, "/api/record/start", ""},
+		{http.MethodPost, "/api/record/stop", ""},
+		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec"}`},
+		{http.MethodPost, "/api/record/stop", ""},
+		{http.MethodPost, "/api/record/start", ""},
 	} {
 		if calls[i] != want {
 			t.Fatalf("record call %d = %+v, want %+v", i, calls[i], want)
@@ -426,14 +431,14 @@ func TestSidecarRecordRequests(t *testing.T) {
 // announces the saved file name, and once the receiver reports the recording
 // active the button switches to StopRecording.
 func TestRecordToolbarCallsSidecar(t *testing.T) {
-	type call struct{ method, path string }
+	type call struct{ method, path, body string }
 	var mu sync.Mutex
 	var calls []call
 	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+		body, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path})
+		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
 		mu.Unlock()
 		switch r.URL.Path {
 		case "/api/record/start":
@@ -452,6 +457,8 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 	a := androidToggleTestApp(t, srv)
 	a.barVisible = true
 	a.prefs.BarHideSeconds = 0
+	chosenDir := filepath.Join(t.TempDir(), "我的錄影")
+	a.prefs.RecordDir = chosenDir
 	// The sidecar goroutines' toasts are queued and applied on the test
 	// goroutine, as the window's Update would apply them on the UI thread.
 	drain := queueTestUI(a)
@@ -506,10 +513,11 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if calls[0] != (call{http.MethodPost, "/api/record/start"}) {
-		t.Fatalf("first record call = %+v, want POST /api/record/start", calls[0])
+	wantBody, _ := json.Marshal(map[string]string{"dir": chosenDir})
+	if calls[0] != (call{http.MethodPost, "/api/record/start", string(wantBody)}) {
+		t.Fatalf("first record call = %+v, want POST /api/record/start with dir %s", calls[0], wantBody)
 	}
-	if calls[1] != (call{http.MethodPost, "/api/record/stop"}) {
+	if calls[1] != (call{http.MethodPost, "/api/record/stop", ""}) {
 		t.Fatalf("second record call = %+v, want POST /api/record/stop", calls[1])
 	}
 }

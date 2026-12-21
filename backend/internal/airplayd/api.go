@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -573,6 +574,16 @@ func apiHandler(
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return
 		}
+		// The body is optional: {"dir": "D:\\Recordings"} picks the folder
+		// chosen in the settings, and an empty body uses the receiver's
+		// default recordings folder.
+		var req struct {
+			Dir string `json:"dir"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
 		if rec == nil {
 			http.Error(w, "錄影器不可用", http.StatusServiceUnavailable)
 			return
@@ -588,7 +599,7 @@ func apiHandler(
 			http.Error(w, "目前沒有進行中的鏡像，無法開始錄影", http.StatusConflict)
 			return
 		}
-		opt := recordOptions{}
+		opt := recordOptions{dir: strings.TrimSpace(req.Dir)}
 		if liveAirplay {
 			opt.source = recordSourceAirPlay
 			opt.audioOnly = reason == "audio"

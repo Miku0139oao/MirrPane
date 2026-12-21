@@ -35,7 +35,7 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 - **Full** `MirrPane-<version>-win64.zip`: bundles the FFmpeg runtime; extract and run offline.
 - **Lite** `MirrPane-<version>-win64-lite.zip`: no FFmpeg (about 8 MB). The **first launch needs a network connection**; it downloads and SHA-256-verifies the pinned runtime.
 
-Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings stay in that folder; no registry keys are written.
+Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings (by default) stay in that folder; no registry keys are written. Recordings can be saved to another folder chosen in Settings.
 
 > To verify a download, compare its SHA-256 from `Get-FileHash` with the `.sha256` file beside it.
 
@@ -176,7 +176,7 @@ The toolbar hides after 2 seconds without pointer movement; move the pointer to 
 | Android navigation keys | While Android is connected the left side of the toolbar offers Back, Home, Recents, Rotate and screen-off control; on narrower windows they fold into More |
 | Speaker + slider | Mute and volume (`M` toggles mute) |
 | Camera | Snapshot (`Ctrl+S`) into `screenshots\` |
-| Record (● / ■) | Start/stop recording (`Ctrl+R`) into `recordings\`; while recording the icon becomes a stop button and a `REC mm:ss` pill appears at the bottom of the picture |
+| Record (● / ■) | Start/stop recording (`Ctrl+R`) into `recordings\` by default (configurable in Settings); while recording the icon becomes a stop button and a `REC mm:ss` pill appears at the bottom of the picture |
 | Display icon | “Display” menu: rotate, flip, fill, performance HUD |
 | Pin | Always on top (`Ctrl+T`) |
 | Fullscreen | Enter/leave fullscreen (`F11`; double-click also works, except in Android mode) |
@@ -204,11 +204,12 @@ The HUD corner is configurable; when the HUD is off it takes no space.
 
 While mirroring, press the toolbar's record icon (or `Ctrl+R`) to start and press it again to stop; on narrow windows it lives in the **More (⋯)** menu. Both AirPlay and Android sessions are supported.
 
-- **File and format**: recordings are saved as `MirrPane-<date>-<time>.mkv` (for example `MirrPane-20261221-153000.mkv`) under `recordings\` in the program folder. The video is the received H.264 stream passed through without re-encoding, keeping the source resolution and quality and needing no extra encoder; the audio is the decoded 48 kHz stereo 16-bit PCM taken before playback, so it is captured regardless of mute and volume. The files play in VLC, MPV or ffplay.
-- **Starting and the timer**: after pressing, the toolbar's record button becomes a stop button and a `REC mm:ss` pill appears at the bottom of the picture (it stays visible when the toolbar auto-hides, and moves to the bottom-left when the performance HUD occupies the bottom-right corner). AirPlay reuses the configuration received when the stream started and opens the file on the next keyframe (IDR) the device sends; when recording an Android session, MirrPane asks scrcpy to emit a fresh configuration and keyframe right away, so a resting phone starts promptly. If nothing recordable arrives before you stop, no empty file is left behind and a toast says there was no content to record.
+- **File and format**: recordings are saved as `MirrPane-<date>-<time>.mkv` (for example `MirrPane-20261221-153000.mkv`) under `recordings\` in the program folder by default; choose another folder with **變更…** under Settings → General → Recording (applies to the next recording). Android video is the received H.264 stream passed through without re-encoding, keeping the source resolution and quality; iPhones only send a keyframe when mirroring starts or the device rotates, with no periodic keyframes, so an AirPlay recording started mid-stream re-encodes the decoded picture with the Windows Media Foundation H.264 encoder (a recording started before the first picture is still passed through). The audio is the decoded 48 kHz stereo 16-bit PCM taken before playback, so it is captured regardless of mute and volume. The files play in VLC, MPV or ffplay.
+- **Starting and the timer**: after pressing, the toolbar's record button becomes a stop button and a `REC mm:ss` pill appears at the bottom of the picture (it stays visible when the toolbar auto-hides, and moves to the bottom-left when the performance HUD occupies the bottom-right corner). When recording an Android session, MirrPane asks scrcpy to emit a fresh configuration and keyframe right away, so a resting phone starts promptly; an AirPlay recording started mid-stream encodes the current picture directly without waiting for another keyframe from the device. If nothing recordable arrives before you stop (for example an Android screen that never changes), no empty file is left behind and a toast says there was no content to record.
 - **Audio**: Android 10 and older cannot capture system audio, so those recordings are video only; an AirPlay audio-only session is recorded as an MKV with just the audio track.
 - **Ending automatically**: when the stream ends (disconnect, Android device lost, AirPlay stopped) or the picture format changes mid-recording (for example an Android rotation or a resolution/encoder change), the recording is finished automatically and a toast gives the reason. The changed picture cannot continue in the same H.264 track, so the recording ends with “the picture format changed”, keeps what was recorded, and you can start a new recording if needed.
-- **Finishing and safety**: a normal stop or automatic ending shows “已儲存錄影：<file>（<time> · <size>）” with an **Open folder** action. Recording runs in the receiver process, so minimising the window does not interrupt it, and closing the window normally — or restarting the receiver from Settings — asks the receiver to finish the file first. The header is written as soon as recording starts and clusters reach the file as they close (about every 2 seconds, 2 MB, or each keyframe, and a timer flushes them even when the picture is still), so the part already written remains playable even if the app is killed or crashes.
+- **Finishing and safety**: a normal stop or automatic ending shows “已儲存錄影：<file>（<time> · <size>）” with an **Open folder** action that opens the folder holding the recording. Recording runs in the receiver process, so minimising the window does not interrupt it, and closing the window normally — or restarting the receiver from Settings — asks the receiver to finish the file first. The header is written as soon as recording starts and clusters reach the file as they close (about every 2 seconds, 2 MB, or each keyframe, and a timer flushes them even when the picture is still), so the part already written remains playable even if the app is killed or crashes.
+- **Save location**: under Settings → General → Recording, **變更…** opens the system folder picker to choose where recordings go (the folder is created if needed) and **恢復預設** returns to `recordings\` in the program folder; the choice is remembered at once and applies to the next recording. The **開啟** button beside them opens the currently configured folder.
 
 ### 5.4 Settings
 
@@ -222,7 +223,8 @@ Four sections in the sidebar (the tabs move above the content on narrow windows)
 - Require manual approval for the first connection (see section 3).
 - Connection info: LAN address, current decoder, AirPlay version.
 - Updates: automatic new-version checks (can be turned off), get or skip a new version, check now (see section 9).
-- Maintenance: open screenshots folder, open program folder, clear trusted devices, reset pairing identity (every phone pairs again on its next connection).
+- Recording: save location (defaults to `recordings\` in the program folder; **變更…** picks another folder, **恢復預設** restores the default, **開啟** opens the current folder; applies to the next recording).
+- Maintenance: open screenshots folder, program folder, clear trusted devices, reset pairing identity (every phone pairs again on its next connection).
 - Android mirroring: Keep the phone awake while connected (on by default; prevents the screen timeout from sleeping the phone while mirroring; the change applies to the next Android connection).
 
 **Graphics & decoding** (need restart)
@@ -290,7 +292,7 @@ Single-letter shortcuts do not fire while a text field has focus.
 | Trusted devices | `config\trusted_senders.json` | same |
 | Logs | `logs\airplayd.log` | same |
 | Screenshots | `screenshots\` | same |
-| Recordings | `recordings\` | same |
+| Recordings | `recordings\` (configurable in Settings) | same |
 | FFmpeg | `ffmpeg\` in the program folder (lite downloads on first launch) | same |
 | MyGo shader cache | `%LOCALAPPDATA%\MyGo\ShaderCache` (the only file outside the app folder) | same |
 

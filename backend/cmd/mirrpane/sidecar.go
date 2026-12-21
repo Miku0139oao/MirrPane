@@ -1028,13 +1028,18 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 }
 
 // StartRecording begins saving the live mirror stream to an MKV file and
-// returns that file's path. The active state and the final result arrive
-// through the polled RecordingState.
-func (s *Sidecar) StartRecording() (string, error) {
+// returns that file's path. dir is the folder chosen in the settings; empty
+// uses the receiver's default recordings folder beside the program. The
+// active state and the final result arrive through the polled RecordingState.
+func (s *Sidecar) StartRecording(dir string) (string, error) {
 	var resp struct {
 		Path string `json:"path"`
 	}
-	err := s.requestJSON(http.MethodPost, "/api/record/start", nil, &resp, 5*time.Second)
+	var payload any
+	if dir != "" {
+		payload = map[string]string{"dir": dir}
+	}
+	err := s.requestJSON(http.MethodPost, "/api/record/start", payload, &resp, 5*time.Second)
 	s.triggerPoll()
 	if err != nil {
 		return "", err

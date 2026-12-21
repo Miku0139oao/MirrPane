@@ -33,6 +33,9 @@ type UIPrefs struct {
 	// AndroidKeepAwake asks the scrcpy server to keep the phone awake while
 	// an Android session runs (keep_active); on by default.
 	AndroidKeepAwake bool `json:"androidKeepAwake"`
+	// RecordDir is the folder chosen for recordings; empty uses the default
+	// recordings folder beside the program.
+	RecordDir string `json:"recordDir"`
 }
 
 var (
@@ -84,7 +87,24 @@ func (p UIPrefs) Sanitize() UIPrefs {
 	if len(p.SkippedUpdate) > 64 {
 		p.SkippedUpdate = ""
 	}
+	p.RecordDir = sanitizeRecordDir(p.RecordDir)
 	return p
+}
+
+// sanitizeRecordDir normalizes a chosen recordings folder. An empty value
+// means the default folder beside the program; a relative, oversized or
+// NUL-containing path is dropped back to the default rather than sent to the
+// receiver.
+func sanitizeRecordDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || strings.ContainsRune(dir, 0) || !filepath.IsAbs(dir) {
+		return ""
+	}
+	dir = filepath.Clean(dir)
+	if len(dir) > 1024 {
+		return ""
+	}
+	return dir
 }
 
 // IsColorDefault reports whether brightness, contrast and saturation are at
@@ -168,6 +188,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["androidKeepAwake"].(bool); ok {
 		p.AndroidKeepAwake = v
+	}
+	if v, ok := raw["recordDir"].(string); ok {
+		p.RecordDir = v
 	}
 	return p.Sanitize()
 }
