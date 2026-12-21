@@ -61,9 +61,15 @@ type codecContext struct {
 	MaxBFrames          int32
 	_                   [128]byte
 	GopSize             int32
-	_                   [56]byte
+	_                   [8]byte
+	SampleRate          int32
+	SampleFmt           int32
+	ChannelLayout       channelLayout
+	FrameSize           int32
+	_                   [12]byte
 	RequestSampleFormat int32
-	_                   [164]byte
+	InitialPadding      int32
+	_                   [160]byte
 	HWDeviceContext     uintptr
 	_                   [88]byte
 	ThreadCount         int32
@@ -109,8 +115,18 @@ var _ [200 - unsafe.Offsetof(codecContext{}.MaxBFrames)]byte
 var _ [unsafe.Offsetof(codecContext{}.MaxBFrames) - 200]byte
 var _ [332 - unsafe.Offsetof(codecContext{}.GopSize)]byte
 var _ [unsafe.Offsetof(codecContext{}.GopSize) - 332]byte
+var _ [344 - unsafe.Offsetof(codecContext{}.SampleRate)]byte
+var _ [unsafe.Offsetof(codecContext{}.SampleRate) - 344]byte
+var _ [348 - unsafe.Offsetof(codecContext{}.SampleFmt)]byte
+var _ [unsafe.Offsetof(codecContext{}.SampleFmt) - 348]byte
+var _ [352 - unsafe.Offsetof(codecContext{}.ChannelLayout)]byte
+var _ [unsafe.Offsetof(codecContext{}.ChannelLayout) - 352]byte
+var _ [376 - unsafe.Offsetof(codecContext{}.FrameSize)]byte
+var _ [unsafe.Offsetof(codecContext{}.FrameSize) - 376]byte
 var _ [392 - unsafe.Offsetof(codecContext{}.RequestSampleFormat)]byte
 var _ [unsafe.Offsetof(codecContext{}.RequestSampleFormat) - 392]byte
+var _ [396 - unsafe.Offsetof(codecContext{}.InitialPadding)]byte
+var _ [unsafe.Offsetof(codecContext{}.InitialPadding) - 396]byte
 var _ [560 - unsafe.Offsetof(codecContext{}.HWDeviceContext)]byte
 var _ [unsafe.Offsetof(codecContext{}.HWDeviceContext) - 560]byte
 var _ [656 - unsafe.Offsetof(codecContext{}.ThreadCount)]byte
@@ -228,6 +244,7 @@ const codecAAC = 86018
 const symbolFlushBuffers = "avcodec_flush_buffers"
 const inputPadding = 64
 const flagLowDelay = 524288
+const flagGlobalHeader = 4194304
 const flagFast = 1
 const threadSlice = 2
 const deviceD3D11VA = 7
@@ -256,6 +273,9 @@ const scalePoint = 0
 const scaleBilinear = 2
 const scaleBicubic = 4
 const sampleS16 = 1
+const sampleFmtFLTP = 8
+const channelOrderNative = 1
+const layoutStereo = 3
 const logError = 16
 const errorAgain = -11
 const errorEOF = -541478725

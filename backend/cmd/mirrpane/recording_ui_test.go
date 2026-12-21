@@ -56,11 +56,12 @@ func TestEqualRecordingStateSecondGranularity(t *testing.T) {
 		t.Fatal("the elapsed clock crossing a second did not rebuild the window")
 	}
 	for name, mutate := range map[string]func(*RecordingState){
-		"active": func(r *RecordingState) { r.Active = false },
-		"path":   func(r *RecordingState) { r.Path = "other.mkv" },
-		"bytes":  func(r *RecordingState) { r.Bytes = 101 },
-		"note":   func(r *RecordingState) { r.Note = "沒有收到可錄製的內容" },
-		"seq":    func(r *RecordingState) { r.Seq = 3 },
+		"active":     func(r *RecordingState) { r.Active = false },
+		"converting": func(r *RecordingState) { r.Converting = true },
+		"path":       func(r *RecordingState) { r.Path = "other.mkv" },
+		"bytes":      func(r *RecordingState) { r.Bytes = 101 },
+		"note":       func(r *RecordingState) { r.Note = "沒有收到可錄製的內容" },
+		"seq":        func(r *RecordingState) { r.Seq = 3 },
 	} {
 		changed := *rec
 		mutate(&changed)
@@ -380,7 +381,7 @@ func TestSidecarRecordRequests(t *testing.T) {
 	s.baseURL = srv.URL
 	s.mu.Unlock()
 
-	path, err := s.StartRecording("")
+	path, err := s.StartRecording("", "")
 	if err != nil {
 		t.Fatalf("StartRecording: %v", err)
 	}
@@ -391,8 +392,15 @@ func TestSidecarRecordRequests(t *testing.T) {
 		t.Fatalf("StopRecording: %v", err)
 	}
 	// A folder chosen in the settings travels in the JSON body.
-	if _, err := s.StartRecording(`D:\rec`); err != nil {
+	if _, err := s.StartRecording(`D:\rec`, ""); err != nil {
 		t.Fatalf("StartRecording with folder: %v", err)
+	}
+	// The chosen format travels beside the folder; either alone is fine.
+	if _, err := s.StartRecording(`D:\rec`, "mkv"); err != nil {
+		t.Fatalf("StartRecording with folder and format: %v", err)
+	}
+	if _, err := s.StartRecording("", "mp4"); err != nil {
+		t.Fatalf("StartRecording with format: %v", err)
 	}
 
 	// A receiver refusal reaches the caller as the receiver's message.
@@ -405,19 +413,21 @@ func TestSidecarRecordRequests(t *testing.T) {
 	mu.Lock()
 	status, reply = http.StatusOK, `{}`
 	mu.Unlock()
-	if _, err := s.StartRecording(""); err == nil {
+	if _, err := s.StartRecording("", ""); err == nil {
 		t.Fatal("StartRecording accepted a response without a path")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 5 {
-		t.Fatalf("sidecar made %d record calls, want 5: %+v", len(calls), calls)
+	if len(calls) != 7 {
+		t.Fatalf("sidecar made %d record calls, want 7: %+v", len(calls), calls)
 	}
 	for i, want := range []call{
 		{http.MethodPost, "/api/record/start", ""},
 		{http.MethodPost, "/api/record/stop", ""},
 		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec"}`},
+		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mkv"}`},
+		{http.MethodPost, "/api/record/start", `{"format":"mp4"}`},
 		{http.MethodPost, "/api/record/stop", ""},
 		{http.MethodPost, "/api/record/start", ""},
 	} {
@@ -513,9 +523,9 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	wantBody, _ := json.Marshal(map[string]string{"dir": chosenDir})
+	wantBody, _ := json.Marshal(map[string]string{"dir": chosenDir, "format": "mp4"})
 	if calls[0] != (call{http.MethodPost, "/api/record/start", string(wantBody)}) {
-		t.Fatalf("first record call = %+v, want POST /api/record/start with dir %s", calls[0], wantBody)
+		t.Fatalf("first record call = %+v, want POST /api/record/start with dir+format %s", calls[0], wantBody)
 	}
 	if calls[1] != (call{http.MethodPost, "/api/record/stop", ""}) {
 		t.Fatalf("second record call = %+v, want POST /api/record/stop", calls[1])

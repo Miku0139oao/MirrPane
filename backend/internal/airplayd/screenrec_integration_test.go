@@ -39,7 +39,7 @@ func TestFrameSinkHandleFeedsScreenRecorder(t *testing.T) {
 	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {
 		t.Fatal("the fixture IDR did not decode through the sink")
 	}
-	path, err := rec.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestReceiverWiringFeedsRecorder(t *testing.T) {
 	if got, _, _, _ := state.snapshot(); got != receiver.StatusLive {
 		t.Fatalf("OnState did not update the runtime state: %v", got)
 	}
-	path, err := rec.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	path, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -128,7 +128,7 @@ func TestReceiverWiringFeedsRecorder(t *testing.T) {
 	// An Android recording must survive AirPlay idle events: AirPlay reports
 	// idle for unrelated control traffic (trust resets, pair-verify closes)
 	// while the Android session is still mirroring and recording.
-	if _, err := rec.Start(recordOptions{source: recordSourceAndroid, withAudio: false}); err != nil {
+	if _, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: false}); err != nil {
 		t.Fatalf("Start android: %v", err)
 	}
 	rec.WriteVideo(fx.aus[0], true)
@@ -141,7 +141,7 @@ func TestReceiverWiringFeedsRecorder(t *testing.T) {
 	// The reverse: an idle Android manager owns nothing, so Stop (which
 	// /api/android/disconnect calls unconditionally) must leave an AirPlay
 	// recording running.
-	if _, err := rec.Start(recordOptions{source: recordSourceAirPlay, withAudio: false}); err != nil {
+	if _, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: false}); err != nil {
 		t.Fatalf("Start airplay: %v", err)
 	}
 	rec.WriteVideo(fx.aus[0], true)
@@ -162,7 +162,7 @@ func TestAndroidStopEndsOwnRecordingOnly(t *testing.T) {
 	am.mu.Lock()
 	am.phase = androidLive
 	am.mu.Unlock()
-	if _, err := rec.Start(recordOptions{source: recordSourceAndroid, withAudio: false}); err != nil {
+	if _, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: false}); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
 	rec.WriteVideo(fx.aus[0], true)
@@ -199,7 +199,7 @@ func TestAndroidPumpAudioFeedsRecorder(t *testing.T) {
 	rec.tickEvery = 0
 	state := newRuntimeState()
 	am := newAndroidManager(discardLogger(), nil, state, nil, rec)
-	path, err := rec.Start(recordOptions{source: recordSourceAndroid, withAudio: true})
+	path, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAndroid, withAudio: true})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -257,7 +257,7 @@ func TestFrameSinkEncodesAirPlayMidStream(t *testing.T) {
 	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {
 		t.Fatal("the fixture IDR did not decode through the sink")
 	}
-	path, err := rec.Start(recordOptions{source: recordSourceAirPlay, withAudio: false})
+	path, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: false})
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
