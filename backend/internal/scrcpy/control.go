@@ -299,6 +299,20 @@ func (c *Controller) Rotate() error {
 	return c.writeMsg(msg[:])
 }
 
+// RequestKeyframe asks the server to reset video capture, which restarts the
+// encoder: a fresh configuration packet and an IDR frame follow. A recording
+// can then begin immediately even while the phone screen is static and
+// scrcpy would not send another frame on its own.
+//
+// The wait for the write slot and the write itself are bounded by
+// panelWriteTimeout: /api/record/start calls this before answering, and a
+// wedged control socket must not hold the handler (or the armed recording)
+// forever.
+func (c *Controller) RequestKeyframe() error {
+	msg := encodeEmpty(controlMsgTypeResetVideo)
+	return c.writeMsgWithin(msg[:], panelWriteTimeout)
+}
+
 // ExpandNotificationPanel expands the Android notification shade.
 func (c *Controller) ExpandNotificationPanel() error {
 	msg := encodeEmpty(controlMsgTypeExpandNotificationPanel)

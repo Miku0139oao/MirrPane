@@ -212,6 +212,9 @@ func TestControlMessageGoldenBytes(t *testing.T) {
 		if err := ctrl.Rotate(); err != nil {
 			t.Fatalf("Rotate: %v", err)
 		}
+		if err := ctrl.RequestKeyframe(); err != nil {
+			t.Fatalf("RequestKeyframe: %v", err)
+		}
 
 		want := []byte{
 			0x04, 0x00, // BackOrScreenOn Down
@@ -219,6 +222,7 @@ func TestControlMessageGoldenBytes(t *testing.T) {
 			0x05, // ExpandNotificationPanel
 			0x07, // CollapsePanels
 			0x0b, // Rotate
+			0x11, // ResetVideo (RequestKeyframe)
 		}
 		if !bytes.Equal(buf.Bytes(), want) {
 			t.Fatalf("Misc control golden mismatch:\n got: %x\nwant: %x", buf.Bytes(), want)
@@ -1099,6 +1103,34 @@ func TestSessionDisplayPowerDoesNotAbortInFlightInput(t *testing.T) {
 	}
 	if !sess.DisplayOff() {
 		t.Fatal("SetDisplayPower(false) did not record the blanked panel")
+	}
+}
+
+// /api/record/start calls RequestKeyframe before it answers; a control socket
+// that stopped draining must fail the request within panelWriteTimeout instead
+// of holding the handler (and the armed recording) forever.
+func TestRequestKeyframeBoundedOnStalledSocket(t *testing.T) {
+	cClient, cServer := net.Pipe()
+	defer cServer.Close()
+	ctrl := newController(cClient)
+	defer ctrl.close()
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- ctrl.RequestKeyframe() }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("RequestKeyframe succeeded on a stalled control socket")
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("RequestKeyframe took %v, want it bounded by %v", elapsed, panelWriteTimeout)
+		}
+		if !strings.Contains(err.Error(), "control write failed") {
+			t.Fatalf("RequestKeyframe error = %v, want a control write failure", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RequestKeyframe blocked on a stalled control socket")
 	}
 }
 

@@ -27,10 +27,11 @@ type frameSink struct {
 	mu     sync.RWMutex
 	closed bool
 
-	dec  *decode.Decoder
-	pub  *frames.Publisher
-	rec  *streamRecorder
-	gate *frames.ConsumerGate
+	dec    *decode.Decoder
+	pub    *frames.Publisher
+	rec    *streamRecorder
+	screen *screenRecorder
+	gate   *frames.ConsumerGate
 
 	frames      atomic.Uint64
 	width       atomic.Int64
@@ -93,20 +94,26 @@ type SinkStats struct {
 	RawDropped      uint64
 }
 
-func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder) *frameSink {
+func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder) *frameSink {
 	if pub != nil {
 		pub.ClearPicture()
 	}
-	return &frameSink{dec: dec, pub: pub, rec: rec, gate: frames.DefaultConsumerGate()}
+	return &frameSink{dec: dec, pub: pub, rec: rec, screen: screen, gate: frames.DefaultConsumerGate()}
 }
 
 // ResetStream runs at a media ownership boundary, serialized with Handle and
 // snapshotPicture. No picture is available until the new owner publishes one.
+// An open recording belongs to the old stream (its H.264 configuration and
+// timeline do not carry over), so it ends here and the cached stream
+// configuration is dropped.
 func (s *frameSink) ResetStream() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return
+	}
+	if s.screen != nil {
+		s.screen.ResetStream()
 	}
 	if s.pub != nil {
 		s.pub.ClearPicture()
@@ -147,6 +154,9 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	}
 
 	s.rec.Write(f.Data, f.Valid)
+	if s.screen != nil {
+		s.screen.WriteVideo(f.Data, f.Valid)
+	}
 	if !f.Valid {
 		return false
 	}

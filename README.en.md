@@ -30,6 +30,7 @@
 - **Portable distribution**: In the portable builds, settings (`config.json`), UI preferences, and pairing keys stay in the application directory. The app does not write to the Windows registry and needs no administrator rights. The installer places the app under `%LOCALAPPDATA%\Programs\MirrPane` and adds only the standard per-user uninstall entry. The one exception is the MyGo shader cache that the UI creates under `%LOCALAPPDATA%\MyGo\ShaderCache` on first launch.
 - **Single instance and a lite package**: One receiver per logon session; launching again brings the running window to the front instead of starting a second receiver that would fight over the AirPlay port and advertise a duplicate name. A lite archive without FFmpeg is available too (about 8 MB); it downloads and SHA-256-verifies the pinned runtime on first launch.
 - **Android mirroring (ADB / scrcpy)**: Connect an Android phone with USB debugging enabled, or a paired wireless-debugging device, and MirrPane mirrors its screen while your mouse, wheel and keyboard operate the device (Back, Home, Recents, Rotate, arrow keys). Audio from Android 11 and later plays as 48 kHz stereo through the same volume, mute and anti-jitter buffering. The toolbar also has **screen-off control** (`Ctrl+O`): the phone panel is blanked while mirroring and mouse/keyboard input keep working, so the picture stays on the PC only; the device is kept awake during the session by default (turn it off under **Settings → General → Android mirroring**) and the panel is restored on disconnect or exit. It uses the system's `adb` (Android Platform Tools) and embeds the pinned [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1 (Apache-2.0), so scrcpy itself does not need to be installed.
+- **Screen recording (MKV)**: Both AirPlay and Android sessions can be recorded from the toolbar's record button or `Ctrl+R`, with a `REC mm:ss` pill over the bottom of the picture. Video is the original H.264 stream passed through without re-encoding (full source quality) into Matroska (`.mkv`); audio is the decoded 48 kHz stereo 16-bit PCM, captured regardless of mute and volume. The muxer is pure Go with no new dependencies, and the files play in VLC, MPV or ffplay. Recordings go to `recordings\` in the program folder; the header is written immediately and clusters reach disk as they close, so the part already recorded stays playable if the stream drops, the picture format changes, or the process is killed.
 
 ---
 
@@ -88,6 +89,7 @@ MirrPane/
 │   │   ├── pairing/            # AirPlay pair-setup / pair-verify
 │   │   ├── protocol/           # Device information, feature flags, and LAN interface selection
 │   │   ├── receiver/           # Receiver coordination
+│   │   ├── record/             # Pure-Go Matroska (MKV) muxer and H.264 Annex-B / avcC parsing (screen recording)
 │   │   └── scrcpy/             # Android scrcpy v5.0.1 client (protocol, control messages, embedded server jar)
 │   ├── go.mod
 │   └── go.sum
@@ -114,7 +116,7 @@ MirrPane/
 2. Connect the Windows PC and your iPhone or iPad to the same local network. Allow the receiver on private networks when Windows Firewall prompts you.
 3. On your iPhone or iPad, open **Control Center → Screen Mirroring**, then select the receiver. Its default name is **鏡屏**.
 4. The first connection needs no approval on the PC: a paired device is added to the trust list automatically and mirroring starts. If you enable **首次連線需人工核准** (Require manual approval) in Settings, confirm the device name on the PC and click **允許連線** (Allow connection), then select the receiver again on the iPhone or iPad.
-5. Keyboard shortcuts include `F11` (full screen), `Ctrl+T` (always on top), `Ctrl+,` / `Ctrl+K` (settings), `Ctrl+L` (logs), and `Ctrl+S` (snapshot). The settings window has general, graphics/decoding, picture, and audio tabs; press `F1` for the full shortcut reference.
+5. Keyboard shortcuts include `F11` (full screen), `Ctrl+T` (always on top), `Ctrl+,` / `Ctrl+K` (settings), `Ctrl+L` (logs), `Ctrl+S` (snapshot), and `Ctrl+R` (screen recording). The settings window has general, graphics/decoding, picture, and audio tabs; press `F1` for the full shortcut reference.
 6. Android mirroring: install `adb` with `winget install Google.PlatformTools`, enable **Developer options → USB debugging** on the phone, then choose it under **Android 裝置** on the waiting screen. Wireless debugging takes the pairing address and its 6-digit code. During a session, clicks, drags and the wheel become touch and scroll, `Esc` is Back, and the toolbar offers Back, Home, Recents, Rotate and screen-off control (`Ctrl+O`): the phone panel blanks while mirroring and input keep working, and lights up again on disconnect.
 
 ---

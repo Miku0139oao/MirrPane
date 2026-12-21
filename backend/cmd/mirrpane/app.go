@@ -428,6 +428,14 @@ func (a *mirrpaneApp) shutdown() {
 	close(a.prefChanges)
 	close(a.inputCh)
 	a.workers.Wait()
+	// The sidecar is killed, not asked to quit, so a recording in progress
+	// would lose its pending blocks and its final index. Ask the receiver to
+	// finish it first — whether or not the last poll already showed it active:
+	// a recording started a moment ago may not be in the snapshot yet. The
+	// call is bounded so a wedged receiver cannot hold the window open.
+	if !a.demo {
+		_ = a.sidecar.stopRecording(1500 * time.Millisecond)
+	}
 	a.sidecar.Close()
 	a.clearVideoPicture()
 	if a.frameSrc != nil {
@@ -528,6 +536,7 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		a.RequireApproval != b.RequireApproval ||
 		!equalPendingSender(a.PendingSender, b.PendingSender) ||
 		!equalAndroidState(a.Android, b.Android) ||
+		!equalRecordingState(a.Recording, b.Recording) ||
 		!equalNowPlaying(a.NowPlaying, b.NowPlaying) {
 		return true
 	}
@@ -576,6 +585,21 @@ func equalAndroidState(a, b *AndroidState) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+// equalRecordingState compares the recording state the live bar draws. The
+// elapsed clock only matters to the visible second, so a recording rebuilds
+// once a second rather than on every poll.
+func equalRecordingState(a, b *RecordingState) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Active == b.Active &&
+		a.Path == b.Path &&
+		a.Bytes == b.Bytes &&
+		a.Note == b.Note &&
+		a.Seq == b.Seq &&
+		a.ElapsedMs/1000 == b.ElapsedMs/1000
 }
 
 func equalNowPlaying(a, b *NowPlayingState) bool {
@@ -662,6 +686,7 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 		a.clearVideoPicture()
 	}
 	prevAndroid := a.androidState()
+	prevRecording := a.recordingState()
 	prevState := a.snap.State
 	prevPhase, prevPending := a.snap.Phase, pendingSenderOf(a.snap.State)
 	a.snap = snap
@@ -682,6 +707,11 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	}
 	a.reconcileAndroidDisplay()
 	a.syncNowArtwork(snap)
+	if prevRecording != nil && snap.State != nil && snap.State.Recording != nil {
+		if cur := snap.State.Recording; cur.Seq > prevRecording.Seq && !cur.Active {
+			a.recordingEndedToast(cur)
+		}
+	}
 	if snap.State != nil && snap.State.Android != nil {
 		switch snap.State.Android.Phase {
 		case "live":
@@ -711,6 +741,116 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	if !a.audioSynced && snap.Phase != PhaseBooting && snap.Phase != PhaseFailed {
 		a.audioSynced = true
 		a.queuePrefs(prefChange{prefs: a.prefs, audio: true})
+	}
+}
+
+// recordingState is the receiver's recording state, if it reports one.
+func (a *mirrpaneApp) recordingState() *RecordingState {
+	if st := a.snap.State; st != nil {
+		return st.Recording
+	}
+	return nil
+}
+
+// recordingActive reports whether a recording is in progress.
+func (a *mirrpaneApp) recordingActive() bool {
+	r := a.recordingState()
+	return r != nil && r.Active
+}
+
+// toggleRecording starts a recording, or asks the receiver to finish the one
+// in progress. Starting announces the new file here; finishing is announced
+// by the snapshot transition that sees the finished record, so a stop caused
+// by the stream ending is announced exactly like a manual stop.
+func (a *mirrpaneApp) toggleRecording() {
+	if a.demo {
+		a.pendingToast = "預覽模式無法錄影"
+		return
+	}
+	if a.recordingActive() {
+		go func() {
+			if err := a.sidecar.StopRecording(); err != nil {
+				a.toastAsync("停止錄影失敗：" + err.Error())
+			}
+		}()
+		return
+	}
+	go func() {
+		path, err := a.sidecar.StartRecording()
+		if err != nil {
+			a.toastAsync("開始錄影失敗：" + err.Error())
+			return
+		}
+		a.toastAsync("開始錄影：" + filepath.Base(path))
+	}()
+}
+
+// recordingEndedToast announces a recording that just finished, whether the
+// user stopped it, the source ended, or the picture format changed under it.
+func (a *mirrpaneApp) recordingEndedToast(r *RecordingState) {
+	hasFile := r.Path != ""
+	name := ""
+	if hasFile {
+		name = filepath.Base(r.Path)
+	}
+	switch {
+	case r.Note != "" && hasFile:
+		a.pendingToastAction = &toastAction{
+			msg:    "錄影已結束：" + r.Note + "（已儲存 " + name + "）",
+			label:  "開啟資料夾",
+			folder: filepath.Dir(r.Path),
+		}
+	case r.Note != "":
+		a.pendingToast = "錄影已結束：" + r.Note
+	case hasFile:
+		detail := ""
+		if r.ElapsedMs > 0 || r.Bytes > 0 {
+			detail = fmt.Sprintf("（%s · %s）", formatRecordClock(r.ElapsedMs), formatRecordBytes(r.Bytes))
+		}
+		a.pendingToastAction = &toastAction{
+			msg:    "已儲存錄影：" + name + detail,
+			label:  "開啟資料夾",
+			folder: filepath.Dir(r.Path),
+		}
+	default:
+		a.pendingToast = "錄影已結束"
+	}
+}
+
+// formatRecordClock renders a recording length as m:ss (h:mm:ss past an hour).
+func formatRecordClock(ms int64) string {
+	s := ms / 1000
+	if s < 0 {
+		s = 0
+	}
+	h := s / 3600
+	m := (s % 3600) / 60
+	sec := s % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, m, sec)
+	}
+	return fmt.Sprintf("%d:%02d", m, sec)
+}
+
+// formatRecordBytes renders a recording size compactly in binary units,
+// carrying a value that would round up to 1024 of its unit into the next one
+// (1048575 bytes is 1.0 MiB, not 1024 KiB).
+func formatRecordBytes(n uint64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		if n+(1<<19) >= 1<<30 {
+			return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
+		}
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		if n+512 >= 1<<20 {
+			return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+		}
+		return fmt.Sprintf("%.0f KiB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
 	}
 }
 
@@ -1510,9 +1650,11 @@ const androidStillFPS = 5
 const (
 	// barRestWideAndroid is everything in the wide capsule besides the sender,
 	// the "·" separator and the meta line: row padding 25, status lamp 14,
-	// five rules 35, twelve 29-DIP icon buttons 348, volume slider 70, display
-	// caret 44, twenty-two 1-DIP gaps 22, border 2.
-	barRestWideAndroid = float32(560)
+	// five rules 35, thirteen 29-DIP icon buttons 377 (five navigation
+	// controls, recording, mute, snapshot, pin, full screen, logs, settings
+	// and disconnect), volume slider 70, display caret 44, twenty-three 1-DIP
+	// gaps 23, border 2.
+	barRestWideAndroid = float32(590)
 	// barRestNarrowAndroid is the same with the five navigation buttons and
 	// their rule folded into More, the wider 7-DIP icon padding and the
 	// 72-DIP slider: padding 25, lamp 14, four rules 28, eight 31-DIP buttons
@@ -1699,6 +1841,19 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 	a.workers.Add(1)
 	go func() {
 		defer a.workers.Done()
+		// The receiver process is killed, not asked to quit: an open recording
+		// would lose its pending blocks and final index, so finish it first.
+		// StopRecording fails with 409 when nothing records; on success the
+		// state still names the saved file. The new receiver starts with Seq 0
+		// and never reports the old recording, so its ending is announced here.
+		var ended *RecordingState
+		if a.sidecar.StopRecording() == nil {
+			if rec, err := a.sidecar.RecordingResult(); err == nil && rec != nil {
+				ended = rec
+			} else {
+				ended = &RecordingState{Note: "接收器已重新啟動"}
+			}
+		}
 		a.sidecar.Stop()
 		if edit != nil {
 			if err := edit(); err != nil {
@@ -1709,6 +1864,10 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 			a.sidecar.Start()
 			a.dispatchUI(func() {
 				a.restarting = false
+				if ended != nil {
+					a.recordingEndedToast(ended)
+					return
+				}
 				a.pendingToast = message
 			})
 		}
@@ -1803,6 +1962,9 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 	}
 	if shortcut(c, ui.Ctrl, ui.KeyS) && a.streaming() && !audioOnly(a.snap.State) {
 		a.takeSnapshot()
+	}
+	if shortcut(c, ui.Ctrl, ui.KeyR) && a.snap.Phase == PhaseLive {
+		a.toggleRecording()
 	}
 	if !modalOpen && !c.FocusTakesText() && a.streaming() {
 		// Picture-only shortcuts stay off for an audio-only session: there is
@@ -2359,6 +2521,14 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 			c.After(time.Second)
 		}
 
+		// Recording badge: stays visible after the toolbar hides, so a running
+		// recording is never silent on screen.
+		if !interrupted {
+			if rec := a.recordingState(); rec != nil && rec.Active {
+				a.buildRecordBadge(c, rec)
+			}
+		}
+
 		// Interrupted overlay card over the frozen last frame.
 		if interrupted {
 			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().
@@ -2441,6 +2611,13 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 	// truncates the device name.
 	avail := max(float32(280), viewW-28)
 	compact := viewW < 720
+	// Six navigation controls (Back, Home, Recents, Rotate, screen-off and
+	// recording) plus the meta text need more than the capsule's cap at small
+	// widths, so the layout is chosen from the measured content: wide only
+	// while the capped device name and the full meta line fit beside every
+	// control, otherwise narrow (navigation and recording fold into More),
+	// otherwise compact. That also keeps "· 熄屏" (and "· 無音訊" on Android 10
+	// and older) from being the ellipsized tail of the meta line.
 	narrowAndroid := false
 	if android && !compact {
 		senderNat, _ := c.MeasureText(0, ui.Span{Text: nonEmpty(st.Sender, "AirPlay"), Font: fontText, Size: 13.5, Weight: 600})
@@ -2466,6 +2643,15 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		// anchor is gone would panic on the next frame. Crossing the width
 		// threshold closes it.
 		a.moreMenuOpen = false
+	}
+	recActive := a.recordingActive()
+	recIcon := icons.record
+	recTip := "開始錄影 (Ctrl+R)"
+	recMenuLabel := "開始錄影"
+	if recActive {
+		recIcon = icons.recordStop
+		recTip = "停止錄影 (Ctrl+R)"
+		recMenuLabel = "停止錄影"
 	}
 
 	// A paper strip resting on the video: an opaque face with a warm shadow,
@@ -2590,6 +2776,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				}
 				if snap.Clicked() {
 					a.takeSnapshot()
+				}
+				if !showMore {
+					if barBtn("live-rec", recIcon, recTip, recActive, false).Clicked() {
+						a.toggleRecording()
+					}
 				}
 			}
 			videoTransformed := !media && (a.quarterTurns%4 != 0 || a.prefs.FlipHorizontal || a.prefs.FillViewport)
@@ -2718,6 +2909,10 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					a.moreMenuOpen = false
 					a.toggleAndroidDisplay()
 				}), false)
+				pick(menuItem(c, "more-rec", recIcon, recMenuLabel, "Ctrl+R", false, recActive, false, false, func() {
+					a.moreMenuOpen = false
+					a.toggleRecording()
+				}), false)
 				if compact {
 					ui.Box(c).FillWidth().Height(1).Background(colHairline).MarginY(4)
 				}
@@ -2727,6 +2922,12 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 					a.moreMenuOpen = false
 					a.takeSnapshot()
 				}), media)
+				if !android {
+					pick(menuItem(c, "more-rec", recIcon, recMenuLabel, "Ctrl+R", false, recActive, false, false, func() {
+						a.moreMenuOpen = false
+						a.toggleRecording()
+					}), false)
+				}
 				pick(menuItem(c, "more-pin", icons.pin, pinLabel(a.alwaysOnTop), "Ctrl+T", false, a.alwaysOnTop, false, false, func() {
 					a.moreMenuOpen = false
 					a.toggleAlwaysOnTop()
@@ -2759,6 +2960,30 @@ func hudMetric(c *ui.Context, label, text string, value, hi float64, levels *ui.
 			ui.Text(c, text).Font(fontMono).FontSize(12.5).TextColor(colInk).FontFeatures("tnum")
 		})
 		ui.Meter(c, value, 0, hi, levels).FillWidth().Height(4.5).Background(colWell).Label(label)
+	})
+}
+
+// buildRecordBadge draws the persistent REC pill over the picture: a dot and
+// the elapsed clock on the accent fill. IgnoreInput keeps the whole subtree —
+// not just the outer box — out of hit-testing and focus, so the pill never
+// blocks the video, an AirPlay double-click or Android touches beneath it,
+// while assistive technology still reads the elapsed clock. It takes the other
+// bottom corner when the HUD occupies bottom-right.
+func (a *mirrpaneApp) buildRecordBadge(c *ui.Context, rec *RecordingState) {
+	shell := ui.Box(c).Absolute().Bottom(14).IgnoreInput(true).ZIndex(45)
+	if a.prefs.ShowHud && a.prefs.HudCorner == "bottomRight" {
+		shell.Left(14)
+	} else {
+		shell.Right(14)
+	}
+	shell.Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(6).Padding(5, 10).Radius(radiusMenu).
+			Background(colAccentFill).Children(func() {
+			statusDot(c, colAccentInk, 7)
+			ui.Text(c, "REC "+formatRecordClock(rec.ElapsedMs)).
+				Font(fontMono).FontSize(11).FontWeight(600).
+				TextColor(colAccentInk).FontFeatures("tnum")
+		})
 	})
 }
 
@@ -4066,6 +4291,7 @@ func (a *mirrpaneApp) buildShortcutsModal(c *ui.Context) {
 				sectionLabel(c, "鏡像畫面與聲音")
 				infoRow(c, "叫出並聚焦串流工具列", "F10")
 				infoRow(c, "儲存截圖", "Ctrl+S")
+				infoRow(c, "開始／停止錄影", "Ctrl+R")
 				infoRow(c, "中斷連線", "Ctrl+D")
 				infoRow(c, "順時針旋轉 90°", "R")
 				infoRow(c, "水平翻轉", "H")

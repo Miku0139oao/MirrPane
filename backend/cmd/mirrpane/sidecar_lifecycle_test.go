@@ -455,12 +455,57 @@ func TestFakeSidecarChild(t *testing.T) {
 		os.Exit(8)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
+	// A "recording" file in dir makes the fake receiver report an active
+	// recording that /api/record/stop finishes; the finished record stays in
+	// /api/state, as the real receiver keeps it.
+	recPath := filepath.Join(dir, "recordings", "MirrPane-fake.mkv")
+	recordingOn := func() bool {
+		_, err := os.Stat(filepath.Join(dir, "recording"))
+		return err == nil
+	}
+	var recMu sync.Mutex
+	recStopped := false
+	recSeq := uint64(0)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+		recMu.Lock()
+		active := recordingOn() && !recStopped
+		seq := recSeq
+		recMu.Unlock()
+		var rec map[string]any
+		switch {
+		case active:
+			rec = map[string]any{"active": true, "path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+		case seq > 0:
+			rec = map[string]any{"path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+		default:
+			rec = map[string]any{}
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"status":"idle","name":"fake","ip":"127.0.0.1","port":7000,`+
-			`"targetWidth":1920,"targetHeight":1080,"maxFps":60,"decoderMode":"auto",`+
-			`"colorRange":"auto","scaleFilter":"fast","audioBuffer":"balanced","volume":1}`)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "idle", "name": "fake", "ip": "127.0.0.1", "port": 7000,
+			"targetWidth": 1920, "targetHeight": 1080, "maxFps": 60, "decoderMode": "auto",
+			"colorRange": "auto", "scaleFilter": "fast", "audioBuffer": "balanced", "volume": 1,
+			"recording": rec,
+		})
+	})
+	mux.HandleFunc("/api/record/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		recMu.Lock()
+		was := recordingOn() && !recStopped
+		if was {
+			recStopped = true
+			recSeq++
+		}
+		recMu.Unlock()
+		if !was {
+			http.Error(w, "目前沒有在錄影", http.StatusConflict)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true}`)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() { _ = srv.Serve(ln) }()

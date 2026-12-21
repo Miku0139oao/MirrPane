@@ -42,6 +42,91 @@ var frameCount atomic.Uint64
 // audioFrames counts decoded audio access units.
 var audioFrames atomic.Uint64
 
+// receiverWiring binds the receiver's callbacks to the frame sink, the audio
+// player and the screen recorder. Keeping the callbacks in one type lets the
+// tests drive the real OnFrame / OnAudio / OnState wiring — the path that
+// feeds the recorder — without booting a receiver.
+type receiverWiring struct {
+	sink        *frameSink
+	speaker     *audioout.Player
+	recorder    *screenRecorder
+	state       *runtimeState
+	android     *androidManager
+	frameCount  *atomic.Uint64
+	audioFrames *atomic.Uint64
+	chatty      bool
+	running     func() *receiver.Receiver
+}
+
+// events returns the callbacks handed to receiver.New.
+func (w *receiverWiring) events() receiver.Events {
+	return receiver.Events{
+		OnVideoReset: w.sink.ResetStream,
+		OnAudioReset: w.speaker.Flush,
+		OnClient:     func(_, name, _ string) { w.state.setSender(name) },
+		OnFrame: func(f *mirror.Frame) {
+			n := w.frameCount.Add(1)
+			w.sink.Handle(f)
+			if !w.chatty {
+				return
+			}
+			switch {
+			case n <= 5:
+				log.Printf("video: #%d ntp=%d dur=%d %s %d bytes %v",
+					n, f.NTP, f.Duration, f.Codec, len(f.Data), f.Valid)
+			case n%60 == 0:
+				if r := w.running(); r != nil {
+					b, fr := r.Stats()
+					width, height := w.sink.Size()
+					log.Printf("video: %d frames, %.1f MiB, %s, last %d KiB %v, decoded %dx%d (%d pictures)",
+						fr, float64(b)/(1<<20), f.Codec, len(f.Data)/(1<<10), f.Valid, width, height, w.sink.Frames())
+				}
+			}
+		},
+		OnGeometry: func(s mirror.Size) {
+			log.Printf("video: display %dx%d, source %dx%d, offset %d,%d",
+				s.Width, s.Height, s.SourceWidth, s.SourceHeight, s.XOffset, s.YOffset)
+		},
+		OnAudio: func(f *decode.AudioFrame) {
+			w.speaker.Write(f.Samples)
+			w.recorder.WriteAudio(f.Samples, f.SampleRate, f.Channels)
+			n := w.audioFrames.Add(1)
+			if !w.chatty {
+				return
+			}
+			if n <= 5 || n%200 == 0 {
+				log.Printf("audio: #%d %d frames, %d ch, %d Hz", n, f.Frames(), f.Channels, f.SampleRate)
+			}
+		},
+		OnState: w.handleState,
+	}
+}
+
+// handleState applies one AirPlay state transition: an incoming session ends
+// any Android session, an AirPlay-owned recording ends with the AirPlay
+// stream, and the runtime state follows.
+func (w *receiverWiring) handleState(s receiver.Status, reason string) {
+	// One source owns the display: an incoming AirPlay session ends any
+	// Android session instead of letting two producers interleave.
+	if s == receiver.StatusLive || s == receiver.StatusConnecting {
+		w.android.Stop()
+	}
+	if s != receiver.StatusLive {
+		// Only an AirPlay-owned recording ends here: AirPlay also reports idle
+		// for unrelated control events (trust resets, pair-verify closes)
+		// while an Android session is mirroring and recording.
+		w.recorder.StopSource(recordSourceAirPlay, "AirPlay 鏡像已結束")
+	}
+	w.state.set(s, reason)
+	log.Printf("state: %v (%s)", s, reason)
+	if r := w.running(); s == receiver.StatusInterrupted && r != nil {
+		// A silent session needs a verdict: were there packets at all?
+		got, dropped, decoded := r.AudioStats()
+		log.Printf("audio: stream ended with %d packet(s), %d dropped, %d decoded",
+			got, dropped, decoded)
+	}
+}
+
 // noteLog carries the startup facts — the bound ports and the advertised name.
 // These are printed whether or not verbose logging is on, because they are the
 // lines a bug report needs; -log sends them to a file as well.
@@ -216,67 +301,30 @@ func Main() {
 	}
 
 	note("decode: FFmpeg %s", decode.Version())
-	sink := newFrameSink(dec, pub, rec)
+	recorder := newScreenRecorder(log.Default(), filepath.Join(filepath.Dir(dataFolder), "recordings"))
+	defer recorder.Close()
+	sink := newFrameSink(dec, pub, rec, recorder)
 	state := newRuntimeState()
 
 	speaker := audioout.NewReceiverPlayer(cfg.AudioBuffer)
 	defer speaker.Close()
 
-	android := newAndroidManager(log.Default(), sink, state, speaker)
+	android := newAndroidManager(log.Default(), sink, state, speaker, recorder)
 	defer android.Stop()
 
 	var running atomic.Pointer[receiver.Receiver]
-	recv, err := receiver.New(info, keys, trusted, log.Default(), receiver.Events{
-		OnVideoReset: sink.ResetStream,
-		OnAudioReset: speaker.Flush,
-		OnClient:     func(_, name, _ string) { state.setSender(name) },
-		OnFrame: func(f *mirror.Frame) {
-			n := frameCount.Add(1)
-			sink.Handle(f)
-			if !chatty {
-				return
-			}
-			switch {
-			case n <= 5:
-				log.Printf("video: #%d ntp=%d dur=%d %s %d bytes %v",
-					n, f.NTP, f.Duration, f.Codec, len(f.Data), f.Valid)
-			case n%60 == 0 && running.Load() != nil:
-				b, fr := running.Load().Stats()
-				w, h := sink.Size()
-				log.Printf("video: %d frames, %.1f MiB, %s, last %d KiB %v, decoded %dx%d (%d pictures)",
-					fr, float64(b)/(1<<20), f.Codec, len(f.Data)/(1<<10), f.Valid, w, h, sink.Frames())
-			}
-		},
-		OnGeometry: func(s mirror.Size) {
-			log.Printf("video: display %dx%d, source %dx%d, offset %d,%d",
-				s.Width, s.Height, s.SourceWidth, s.SourceHeight, s.XOffset, s.YOffset)
-		},
-		OnAudio: func(f *decode.AudioFrame) {
-			speaker.Write(f.Samples)
-			n := audioFrames.Add(1)
-			if !chatty {
-				return
-			}
-			if n <= 5 || n%200 == 0 {
-				log.Printf("audio: #%d %d frames, %d ch, %d Hz", n, f.Frames(), f.Channels, f.SampleRate)
-			}
-		},
-		OnState: func(s receiver.Status, reason string) {
-			// One source owns the display: an incoming AirPlay session ends
-			// any Android session instead of letting two producers interleave.
-			if s == receiver.StatusLive || s == receiver.StatusConnecting {
-				android.Stop()
-			}
-			state.set(s, reason)
-			log.Printf("state: %v (%s)", s, reason)
-			if r := running.Load(); s == receiver.StatusInterrupted && r != nil {
-				// A silent session needs a verdict: were there packets at all?
-				got, dropped, decoded := r.AudioStats()
-				log.Printf("audio: stream ended with %d packet(s), %d dropped, %d decoded",
-					got, dropped, decoded)
-			}
-		},
-	}, cfg.RequireApproval)
+	wiring := &receiverWiring{
+		sink:        sink,
+		speaker:     speaker,
+		recorder:    recorder,
+		state:       state,
+		android:     android,
+		frameCount:  &frameCount,
+		audioFrames: &audioFrames,
+		chatty:      chatty,
+		running:     running.Load,
+	}
+	recv, err := receiver.New(info, keys, trusted, log.Default(), wiring.events(), cfg.RequireApproval)
 	if err != nil {
 		note("error: %v", err)
 		os.Exit(1)
@@ -325,7 +373,7 @@ func Main() {
 	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

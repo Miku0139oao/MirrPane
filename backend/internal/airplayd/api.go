@@ -93,6 +93,7 @@ func apiHandler(
 	speaker *audioout.Player,
 	shotsDir string,
 	am *androidManager,
+	rec *screenRecorder,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
 	mux := http.NewServeMux()
@@ -221,6 +222,10 @@ func apiHandler(
 					ArtworkType: np.ArtworkType,
 				}
 			}
+		}
+		if rec != nil {
+			recording := rec.Status()
+			body.Recording = &recording
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -561,6 +566,66 @@ func apiHandler(
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"path": outPath})
+	})
+
+	mux.HandleFunc("/api/record/start", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if rec == nil {
+			http.Error(w, "錄影器不可用", http.StatusServiceUnavailable)
+			return
+		}
+		status, reason, _, _ := state.snapshot()
+		liveAirplay := status == receiver.StatusLive
+		var androidState apiAndroid
+		if am != nil {
+			androidState = am.Status()
+		}
+		liveAndroid := androidState.Phase == androidLive
+		if !liveAirplay && !liveAndroid {
+			http.Error(w, "目前沒有進行中的鏡像，無法開始錄影", http.StatusConflict)
+			return
+		}
+		opt := recordOptions{}
+		if liveAirplay {
+			opt.source = recordSourceAirPlay
+			opt.audioOnly = reason == "audio"
+			opt.withAudio = true
+		} else {
+			opt.source = recordSourceAndroid
+			opt.withAudio = androidState.Audio
+		}
+		path, err := rec.Start(opt)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		if liveAndroid {
+			// scrcpy sends frames only when the screen changes; reset the
+			// encoder so a recording on a resting phone gets its first IDR now.
+			am.RequestKeyframe()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"path": path})
+	})
+
+	mux.HandleFunc("/api/record/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if rec == nil {
+			http.Error(w, "錄影器不可用", http.StatusServiceUnavailable)
+			return
+		}
+		if err := rec.Stop(); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
 	return requireLocalHostAndOrigin(mux)

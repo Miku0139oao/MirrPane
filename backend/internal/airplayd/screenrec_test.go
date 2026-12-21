@@ -1,0 +1,723 @@
+package airplayd
+
+import (
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/config"
+	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
+	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
+	"github.com/Miku0139oao/MirrPane/backend/internal/record"
+)
+
+type recordFixture struct {
+	sps, pps []byte
+	// aus holds Annex-B access units: the config + SEI + IDR unit, then three
+	// P-slice units, taken from record/testdata/tiny.h264.
+	aus [][]byte
+	// idrOnly is the IDR access unit without its parameter sets, the shape an
+	// AirPlay frame has after the stream's first frame.
+	idrOnly []byte
+}
+
+func packAnnexB(nals ...[]byte) []byte {
+	var out []byte
+	for _, nal := range nals {
+		out = append(out, 0, 0, 0, 1)
+		out = append(out, nal...)
+	}
+	return out
+}
+
+func mustHexBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func loadRecordFixture(t *testing.T) recordFixture {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "record", "testdata", "tiny.h264"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nals := record.SplitAnnexB(data)
+	if len(nals) != 7 {
+		t.Fatalf("fixture has %d NALs, want 7", len(nals))
+	}
+	sps, pps := record.ExtractParameterSets(nals)
+	if len(sps) != 1 || len(pps) != 1 {
+		t.Fatal("fixture has no single SPS/PPS pair")
+	}
+	if nals[2][0]&0x1f != 6 || nals[3][0]&0x1f != 5 || nals[4][0]&0x1f != 1 {
+		t.Fatal("fixture layout changed (want SPS, PPS, SEI, IDR, P...)")
+	}
+	return recordFixture{
+		sps: sps[0],
+		pps: pps[0],
+		aus: [][]byte{
+			packAnnexB(sps[0], pps[0], nals[2], nals[3]),
+			packAnnexB(nals[4]),
+			packAnnexB(nals[5]),
+			packAnnexB(nals[6]),
+		},
+		idrOnly: packAnnexB(nals[3]),
+	}
+}
+
+func newTestRecorder(t *testing.T) (*screenRecorder, *time.Time) {
+	t.Helper()
+	clock := time.Unix(1700000000, 0)
+	r := newScreenRecorder(log.New(io.Discard, "", 0), t.TempDir())
+	r.now = func() time.Time { return clock }
+	// The wall-clock ticker runs on the real clock; tests advance the fake
+	// clock and call r.tick() themselves.
+	r.tickEvery = 0
+	return r, &clock
+}
+
+func TestScreenRecorderCapturesVideoAndAudio(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if filepath.Ext(path) != ".mkv" {
+		t.Fatalf("recording path %q is not an MKV", path)
+	}
+	st := r.Status()
+	if !st.Active || st.Path != path || st.Seq != 0 || st.Note != "" {
+		t.Fatalf("armed status = %+v", st)
+	}
+
+	// Parameter sets alone and a P frame before the first IDR must not create
+	// the file: a Matroska AVC track has to open on a keyframe.
+	r.WriteVideo(packAnnexB(fx.sps, fx.pps), true)
+	r.WriteVideo(fx.aus[1], true)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("file was created before an IDR: %v", err)
+	}
+
+	r.WriteVideo(fx.aus[0], true) // SPS+PPS+SEI+IDR starts the file at t=0
+	*clock = clock.Add(33 * time.Millisecond)
+	r.WriteVideo(fx.aus[1], true)
+	*clock = clock.Add(20 * time.Millisecond)
+	pcm := make([]int16, 1920) // 20 ms of 48 kHz stereo
+	r.WriteAudio(pcm, 48000, 2)
+	*clock = clock.Add(30 * time.Millisecond)
+	r.WriteAudio(pcm, 44100, 2) // wrong format: ignored, not recorded
+	r.WriteAudio(pcm, 48000, 2)
+	if st := r.Status(); !st.Active || st.Bytes == 0 {
+		t.Fatalf("active status after samples = %+v", st)
+	}
+	*clock = clock.Add(200 * time.Millisecond)
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	st = r.Status()
+	if st.Active || st.Seq != 1 || st.Path != path || st.Note != "" {
+		t.Fatalf("finished status = %+v", st)
+	}
+	if st.Bytes == 0 || st.ElapsedMs <= 0 {
+		t.Fatalf("finished status has no size/duration: %+v", st)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("recording file: %v", err)
+	}
+	if uint64(info.Size()) != st.Bytes {
+		t.Fatalf("status bytes = %d, file = %d", st.Bytes, info.Size())
+	}
+	// The finished file really carries what was fed: both tracks, the two video
+	// samples and only the two valid PCM chunks (the 44.1 kHz call is ignored),
+	// with audio stamped from the same wall clock as video.
+	rec := parseRecordingFile(t, path)
+	if !reflect.DeepEqual(rec.tracks, []uint64{1, 2}) {
+		t.Fatalf("tracks = %v, want [1 2]", rec.tracks)
+	}
+	if rec.cues != 1 {
+		t.Fatalf("Cues elements = %d, want 1", rec.cues)
+	}
+	var video, audio []mkvBlock
+	for _, b := range rec.blocks {
+		if b.track == 1 {
+			video = append(video, b)
+		} else {
+			audio = append(audio, b)
+		}
+	}
+	if len(video) != 2 || video[0].ts != 0 || !video[0].key || video[1].ts != 33 || video[1].key {
+		t.Fatalf("video blocks = %+v, want IDR at 0 and P at 33", video)
+	}
+	if len(audio) != 2 || audio[0].ts != 53 || audio[1].ts != 83 {
+		t.Fatalf("audio blocks = %+v, want wall-clock 53 and 83", audio)
+	}
+	if err := r.Stop(); err == nil {
+		t.Fatal("second Stop was accepted")
+	}
+	// Writes after Stop are ignored.
+	r.WriteVideo(fx.aus[2], true)
+	r.WriteAudio(pcm, 48000, 2)
+
+	// A fresh Start after the clock moved gets a different file name; stopping
+	// before any sample leaves no file and explains why.
+	*clock = clock.Add(time.Second)
+	path2, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+	if path2 == path {
+		t.Fatalf("second recording reused %q", path)
+	}
+	r.StopAuto("")
+	st = r.Status()
+	if st.Active || st.Seq != 2 || st.Path != "" || st.Bytes != 0 || st.Note == "" {
+		t.Fatalf("empty recording status = %+v", st)
+	}
+}
+
+func TestScreenRecorderAudioOnly(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, audioOnly: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	fx := loadRecordFixture(t)
+	pcm := make([]int16, 1920)
+	for i := 0; i < 5; i++ {
+		*clock = clock.Add(20 * time.Millisecond)
+		r.WriteAudio(pcm, 48000, 2)
+	}
+	// A real video access unit is ignored on an audio-only recording: it must
+	// neither add a video track nor reach the file.
+	r.WriteVideo(fx.aus[0], true)
+	st := r.Status()
+	if !st.Active || st.Bytes == 0 {
+		t.Fatalf("audio-only active status = %+v", st)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st = r.Status()
+	if st.Active || st.Seq != 1 || st.Path != path || st.Note != "" || st.Bytes == 0 || st.ElapsedMs <= 0 {
+		t.Fatalf("audio-only finished status = %+v", st)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() == 0 {
+		t.Fatalf("audio-only file missing or empty: %v", err)
+	}
+	rec := parseRecordingFile(t, path)
+	if !reflect.DeepEqual(rec.tracks, []uint64{2}) {
+		t.Fatalf("audio-only tracks = %v, want [2] only", rec.tracks)
+	}
+	if len(rec.blocks) != 5 {
+		t.Fatalf("audio-only blocks = %d, want 5", len(rec.blocks))
+	}
+	for i, b := range rec.blocks {
+		if b.track != 2 || b.ts != int64(i*20) {
+			t.Fatalf("audio block %d = %+v, want track 2 at %d ms", i, b, i*20)
+		}
+	}
+}
+
+func TestScreenRecorderStopsWhenFormatChanges(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true)
+	*clock = clock.Add(33 * time.Millisecond)
+	// The same SPS/PPS repeated on the next keyframe is harmless.
+	r.WriteVideo(fx.aus[0], true)
+	if !r.Status().Active {
+		t.Fatalf("repeated parameter sets ended the recording: %+v", r.Status())
+	}
+	*clock = clock.Add(33 * time.Millisecond)
+	// A different SPS/PPS (1080x2400 High) cannot be a mid-track change.
+	newConfig := packAnnexB(
+		mustHexBytes(t, "67640032acd94044012de5f0110000030001000003003c0f183196"),
+		mustHexBytes(t, "68ebe3cb22c0"),
+	)
+	r.WriteVideo(newConfig, true)
+	st := r.Status()
+	if st.Active || st.Seq != 1 || st.Path != path || !strings.Contains(st.Note, "格式變更") || st.Bytes == 0 {
+		t.Fatalf("format change status = %+v", st)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("format change lost the saved file: %v", err)
+	}
+
+	// A configuration change before the first IDR is simply adopted.
+	*clock = clock.Add(time.Second)
+	if _, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true}); err != nil {
+		t.Fatalf("Start after format change: %v", err)
+	}
+	r.WriteVideo(newConfig, true)
+	if st := r.Status(); !st.Active {
+		t.Fatalf("configuration before the first IDR ended the recording: %+v", st)
+	}
+	r.WriteVideo(fx.aus[0], true)
+	if st := r.Status(); !st.Active {
+		t.Fatalf("recording did not start on the IDR: %+v", st)
+	}
+	r.StopAuto("")
+}
+
+func TestSinkResetEndsRecording(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	if _, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true)
+	// No decoder or shared memory is involved in ResetStream stopping the
+	// recording, so a bare sink exercises the media-ownership boundary.
+	s := &frameSink{screen: r}
+	s.ResetStream()
+	st := r.Status()
+	if st.Active || st.Seq != 1 || st.Path == "" {
+		t.Fatalf("ResetStream did not end the recording: %+v", st)
+	}
+}
+
+func TestRecordAPIEndpoints(t *testing.T) {
+	state := newRuntimeState()
+	rec := newScreenRecorder(log.New(io.Discard, "", 0), t.TempDir())
+	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
+	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, rec)
+
+	do := func(method, path string) (int, string) {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = "127.0.0.1:54321"
+		req.RemoteAddr = "127.0.0.1:1234"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code, rr.Body.String()
+	}
+	getState := func() apiState {
+		t.Helper()
+		code, body := do(http.MethodGet, "/api/state")
+		if code != http.StatusOK {
+			t.Fatalf("GET /api/state = %d %s", code, body)
+		}
+		var st apiState
+		if err := json.Unmarshal([]byte(body), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	// No live source: refuse rather than arm a recording that cannot start.
+	if code, _ := do(http.MethodPost, "/api/record/start"); code != http.StatusConflict {
+		t.Fatalf("start while idle = %d, want 409", code)
+	}
+	if st := getState(); st.Recording == nil || st.Recording.Active || st.Recording.Seq != 0 {
+		t.Fatalf("idle recording state = %+v", st.Recording)
+	}
+
+	state.set(receiver.StatusLive, "mirroring")
+	code, body := do(http.MethodPost, "/api/record/start")
+	if code != http.StatusOK {
+		t.Fatalf("start while live = %d %s", code, body)
+	}
+	var started struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(body), &started); err != nil || started.Path == "" {
+		t.Fatalf("start response = %q (%v)", body, err)
+	}
+	st := getState()
+	if st.Recording == nil || !st.Recording.Active || st.Recording.Path != started.Path {
+		t.Fatalf("active recording state = %+v", st.Recording)
+	}
+
+	// Stopping with no samples finishes with an explanation instead of an
+	// empty file, and the state keeps the finished record for the UI.
+	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
+		t.Fatalf("stop = %d %s", code, body)
+	}
+	st = getState()
+	if st.Recording == nil || st.Recording.Active || st.Recording.Seq != 1 || st.Recording.Note == "" || st.Recording.Path != "" {
+		t.Fatalf("finished recording state = %+v", st.Recording)
+	}
+	if code, _ := do(http.MethodPost, "/api/record/stop"); code != http.StatusConflict {
+		t.Fatalf("second stop = %d, want 409", code)
+	}
+	if code, _ := do(http.MethodGet, "/api/record/start"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET start = %d, want 405", code)
+	}
+}
+
+// ---------- a compact EBML reader for the recording files ----------
+
+type mkvElem struct {
+	id   uint32
+	data []byte
+}
+
+type mkvBlock struct {
+	track int
+	ts    int64
+	key   bool
+}
+
+type mkvRecording struct {
+	tracks []uint64
+	blocks []mkvBlock
+	cues   int
+}
+
+func mkvReadID(b []byte) (uint32, int) {
+	if len(b) == 0 {
+		return 0, 0
+	}
+	length := 0
+	switch {
+	case b[0]&0x80 != 0:
+		length = 1
+	case b[0]&0x40 != 0:
+		length = 2
+	case b[0]&0x20 != 0:
+		length = 3
+	case b[0]&0x10 != 0:
+		length = 4
+	default:
+		return 0, 0
+	}
+	if len(b) < length {
+		return 0, 0
+	}
+	var id uint32
+	for i := 0; i < length; i++ {
+		id = id<<8 | uint32(b[i])
+	}
+	return id, length
+}
+
+func mkvReadSize(b []byte) (size uint64, unknown bool, n int) {
+	if len(b) == 0 {
+		return 0, false, 0
+	}
+	mask := byte(0x80)
+	n = 1
+	for n <= 8 && b[0]&mask == 0 {
+		mask >>= 1
+		n++
+	}
+	if n > 8 || len(b) < n {
+		return 0, false, 0
+	}
+	v := uint64(b[0] & (mask - 1))
+	allOnes := v == uint64(mask-1)
+	for i := 1; i < n; i++ {
+		v = v<<8 | uint64(b[i])
+		allOnes = allOnes && b[i] == 0xff
+	}
+	return v, allOnes, n
+}
+
+func mkvParse(buf []byte) []mkvElem {
+	var out []mkvElem
+	for len(buf) > 0 {
+		id, idLen := mkvReadID(buf)
+		if idLen == 0 {
+			return out
+		}
+		size, unknown, sizeLen := mkvReadSize(buf[idLen:])
+		if sizeLen == 0 {
+			return out
+		}
+		buf = buf[idLen+sizeLen:]
+		if unknown || size > uint64(len(buf)) {
+			size = uint64(len(buf))
+		}
+		out = append(out, mkvElem{id: id, data: buf[:size]})
+		buf = buf[size:]
+	}
+	return out
+}
+
+func mkvUint(b []byte) uint64 {
+	var v uint64
+	for _, x := range b {
+		v = v<<8 | uint64(x)
+	}
+	return v
+}
+
+// parseRecordingFile reads the parts of a recording the tests assert on: its
+// track numbers, every SimpleBlock (track, absolute timestamp, keyframe flag)
+// and how many Cues elements the file carries.
+func parseRecordingFile(t *testing.T, path string) mkvRecording {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := mkvParse(raw)
+	if len(top) != 2 || top[0].id != 0x1a45dfa3 || top[1].id != 0x18538067 {
+		t.Fatalf("unexpected top-level elements: %d", len(top))
+	}
+	var rec mkvRecording
+	for _, e := range mkvParse(top[1].data) {
+		switch e.id {
+		case 0x1654ae6b: // Tracks
+			for _, te := range mkvParse(e.data) {
+				if te.id != 0xae {
+					continue
+				}
+				for _, f := range mkvParse(te.data) {
+					if f.id == 0xd7 {
+						rec.tracks = append(rec.tracks, mkvUint(f.data))
+					}
+				}
+			}
+		case 0x1f43b675: // Cluster
+			var base int64
+			for _, f := range mkvParse(e.data) {
+				switch f.id {
+				case 0xe7:
+					base = int64(mkvUint(f.data))
+				case 0xa3:
+					if len(f.data) < 4 {
+						t.Fatalf("short SimpleBlock: %x", f.data)
+					}
+					rel := int16(binary.BigEndian.Uint16(f.data[1:3]))
+					rec.blocks = append(rec.blocks, mkvBlock{
+						track: int(f.data[0] & 0x7f),
+						ts:    base + int64(rel),
+						key:   f.data[3]&0x80 != 0,
+					})
+				}
+			}
+		case 0x1c53bb6b:
+			rec.cues++
+		}
+	}
+	return rec
+}
+
+// AirPlay sends SPS/PPS only when the stream starts or changes format, and the
+// first IDR arrives long before the user can press record. The recorder must
+// cache the live stream's configuration while idle and open the file on the
+// next IDR without waiting for parameter sets that never come again.
+func TestScreenRecorderAirPlayStartsFromCachedConfig(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+
+	// Stream start while no recording runs: SPS/PPS + IDR are consumed by the
+	// sink but must still teach the recorder the stream's configuration.
+	r.WriteVideo(fx.aus[0], true)
+	*clock = clock.Add(33 * time.Millisecond)
+	r.WriteVideo(fx.aus[1], true)
+
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: false})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// A bare IDR (no SPS/PPS, as every AirPlay frame after the first is) now
+	// starts the file.
+	*clock = clock.Add(33 * time.Millisecond)
+	r.WriteVideo(fx.idrOnly, true)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the cached configuration did not start the file on the next IDR: %v", err)
+	}
+	*clock = clock.Add(33 * time.Millisecond)
+	r.WriteVideo(fx.aus[2], true)
+	*clock = clock.Add(33 * time.Millisecond)
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st := r.Status()
+	if st.Active || st.Seq != 1 || st.Path != path || st.Note != "" || st.Bytes == 0 {
+		t.Fatalf("finished status = %+v", st)
+	}
+	rec := parseRecordingFile(t, path)
+	if !reflect.DeepEqual(rec.tracks, []uint64{1}) || len(rec.blocks) != 2 || !rec.blocks[0].key || rec.blocks[1].key {
+		t.Fatalf("recording = %+v, want a video track with IDR then P", rec)
+	}
+}
+
+// ResetStream is a media-ownership boundary: the configuration cached for the
+// old stream must not be paired with the next stream's frames.
+func TestScreenRecorderResetStreamForgetsCachedConfig(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	r.WriteVideo(fx.aus[0], true) // learn the configuration while idle
+	r.ResetStream()
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.idrOnly, true) // no configuration after the reset
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("an IDR started a file without a configuration after ResetStream: %v", err)
+	}
+	if st := r.Status(); !st.Active {
+		t.Fatalf("the recording ended instead of waiting: %+v", st)
+	}
+	r.StopAuto("")
+	if st := r.Status(); st.Path != "" || st.Note == "" {
+		t.Fatalf("empty recording status = %+v", st)
+	}
+}
+
+// A quiet source (a resting phone screen, a video-only capture) sends no new
+// blocks, so nothing would flush the queued IDR or its cluster. tick() is the
+// wall-clock driver that puts them on disk while the recording is still open.
+func TestScreenRecorderTickFlushesQuietSource(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	path, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: false})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true) // IDR at t=0; nothing else ever arrives
+	if rec := parseRecordingFile(t, path); len(rec.blocks) != 0 {
+		t.Fatalf("blocks reached the file before the interleave window: %+v", rec.blocks)
+	}
+	*clock = clock.Add(3 * time.Second)
+	r.tick()
+	if !r.Status().Active {
+		t.Fatalf("tick ended the recording: %+v", r.Status())
+	}
+	rec := parseRecordingFile(t, path)
+	if len(rec.blocks) != 1 || !rec.blocks[0].key || rec.blocks[0].track != 1 {
+		t.Fatalf("tick did not flush the quiet source's IDR: %+v", rec.blocks)
+	}
+	if rec.cues != 0 {
+		t.Fatal("an open recording already wrote its Cues")
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if st := r.Status(); st.Path != path || st.Note != "" || st.Bytes == 0 {
+		t.Fatalf("finished status = %+v", st)
+	}
+}
+
+// Audio timestamps follow the wall clock like video, so a gap in the audio
+// stream does not shift every later sample ahead of the picture.
+func TestScreenRecorderAudioFollowsWallClock(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true) // base at t=0
+	pcm := make([]int16, 1920)
+	*clock = clock.Add(20 * time.Millisecond)
+	r.WriteAudio(pcm, 48000, 2)
+	// A 500 ms silence (or dropped packets): the next chunk must land at the
+	// wall clock, not 20 ms after the previous sample count.
+	*clock = clock.Add(500 * time.Millisecond)
+	r.WriteAudio(pcm, 48000, 2)
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	rec := parseRecordingFile(t, path)
+	var audio []int64
+	for _, b := range rec.blocks {
+		if b.track == 2 {
+			audio = append(audio, b.ts)
+		}
+	}
+	if !reflect.DeepEqual(audio, []int64{20, 520}) {
+		t.Fatalf("audio timestamps = %v, want wall-clock [20 520]", audio)
+	}
+}
+
+// A recording belongs to the source that started it: the other source's stop
+// paths must leave it alone.
+func TestScreenRecorderStopSourceOwnership(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	if _, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: false}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true)
+	*clock = clock.Add(33 * time.Millisecond)
+	r.StopSource(recordSourceAirPlay, "AirPlay 鏡像已結束")
+	if st := r.Status(); !st.Active {
+		t.Fatalf("an AirPlay idle event ended an Android recording: %+v", st)
+	}
+	r.StopSource(recordSourceAndroid, "Android 鏡像已結束")
+	st := r.Status()
+	if st.Active || st.Path == "" || st.Note != "Android 鏡像已結束" {
+		t.Fatalf("Android stop status = %+v", st)
+	}
+}
+
+// Start refuses an unknown source rather than arming a recording no stop path
+// would own.
+func TestScreenRecorderStartRequiresKnownSource(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	if _, err := r.Start(recordOptions{withAudio: true}); err == nil {
+		t.Fatal("Start accepted an empty source")
+	}
+	if st := r.Status(); st.Active {
+		t.Fatalf("a refused Start armed the recorder: %+v", st)
+	}
+}
+
+// The real wall-clock ticker — not just tick() called by hand — drives a
+// quiet recording to disk: with the clock advanced past the cluster span and
+// no new blocks, the IDR reaches the file while the recording stays open.
+func TestScreenRecorderTickerFlushesQuietSource(t *testing.T) {
+	fx := loadRecordFixture(t)
+	r := newScreenRecorder(log.New(io.Discard, "", 0), t.TempDir())
+	var clock atomic.Int64
+	clock.Store(time.Unix(1700000000, 0).UnixNano())
+	r.now = func() time.Time { return time.Unix(0, clock.Load()) }
+	r.tickEvery = 5 * time.Millisecond
+	path, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: false})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true) // IDR at t=0; nothing else arrives
+	headerOnly, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("recording file: %v", err)
+	}
+	clock.Add(int64(3 * time.Second))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if info, err := os.Stat(path); err == nil && info.Size() > headerOnly.Size() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the wall-clock ticker never flushed the quiet recording")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The writer is idle now (no new blocks), so the file can be parsed.
+	rec := parseRecordingFile(t, path)
+	if len(rec.blocks) != 1 || !rec.blocks[0].key || rec.blocks[0].track != 1 {
+		t.Fatalf("ticker-flushed blocks = %+v, want the IDR alone", rec.blocks)
+	}
+	if !r.Status().Active {
+		t.Fatalf("the ticker ended the recording: %+v", r.Status())
+	}
+	r.StopAuto("")
+}

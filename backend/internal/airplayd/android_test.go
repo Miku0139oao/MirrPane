@@ -24,7 +24,7 @@ import (
 // reports the phone as the live source so the UI needs no second state model.
 func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil)
 	am.phase = androidLive
 	am.device = "Pixel 9"
 	am.serial = "R58M12345"
@@ -32,7 +32,7 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	req.Host = "127.0.0.1:54321"
@@ -73,7 +73,7 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 	state := newRuntimeState()
 	state.set(receiver.StatusLive, "")
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil)
 	if err := am.Connect("R58M12345", scrcpy.Options{}); err == nil {
 		t.Fatal("connect was accepted during an AirPlay session")
 	}
@@ -84,14 +84,14 @@ func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 
 func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil)
 	am.phase = androidLive
 	am.serial = "R58M12345"
 	am.displayOff = true
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	req.Host = "127.0.0.1:54321"
@@ -148,7 +148,7 @@ func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 // writes. Sessions built this way exercise the actual wire bytes.
 func pipeAndroidSession(t *testing.T) (*androidManager, chan []byte) {
 	t.Helper()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil)
 	vClient, vServer := net.Pipe()
 	cClient, cServer := net.Pipe()
 	sess := scrcpy.NewSessionWithConns(vClient, cClient, scrcpy.Info{
@@ -211,7 +211,7 @@ func TestAndroidDisplayToggleAppliesPolarityAndState(t *testing.T) {
 	am, msgs := pipeAndroidSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil)
 
 	post := func(body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -285,7 +285,7 @@ func TestAndroidBackWhileDisplayOffInjectsRawBack(t *testing.T) {
 // stream ends on its own (clear) and when the user disconnects (Stop).
 func TestAndroidDisplayOffResetsWhenSessionEnds(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil)
 
 	am.phase = androidLive
 	am.gen = 1
@@ -327,7 +327,7 @@ func TestAndroidInputValidators(t *testing.T) {
 }
 
 func TestAndroidInputNeedsLiveSession(t *testing.T) {
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil)
 	if err := am.Input(androidInput{Kind: "back"}); err == nil {
 		t.Fatal("input reached a session that does not exist")
 	}
@@ -350,7 +350,7 @@ func TestPCM16LEConversion(t *testing.T) {
 // /api/state reports the failure; Stop moves the generation on and clears it.
 func TestAndroidNaturalEndKeepsErrorPhase(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil)
 	am.mu.Lock()
 	am.gen = 7
 	am.phase = androidLive

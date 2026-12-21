@@ -41,6 +41,7 @@ type androidManager struct {
 	sink    *frameSink
 	state   *runtimeState
 	speaker *audioout.Player
+	rec     *screenRecorder
 
 	mu     sync.Mutex
 	client *adb.Client
@@ -82,11 +83,11 @@ type apiAndroid struct {
 	DisplayOff bool `json:"displayOff"`
 }
 
-func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player) *androidManager {
+func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder) *androidManager {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, phase: androidIdle}
+	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, rec: rec, phase: androidIdle}
 }
 
 func (m *androidManager) androidClient() (*adb.Client, error) {
@@ -272,11 +273,22 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 		m.fail(gen, streamErr)
 	}
 	m.finish(gen, streamErr != nil)
+	if streamErr != nil && m.rec != nil {
+		// The source went away on its own: finish the file it was feeding.
+		m.rec.StopSource(recordSourceAndroid, "Android 串流已結束")
+	}
+}
+
+// androidAudioReader is the part of a scrcpy session pumpAudio needs; tests
+// feed it packets without an adb device.
+type androidAudioReader interface {
+	ReadAudio(ctx context.Context) (scrcpy.AudioPacket, error)
 }
 
 // pumpAudio plays scrcpy's raw PCM (48 kHz stereo s16le) through the same
 // waveOut player the AirPlay path uses, so mute/volume/anti-jitter apply.
-func (m *androidManager) pumpAudio(ctx context.Context, sess *scrcpy.Session) {
+// The recorder taps the same samples ahead of that processing.
+func (m *androidManager) pumpAudio(ctx context.Context, sess androidAudioReader) {
 	for {
 		pkt, err := sess.ReadAudio(ctx)
 		if err != nil {
@@ -285,7 +297,13 @@ func (m *androidManager) pumpAudio(ctx context.Context, sess *scrcpy.Session) {
 		if pkt.Config || len(pkt.Data) < 4 {
 			continue
 		}
-		m.speaker.Write(pcm16le(pkt.Data))
+		samples := pcm16le(pkt.Data)
+		if m.speaker != nil {
+			m.speaker.Write(samples)
+		}
+		if m.rec != nil {
+			m.rec.WriteAudio(samples, 48000, 2)
+		}
 	}
 }
 
@@ -356,6 +374,10 @@ func (m *androidManager) Stop() {
 	m.mu.Lock()
 	cancel := m.cancel
 	sess := m.sess
+	// An idle manager owns nothing: /api/android/disconnect and the AirPlay
+	// preemption both call Stop unconditionally, and resetting the shared sink
+	// (or stopping a recording) then would tear down the live AirPlay stream.
+	active := m.phase != androidIdle || cancel != nil || sess != nil
 	m.cancel = nil
 	m.sess = nil
 	if m.phase != androidIdle {
@@ -372,8 +394,37 @@ func (m *androidManager) Stop() {
 	if sess != nil {
 		_ = sess.Close()
 	}
+	if !active {
+		return
+	}
+	// End an Android-owned recording before the sink reset below, so it gets
+	// the reason instead of the generic ResetStream stop. Only an Android
+	// recording ends here: an idle /api/android/disconnect or an AirPlay
+	// session taking the display must not stop an AirPlay recording.
+	if m.rec != nil {
+		m.rec.StopSource(recordSourceAndroid, "Android 鏡像已結束")
+	}
 	if m.sink != nil {
 		m.sink.ResetStream()
+	}
+}
+
+// RequestKeyframe asks the scrcpy server to restart the video encoder, so a
+// configuration packet and an IDR frame arrive at once. A recording started on
+// a static phone screen would otherwise wait for the next screen change before
+// scrcpy sends anything at all.
+func (m *androidManager) RequestKeyframe() {
+	m.mu.Lock()
+	sess := m.sess
+	live := m.phase == androidLive
+	m.mu.Unlock()
+	if sess == nil || !live {
+		return
+	}
+	if ctrl := sess.Control(); ctrl != nil {
+		if err := ctrl.RequestKeyframe(); err != nil {
+			m.log.Printf("android: request keyframe: %v", err)
+		}
 	}
 }
 
