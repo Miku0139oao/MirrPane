@@ -141,10 +141,18 @@ type screenRecorder struct {
 	quality   int // H.264 quality target (0-100) for the re-encoding path
 	picW      int
 	picH      int
-	started   time.Time
-	base      time.Time // timeline origin: the first recorded sample
-	writer    *record.Writer
-	cfg       *record.VideoConfig // configuration in force for this recording
+	// The H.264 encoder and the recording file open in the background — the
+	// GPU encoder takes about half a second to initialize — so decoded
+	// pictures are skipped until they are ready. encGen invalidates an open
+	// that a stop or new Start superseded; encDone closes when the in-flight
+	// open returns (tests wait on it).
+	encOpening bool
+	encGen     uint64
+	encDone    chan struct{}
+	started    time.Time
+	base       time.Time // timeline origin: the first recorded sample
+	writer     *record.Writer
+	cfg        *record.VideoConfig // configuration in force for this recording
 
 	lastVideoTS int64
 	lastAudioTS int64
@@ -246,6 +254,8 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.encode = !opt.audioOnly && opt.source == recordSourceAirPlay && r.streamPictures > 0 &&
 		r.encoderAvailable != nil && r.encoderAvailable()
 	r.enc = nil
+	r.encGen++
+	r.encOpening = false
 	r.quality = quality
 	r.picW, r.picH = 0, 0
 	r.started = start
@@ -475,8 +485,10 @@ func (r *screenRecorder) WantsPictures() bool {
 }
 
 // WritePicture feeds one decoded picture to an encoding recording. The first
-// picture opens the H.264 encoder and the Matroska file; every encoder packet
-// then becomes a video block on the recording's wall clock.
+// picture starts opening the H.264 encoder and the Matroska file in the
+// background; pictures that arrive while the encoder is still opening are
+// skipped. Every encoder packet then becomes a video block on the recording's
+// wall clock.
 func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if r == nil || !r.active.Load() {
 		return
@@ -486,25 +498,64 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if !r.active.Load() || !r.encode || frame.Width <= 0 || frame.Height <= 0 {
 		return
 	}
+	if r.enc == nil {
+		if !r.encOpening || frame.Width != r.picW || frame.Height != r.picH {
+			r.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format)
+		}
+		return
+	}
+	if frame.Width != r.picW || frame.Height != r.picH {
+		// The phone rotated or the stream resized: one Matroska track cannot
+		// change its picture size, so end here and let the user start again.
+		r.stopLocked("畫面格式變更，已自動結束錄影")
+		return
+	}
 	now := r.now()
-	if r.writer == nil {
-		enc, err := decode.NewH264Encoder(decode.H264EncoderOptions{
-			Width:     frame.Width,
-			Height:    frame.Height,
-			Format:    frame.Format,
-			FrameRate: 60,
-			Quality:   r.quality,
-		})
-		if err != nil {
-			r.stopLocked("無法建立 H.264 編碼器：" + err.Error())
+	if r.base.IsZero() {
+		// The timeline starts with the first encoded picture, after the
+		// background open finished.
+		r.base = now
+	}
+	ts := now.Sub(r.base).Milliseconds()
+	if ts < r.lastVideoTS {
+		ts = r.lastVideoTS
+	}
+	packets, err := r.enc.Encode(frame, ts)
+	if err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+		return
+	}
+	if err := r.appendEncodedLocked(packets); err != nil {
+		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	}
+}
+
+// startEncoderOpenLocked opens the H.264 encoder and the recording file in
+// the background. When the open finishes, the encoder, the writer and the
+// timeline origin are installed under r.mu unless the recording was stopped
+// or restarted in the meantime (encGen moved on). The caller holds r.mu.
+func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32) {
+	r.encGen++
+	gen := r.encGen
+	quality := r.quality
+	r.encOpening = true
+	r.picW, r.picH = width, height
+	done := make(chan struct{})
+	r.encDone = done
+	go func() {
+		defer close(done)
+		enc, cfg, err := openH264Encoder(width, height, format, quality)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.encGen != gen {
+			if enc != nil {
+				enc.Close()
+			}
 			return
 		}
-		extra := enc.ExtraData()
-		sps, pps := record.ExtractParameterSets(record.SplitAnnexB(extra))
-		cfg, err := record.ConfigFromSPSPPS(sps, pps)
+		r.encOpening = false
 		if err != nil {
-			enc.Close()
-			r.stopLocked("無法讀取 H.264 編碼器設定：" + err.Error())
+			r.stopLocked(err.Error())
 			return
 		}
 		writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
@@ -518,29 +569,29 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 			return
 		}
 		r.enc = enc
-		r.picW, r.picH = frame.Width, frame.Height
 		r.writer = writer
-		r.base = now
+		r.base = time.Time{}
 		r.lastVideoTS = 0
 		r.lastAudioTS = 0
 		r.startTickerLocked()
-	} else if frame.Width != r.picW || frame.Height != r.picH {
-		// The phone rotated or the stream resized: one Matroska track cannot
-		// change its picture size, so end here and let the user start again.
-		r.stopLocked("畫面格式變更，已自動結束錄影")
-		return
-	}
-	ts := now.Sub(r.base).Milliseconds()
-	if ts < r.lastVideoTS {
-		ts = r.lastVideoTS
-	}
-	packets, err := r.enc.Encode(frame, ts)
-	if err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
-		return
-	}
-	if err := r.appendEncodedLocked(packets); err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	}()
+}
+
+// waitEncoder blocks until a background encoder open started by WritePicture
+// finishes. Tests use it; the frame path never waits.
+func (r *screenRecorder) waitEncoder() {
+	for {
+		r.mu.Lock()
+		if !r.encOpening {
+			r.mu.Unlock()
+			return
+		}
+		done := r.encDone
+		r.mu.Unlock()
+		if done == nil {
+			return
+		}
+		<-done
 	}
 }
 
@@ -593,7 +644,7 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 			r.lastAudioTS = 0
 			r.startTickerLocked()
 		}
-	} else if r.writer == nil {
+	} else if r.writer == nil || r.base.IsZero() {
 		return // a video recording starts with its first IDR, not with audio
 	}
 
@@ -734,6 +785,8 @@ func (r *screenRecorder) stopLocked(note string) {
 	}
 	r.active.Store(false)
 	r.stopTickerLocked()
+	r.encGen++
+	r.encOpening = false
 
 	if enc := r.enc; enc != nil {
 		packets, flushErr := enc.Flush()

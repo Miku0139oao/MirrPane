@@ -394,7 +394,10 @@ func TestLiveOutputLateAirPlaySubscriberSwitchesToEncode(t *testing.T) {
 	if !live.encode || !live.WantsPictures() {
 		t.Fatalf("late AirPlay subscriber did not switch the tap to encoding: encode=%v wants=%v", live.encode, live.WantsPictures())
 	}
-	for i := 0; i < 30 && len(late.ch) == 0; i++ {
+	clock.advance(16 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // starts the encoder open
+	live.waitEncoder()
+	for i := 1; i < 30 && len(late.ch) == 0; i++ {
 		clock.advance(16 * time.Millisecond)
 		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*5))
 	}
@@ -571,7 +574,10 @@ func TestLiveOutputMidStreamEncode(t *testing.T) {
 	}
 
 	feed := func(width, height int) {
-		for i := 0; i < 30; i++ {
+		clock.advance(16 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, width, height, 0)) // starts the encoder open
+		live.waitEncoder()
+		for i := 1; i < 30; i++ {
 			clock.advance(16 * time.Millisecond)
 			live.WritePicture(testSystemFrame(decode.PixelNV12, width, height, i*7))
 			if len(sub.ch) > 0 {
@@ -1087,6 +1093,9 @@ func TestLiveOutputResetWhileEncoding(t *testing.T) {
 	for i := 0; i < 30 && len(sub.ch) == 0; i++ {
 		clock.advance(16 * time.Millisecond)
 		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*3))
+		if i == 0 {
+			live.waitEncoder()
+		}
 	}
 	for len(sub.ch) > 0 {
 		<-sub.ch

@@ -399,6 +399,39 @@ func TestMP4WriterStructure(t *testing.T) {
 	}
 }
 
+// Media Foundation refuses a file whose dref box ends before its url entry
+// (MF_E_UNSUPPORTED_BYTESTREAM_TYPE), so the dinf/dref boxes must be exactly
+// one dref holding one self-contained url entry.
+func TestMP4DinfDref(t *testing.T) {
+	cfg, video, keys := tinyFixture(t)
+	f := writeTestMP4(t, &MP4VideoSpec{Width: cfg.Width, Height: cfg.Height, AvcC: cfg.AvcC}, nil, func(w *MP4Writer) error {
+		for i, s := range video {
+			if err := w.AddVideo(int64(i*33), keys[i], s); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	vt := mp4FindTrak(t, f.moov, "vide")
+	minf := mp4Child(t, mp4Child(t, vt, "mdia"), "minf")
+	dinf := mp4Child(t, minf, "dinf")
+	if got := mp4BoxTypes(mp4Children(t, dinf)); len(got) != 1 || got[0] != "dref" {
+		t.Fatalf("dinf children = %v, want [dref]", got)
+	}
+	dref := mp4Child(t, dinf, "dref")
+	version, flags, body := fullBody(t, dref)
+	if version != 0 || flags != 0 || u32(body, 0) != 1 {
+		t.Fatalf("dref version %d flags %d entries %d", version, flags, u32(body, 0))
+	}
+	urls := mp4ParseBoxes(t, body[4:])
+	if len(urls) != 1 || urls[0].typ != "url " {
+		t.Fatalf("dref entries = %v, want [url ]", mp4BoxTypes(urls))
+	}
+	if _, flags, _ := fullBody(t, urls[0]); flags != 1 {
+		t.Fatalf("url flags = %d, want 1 (self-contained)", flags)
+	}
+}
+
 func mp4StsdEntries(t *testing.T, stsd tbox) []byte {
 	t.Helper()
 	_, _, b := fullBody(t, stsd)

@@ -613,9 +613,12 @@ func mp4Hdlr(handler, name string) []byte {
 
 func mp4Dinf() []byte {
 	url := mp4FullBox("url ", 0, 1, nil) // self-contained
-	dref := mp4FullBox("dref", 0, 0, binary.BigEndian.AppendUint32(nil, 1))
-	dref = append(dref, url...)
-	return mp4Box("dinf", dref)
+	body := binary.BigEndian.AppendUint32(nil, 1)
+	body = append(body, url...)
+	// The entry count and the url entry share one dref box: the box size must
+	// cover both. Media Foundation rejects a file whose dref box ends before
+	// its entry with MF_E_UNSUPPORTED_BYTESTREAM_TYPE.
+	return mp4Box("dinf", mp4FullBox("dref", 0, 0, body))
 }
 
 // mp4Edts writes an edit list with one entry: the media is presented from
