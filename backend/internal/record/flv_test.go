@@ -255,3 +255,82 @@ func TestFLVMetadataTag(t *testing.T) {
 		t.Fatalf("video-only metadata has audio properties: %v", videoOnly)
 	}
 }
+
+func TestFLVVideoTagNALSEquivalence(t *testing.T) {
+	sps := []byte{0x67, 0x64, 0x00, 0x1f}
+	pps := []byte{0x68, 0xee, 0x3c}
+	aud := []byte{0x09, 0xf0}
+	filler := []byte{0x0c, 0x00, 0x00}
+	sei := []byte{0x06, 0x05, 0x01}
+	idr := []byte{0x65, 0x88, 0x84, 0x21}
+	slice := []byte{0x41, 0x9a, 0x22}
+	cases := []struct {
+		name     string
+		keyframe bool
+		nals     [][]byte
+		ts       uint32
+		comp     int32
+	}{
+		{"idr", true, [][]byte{sps, pps, sei, idr}, 1234, 0},
+		{"slice", false, [][]byte{aud, slice, filler, slice}, 0x01020304, -7},
+		{"empty nal", false, [][]byte{nil, slice, {}}, 5, 0},
+		{"params only", true, [][]byte{sps, pps, aud, filler}, 9, 0},
+		{"none", false, nil, 9, 0},
+	}
+	for _, tc := range cases {
+		sample, _, _ := AVCCSample(tc.nals)
+		var want []byte
+		if sample != nil {
+			want = FLVVideoTag(tc.ts, tc.keyframe, sample, tc.comp)
+		}
+		got := FLVVideoTagNALS(tc.ts, tc.keyframe, tc.nals, tc.comp)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s: FLVVideoTagNALS = %x, want %x", tc.name, got, want)
+		}
+	}
+	// A payload too large for the 24-bit tag size yields nil.
+	big := make([]byte, flvMaxTagData)
+	big[0] = 0x41
+	if tag := FLVVideoTagNALS(0, false, [][]byte{big}, 0); tag != nil {
+		t.Fatalf("oversized unit produced a %d-byte tag, want nil", len(tag))
+	}
+	// A payload that just fits still encodes: 5 + 4 + len(nal) == flvMaxTagData.
+	fit := make([]byte, flvMaxTagData-9)
+	fit[0] = 0x41
+	if tag := FLVVideoTagNALS(0, false, [][]byte{fit}, 0); len(tag) != 11+flvMaxTagData+4 {
+		t.Fatalf("max-size tag = %d bytes, want %d", len(tag), 11+flvMaxTagData+4)
+	}
+}
+
+func BenchmarkFLVVideoTagNALS(b *testing.B) {
+	nals := [][]byte{
+		{0x67, 0x64, 0x00, 0x1f},
+		{0x68, 0xee, 0x3c},
+		{0x06, 0x05, 0x01},
+		append([]byte{0x65}, bytes.Repeat([]byte{0x88}, 300<<10)...),
+	}
+	b.SetBytes(int64(len(nals[3])))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if FLVVideoTagNALS(uint32(i), true, nals, 0) == nil {
+			b.Fatal("nil tag")
+		}
+	}
+}
+
+func BenchmarkFLVVideoTagAVCC(b *testing.B) {
+	nals := [][]byte{
+		{0x67, 0x64, 0x00, 0x1f},
+		{0x68, 0xee, 0x3c},
+		{0x06, 0x05, 0x01},
+		append([]byte{0x65}, bytes.Repeat([]byte{0x88}, 300<<10)...),
+	}
+	b.SetBytes(int64(len(nals[3])))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		sample, key, _ := AVCCSample(nals)
+		if FLVVideoTag(uint32(i), key, sample, 0) == nil {
+			b.Fatal("nil tag")
+		}
+	}
+}

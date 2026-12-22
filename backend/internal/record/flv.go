@@ -97,6 +97,46 @@ func FLVVideoTag(tsMs uint32, keyframe bool, sample []byte, compositionMs int32)
 	return flvTag(nil, flvTagVideo, tsMs, payload)
 }
 
+// FLVVideoTagNALS returns one AVC access unit tag built directly from the
+// Annex-B NAL units of an access unit in a single allocation. Parameter sets,
+// access unit delimiters and filler are dropped exactly as AVCCSample drops
+// them, so the bytes equal FLVVideoTag(tsMs, keyframe, sample, compositionMs)
+// with sample from AVCCSample(nals). A unit with no picture data left, or a
+// payload too large for the 24-bit tag size, yields nil.
+func FLVVideoTagNALS(tsMs uint32, keyframe bool, nals [][]byte, compositionMs int32) []byte {
+	size := 0
+	for _, nal := range nals {
+		if len(nal) == 0 || skipAVCCNAL(nal[0]&0x1f) {
+			continue
+		}
+		size += 4 + len(nal)
+	}
+	if size == 0 || 5+size > flvMaxTagData {
+		return nil
+	}
+	frameType := byte(2)
+	if keyframe {
+		frameType = 1
+	}
+	dataLen := 5 + size
+	tag := make([]byte, 0, 11+dataLen+4)
+	tag = append(tag, flvTagVideo,
+		byte(dataLen>>16), byte(dataLen>>8), byte(dataLen),
+		byte(tsMs>>16), byte(tsMs>>8), byte(tsMs), byte(tsMs>>24),
+		0, 0, 0,
+		frameType<<4|flvCodecAVC, 0x01) // AVCPacketType: NALU
+	c := uint32(compositionMs) & 0xffffff
+	tag = append(tag, byte(c>>16), byte(c>>8), byte(c))
+	for _, nal := range nals {
+		if len(nal) == 0 || skipAVCCNAL(nal[0]&0x1f) {
+			continue
+		}
+		tag = binary.BigEndian.AppendUint32(tag, uint32(len(nal)))
+		tag = append(tag, nal...)
+	}
+	return binary.BigEndian.AppendUint32(tag, uint32(11+dataLen))
+}
+
 // FLVAudioConfigTag returns an AAC sequence header tag carrying the
 // AudioSpecificConfig (the decoder configuration the AAC encoder announces).
 func FLVAudioConfigTag(tsMs uint32, audioSpecificConfig []byte) []byte {

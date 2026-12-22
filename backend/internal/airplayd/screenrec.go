@@ -407,24 +407,29 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 			}
 		}
 	}
-	sample, keyframe, picture := record.AVCCSample(nals)
+	picture, keyframe := accessUnitFlags(nals)
 	if picture && r.streamPictures < 1<<30 {
 		r.streamPictures++
 	}
 	if !r.active.Load() || r.audioOnly {
 		return
 	}
-	if !picture || len(sample) == 0 {
+	if !picture {
 		return // parameter sets or delimiters only
 	}
 	if r.encode {
 		return // decoded pictures arrive through WritePicture
 	}
+	if r.writer == nil && (!keyframe || r.cfg == nil) {
+		return // wait for an IDR with a complete decoder configuration
+	}
+	// Only a unit that is actually written is repacked into an AVC sample.
+	sample, _, has := record.AVCCSample(nals)
+	if !has || len(sample) == 0 {
+		return
+	}
 
 	if r.writer == nil {
-		if !keyframe || r.cfg == nil {
-			return // wait for an IDR with a complete decoder configuration
-		}
 		writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
 			Width:  r.cfg.Width,
 			Height: r.cfg.Height,

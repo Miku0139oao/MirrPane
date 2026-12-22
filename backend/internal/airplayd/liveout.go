@@ -708,19 +708,23 @@ func (o *liveOutput) maybeRequestAndroidKeyframeLocked(ts int64) {
 	o.askKeyframe()
 }
 
-// accessUnitHasPicture reports whether an access unit contains a coded slice
-// (a picture), the same test AVCCSample applies.
-func accessUnitHasPicture(nals [][]byte) bool {
+// accessUnitFlags reports whether an access unit contains a coded slice (a
+// picture), the same test AVCCSample applies, and whether any of its slices is
+// an IDR picture (keyframe).
+func accessUnitFlags(nals [][]byte) (picture, keyframe bool) {
 	for _, nal := range nals {
 		if len(nal) == 0 {
 			continue
 		}
 		t := nal[0] & 0x1f
-		if t >= 1 && t <= 5 {
-			return true
+		if t == 5 {
+			return true, true
+		}
+		if t >= 1 && t <= 4 {
+			picture = true
 		}
 	}
-	return false
+	return picture, false
 }
 
 // WriteVideo feeds one H.264 access unit from the frame sink, mirroring the
@@ -739,7 +743,7 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	}
 	o.expireWarmLocked()
 	nals := record.SplitAnnexB(data)
-	picture := accessUnitHasPicture(nals)
+	picture, keyframe := accessUnitFlags(nals)
 	if picture && o.streamPictures < 1<<30 {
 		o.streamPictures++
 	}
@@ -750,17 +754,14 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	if len(sps) > 0 || len(pps) > 0 {
 		o.rememberParameterSetsLocked(sps, pps)
 	}
-	var sample []byte
-	var keyframe, hasPicture bool
-	if len(o.subs) > 0 || (o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures == 1) {
-		sample, keyframe, hasPicture = record.AVCCSample(nals)
-	}
 	// The opening keyframe of an AirPlay stream is kept so a consumer that
 	// connects while the stream is still at that keyframe can be started from
 	// copies of it (see broadcastOpeningLocked).
-	if o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures == 1 && keyframe &&
-		hasPicture && len(sample) > 0 && o.streamCfg != nil {
-		o.openingSample = append([]byte(nil), sample...)
+	opening := o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures == 1
+	if opening && keyframe && picture && o.streamCfg != nil {
+		if sample, key, has := record.AVCCSample(nals); key && has && len(sample) > 0 {
+			o.openingSample = sample
+		}
 	}
 	// An AirPlay stream past its opening keyframe needs the encoder for any
 	// consumer that joins later; pre-open it in the background so that
@@ -771,19 +772,16 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	if len(o.subs) == 0 || o.audioOnly || o.source == "" || !picture {
 		return
 	}
-	if !hasPicture || len(sample) == 0 {
-		return
-	}
 	cfg := o.streamCfg
 	if cfg == nil {
 		return // wait for a complete decoder configuration
 	}
 	ts := o.videoTSLocked()
-	if o.source == recordSourceAirPlay && o.streamPictures == 1 && keyframe && len(o.openingSample) > 0 {
+	if opening && keyframe && len(o.openingSample) > 0 {
 		o.broadcastOpeningLocked(ts, o.openingSample, cfg)
 		return
 	}
-	o.broadcastVideoLocked(ts, keyframe, sample, cfg, false)
+	o.broadcastVideoLocked(ts, keyframe, nals, cfg, false)
 }
 
 // broadcastOpeningLocked starts every waiting consumer of an AirPlay
@@ -805,20 +803,29 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 	// waiting for the first AAC frame.
 	var asc []byte
 	if o.aac != nil {
-		asc = append([]byte(nil), o.aac.ExtraData()...)
+		asc = o.aac.ExtraData()
 	}
+	// The tags are built once and shared by every waiting subscriber: they are
+	// immutable once queued.
+	var metaTag, cfgTag []byte
+	var openingTags [][]byte
 	last := ts
 	for sub := range o.subs {
 		if sub.encoded || sub.started {
 			continue
 		}
 		if !sub.metaSent {
-			if !o.sendToLocked(sub, record.FLVMetadataTag(o.metadataLocked(cfg))) {
+			if metaTag == nil {
+				metaTag = record.FLVMetadataTag(o.metadataLocked(cfg))
+			}
+			if metaTag == nil || !o.sendToLocked(sub, metaTag) {
 				continue
 			}
 			sub.metaSent = true
 		}
-		cfgTag := record.FLVVideoConfigTag(uint32(ts), cfg.AvcC)
+		if cfgTag == nil {
+			cfgTag = record.FLVVideoConfigTag(uint32(ts), cfg.AvcC)
+		}
 		if cfgTag == nil || !o.sendToLocked(sub, cfgTag) {
 			continue
 		}
@@ -828,8 +835,14 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 		sub.burstTS = ts
 		sub.burstFrames = 0
 		o.videoStarted = true
+		if openingTags == nil {
+			openingTags = make([][]byte, liveOpeningCopies)
+			for i := range openingTags {
+				openingTags[i] = record.FLVVideoTag(uint32(ts+int64(i)), true, sample, 0)
+			}
+		}
 		for i := 0; i < liveOpeningCopies; i++ {
-			tag := record.FLVVideoTag(uint32(ts+int64(i)), true, sample, 0)
+			tag := openingTags[i]
 			if tag == nil || !o.sendToLocked(sub, tag) {
 				break
 			}
@@ -985,9 +998,30 @@ func (o *liveOutput) keyframeIntervalLocked() int64 {
 	return liveKeyframeIntervalMs
 }
 
+// encodedPicture is one encoder output access unit, parsed before o.mu is
+// taken so the receive thread waiting on the mutex only has to tag and queue
+// it.
+type encodedPicture struct {
+	pts      int64
+	keyframe bool
+	nals     [][]byte
+}
+
 // onEncoded receives the encoder worker's output. Packets from an encoder
 // that was retired or replaced in the meantime are dropped.
 func (o *liveOutput) onEncoded(le *liveEncoder, ts int64, forced bool, packets []decode.EncodedPacket, err error) {
+	var parsed []encodedPicture
+	if err == nil && len(packets) > 0 {
+		parsed = make([]encodedPicture, 0, len(packets))
+		for _, p := range packets {
+			nals := record.SplitAnnexB(p.Data)
+			picture, key := accessUnitFlags(nals)
+			if !picture {
+				continue
+			}
+			parsed = append(parsed, encodedPicture{pts: p.PTS, keyframe: key || p.Keyframe, nals: nals})
+		}
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed || o.enc != le {
@@ -1006,7 +1040,7 @@ func (o *liveOutput) onEncoded(le *liveEncoder, ts int64, forced bool, packets [
 		// the flag is cleared here so the next picture asks again.
 		o.keyPending = false
 	}
-	o.broadcastEncodedLocked(le.cfg, packets)
+	o.broadcastEncodedLocked(le.cfg, parsed)
 }
 
 // invalidateEncoderOpenLocked makes any in-flight encoder open discard its
@@ -1084,24 +1118,20 @@ func (o *liveOutput) waitEncoder() {
 	}
 }
 
-// broadcastEncodedLocked turns encoder packets (Annex-B) into FLV video tags.
-// The caller holds o.mu.
-func (o *liveOutput) broadcastEncodedLocked(cfg *record.VideoConfig, packets []decode.EncodedPacket) {
-	for _, p := range packets {
-		sample, key, picture := record.AVCCSample(record.SplitAnnexB(p.Data))
-		if !picture || len(sample) == 0 {
-			continue
-		}
-		ts := p.PTS
+// broadcastEncodedLocked sends the encoder's parsed pictures as FLV video
+// tags. The caller holds o.mu.
+func (o *liveOutput) broadcastEncodedLocked(cfg *record.VideoConfig, pictures []encodedPicture) {
+	for _, p := range pictures {
+		ts := p.pts
 		if ts < o.lastVideoTS {
 			ts = o.lastVideoTS
 		}
 		o.lastVideoTS = ts
-		if key || p.Keyframe {
+		if p.keyframe {
 			o.lastKeyTS = ts
 			o.keyPending = false
 		}
-		o.broadcastVideoLocked(ts, key || p.Keyframe, sample, cfg, true)
+		o.broadcastVideoLocked(ts, p.keyframe, p.nals, cfg, true)
 	}
 }
 
@@ -1111,8 +1141,21 @@ func (o *liveOutput) broadcastEncodedLocked(cfg *record.VideoConfig, packets []d
 // keyframe, then the metadata, the AVC sequence header and the keyframe; a
 // configuration change mid-stream sends a new sequence header before the
 // keyframe that belongs to it. The caller holds o.mu.
-func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte, cfg *record.VideoConfig, encoded bool) {
+func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, nals [][]byte, cfg *record.VideoConfig, encoded bool) {
 	if cfg == nil || len(cfg.AvcC) == 0 {
+		return
+	}
+	// A frame that no subscriber of this stream kind receives is not tagged at
+	// all: when every consumer takes the re-encoded stream, the source frames
+	// only advance the picture count.
+	any := false
+	for sub := range o.subs {
+		if sub.encoded == encoded {
+			any = true
+			break
+		}
+	}
+	if !any {
 		return
 	}
 	if keyframe {
@@ -1121,11 +1164,13 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 		o.prepareAudioLocked(ts)
 	}
 	ut := uint32(ts)
-	cfgTag := record.FLVVideoConfigTag(ut, cfg.AvcC)
-	videoTag := record.FLVVideoTag(ut, keyframe, sample, 0)
-	if cfgTag == nil || videoTag == nil {
-		return // payload does not fit a 24-bit FLV tag size
+	videoTag := record.FLVVideoTagNALS(ut, keyframe, nals, 0)
+	if videoTag == nil {
+		return // no picture data or payload does not fit a 24-bit FLV tag size
 	}
+	// The sequence header is built only when a subscriber actually needs it,
+	// and shared by all that do.
+	var cfgTag []byte
 	sent := false
 	for sub := range o.subs {
 		if sub.encoded != encoded {
@@ -1141,7 +1186,10 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 				}
 				sub.metaSent = true
 			}
-			if !o.sendToLocked(sub, cfgTag) {
+			if cfgTag == nil {
+				cfgTag = record.FLVVideoConfigTag(ut, cfg.AvcC)
+			}
+			if cfgTag == nil || !o.sendToLocked(sub, cfgTag) {
 				continue
 			}
 			sub.avcSent = true
@@ -1153,7 +1201,10 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 			if !keyframe {
 				continue // wait for the keyframe the new configuration opens
 			}
-			if !o.sendToLocked(sub, cfgTag) {
+			if cfgTag == nil {
+				cfgTag = record.FLVVideoConfigTag(ut, cfg.AvcC)
+			}
+			if cfgTag == nil || !o.sendToLocked(sub, cfgTag) {
 				continue
 			}
 			sub.avcSent = true
@@ -1338,18 +1389,21 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 	o.broadcastAudioLocked(packets)
 }
 
+// liveSilencePCM is the 100 ms digital-silence block silenceLocked feeds the
+// AAC encoder. It is read-only and shared: Encode copies its input.
+var liveSilencePCM = make([]int16, 4800*2)
+
 // silenceLocked feeds n samples of digital silence to the AAC encoder so the
 // timeline stays continuous. The caller holds o.mu.
 func (o *liveOutput) silenceLocked(n int64) error {
-	const chunk = 4800 // 100 ms
-	zeros := make([]int16, chunk*2)
+	const chunk = 4800 // 100 ms; must match len(liveSilencePCM)/2
 	for n > 0 {
 		if o.aac == nil {
 			return nil // the last subscriber was dropped mid-fill
 		}
 		c := min(n, int64(chunk))
 		o.audioNext += c
-		packets, err := o.aac.Encode(zeros[:c*2])
+		packets, err := o.aac.Encode(liveSilencePCM[:c*2])
 		if err != nil {
 			return err
 		}
@@ -1367,7 +1421,7 @@ func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
 	if len(packets) == 0 || o.aac == nil {
 		return
 	}
-	asc := append([]byte(nil), o.aac.ExtraData()...)
+	asc := o.aac.ExtraData()
 	base, padding := o.audioBaseSamples, o.audioPadding
 	pts := func(p decode.EncodedPacket) uint32 {
 		sample := base + p.PTS + padding
@@ -1376,6 +1430,15 @@ func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
 		}
 		return uint32(sample * 1000 / 48000)
 	}
+	// Each tag is built once per packet and shared by every subscriber: the
+	// bytes are immutable once queued.
+	tags := make([][]byte, 0, len(packets))
+	for _, p := range packets {
+		if tag := record.FLVAudioTag(pts(p), p.Data); tag != nil {
+			tags = append(tags, tag)
+		}
+	}
+	var cfgTag []byte
 	for sub := range o.subs {
 		if !sub.started {
 			if !o.audioOnly {
@@ -1390,15 +1453,17 @@ func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
 			sub.started = true
 		}
 		if !sub.aacSent || !bytes.Equal(sub.aac, asc) {
-			if !o.sendToLocked(sub, record.FLVAudioConfigTag(pts(packets[0]), asc)) {
+			if cfgTag == nil {
+				cfgTag = record.FLVAudioConfigTag(pts(packets[0]), asc)
+			}
+			if cfgTag == nil || !o.sendToLocked(sub, cfgTag) {
 				continue
 			}
 			sub.aacSent = true
 			sub.aac = asc
 		}
-		for _, p := range packets {
-			tag := record.FLVAudioTag(pts(p), p.Data)
-			if tag == nil || !o.sendToLocked(sub, tag) {
+		for _, tag := range tags {
+			if !o.sendToLocked(sub, tag) {
 				break
 			}
 		}

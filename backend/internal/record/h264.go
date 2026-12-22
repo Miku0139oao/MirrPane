@@ -7,6 +7,7 @@
 package record
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,7 +27,7 @@ const (
 // are removed and zero padding between NAL units is trimmed. The returned
 // slices alias data. Parameter sets are returned alongside picture data.
 func SplitAnnexB(data []byte) [][]byte {
-	var nals [][]byte
+	nals := make([][]byte, 0, 4)
 	pos := 0
 	for {
 		sc := findStartCode(data, pos)
@@ -53,16 +54,22 @@ func SplitAnnexB(data []byte) [][]byte {
 	return nals
 }
 
+// annexBStartCode is the three-byte start-code prefix; a four-byte start code
+// ends with the same prefix, so searching for it alone finds both forms.
+var annexBStartCode = []byte{0, 0, 1}
+
 // findStartCode returns the index of the 00 00 01 prefix at or after from, or
 // -1. A four-byte 00 00 00 01 start code is found one byte in, at its 00 00 01
 // tail, which leaves the extra zero to be trimmed as padding.
 func findStartCode(data []byte, from int) int {
-	for i := from; i+2 < len(data); i++ {
-		if data[i] == 0 && data[i+1] == 0 && data[i+2] == 1 {
-			return i
-		}
+	if from >= len(data) {
+		return -1
 	}
-	return -1
+	i := bytes.Index(data[from:], annexBStartCode)
+	if i < 0 {
+		return -1
+	}
+	return from + i
 }
 
 // ExtractParameterSets returns the SPS and PPS NAL units present in nals.
@@ -168,6 +175,12 @@ func uniqueNALs(list [][]byte, max int) ([][]byte, error) {
 	return out, nil
 }
 
+// skipAVCCNAL reports whether a NAL unit type is dropped from an AVC sample:
+// parameter sets (carried by the avcC), access unit delimiters and filler.
+func skipAVCCNAL(t byte) bool {
+	return t == nalTypeSPS || t == nalTypePPS || t == nalTypeAUD || t == nalTypeFiller
+}
+
 // AVCCSample converts one Annex-B access unit into the length-prefixed AVC
 // sample Matroska stores in a block. Parameter sets, access unit delimiters
 // and filler data are dropped (the avcC carries the parameter sets), and the
@@ -176,13 +189,10 @@ func uniqueNALs(list [][]byte, max int) ([][]byte, error) {
 func AVCCSample(nals [][]byte) (sample []byte, keyframe, hasPicture bool) {
 	size := 0
 	for _, nal := range nals {
-		if len(nal) == 0 {
+		if len(nal) == 0 || skipAVCCNAL(nal[0]&0x1f) {
 			continue
 		}
 		t := nal[0] & 0x1f
-		if t == nalTypeSPS || t == nalTypePPS || t == nalTypeAUD || t == nalTypeFiller {
-			continue
-		}
 		size += 4 + len(nal)
 		if t == nalTypeIDR {
 			keyframe = true
@@ -196,11 +206,7 @@ func AVCCSample(nals [][]byte) (sample []byte, keyframe, hasPicture bool) {
 	}
 	sample = make([]byte, 0, size)
 	for _, nal := range nals {
-		if len(nal) == 0 {
-			continue
-		}
-		t := nal[0] & 0x1f
-		if t == nalTypeSPS || t == nalTypePPS || t == nalTypeAUD || t == nalTypeFiller {
+		if len(nal) == 0 || skipAVCCNAL(nal[0]&0x1f) {
 			continue
 		}
 		sample = binary.BigEndian.AppendUint32(sample, uint32(len(nal)))

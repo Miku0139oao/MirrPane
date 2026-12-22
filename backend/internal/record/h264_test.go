@@ -449,3 +449,24 @@ func TestUniqueNALsBoundsAndDuplicates(t *testing.T) {
 		t.Fatal("256 distinct PPS accepted")
 	}
 }
+
+func BenchmarkSplitAnnexB(b *testing.B) {
+	unit := make([]byte, 0, 300<<10)
+	for _, nal := range [][]byte{
+		{0x67, 0x64, 0x00, 0x1f},
+		{0x68, 0xee, 0x3c},
+		{0x06, 0x05, 0x01},
+		append([]byte{0x65}, bytes.Repeat([]byte{0x88}, 300<<10)...),
+	} {
+		unit = append(unit, 0, 0, 0, 1)
+		unit = append(unit, nal...)
+	}
+	b.SetBytes(int64(len(unit)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if len(SplitAnnexB(unit)) != 4 {
+			b.Fatal("wrong NAL count")
+		}
+	}
+}

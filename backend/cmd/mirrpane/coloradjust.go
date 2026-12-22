@@ -66,14 +66,40 @@ func adjustColorImage(dst []byte, src *image.RGBA, cc colorCoeffs) *image.RGBA {
 	m10, m11, m12 := cc.m[1][0], cc.m[1][1], cc.m[1][2]
 	m20, m21, m22 := cc.m[2][0], cc.m[2][1], cc.m[2][2]
 	o0, o1, o2 := cc.o[0], cc.o[1], cc.o[2]
+	// The offsets folded for an opaque pixel (a == 255).
+	oo0, oo1, oo2 := o0*255, o1*255, o2*255
 
-	rows := func(y0, step int) {
-		for y := y0; y < h; y += step {
+	rows := func(y0, y1 int) {
+		for y := y0; y < y1; y++ {
 			s := src.Pix[srcStart+y*srcStride:]
 			s = s[:w*4]
 			d := out[y*w*4 : (y+1)*w*4]
 			for x := 0; x < len(s); x += 4 {
 				a := int32(s[x+3])
+				if a == 255 {
+					// Opaque video pixels: the clamp bound is the constant 255.
+					r, g, b := int32(s[x]), int32(s[x+1]), int32(s[x+2])
+					nr := (m00*r + m01*g + m02*b + oo0 + 32768) >> 16
+					ng := (m10*r + m11*g + m12*b + oo1 + 32768) >> 16
+					nb := (m20*r + m21*g + m22*b + oo2 + 32768) >> 16
+					if nr < 0 {
+						nr = 0
+					} else if nr > 255 {
+						nr = 255
+					}
+					if ng < 0 {
+						ng = 0
+					} else if ng > 255 {
+						ng = 255
+					}
+					if nb < 0 {
+						nb = 0
+					} else if nb > 255 {
+						nb = 255
+					}
+					d[x], d[x+1], d[x+2], d[x+3] = byte(nr), byte(ng), byte(nb), 255
+					continue
+				}
 				if a == 0 {
 					d[x], d[x+1], d[x+2], d[x+3] = s[x], s[x+1], s[x+2], s[x+3]
 					continue
@@ -107,15 +133,19 @@ func adjustColorImage(dst []byte, src *image.RGBA, cc colorCoeffs) *image.RGBA {
 		workers = h
 	}
 	if workers <= 1 {
-		rows(0, 1)
+		rows(0, h)
 	} else {
+		// Contiguous row blocks per worker: each worker streams through memory
+		// in order instead of striding across the frame.
+		per := (h + workers - 1) / workers
 		var wg sync.WaitGroup
-		wg.Add(workers)
-		for i := 0; i < workers; i++ {
-			go func(y0 int) {
+		for y0 := 0; y0 < h; y0 += per {
+			y1 := min(y0+per, h)
+			wg.Add(1)
+			go func(y0, y1 int) {
 				defer wg.Done()
-				rows(y0, workers)
-			}(i)
+				rows(y0, y1)
+			}(y0, y1)
 		}
 		wg.Wait()
 	}
