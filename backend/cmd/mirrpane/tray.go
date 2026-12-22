@@ -40,6 +40,10 @@ func (a *mirrpaneApp) syncTray() {
 			log.Printf("mirrpane: tray icon unavailable: %v", err)
 			return
 		}
+		// A left click on the tray icon brings the window back; the
+		// right-click menu stays for the clean window and quitting. (On
+		// Windows the click is delivered whether or not a menu is set.)
+		tray.OnClick(a.showMainWindow)
 		a.tray = tray
 	}
 	if !want && a.tray != nil {

@@ -108,7 +108,9 @@ func guardScreens() []guardScreen {
 			waiting(a)
 			a.showLogs = true
 		}},
-		{name: "android-modal", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+		// The Android dialog re-lists devices every 2 s while it is open, so its
+		// screens are deliberately not at rest.
+		{name: "android-modal", w: 1280, h: 800, noRest: true, setup: func(t *testing.T, a *mirrpaneApp) {
 			waiting(a)
 			a.showAndroid = true
 			a.androidDevices = []AndroidDevice{
@@ -121,7 +123,7 @@ func guardScreens() []guardScreen {
 				{Name: "adb-2", Type: mdnsConnectType, Address: "192.168.1.60:5555"},
 			}
 		}},
-		{name: "android-modal-connect", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+		{name: "android-modal-connect", w: 1280, h: 800, noRest: true, setup: func(t *testing.T, a *mirrpaneApp) {
 			waiting(a)
 			a.showAndroid = true
 			a.androidWirelessTab = 1
@@ -129,7 +131,7 @@ func guardScreens() []guardScreen {
 				{Name: "adb-2", Type: mdnsConnectType, Address: "192.168.1.60:5555"},
 			}
 		}},
-		{name: "android-error", w: 1280, h: 800, setup: func(t *testing.T, a *mirrpaneApp) {
+		{name: "android-error", w: 1280, h: 800, noRest: true, setup: func(t *testing.T, a *mirrpaneApp) {
 			waiting(a)
 			a.showAndroid = true
 			a.androidErr = "找不到 adb.exe：請安裝 Android Platform Tools"

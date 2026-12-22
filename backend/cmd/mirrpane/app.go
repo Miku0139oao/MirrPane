@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"image"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -109,6 +111,11 @@ type mirrpaneApp struct {
 	settingsConfirmTab     int
 	settingsDiscardConfirm bool
 	settingsScroll         ui.ScrollState
+	// logsScroll and failLogScroll follow the end of their log wells: the
+	// newest lines are at the bottom, so opening, refreshing or receiving a
+	// new failure jumps to the end unless the user scrolled up.
+	logsScroll    ui.ScrollState
+	failLogScroll ui.ScrollState
 	// obsPluginStatusAt and obsPluginStatusCache cache the installed OBS plugin
 	// check (see obs_plugin.go); UI-thread only.
 	obsPluginStatusAt    time.Time
@@ -169,7 +176,13 @@ type mirrpaneApp struct {
 	androidDevices []AndroidDevice
 	androidErr     string
 	androidLoading bool
-	androidAddress string
+	// androidPolledAt is the frame time of the last device-list refresh the
+	// open Android dialog scheduled; zero arms the first 2-second timer. The
+	// dialog re-lists adb devices and mDNS services while it is open, so
+	// plugging in a phone or allowing USB debugging shows up without pressing
+	// refresh.
+	androidPolledAt time.Time
+	androidAddress  string
 	// androidAddressAuto is the last address the app itself wrote into
 	// androidAddress (auto-fill or auto-connect). While the field equals it
 	// the address is app-managed and may be refreshed to the current pairing
@@ -179,6 +192,17 @@ type mirrpaneApp struct {
 	androidPairCode    string
 	androidMdns        []AndroidMdnsService
 	androidWirelessTab int
+	// androidActionBusy is the label of the wireless pairing or connecting
+	// request in flight ("正在配對…" / "正在連線…"); empty when idle. The
+	// request can take seconds, so the dialog shows a spinner and disables
+	// both actions while it runs.
+	androidActionBusy string
+	// androidPushBusy is true while dropped files are being copied to the
+	// phone (AndroidPushFiles blocks until the receiver answers); the live
+	// screen shows a transfer badge with the snapshot's push progress and
+	// further drops are refused until it finishes.
+	androidPushBusy  bool
+	androidPushNames []string
 	// adbInstallBusy and adbInstallPct track the one-click platform-tools
 	// download started from the Android dialog when adb is missing
 	// (installADB); the percentage is -1 while the size is unknown.
@@ -240,6 +264,10 @@ type mirrpaneApp struct {
 	updateURL       string // that release's page
 	updateCheckedAt time.Time
 	updateErr       bool
+	// updateChecking is true while a manual check (or the immediate check
+	// after turning automatic checks on) is in flight; the settings row shows
+	// a spinner instead of the check button meanwhile.
+	updateChecking bool
 }
 
 type prefChange struct {
@@ -569,7 +597,7 @@ func (a *mirrpaneApp) shutdown() {
 		_ = a.sidecar.stopRecording(1500 * time.Millisecond)
 		partial := ""
 		if rec, err := a.sidecar.RecordingResult(); err == nil && rec != nil && rec.Converting {
-			if settled := a.sidecar.waitRecordingSettled(shutdownConvertWait); settled != nil && settled.Converting {
+			if settled := a.sidecar.waitRecordingSettled(shutdownConvertWait, nil); settled != nil && settled.Converting {
 				partial = settled.Path + ".partial"
 			}
 		}
@@ -891,11 +919,31 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	}
 	if snap.Phase == PhaseFailed {
 		a.logLines = a.sidecar.LogTail(24)
+		a.failLogScroll = ui.ScrollState{Y: math.MaxFloat32}
 	}
 	if !a.audioSynced && snap.Phase != PhaseBooting && snap.Phase != PhaseFailed {
 		a.audioSynced = true
+		// The receiver is answering now: apply the saved audio settings and
+		// let the audio settings tab list the output devices again (its
+		// earlier attempt may have failed while the receiver was starting).
 		a.queuePrefs(prefChange{prefs: a.prefs, audio: true})
+		a.audioDevicesLoaded = false
+		a.audioDevicesErr = ""
+		a.syncRecordQuality()
 	}
+}
+
+// syncRecordQuality tells the receiver the configured recording quality so
+// its warm H.264 encoder is pre-opened at that quality; best effort, since
+// /api/record/start still carries the quality. UI thread only.
+func (a *mirrpaneApp) syncRecordQuality() {
+	if a.demo || a.closed.Load() {
+		return
+	}
+	quality := a.prefs.RecordQuality
+	go func() {
+		_ = a.sidecar.SetRecordQuality(quality)
+	}()
 }
 
 // recordingState is the receiver's recording state, if it reports one.
@@ -1146,18 +1194,52 @@ func (a *mirrpaneApp) queuePrefs(change prefChange) {
 	a.prefChanges <- change
 }
 
+// prefsSaveDebounce coalesces a burst of preference changes (a slider drag
+// sends one per pointer move) into a single disk write. Audio changes are
+// still applied to the receiver at once, so a volume drag is not delayed.
+const prefsSaveDebounce = 300 * time.Millisecond
+
 func (a *mirrpaneApp) writePreferences() {
 	defer a.workers.Done()
-	for change := range a.prefChanges {
-		if change.save {
-			if err := change.prefs.Save(a.installDir); err != nil {
-				a.toastAsync("儲存偏好失敗：" + err.Error())
-			}
+	var (
+		pending    UIPrefs
+		hasPending bool
+		timer      *time.Timer
+		timerC     <-chan time.Time
+	)
+	flushSave := func() {
+		if !hasPending {
+			return
 		}
-		if change.audio && !a.demo && !a.closed.Load() {
-			if err := a.sidecar.SetAudio(&change.prefs.Muted, &change.prefs.Volume); err != nil {
-				a.toastAsync("套用音量失敗：" + err.Error())
+		prefs := pending
+		pending, hasPending = UIPrefs{}, false
+		if err := prefs.Save(a.installDir); err != nil {
+			a.toastAsync("儲存偏好失敗：" + err.Error())
+		}
+	}
+	for {
+		select {
+		case change, ok := <-a.prefChanges:
+			if !ok {
+				flushSave()
+				return
 			}
+			// Audio first: the audible change must not wait for disk I/O.
+			if change.audio && !a.demo && !a.closed.Load() {
+				if err := a.sidecar.SetAudio(&change.prefs.Muted, &change.prefs.Volume); err != nil && !errors.Is(err, ErrNotRunning) {
+					a.toastAsync("套用音量失敗：" + err.Error())
+				}
+			}
+			if change.save {
+				pending, hasPending = change.prefs, true
+				if timer == nil {
+					timer = time.NewTimer(prefsSaveDebounce)
+					timerC = timer.C
+				}
+			}
+		case <-timerC:
+			timer, timerC = nil, nil
+			flushSave()
 		}
 	}
 }
@@ -1242,6 +1324,7 @@ func (a *mirrpaneApp) afterDisconnect() {
 
 func (a *mirrpaneApp) openLogs() {
 	a.logLines = a.sidecar.LogTail(40)
+	a.logsScroll = ui.ScrollState{Y: math.MaxFloat32}
 	a.showSettings = false
 	a.showShortcuts = false
 	a.settingsConfirm = ""
@@ -1396,6 +1479,7 @@ func (a *mirrpaneApp) openAndroid() {
 	a.showShortcuts = false
 	a.showAndroid = true
 	a.androidErr = ""
+	a.androidPolledAt = time.Time{}
 	a.refreshAndroidDevices()
 }
 
@@ -1438,20 +1522,23 @@ func (a *mirrpaneApp) refreshAndroidDevices() {
 			wg.Wait()
 			msg := ""
 			if err != nil {
-				msg = err.Error()
+				log.Printf("mirrpane: android devices: %v", err)
+				msg = androidDeviceErrorText(err.Error())
 			}
 			a.dispatchUI(func() {
 				a.androidLoading = false
 				a.androidDevices = devices
 				a.androidMdns = services
 				// Refresh the address to the current pairing service while it
-				// is app-managed: the pairing port changes every time its
-				// window opens, so a value kept from an earlier pairing would
-				// send the next code to a dead port.
-				if androidAddressManaged(a.androidAddress, a.androidAddressAuto) {
+				// is app-managed and the user is on the pairing tab: the
+				// pairing port changes every time its window opens, so a value
+				// kept from an earlier pairing would send the next code to a
+				// dead port. A connect endpoint that a successful pair+connect
+				// filled in (now shown on the connect tab) is not a pairing
+				// address and must not be replaced by one.
+				if a.androidWirelessTab == 0 && androidAddressManaged(a.androidAddress, a.androidAddressAuto) {
 					if addr, ok := pickPairingAddress(services); ok {
 						a.androidAddress, a.androidAddressAuto = addr, addr
-						a.androidWirelessTab = 0
 					}
 				}
 				a.androidErr = msg
@@ -1485,7 +1572,21 @@ func (a *mirrpaneApp) handleAndroidDroppedFiles(paths []string) {
 		a.pendingToast = "預覽模式無法傳送檔案到手機"
 		return
 	}
+	if a.androidPushBusy {
+		a.pendingToast = "正在傳送檔案到手機，請稍候"
+		return
+	}
+	names := make([]string, 0, len(paths))
+	for _, p := range paths {
+		names = append(names, filepath.Base(p))
+	}
+	a.androidPushBusy = true
+	a.androidPushNames = names
 	go func() {
+		defer a.dispatchUI(func() {
+			a.androidPushBusy = false
+			a.androidPushNames = nil
+		})
 		res, err := a.sidecar.AndroidPushFiles(paths)
 		if err != nil {
 			a.toastAsync("傳送檔案失敗：" + err.Error())
@@ -1493,6 +1594,37 @@ func (a *mirrpaneApp) handleAndroidDroppedFiles(paths []string) {
 		}
 		a.toastAsync(androidPushToast(res))
 	}()
+}
+
+// buildAndroidPushBadge shows the transfer in progress over the live picture:
+// the files being sent and, when the receiver reports it, how many of the
+// batch are on the phone already.
+func (a *mirrpaneApp) buildAndroidPushBadge(c *ui.Context, st *ReceiverState) {
+	var total, done int
+	if st != nil && st.Android != nil {
+		total, done = st.Android.PushTotal, st.Android.PushDone
+	}
+	if done > total {
+		done = total
+	}
+	ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().IgnoreInput(true).ZIndex(66).
+		Children(func() {
+			ui.Column(c).Width(360).Padding(20, 24).Gap(10).Radius(radiusCard).
+				Background(colOverlayBg).Border(1, colModalBorder).
+				Shadow(0, 18, 44, 0, colShadow).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(c)
+				ui.Text(c, "正在傳送到手機…").Font(fontDisplay).FontSize(17).Bold().TextColor(colInk)
+				if names := androidFileList(a.androidPushNames); names != "" {
+					ui.Text(c, names).FontSize(12.5).TextColor(colMuted).
+						TextAlign(ui.Center).SingleLine().TruncateMiddle().MaxWidth(320)
+				}
+				progress := "檔案會存到手機的 Download 資料夾"
+				if total > 0 {
+					progress = fmt.Sprintf("已傳送 %d／%d 個檔案", done, total)
+				}
+				ui.Text(c, progress).FontSize(12.5).TextColor(colMuted).FontFeatures("tnum")
+			})
+		})
 }
 
 // androidPushToast summarizes a file drop transfer for the toast.
@@ -1532,7 +1664,7 @@ func (a *mirrpaneApp) disconnectAndroid() {
 }
 
 func (a *mirrpaneApp) pairAndroidWireless() {
-	if a.demo {
+	if a.demo || a.androidActionBusy != "" || adbMissingError(a.androidErr) {
 		return
 	}
 	address := strings.TrimSpace(a.androidAddress)
@@ -1541,8 +1673,10 @@ func (a *mirrpaneApp) pairAndroidWireless() {
 		a.pendingToast = "請輸入配對位址與 6 位數配對碼"
 		return
 	}
+	a.androidActionBusy = "正在配對…"
 	known := a.androidMdns
 	go func() {
+		defer a.dispatchUI(func() { a.androidActionBusy = "" })
 		guid, err := a.sidecar.AndroidPair(address, code)
 		if err != nil {
 			a.toastAsync("配對失敗：" + err.Error() + androidConnHint("pair", err, address, known))
@@ -1569,7 +1703,12 @@ func (a *mirrpaneApp) pairAndroidWireless() {
 			a.refreshAndroidDevices()
 			return
 		}
-		a.dispatchUI(func() { a.androidAddress, a.androidAddressAuto = ep, ep })
+		a.dispatchUI(func() {
+			// Show the endpoint that just connected on the 已配對連線 tab; it
+			// is not a pairing address, so later device refreshes leave it
+			// alone.
+			a.androidAddress, a.androidAddressAuto, a.androidWirelessTab = ep, ep, 1
+		})
 		a.toastAsync("配對成功，已無線連線 " + ep)
 		a.refreshAndroidDevices()
 	}()
@@ -1596,7 +1735,7 @@ func (a *mirrpaneApp) waitConnectEndpoint(guid, pairedAddr string) ([]AndroidMdn
 }
 
 func (a *mirrpaneApp) connectAndroidWireless() {
-	if a.demo {
+	if a.demo || a.androidActionBusy != "" || adbMissingError(a.androidErr) {
 		return
 	}
 	address := strings.TrimSpace(a.androidAddress)
@@ -1604,8 +1743,10 @@ func (a *mirrpaneApp) connectAndroidWireless() {
 		a.pendingToast = "請輸入「IP:連接埠」"
 		return
 	}
+	a.androidActionBusy = "正在連線…"
 	known := a.androidMdns
 	go func() {
+		defer a.dispatchUI(func() { a.androidActionBusy = "" })
 		if err := a.sidecar.AndroidWireless(address); err != nil {
 			a.toastAsync("無線連線失敗：" + err.Error() + androidConnHint("wireless", err, address, known))
 			return
@@ -1729,6 +1870,14 @@ func (a *mirrpaneApp) streaming() bool {
 func (a *mirrpaneApp) rotateRight() {
 	a.quarterTurns = (a.quarterTurns + 1) % 4
 	a.pendingToast = fmt.Sprintf("畫面旋轉 %d°", a.quarterTurns*90)
+	// A resting picture (a static Android screen or a paused sender) sends no
+	// new frame, so adapt the window's proportions here instead of waiting
+	// for the next adopted frame.
+	if (a.videoPicture != nil || a.videoYUV != nil) && a.bitmap != nil {
+		if w, h := a.bitmap.Size(); w > 0 && h > 0 {
+			a.notePictureOrientation(w, h)
+		}
+	}
 }
 
 func (a *mirrpaneApp) toggleFlip() {
@@ -2283,8 +2432,9 @@ var (
 // receiver's last recording state. A nil result means nothing was recording
 // and nothing was converting. A conversion still running when wait expires is
 // returned with Converting set; the caller kills the receiver and removes the
-// partial file.
-func (a *mirrpaneApp) settleRecording(wait time.Duration) *RecordingState {
+// partial file. stop, when not nil, ends the conversion wait early (the app
+// is closing).
+func (a *mirrpaneApp) settleRecording(wait time.Duration, stop func() bool) *RecordingState {
 	var ended *RecordingState
 	if a.sidecar.StopRecording() == nil {
 		rec, err := a.sidecar.RecordingResult()
@@ -2302,7 +2452,7 @@ func (a *mirrpaneApp) settleRecording(wait time.Duration) *RecordingState {
 		ended = rec
 	}
 	if ended.Converting {
-		if settled := a.sidecar.waitRecordingSettled(wait); settled != nil {
+		if settled := a.sidecar.waitRecordingSettled(wait, stop); settled != nil {
 			ended = settled
 		}
 	}
@@ -2333,7 +2483,7 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 		// and when it does not, keep the complete Matroska capture and drop
 		// only the partial MP4. The new receiver starts with Seq 0 and never
 		// reports the old recording, so its ending is announced here.
-		ended := a.settleRecording(restartConvertWait)
+		ended := a.settleRecording(restartConvertWait, a.closed.Load)
 		a.sidecar.Stop()
 		if ended != nil && ended.Converting {
 			_ = os.Remove(ended.Path + ".partial")
@@ -2827,8 +2977,8 @@ func (a *mirrpaneApp) buildConnectingScreen(c *ui.Context) {
 			ui.Text(c, device).Font(fontDisplay).FontSize(26).Bold().TextColor(colInk).TextAlign(ui.Center).
 				MaxWidth(cardW - 56)
 			reason := "正在配對與協商串流…"
-			if st != nil && st.Reason != "" {
-				reason = st.Reason
+			if st != nil {
+				reason = reasonText(st.Reason, reason)
 			}
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 				ui.Spinner(c)
@@ -2940,7 +3090,11 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 			}
 		case ui.InputScroll:
 			a.androidScrollEvent(ev, c)
-			return true
+			// Like a drag move, a scroll is forwarded without asking mygo
+			// to rebuild the whole view: the live picture paints itself and
+			// no ancestor here is a scroll container, so nothing else needs
+			// the event.
+			return false
 		}
 		return false
 	}
@@ -3047,6 +3201,13 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 				})
 		}
 
+		// Transfer badge: a drop on the Android picture copies the files to
+		// the phone over adb, which can take a while for large files; show
+		// progress until the receiver answers.
+		if !interrupted && a.androidPushBusy {
+			a.buildAndroidPushBadge(c, st)
+		}
+
 		// Telemetry HUD overlay.
 		if a.prefs.ShowHud {
 			a.buildHudOverlay(c, st, showBar)
@@ -3074,7 +3235,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 					AlignItems(ui.Center).Children(func() {
 					statusPill(c, "串流中斷", colWarn)
 					ui.Text(c, "畫面暫時中斷").Font(fontDisplay).FontSize(20).Bold().TextColor(colInk)
-					ui.Text(c, nonEmpty(st.Reason, "等待傳送端恢復串流或重新連線…")).
+					ui.Text(c, reasonText(st.Reason, "等待傳送端恢復串流或重新連線…")).
 						FontSize(12.5).TextColor(colMuted).TextAlign(ui.Center).MaxWidth(430 - 52)
 					ui.Row(c).Gap(10).Children(func() {
 						if a.fullscreen {
@@ -3845,8 +4006,11 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 					}) {
 					}
 				})
+				if a.failLogScroll.Y >= a.failLogScroll.MaxY {
+					a.failLogScroll.Y = math.MaxFloat32
+				}
 				ui.Scroll(c).Height(logH).FillWidth().Padding(12).Radius(radiusMenu).
-					Background(colWell).Border(1, colHairline).Children(func() {
+					Background(colWell).Border(1, colHairline).TrackScroll(&a.failLogScroll).Children(func() {
 					if len(a.logLines) == 0 {
 						ui.Text(c, "（目前沒有日誌記錄）").Font(fontMono).FontSize(12.5).TextColor(colFaint)
 					} else {
@@ -4027,6 +4191,17 @@ func adbMissingError(msg string) bool {
 	return strings.Contains(msg, "executable not found") || strings.Contains(msg, "找不到 adb")
 }
 
+// androidDeviceErrorText is what the Android dialog shows when listing devices
+// failed. The missing-adb message is translated (and still satisfies
+// adbMissingError, so the one-click install controls appear); other errors
+// pass through as the receiver reported them.
+func androidDeviceErrorText(msg string) string {
+	if adbMissingError(msg) {
+		return "找不到 adb（Android Platform Tools）"
+	}
+	return msg
+}
+
 // buildAndroidModal lists adb devices and starts a scrcpy session: USB
 // devices, and wireless debugging split into first-time pairing and an
 // already-paired connection.
@@ -4034,6 +4209,23 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 	a.modalOverlay(c.Key("android-panel"), "Android 裝置", &a.showAndroid, 640, 0, 20, 13, false, func() {
 		st := a.androidState()
 		active := a.androidActive()
+		// Keep the USB and wireless lists current while the dialog is open:
+		// the receiver's own state poll does not include adb's device list,
+		// so plugging in a phone or allowing USB debugging would otherwise
+		// stay invisible until the refresh button is pressed.
+		if !active && !a.androidLoading {
+			const poll = 2 * time.Second
+			switch {
+			case a.androidPolledAt.IsZero():
+				a.androidPolledAt = c.Now()
+				c.After(poll)
+			case c.Now().Sub(a.androidPolledAt) >= poll:
+				a.androidPolledAt = c.Now()
+				a.refreshAndroidDevices()
+			default:
+				c.After(poll - c.Now().Sub(a.androidPolledAt) + time.Millisecond)
+			}
+		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
 			ui.Icon(c, icons.phone).Width(17).Height(17).TextColor(colAccentText)
 			ui.Text(c, "Android 裝置").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
@@ -4123,8 +4315,15 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 				ui.Scroll(c).MaxHeight(220).FillWidth().Children(func() {
 					ui.Column(c).FillWidth().Gap(7).Children(func() {
 						if len(a.androidDevices) == 0 {
-							ui.Text(c, "尚未偵測到裝置。請以 USB 連接手機，並在開發人員選項開啟「USB 偵錯」。").
-								FontSize(12.5).TextColor(colMuted)
+							if a.androidLoading {
+								ui.Row(c).AlignItems(ui.Center).Gap(9).Children(func() {
+									ui.Spinner(c)
+									ui.Text(c, "正在偵測裝置…").FontSize(12.5).TextColor(colMuted)
+								})
+							} else {
+								ui.Text(c, "尚未偵測到裝置。請以 USB 連接手機，並在開發人員選項開啟「USB 偵錯」。").
+									FontSize(12.5).TextColor(colMuted)
+							}
 						}
 						for _, dev := range a.androidDevices {
 							dev := dev
@@ -4170,12 +4369,18 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 							FontSize(12.5).TextColor(colMuted)
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
 							ui.TextInput(c.Key("android-addr"), &a.androidAddress).
-								Placeholder("配對 IP:連接埠（例 192.168.1.50:37235）").Font(fontMono).FontSize(12.5).Grow(1).Label("Android 配對位址")
+								Placeholder("配對 IP:連接埠（例 192.168.1.50:37235）").Font(fontMono).FontSize(12.5).Grow(1).Label("Android 配對位址").
+								OnSubmit(a.pairAndroidWireless)
 							ui.TextInput(c.Key("android-code"), &a.androidPairCode).
-								Placeholder("6 位配對碼").Width(124).Label("配對碼")
+								Placeholder("6 位配對碼").Width(124).Label("配對碼").
+								OnSubmit(a.pairAndroidWireless)
 						})
-						ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-							if primaryActionButton(c, "android-pair", icons.check, "配對並自動連線", adbMissing) {
+						ui.Row(c).FillWidth().AlignItems(ui.Center).Justify(ui.End).Gap(10).Children(func() {
+							if a.androidActionBusy != "" {
+								ui.Spinner(c)
+								ui.Text(c, a.androidActionBusy).FontSize(12.5).TextColor(colMuted)
+							}
+							if primaryActionButton(c, "android-pair", icons.check, "配對並自動連線", adbMissing || a.androidActionBusy != "") {
 								a.pairAndroidWireless()
 							}
 						})
@@ -4184,8 +4389,13 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 							FontSize(12.5).TextColor(colMuted)
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 							ui.TextInput(c.Key("android-addr"), &a.androidAddress).
-								Placeholder("連線 IP:連接埠（例 192.168.1.50:5555）").Font(fontMono).FontSize(12.5).Grow(1).Label("Android 連線位址")
-							if primaryActionButton(c, "android-wireless", icons.phone, "無線連線", adbMissing) {
+								Placeholder("連線 IP:連接埠（例 192.168.1.50:5555）").Font(fontMono).FontSize(12.5).Grow(1).Label("Android 連線位址").
+								OnSubmit(a.connectAndroidWireless)
+							if a.androidActionBusy != "" {
+								ui.Spinner(c)
+								ui.Text(c, a.androidActionBusy).FontSize(12.5).TextColor(colMuted)
+							}
+							if primaryActionButton(c, "android-wireless", icons.phone, "無線連線", adbMissing || a.androidActionBusy != "") {
 								a.connectAndroidWireless()
 							}
 						})
@@ -4287,8 +4497,13 @@ func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
 				a.showLogs = false
 			}
 		})
+		// The newest lines are at the bottom: follow the end unless the user
+		// scrolled up from it.
+		if a.logsScroll.Y >= a.logsScroll.MaxY {
+			a.logsScroll.Y = math.MaxFloat32
+		}
 		ui.Scroll(c).Grow(1).FillWidth().Padding(14).Radius(radiusMenu).
-			Background(colWell).Border(1, colHairline).Children(func() {
+			Background(colWell).Border(1, colHairline).TrackScroll(&a.logsScroll).Children(func() {
 			ui.Column(c).FillWidth().Gap(2).Children(func() {
 				if len(a.logLines) == 0 {
 					ui.Text(c, "（目前沒有日誌記錄）").Font(fontMono).FontSize(12.5).TextColor(colFaint)
@@ -4693,6 +4908,7 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 			if auto && !was {
 				// The startup tick already passed without fetching, so re-enabling
 				// should not wait for the next 12 h tick.
+				a.updateChecking = true
 				a.runUpdateCheck(false)
 			}
 		}
@@ -4710,9 +4926,18 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 				}) {
 				}
 			} else {
-				ui.Text(c, a.updateStatusText()).FontSize(12.5).TextColor(colMuted)
+				if a.updateChecking {
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Spinner(c)
+						ui.Text(c, "正在檢查更新…").FontSize(12.5).TextColor(colMuted)
+					})
+				} else {
+					ui.Text(c, a.updateStatusText()).FontSize(12.5).TextColor(colMuted)
+				}
 				ui.Spacer(c)
-				if softButton(c, "set-update-now", icons.refresh, "立即檢查", false, func() { a.runUpdateCheck(true) }) {
+				if !a.updateChecking {
+					if softButton(c, "set-update-now", icons.refresh, "立即檢查", false, a.checkUpdatesNow) {
+					}
 				}
 			}
 		})
@@ -4990,14 +5215,22 @@ func (a *mirrpaneApp) buildSettingsRender(c *ui.Context) {
 }
 
 // resetPicturePrefs restores the picture preferences to their defaults,
-// keeping the audio, update and Android preferences the render tab does not
-// own, and re-applies the restored appearance source immediately.
+// keeping every preference the render tab does not own (audio, update,
+// Android, recording, tray and startup settings), and re-applies the restored
+// appearance source immediately.
 func (a *mirrpaneApp) resetPicturePrefs() {
-	next := DefaultUIPrefs()
-	next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
-	next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
-	next.AndroidKeepAwake = a.prefs.AndroidKeepAwake
-	next.AndroidClipboardSync = a.prefs.AndroidClipboardSync
+	def := DefaultUIPrefs()
+	next := a.prefs
+	next.Appearance = def.Appearance
+	next.FilterQuality = def.FilterQuality
+	next.Brightness = def.Brightness
+	next.Contrast = def.Contrast
+	next.Saturation = def.Saturation
+	next.FlipHorizontal = def.FlipHorizontal
+	next.FillViewport = def.FillViewport
+	next.ShowHud = def.ShowHud
+	next.HudCorner = def.HudCorner
+	next.BarHideSeconds = def.BarHideSeconds
 	a.savePrefs(next)
 	a.setAppearanceSource(next.Appearance)
 	a.pendingToast = "已重設畫面偏好"
@@ -5056,7 +5289,11 @@ func (a *mirrpaneApp) loadAudioDevices() {
 		a.dispatchUI(func() {
 			a.audioDevicesLoading = false
 			if err != nil {
-				a.audioDevicesErr = err.Error()
+				if errors.Is(err, ErrNotRunning) {
+					a.audioDevicesErr = "接收器尚未就緒，請稍候"
+				} else {
+					a.audioDevicesErr = err.Error()
+				}
 				return
 			}
 			a.audioDevicesErr = ""
@@ -5080,7 +5317,11 @@ func (a *mirrpaneApp) selectAudioDevice(name string) {
 		a.dispatchUI(func() {
 			a.audioDeviceBusy = false
 			if err != nil {
-				a.pendingToast = "切換音訊輸出裝置失敗：" + err.Error()
+				if errors.Is(err, ErrNotRunning) {
+					a.pendingToast = "接收器尚未就緒，請稍候"
+				} else {
+					a.pendingToast = "切換音訊輸出裝置失敗：" + err.Error()
+				}
 				return
 			}
 			a.audioDevices = list.Devices
@@ -5315,6 +5556,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					next := a.prefs
 					next.RecordQuality = allowedRecordQualities[qualityIdx]
 					a.savePrefs(next)
+					a.syncRecordQuality()
 				}
 			})
 			ui.Column(c).FillWidth().Gap(5).Children(func() {
@@ -5470,7 +5712,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					})
 				}
 				helpGroup("外掛模式（低延遲）",
-					"在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼、與 OBS 同一張顯卡且鏡屏視窗沒有顯示畫面（最小化或隱藏）時走 GPU 零複製，鏡屏視窗同時顯示畫面時改以 CPU 複製同時供應兩邊。",
+					"在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼且與 OBS 同一張顯卡時走 GPU 零複製，鏡屏視窗同時顯示畫面也維持零複製（同一張解碼畫面另以下載 NV12 直接供應視窗）；只有不同顯卡或軟體解碼時才改用 CPU 複製。",
 					"安裝或更新前請先關閉 OBS；免安裝版 OBS 請改把 DLL 放進 obs-plugins\\64bit。",
 				)
 				helpGroup("媒體來源（FLV）",
@@ -5637,20 +5879,26 @@ func (a *mirrpaneApp) toastAsync(msg string) {
 }
 
 // updateCheckDelay lets startup settle before the first background check, and
-// updateCheckInterval is the gap between checks after it.
+// updateCheckInterval is the gap between checks after a successful one.
 const (
 	updateCheckDelay    = 5 * time.Second
 	updateCheckInterval = 12 * time.Hour
 )
+
+// updateRetryBackoff is how long a failed background check waits before
+// trying again: a network that is not up yet at logon (Wi-Fi, DNS, a proxy)
+// must not suppress update checks for the whole session. After the last step
+// the loop falls back to updateCheckInterval.
+var updateRetryBackoff = [...]time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}
 
 // updateHTTPClient fetches the releases API with a bounded timeout; the
 // default transport keeps the environment's proxy settings.
 var updateHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
 // startUpdateChecks polls the newest published release in the background:
-// shortly after startup, then every updateCheckInterval. Development builds
-// never auto-check (no release version to compare), and demo mode has no
-// network traffic.
+// shortly after startup, then every updateCheckInterval, retrying sooner
+// after a failure. Development builds never auto-check (no release version to
+// compare), and demo mode has no network traffic.
 func (a *mirrpaneApp) startUpdateChecks() {
 	if a.demo || appVersion == "dev" {
 		return
@@ -5659,30 +5907,58 @@ func (a *mirrpaneApp) startUpdateChecks() {
 		timer := time.NewTimer(updateCheckDelay)
 		defer timer.Stop()
 		<-timer.C
+		failures := 0
 		for !a.closed.Load() {
-			a.runUpdateCheck(false)
-			time.Sleep(updateCheckInterval)
+			err := <-a.runUpdateCheck(false)
+			wait := updateCheckInterval
+			if err != nil {
+				if failures >= len(updateRetryBackoff) {
+					failures = len(updateRetryBackoff) - 1
+				}
+				wait = updateRetryBackoff[failures]
+				failures++
+			} else {
+				failures = 0
+			}
+			time.Sleep(wait)
 		}
 	}()
+}
+
+// checkUpdatesNow starts a manual check unless one is already running. The
+// result clears updateChecking through the same dispatchUI path that applies
+// the result.
+func (a *mirrpaneApp) checkUpdatesNow() {
+	if a.updateChecking {
+		return
+	}
+	a.updateChecking = true
+	a.runUpdateCheck(true)
 }
 
 // runUpdateCheck fetches the latest release and applies the result on the UI
 // thread. A manual run (the settings button) ignores the check toggle; the
 // skipped version only hides the announcement, it never blocks the fetch.
 // When checks overlap, only the most recently started one applies its result.
-func (a *mirrpaneApp) runUpdateCheck(manual bool) {
+// The returned channel receives the fetch error once the check finished (nil
+// on success, or when automatic checks are off and nothing was fetched).
+func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
+	done := make(chan error, 1)
 	if a.closed.Load() || a.demo {
-		return
+		done <- nil
+		return done
 	}
 	seq := a.updateSeq.Add(1)
 	go func() {
 		if !manual && !a.updateCheckOn.Load() {
+			done <- nil
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		rel, err := updatecheck.Fetch(ctx, updateHTTPClient, updatecheck.LatestURL, "MirrPane/"+appVersion)
 		a.dispatchUI(func() {
+			a.updateChecking = false
 			if a.closed.Load() || a.updateSeq.Load() != seq {
 				return
 			}
@@ -5692,7 +5968,7 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) {
 				// Keep the last known release: a failed refresh only means
 				// the app could not confirm it, not that it is gone.
 				if manual {
-					a.pendingToast = "檢查更新失敗：" + err.Error()
+					a.pendingToast = "檢查更新失敗：" + updateErrorText(err)
 				}
 				return
 			}
@@ -5713,7 +5989,29 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) {
 				}
 			}
 		})
+		done <- err
 	}()
+	return done
+}
+
+// updateErrorText translates the update check's network errors for the
+// Chinese UI; unexpected errors keep their original text.
+func updateErrorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() || errors.Is(urlErr.Err, context.DeadlineExceeded) {
+			return "連線逾時，請檢查網路後再試"
+		}
+		return "無法連線到 GitHub，請檢查網路後再試"
+	}
+	const httpPrefix = "releases API answered HTTP "
+	if msg := err.Error(); strings.HasPrefix(msg, httpPrefix) {
+		return "GitHub 回應 HTTP " + strings.TrimPrefix(msg, httpPrefix) + "，請稍後再試"
+	}
+	return err.Error()
 }
 
 // updateAvailable reports whether latest is a newer release than current and
@@ -5809,6 +6107,26 @@ func nonEmpty(v, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// reasonText renders a receiver state reason for the Traditional Chinese UI.
+// The receiver's internal tokens are compared in code too (for example
+// "audio"), so they are translated here instead of on the receiver side; any
+// other non-empty text, such as the Android manager's own Chinese progress
+// message, is shown as sent.
+func reasonText(reason, fallback string) string {
+	if strings.TrimSpace(reason) == "" {
+		return fallback
+	}
+	switch reason {
+	case "fairplay setup":
+		return "正在進行 FairPlay 驗證…"
+	case "pair-setup":
+		return "正在進行裝置配對…"
+	case "sender closed the stream":
+		return "傳送端已中斷串流"
+	}
+	return reason
 }
 
 func shortFingerprint(fp string) string {

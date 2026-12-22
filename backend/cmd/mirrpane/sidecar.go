@@ -179,6 +179,13 @@ type AndroidState struct {
 	Height     int    `json:"height"`
 	Audio      bool   `json:"audio"`
 	DisplayOff bool   `json:"displayOff"`
+	// PushTotal, PushDone and PushCurrent describe a file transfer to the
+	// phone started from a drop on the Android window: how many files the
+	// batch has, how many are on the phone already and the file being sent.
+	// Zero/empty when no transfer is running.
+	PushTotal   int    `json:"pushTotal"`
+	PushDone    int    `json:"pushDone"`
+	PushCurrent string `json:"pushCurrent"`
 }
 
 // AndroidDevice is one adb device as the receiver lists it.
@@ -944,11 +951,17 @@ func (s *Sidecar) postJSON(path string, payload any, out any) error {
 	return s.requestJSON(http.MethodPost, path, payload, out, 2*time.Second)
 }
 
+// ErrNotRunning is returned by Sidecar API calls while no receiver process is
+// serving requests: it is still starting, stopped or failed. Callers that
+// apply settings optimistically (the audio resync once the receiver answers)
+// ignore it instead of showing an error.
+var ErrNotRunning = errors.New("sidecar is not running")
+
 func (s *Sidecar) requestJSON(method, path string, payload any, out any, timeout time.Duration) error {
 	s.mu.Lock()
 	if s.stopped || s.closed || s.baseURL == "" {
 		s.mu.Unlock()
-		return errors.New("sidecar is not running")
+		return ErrNotRunning
 	}
 	gen := s.gen
 	baseURL := s.baseURL
@@ -1261,6 +1274,14 @@ func (s *Sidecar) StartRecording(dir, format, quality, name string) (string, err
 	return resp.Path, nil
 }
 
+// SetRecordQuality tells the receiver the configured recording quality so its
+// warm H.264 encoder is pre-opened at that quality; a mid-stream AirPlay
+// recording then adopts it instead of opening a new encoder. /api/record/start
+// still carries the quality and remains authoritative for the recording.
+func (s *Sidecar) SetRecordQuality(quality string) error {
+	return s.postJSON("/api/record/quality", map[string]string{"quality": quality}, nil)
+}
+
 // StopRecording ends the active recording. The receiver finalizes the file
 // and reports it through the polled RecordingState (Seq changes).
 func (s *Sidecar) StopRecording() error {
@@ -1289,12 +1310,17 @@ func (s *Sidecar) RecordingResult() (*RecordingState, error) {
 // waitRecordingSettled waits until the receiver reports no running MP4
 // conversion (or timeout passes) and returns the last state it saw. Callers
 // use it before killing the receiver, so a conversion finishes instead of
-// being cut off and leaving the Matroska file behind.
-func (s *Sidecar) waitRecordingSettled(timeout time.Duration) *RecordingState {
+// being cut off and leaving the Matroska file behind. stop, when not nil,
+// ends the wait early once it reports true: a restart worker must not hold a
+// closing app for the rest of the grace period.
+func (s *Sidecar) waitRecordingSettled(timeout time.Duration, stop func() bool) *RecordingState {
 	deadline := time.Now().Add(timeout)
 	var last *RecordingState
 	failures := 0
 	for {
+		if stop != nil && stop() {
+			return last
+		}
 		rec, err := s.RecordingResult()
 		if err == nil {
 			failures = 0
@@ -1423,6 +1449,7 @@ func (s *Sidecar) stopLocked() {
 	s.mu.Lock()
 	s.stopped = true
 	s.gen++
+	baseURL := s.baseURL
 	cancel := s.cancel
 	cmd := s.cmd
 	waitDone := s.waitDone
@@ -1445,6 +1472,12 @@ func (s *Sidecar) stopLocked() {
 	s.postClient.CloseIdleConnections()
 
 	if cmd != nil && cmd.Process != nil {
+		// Ask the receiver to quit gracefully first: it sends its mDNS
+		// goodbye (so iPhones drop the old entry) and finalizes a recording
+		// before exiting. A receiver that does not answer in time is killed.
+		if baseURL != "" && requestQuit(baseURL) {
+			waitClosed(waitDone, time.Now().Add(time.Second))
+		}
 		_ = cmd.Process.Kill()
 	}
 
@@ -1455,6 +1488,21 @@ func (s *Sidecar) stopLocked() {
 	waitClosed(waitDone, deadline)
 	waitClosed(pollDone, deadline)
 	waitClosed(stdoutDone, deadline)
+}
+
+// requestQuit asks the receiver to shut down gracefully through its
+// loopback-only quit endpoint (mDNS goodbye, final recording flush). It
+// reports whether the receiver accepted the request; the caller then waits a
+// moment for the process to exit before falling back to killing it.
+func requestQuit(baseURL string) bool {
+	client := &http.Client{Timeout: 500 * time.Millisecond}
+	resp, err := client.Post(baseURL+"/api/quit", "application/json", nil)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 func waitClosed(ch chan struct{}, deadline time.Time) {

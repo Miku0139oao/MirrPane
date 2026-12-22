@@ -97,6 +97,42 @@ func TestAndroidRightReleaseKeepsThePress(t *testing.T) {
 	}
 }
 
+// A wheel event over the Android picture is forwarded to the phone as a
+// scroll input. (The handler deliberately does not report the scroll as
+// handled, like a drag move, so mygo does not rebuild the whole view for it.)
+func TestAndroidScrollReachesReceiver(t *testing.T) {
+	var mu sync.Mutex
+	var got []AndroidInput
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in AndroidInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		got = append(got, in)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	a := androidRecordingApp(t, srv, false, false)
+	view := ui.NewTester(a.view, 900, 540)
+	view.Frame()
+	view.Scroll(450, 300, 0, -120)
+	waitFor(t, "the scroll to reach the receiver", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, in := range got {
+			if in.Kind == "scroll" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // A resting Android screen shows 靜止 rather than its change-driven one or
 // two fps, which reads as a stalled mirror; real motion still shows the rate.
 func TestAndroidStillScreenShowsStill(t *testing.T) {

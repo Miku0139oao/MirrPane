@@ -122,7 +122,7 @@ func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 		pluginHint      = "推薦新增「鏡屏 MirrPane（低延遲）」來源；安裝或更新前請先關閉 OBS。"
 		cleanDetail     = "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。"
 		cleanSystemHint = "可於「系統」分頁的「OBS 純畫面視窗」開啟。"
-		pluginDetail    = "在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼、與 OBS 同一張顯卡且鏡屏視窗沒有顯示畫面（最小化或隱藏）時走 GPU 零複製，鏡屏視窗同時顯示畫面時改以 CPU 複製同時供應兩邊。"
+		pluginDetail    = "在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼且與 OBS 同一張顯卡時走 GPU 零複製，鏡屏視窗同時顯示畫面也維持零複製（同一張解碼畫面另以下載 NV12 直接供應視窗）；只有不同顯卡或軟體解碼時才改用 CPU 複製。"
 		pluginPortable  = "安裝或更新前請先關閉 OBS；免安裝版 OBS 請改把 DLL 放進 obs-plugins\\64bit。"
 		flvSteps        = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。"
 		flvLatency      = "「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。"

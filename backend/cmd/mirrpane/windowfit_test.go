@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/egoist/mygo"
+)
 
 func TestEffectiveLandscape(t *testing.T) {
 	cases := []struct {
@@ -83,5 +87,37 @@ func TestNotePictureOrientationWithoutWindow(t *testing.T) {
 	a.notePictureOrientation(0, 0)
 	if !a.orient.known || a.orient.landscape {
 		t.Fatalf("tracker = %+v, want known portrait", a.orient)
+	}
+}
+
+// A rotated window near the right or bottom screen edge must slide back into
+// the work area instead of growing off-screen.
+func TestClampWindowOrigin(t *testing.T) {
+	wa := mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040}
+	cases := []struct {
+		name         string
+		x, y, w, h   int
+		wantX, wantY int
+	}{
+		{"inside", 100, 100, 800, 600, 100, 100},
+		{"grows past right edge", 1400, 100, 800, 600, 1120, 100},
+		{"grows past bottom edge", 100, 700, 800, 600, 100, 440},
+		{"larger than work area", 300, 200, 2400, 1300, 0, 0},
+		{"no work area", 50, 60, 800, 600, 50, 60},
+	}
+	for _, c := range cases {
+		area := wa
+		if c.name == "no work area" {
+			area = mygo.Rectangle{}
+		}
+		x, y := clampWindowOrigin(c.x, c.y, c.w, c.h, area)
+		if x != c.wantX || y != c.wantY {
+			t.Errorf("%s: clampWindowOrigin = (%d, %d), want (%d, %d)", c.name, x, y, c.wantX, c.wantY)
+		}
+	}
+	// A secondary display's work area starts at its own origin.
+	wa2 := mygo.Rectangle{X: 1920, Y: 0, Width: 1920, Height: 1040}
+	if x, y := clampWindowOrigin(3500, 900, 800, 600, wa2); x != 3040 || y != 440 {
+		t.Errorf("secondary display: clampWindowOrigin = (%d, %d), want (3040, 440)", x, y)
 	}
 }

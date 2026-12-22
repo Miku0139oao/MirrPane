@@ -18,6 +18,7 @@ var (
 	user32                  = windows.NewLazySystemDLL("user32.dll")
 	procFindWindowW         = user32.NewProc("FindWindowW")
 	procShowWindow          = user32.NewProc("ShowWindow")
+	procIsIconic            = user32.NewProc("IsIconic")
 	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
 )
 
@@ -70,9 +71,16 @@ func focusExistingWindow() {
 	if hwnd == 0 {
 		return
 	}
-	// SW_RESTORE un-minimises; SetForegroundWindow may be refused while
-	// another process owns the foreground, which is harmless: the window is
-	// at least visible and in the taskbar.
-	procShowWindow.Call(hwnd, windows.SW_RESTORE)
+	// SW_RESTORE un-minimises, but it also takes a maximised window out of
+	// its zoomed state; a visible or tray-hidden window only needs SW_SHOW,
+	// which shows and activates it without changing its size. SetForegroundWindow
+	// may be refused while another process owns the foreground, which is
+	// harmless: the window is at least visible and in the taskbar.
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		procShowWindow.Call(hwnd, windows.SW_RESTORE)
+	} else {
+		procShowWindow.Call(hwnd, windows.SW_SHOW)
+	}
 	procSetForegroundWindow.Call(hwnd)
 }

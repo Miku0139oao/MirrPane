@@ -19,6 +19,9 @@ func (a *mirrpaneApp) installADB() {
 	a.adbInstallBusy = true
 	a.adbInstallPct = -1
 	go func() {
+		// The download reports every 32 KiB chunk; only a change of the whole
+		// percentage is worth a view rebuild.
+		lastPct := -1
 		res, err := platformtools.Install(context.Background(), a.installDir, func(done, total int64) {
 			pct := -1
 			if total > 0 {
@@ -27,6 +30,10 @@ func (a *mirrpaneApp) installADB() {
 					pct = 100
 				}
 			}
+			if pct == lastPct {
+				return
+			}
+			lastPct = pct
 			a.dispatchUI(func() {
 				if a.adbInstallBusy {
 					a.adbInstallPct = pct

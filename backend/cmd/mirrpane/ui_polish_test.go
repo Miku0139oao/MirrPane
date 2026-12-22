@@ -470,23 +470,77 @@ func TestSettingsKeepAwakeSwitchPersists(t *testing.T) {
 	})
 }
 
-// resetPicturePrefs owns only the picture preferences; the Android keep-awake
-// setting (and the audio/update settings) must survive it.
+// resetPicturePrefs owns only the picture preferences; every other setting
+// (audio, update, Android, recording, tray and startup) must survive it, and
+// the picture fields must go back to their defaults.
 func TestResetPicturePrefsKeepsKeepAwake(t *testing.T) {
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
 	next := a.prefs
 	next.AndroidKeepAwake = false
+	next.AndroidClipboardSync = false
 	next.Muted = true
 	next.CheckUpdates = false
+	next.SkippedUpdate = "0.9.9"
+	next.RecordDir = `D:\Recordings`
+	next.RecordFormat = "mkv"
+	next.RecordQuality = "small"
+	next.RecordNameTemplate = "clip-{date}"
+	next.CloseToTray = true
+	next.LaunchAtStartup = true
+	next.AutoResizeOnRotate = false
+	next.Appearance = "dark"
+	next.FilterQuality = "high"
+	next.Brightness = 0.2
+	next.Contrast = 1.2
+	next.Saturation = 1.3
+	next.FlipHorizontal = true
+	next.FillViewport = true
+	next.ShowHud = true
+	next.HudCorner = "topRight"
+	next.BarHideSeconds = 4
 	a.savePrefs(next)
 
 	a.resetPicturePrefs()
-	if a.prefs.AndroidKeepAwake {
-		t.Fatal("resetPicturePrefs silently re-enabled keep-awake")
+	def := DefaultUIPrefs()
+	got := a.prefs
+	if got.Appearance != def.Appearance || got.FilterQuality != def.FilterQuality ||
+		got.Brightness != def.Brightness || got.Contrast != def.Contrast || got.Saturation != def.Saturation ||
+		got.FlipHorizontal != def.FlipHorizontal || got.FillViewport != def.FillViewport ||
+		got.ShowHud != def.ShowHud || got.HudCorner != def.HudCorner || got.BarHideSeconds != def.BarHideSeconds {
+		t.Fatalf("resetPicturePrefs did not restore the picture fields: %+v", got)
 	}
-	if !a.prefs.Muted || a.prefs.CheckUpdates {
-		t.Fatalf("resetPicturePrefs dropped non-picture preferences: %+v", a.prefs)
+	if got.AndroidKeepAwake || got.AndroidClipboardSync {
+		t.Fatalf("resetPicturePrefs silently re-enabled Android preferences: %+v", got)
+	}
+	if !got.Muted || got.CheckUpdates || got.SkippedUpdate != "0.9.9" {
+		t.Fatalf("resetPicturePrefs dropped audio/update preferences: %+v", got)
+	}
+	if got.RecordDir != `D:\Recordings` || got.RecordFormat != "mkv" || got.RecordQuality != "small" ||
+		got.RecordNameTemplate != "clip-{date}" || !got.CloseToTray || !got.LaunchAtStartup || got.AutoResizeOnRotate {
+		t.Fatalf("resetPicturePrefs dropped recording/tray/startup preferences: %+v", got)
+	}
+}
+
+// The receiver's internal reason tokens are translated for the Chinese UI;
+// empty reasons fall back to the screen's default and other text (such as the
+// Android manager's own Chinese messages) passes through unchanged.
+func TestReasonText(t *testing.T) {
+	cases := []struct {
+		reason, fallback, want string
+	}{
+		{"", "預設", "預設"},
+		{"  ", "預設", "預設"},
+		{"fairplay setup", "預設", "正在進行 FairPlay 驗證…"},
+		{"pair-setup", "預設", "正在進行裝置配對…"},
+		{"sender closed the stream", "預設", "傳送端已中斷串流"},
+		{"正在啟動 Android 連線…", "預設", "正在啟動 Android 連線…"},
+		{"audio", "預設", "audio"},
+	}
+	for _, tc := range cases {
+		if got := reasonText(tc.reason, tc.fallback); got != tc.want {
+			t.Errorf("reasonText(%q, %q) = %q, want %q", tc.reason, tc.fallback, got, tc.want)
+		}
 	}
 }
 

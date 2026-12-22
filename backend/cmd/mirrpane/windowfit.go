@@ -37,23 +37,55 @@ func rotatedContentSize(w, h, maxW, maxH int) (int, int) {
 	return nw, nh
 }
 
-// windowWorkArea returns the work area (taskbar excluded) of the display the
-// window bounds are on, or of the primary display when none matches.
-func windowWorkArea(b mygo.Rectangle) (w, h int) {
+// windowWorkAreaRect returns the work area (taskbar excluded) of the display
+// the window bounds are on, or of the primary display when none matches.
+func windowWorkAreaRect(b mygo.Rectangle) (mygo.Rectangle, bool) {
 	cx, cy := b.X+b.Width/2, b.Y+b.Height/2
 	displays := mygo.Screen.Displays()
 	for _, d := range displays {
 		wa := d.WorkArea
 		if wa.Width > 0 && wa.Height > 0 && cx >= wa.X && cx < wa.X+wa.Width && cy >= wa.Y && cy < wa.Y+wa.Height {
-			return wa.Width, wa.Height
+			return wa, true
 		}
 	}
 	for _, d := range displays {
 		if d.Primary && d.WorkArea.Width > 0 && d.WorkArea.Height > 0 {
-			return d.WorkArea.Width, d.WorkArea.Height
+			return d.WorkArea, true
 		}
 	}
-	return 0, 0
+	return mygo.Rectangle{}, false
+}
+
+// windowWorkArea returns the work area's width and height for the display the
+// window bounds are on, or 0, 0 when no display matches.
+func windowWorkArea(b mygo.Rectangle) (w, h int) {
+	wa, ok := windowWorkAreaRect(b)
+	if !ok {
+		return 0, 0
+	}
+	return wa.Width, wa.Height
+}
+
+// clampWindowOrigin moves a window of w×h at (x, y) back inside the work area
+// when it sticks out past its right or bottom edge; a window larger than the
+// work area is pinned to the work area's top-left corner.
+func clampWindowOrigin(x, y, w, h int, wa mygo.Rectangle) (int, int) {
+	if wa.Width <= 0 || wa.Height <= 0 {
+		return x, y
+	}
+	if x+w > wa.X+wa.Width {
+		x = wa.X + wa.Width - w
+	}
+	if y+h > wa.Y+wa.Height {
+		y = wa.Y + wa.Height - h
+	}
+	if x < wa.X {
+		x = wa.X
+	}
+	if y < wa.Y {
+		y = wa.Y
+	}
+	return x, y
 }
 
 // rotateResizeMargin is the room left around a resized window inside the work
@@ -115,4 +147,12 @@ func (a *mirrpaneApp) adaptWindowToOrientation() {
 		return
 	}
 	win.SetContentSize(nw, nh)
+	// SetContentSize keeps the top-left corner, so a window near the right or
+	// bottom screen edge would grow off-screen; slide it back inside.
+	if wa, ok := windowWorkAreaRect(win.Bounds()); ok {
+		b := win.Bounds()
+		if x, y := clampWindowOrigin(b.X, b.Y, b.Width, b.Height, wa); x != b.X || y != b.Y {
+			win.SetPosition(x, y)
+		}
+	}
 }
