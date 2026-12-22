@@ -372,6 +372,61 @@ func TestChangedDefaultEndpointTriggersReopen(t *testing.T) {
 	}
 }
 
+func TestChangedDefaultEndpointDetectedQuicklyWhilePlaying(t *testing.T) {
+	ep := &endpoint{available: true, signature: "Speakers"}
+	p := newSupervisedTestPlayer(ep)
+
+	p.pumpStep() // open
+	p.Write(silence(bufFrames * 3))
+	pumpFor(p, ep, 3)
+	if !p.playing {
+		t.Fatal("expected playback to be active")
+	}
+
+	// Headers stay in flight (complete=false), so the player is still feeding
+	// the endpoint when the default changes.
+	ep.signature = "Headphones"
+	changed := ep.now
+	for ep.now-changed < endpointProbeInterval {
+		ep.advance(pumpTick)
+		p.pumpStep()
+		if p.Stats().DeviceErrors != 0 {
+			break
+		}
+	}
+	elapsed := ep.now - changed
+	if p.Stats().DeviceErrors != 1 || ep.closeCalls != 1 {
+		t.Fatalf("endpoint change not detected while playing: elapsed=%v stats=%+v closeCalls=%d",
+			elapsed, p.Stats(), ep.closeCalls)
+	}
+	if elapsed > endpointProbePlayingInterval+pumpTick {
+		t.Fatalf("endpoint change noticed after %v while playing, want <= %v",
+			elapsed, endpointProbePlayingInterval+pumpTick)
+	}
+	if p.DevicePresent() {
+		t.Fatal("old endpoint kept open after default changed")
+	}
+}
+
+func TestChangedDefaultEndpointDetectedWithinIdleInterval(t *testing.T) {
+	ep := &endpoint{available: true, signature: "Speakers"}
+	p := newSupervisedTestPlayer(ep)
+
+	p.pumpStep() // open, nothing queued: idle
+	ep.signature = "Headphones"
+	ep.advance(endpointProbeInterval - time.Millisecond)
+	p.pumpStep()
+	if p.Stats().DeviceErrors != 0 || ep.closeCalls != 0 {
+		t.Fatalf("idle player probed early: stats=%+v closeCalls=%d", p.Stats(), ep.closeCalls)
+	}
+	ep.advance(time.Millisecond)
+	p.pumpStep()
+	if p.Stats().DeviceErrors != 1 || ep.closeCalls != 1 {
+		t.Fatalf("idle default change not detected within %v: stats=%+v closeCalls=%d",
+			endpointProbeInterval, p.Stats(), ep.closeCalls)
+	}
+}
+
 func TestStalledDeviceIsReopened(t *testing.T) {
 	ep := &endpoint{available: true, signature: "Speakers"}
 	p := newSupervisedTestPlayer(ep)

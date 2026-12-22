@@ -61,9 +61,15 @@ const (
 	// within tens of milliseconds even under 2K decode load.
 	stallTimeout = 2 * time.Second
 	// endpointProbeInterval bounds how long a changed default endpoint can go
-	// unnoticed. Querying the wave mapper opens nothing, so probing is
-	// cheap.
+	// unnoticed while the player is idle. Querying the wave mapper opens
+	// nothing, so probing is cheap.
 	endpointProbeInterval = 2 * time.Second
+	// endpointProbePlayingInterval is the probe cadence while audio is being
+	// fed. Windows keeps an open waveOut handle on the old endpoint, so a
+	// default switch (a device plugged in or unplugged) is only followed on a
+	// freshly opened handle; probing four times a second keeps that gap short
+	// while the idle cadence stays slow.
+	endpointProbePlayingInterval = 250 * time.Millisecond
 	// Reopen attempts back off while no device is usable. The cap keeps a later
 	// plugin (or a driver restart) noticed within two seconds without polling
 	// winmm tightly.
@@ -165,6 +171,11 @@ type Player struct {
 	primingUntil        time.Time // pump-owned; a time cushion even for whole bursts
 
 	// Device state; devMu guards all of it once the pump is running.
+	//
+	// devEvent is the waveOut completion event. It is created on the first
+	// open and lives for the Player's lifetime, so a device closed by
+	// SetDevice or Flush never pulls the handle out from under a pump waiting
+	// on it; closeEventHandles closes it only after the pump has exited.
 	handle       uintptr
 	devEvent     windows.Handle
 	devSignature string
@@ -338,6 +349,15 @@ func (p *Player) closeEventHandles() {
 		p.doneEvent = 0
 	}
 	p.mu.Unlock()
+	// The device completion event is player-owned (see openDeviceLocked) and
+	// closed only here, once the pump has stopped, so no waiter can observe
+	// its handle being closed.
+	p.devMu.Lock()
+	if p.devEvent != 0 {
+		_ = windows.CloseHandle(p.devEvent)
+		p.devEvent = 0
+	}
+	p.devMu.Unlock()
 }
 
 func (p *Player) endTimerPeriod() {
@@ -416,8 +436,19 @@ func NewReceiverPlayer(profile string) *Player {
 	return p
 }
 
-// SetMuted toggles silent output while keeping buffer timing intact.
-func (p *Player) SetMuted(m bool) { p.muted.Store(m) }
+// SetMuted toggles silent output while keeping buffer timing intact. Muting
+// also discards the PCM ring: the ring holds unscaled audio, so without the
+// clear, unmuting shortly after would still play what was queued before the
+// mute. Headers already handed to the device keep their old gain and finish
+// on their own.
+func (p *Player) SetMuted(m bool) {
+	p.mu.Lock()
+	p.muted.Store(m)
+	if m {
+		p.dropQueuedLocked()
+	}
+	p.mu.Unlock()
+}
 
 // Muted reports whether output is currently muted.
 func (p *Player) Muted() bool { return p.muted.Load() }
@@ -508,7 +539,8 @@ func (p *Player) crossfadeDrop(drop int) {
 }
 
 // Write queues one decoded frame. Samples are interleaved 16-bit at
-// SampleRate. The caller may reuse the slice as soon as this returns.
+// SampleRate and unscaled; mute and volume are applied when the pump takes
+// them. The caller may reuse the slice as soon as this returns.
 func (p *Player) Write(frames []int16) {
 	if len(frames) == 0 {
 		return
@@ -553,36 +585,16 @@ func (p *Player) Write(frames []int16) {
 		p.driftPhase = 0
 		p.aboveHighWaterSince = time.Time{}
 	}
-	muted := p.muted.Load()
-	gain := int32(1000) - p.attenMilli.Load()
+	// The ring holds unscaled PCM; mute and volume are applied in take so a
+	// change reaches audio that is already queued.
 	total := len(frames)
 	ring := p.ring
 	n := len(ring)
-	switch {
-	case muted || gain <= 0:
-		for len(frames) > 0 {
-			c := min(n-p.w, len(frames))
-			clear(ring[p.w : p.w+c])
-			p.w = (p.w + c) % n
-			frames = frames[c:]
-		}
-	case gain < 1000:
-		for len(frames) > 0 {
-			c := min(n-p.w, len(frames))
-			dst := ring[p.w : p.w+c]
-			for i, s := range frames[:c] {
-				dst[i] = int16((int32(s) * gain) / 1000)
-			}
-			p.w = (p.w + c) % n
-			frames = frames[c:]
-		}
-	default:
-		for len(frames) > 0 {
-			c := min(n-p.w, len(frames))
-			copy(ring[p.w:p.w+c], frames[:c])
-			p.w = (p.w + c) % n
-			frames = frames[c:]
-		}
+	for len(frames) > 0 {
+		c := min(n-p.w, len(frames))
+		copy(ring[p.w:p.w+c], frames[:c])
+		p.w = (p.w + c) % n
+		frames = frames[c:]
 	}
 	p.queued += total
 	if p.queued > p.peakQueued {
@@ -599,10 +611,9 @@ func (p *Player) Write(frames []int16) {
 	}
 }
 
-// dropQueued discards the ring and its playback bookkeeping. The caller holds
-// devMu (or is the constructor), so the pump cannot be inside take.
-func (p *Player) dropQueued() {
-	p.mu.Lock()
+// dropQueuedLocked discards the ring and its playback bookkeeping. Caller
+// holds p.mu.
+func (p *Player) dropQueuedLocked() {
 	p.queued = 0
 	p.peakQueued = 0
 	p.r, p.w = 0, 0
@@ -610,6 +621,13 @@ func (p *Player) dropQueued() {
 	p.trimCounted = false
 	p.driftPhase = 0
 	p.aboveHighWaterSince = time.Time{}
+}
+
+// dropQueued discards the ring and its playback bookkeeping. The caller holds
+// devMu, so the pump cannot be inside take.
+func (p *Player) dropQueued() {
+	p.mu.Lock()
+	p.dropQueuedLocked()
 	p.mu.Unlock()
 }
 

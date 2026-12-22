@@ -180,11 +180,24 @@ func (p *Player) pumpStep() {
 		}
 		// Windows does not migrate an open waveOut handle when the default
 		// endpoint changes; the old device keeps playing. Compare the open
-		// endpoint's current identity with the one captured at open.
-		if (p.probeDev != nil || p.probeID != nil) && !now.Before(p.nextProbe) {
-			p.nextProbe = now.Add(endpointProbeInterval)
-			if p.probeEndpointLocked(now) {
-				return
+		// endpoint's current identity with the one captured at open. While
+		// audio is being fed the probe runs on the playing cadence so a
+		// default switch is followed within a few hundred milliseconds; an
+		// idle player keeps the slower cadence.
+		if p.probeDev != nil || p.probeID != nil {
+			interval := endpointProbeInterval
+			if p.playing || inFlight > 0 || p.hasAtLeast(1) {
+				interval = endpointProbePlayingInterval
+			}
+			if p.nextProbe.After(now.Add(interval)) {
+				// Playback just started: pull the idle probe schedule forward.
+				p.nextProbe = now.Add(interval)
+			}
+			if !now.Before(p.nextProbe) {
+				p.nextProbe = now.Add(interval)
+				if p.probeEndpointLocked(now) {
+					return
+				}
 			}
 		}
 	}
@@ -270,6 +283,9 @@ func (p *Player) pumpStep() {
 // them with zero silence) keeps the waveform continuous across AAC packet
 // boundaries (~522 frames vs 480-frame device buffers).
 //
+// The ring holds unscaled PCM; mute and volume are applied to the finished
+// buffer here so a change reaches audio that was already queued.
+//
 // When backlog correction is active (after sustained highWater occupancy), it
 // gently consumes up to 0.5% extra frames via linear interpolation until
 // post-take occupancy returns to trimTarget.
@@ -284,6 +300,8 @@ func (p *Player) take(dst []byte) int {
 		p.mu.Unlock()
 		return 0
 	}
+	muted := p.muted.Load()
+	gain := int32(1000) - p.attenMilli.Load()
 
 	queuedFrames := p.queued / Channels
 	target := p.effectiveTrimTarget()
@@ -355,6 +373,17 @@ func (p *Player) take(dst []byte) int {
 		if rate > 1 && !p.trimCounted {
 			p.driftCount.Add(1)
 			p.trimCounted = true
+		}
+	}
+	// Scale the finished buffer with the gain in effect now. The arithmetic
+	// matches the former Write-time scaling, including truncation toward zero,
+	// and the gain==1000 fast path skips the multiply entirely.
+	switch {
+	case muted || gain <= 0:
+		clear(out)
+	case gain < 1000:
+		for i, s := range out {
+			out[i] = int16((int32(s) * gain) / 1000)
 		}
 	}
 	if p.queued/Channels <= target {

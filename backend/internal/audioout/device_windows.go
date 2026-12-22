@@ -67,18 +67,27 @@ func (p *Player) openDeviceLocked() error {
 		BlockAlign:     BytesPerFr,
 		BitsPerSample:  16,
 	}
-	event, err := windows.CreateEvent(nil, 0, 0, nil)
-	if err != nil {
-		return fmt.Errorf("audioout: CreateEvent(dev): %w", err)
+	// The completion event is created once and kept for the player's
+	// lifetime: SetDevice may close the device while the pump is waiting on
+	// it, and closing a handle another thread is waiting on is undefined. It
+	// is reset for each open and closed only in closeEventHandles, after the
+	// pump has exited.
+	if p.devEvent == 0 {
+		event, err := windows.CreateEvent(nil, 0, 0, nil)
+		if err != nil {
+			return fmt.Errorf("audioout: CreateEvent(dev): %w", err)
+		}
+		p.devEvent = event
+	} else if err := windows.ResetEvent(p.devEvent); err != nil {
+		return fmt.Errorf("audioout: ResetEvent(dev): %w", err)
 	}
 	var handle uintptr
 	ret, _, _ := procWaveOutOpen.Call(
 		uintptr(unsafe.Pointer(&handle)),
 		id,
 		uintptr(unsafe.Pointer(&format)),
-		uintptr(event), 0, callbackEvent)
+		uintptr(p.devEvent), 0, callbackEvent)
 	if ret != 0 {
-		_ = windows.CloseHandle(event)
 		return fmt.Errorf("audioout: waveOutOpen: %d", ret)
 	}
 	for i := range p.bufs {
@@ -92,13 +101,11 @@ func (p *Player) openDeviceLocked() error {
 			uintptr(unsafe.Pointer(&b.hdr)), unsafe.Sizeof(wavehdr{}))
 		if ret != 0 {
 			procWaveOutClose.Call(handle)
-			_ = windows.CloseHandle(event)
 			return fmt.Errorf("audioout: waveOutPrepareHeader: %d", ret)
 		}
 		b.prepared = true
 	}
 	p.handle = handle
-	p.devEvent = event
 	p.devID = id
 	p.devPinned = pinned
 	p.devSignature, _ = p.probeSignatureLocked()
@@ -236,6 +243,9 @@ func (p *Player) probeEndpointLocked(now time.Time) bool {
 }
 
 // closeDeviceLocked stops and releases the current device. Caller holds devMu.
+// The completion event is player-owned (see openDeviceLocked) and stays open;
+// it is reset here so a signal left by waveOutReset cannot keep waking the
+// pump while no device is open, and again on the next open.
 func (p *Player) closeDeviceLocked() {
 	if p.openDev != nil {
 		if p.closeDev != nil {
@@ -247,7 +257,6 @@ func (p *Player) closeDeviceLocked() {
 			p.bufs[i].hdr.Flags = 0
 		}
 		p.handle = 0
-		p.devEvent = 0
 		p.devSignature = ""
 		p.devID = 0
 		p.devPinned = false
@@ -267,8 +276,7 @@ func (p *Player) closeDeviceLocked() {
 		p.handle = 0
 	}
 	if p.devEvent != 0 {
-		_ = windows.CloseHandle(p.devEvent)
-		p.devEvent = 0
+		_ = windows.ResetEvent(p.devEvent)
 	}
 	p.devSignature = ""
 	p.devID = 0

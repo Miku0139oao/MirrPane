@@ -74,6 +74,104 @@ func TestTakePreservesContinuity(t *testing.T) {
 	}
 }
 
+// TestVolumeChangeAppliesToQueuedRingSamples verifies that the ring stores
+// unscaled PCM and that a gain change reaches audio that is already queued.
+func TestVolumeChangeAppliesToQueuedRingSamples(t *testing.T) {
+	p := newTestPlayer("balanced", &fakeDevice{})
+	input := make([]int16, bufFrames*2*Channels)
+	for i := range input {
+		input[i] = 1000
+	}
+	p.Write(input)
+
+	p.SetVolume(0.5) // the PCM was queued at full volume
+	dst := make([]byte, bufFrames*BytesPerFr)
+	if n := p.take(dst); n != bufFrames {
+		t.Fatalf("take = %d, want %d", n, bufFrames)
+	}
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&dst[0])), bufFrames*Channels)
+	for i, s := range out {
+		if s != 500 {
+			t.Fatalf("sample %d = %d, want 500 after volume change", i, s)
+		}
+	}
+}
+
+// TestTakeScalingMatchesFormerWriteTimeRounding pins the gain arithmetic to
+// the formula Write used before scaling moved into take, including truncation
+// toward zero for negative samples and the int16 extremes.
+func TestTakeScalingMatchesFormerWriteTimeRounding(t *testing.T) {
+	p := newTestPlayer("balanced", &fakeDevice{})
+	samples := []int16{32767, -32768, 1000, -1000, 7, -7, 1, -1, 0}
+	input := make([]int16, bufFrames*Channels)
+	copy(input, samples)
+	p.Write(input)
+	p.SetVolume(0.333)
+	gain := int32(1000) - p.attenMilli.Load()
+	if gain != 333 {
+		t.Fatalf("gain for volume 0.333 = %d, want 333", gain)
+	}
+	dst := make([]byte, bufFrames*BytesPerFr)
+	if n := p.take(dst); n != bufFrames {
+		t.Fatalf("take = %d, want %d", n, bufFrames)
+	}
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&dst[0])), bufFrames*Channels)
+	for i, s := range samples {
+		want := int16((int32(s) * gain) / 1000)
+		if out[i] != want {
+			t.Fatalf("sample %d (%d) scaled to %d, want %d", i, s, out[i], want)
+		}
+	}
+	for i := len(samples); i < len(out); i++ {
+		if out[i] != 0 {
+			t.Fatalf("zero sample %d scaled to %d, want 0", i, out[i])
+		}
+	}
+}
+
+// TestSetMutedClearsQueuedRingAndSilencesTake verifies that muting drops the
+// queued PCM ring, that audio arriving while muted is consumed silently, and
+// that unmuting restores later output at the current volume.
+func TestSetMutedClearsQueuedRingAndSilencesTake(t *testing.T) {
+	p := newTestPlayer("balanced", &fakeDevice{})
+	tone := make([]int16, bufFrames*2*Channels)
+	for i := range tone {
+		tone[i] = 1234
+	}
+	p.Write(tone)
+	p.SetMuted(true)
+	if p.queued != 0 {
+		t.Fatalf("SetMuted(true) kept %d queued samples", p.queued)
+	}
+	dst := make([]byte, bufFrames*BytesPerFr)
+	if n := p.take(dst); n != 0 {
+		t.Fatalf("take after mute = %d, want 0", n)
+	}
+
+	p.Write(tone)
+	if n := p.take(dst); n != bufFrames {
+		t.Fatalf("take while muted = %d, want %d", n, bufFrames)
+	}
+	out := unsafe.Slice((*int16)(unsafe.Pointer(&dst[0])), bufFrames*Channels)
+	for i, s := range out {
+		if s != 0 {
+			t.Fatalf("sample %d = %d while muted, want 0", i, s)
+		}
+	}
+
+	p.SetMuted(false)
+	p.SetVolume(0.5)
+	if n := p.take(dst); n != bufFrames {
+		t.Fatalf("take after unmute = %d, want %d", n, bufFrames)
+	}
+	out = unsafe.Slice((*int16)(unsafe.Pointer(&dst[0])), bufFrames*Channels)
+	for i, s := range out {
+		if s != 617 {
+			t.Fatalf("sample %d = %d after unmute, want 617", i, s)
+		}
+	}
+}
+
 func TestAudioProfileParams(t *testing.T) {
 	cLow, rLow, tLow := profileParams("low")
 	cBal, rBal, tBal := profileParams("balanced")
