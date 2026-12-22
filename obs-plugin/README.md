@@ -7,13 +7,13 @@ writes decoded frames into a named section and the plugin draws them.
 
 - **CPU path** — the receiver converts each picture to RGBA in shared memory and
   the plugin uploads it into a dynamic texture.
-- **GPU zero-copy path** — when D3D11VA decoding is active, OBS runs on the
-  same adapter as the decoder, and the MirrPane window is not displaying the
-  picture (minimized or hidden), the receiver renders NV12 into a DXGI shared
+- **GPU zero-copy path** — when D3D11VA decoding is active and OBS runs on the
+  same adapter as the decoder, the receiver renders NV12 into a DXGI shared
   BGRA texture and the plugin samples it with `gs_texture_open_shared()`. No
-  CPU copy of the picture is made. While the MirrPane window shows the picture
-  too, the receiver publishes CPU RGBA so one decode feeds both consumers; if
-  OBS cannot open the shared texture (for example a laptop with two GPUs), the
+  CPU copy of the picture is made, whether or not the MirrPane window also
+  shows the picture (when both are visible the window gets the same decoded
+  picture downloaded as NV12). If OBS cannot open the shared texture (for
+  example a laptop with two GPUs) or the decoder falls back to software, the
   plugin falls back to CPU pictures.
 - **Audio** — 48 kHz stereo PCM records from a ring buffer in the same section
   are forwarded to `obs_source_output_audio()`, so OBS mixes and records the

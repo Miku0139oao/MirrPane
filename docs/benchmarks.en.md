@@ -46,7 +46,7 @@ These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 perf
 | Item | Figure | Notes |
 | :--- | :--- | :--- |
 | UI showing a 4K picture (NV12 path) | Sidecar skips swscale NV12→RGBA (~2.7 ms/frame); upload drops from ~27.2 to ~10.2 MB per frame (4 → 1.5 bytes/pixel) | The UI receives NV12 planes and the GPU converts while sampling; when the window is smaller than half the picture, the per-frame downscale mip rebuild (~8–15 ms/frame) is gone too. Non-default colour adjustment still converts back to RGBA on the CPU |
-| D3D11 shared textures (OBS plugin GPU zero-copy, 2K) | 3.47–8.96 ms/frame → 0.19 ms/frame | Two shared textures cached per slot and fence-based completion instead of creating and releasing a 27 MB texture every frame and polling GetData (`BenchmarkD3D11SharedTexture2K`) |
+| D3D11 shared textures (OBS plugin GPU zero-copy, 2K) | 3.47–8.96 ms/frame → 0.19 ms/frame | Two shared textures cached per slot and fence-based completion instead of creating and releasing a 27 MB texture every frame and polling GetData (`BenchmarkD3D11SharedTexture2K`). In v0.10.11 the shared texture became TYPELESS with a CopyResource through an intermediate texture to fix the washed-out picture; after that it is about 0.6–0.8 ms/frame (see the next section) |
 | Decoder reset (ResetStream) | ~235 ms → ~0 ms | A healthy hardware decoder is reset in place; software fallback still reopens the whole decoder to recover hardware |
 | Screen-recording re-encode (4K, recording started mid-AirPlay) | ~16 ms/frame removed from the receive thread | Encoded by a background worker; up to 2 pictures wait for encoding, the oldest is dropped |
 | FLV video tag assembly (300 KB keyframe) | 127.6 µs, 3 allocations → 31.8 µs, 1 allocation | The tag is built in a single allocation straight from Annex-B NALs |
@@ -72,6 +72,25 @@ These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 perf
 | Colour adjustment (NV12, 4K) | ~12 ms/frame → 8.2 ms/frame | The colour matrix is fused into the NV12→RGB conversion (bit-exact), converter tables are cached and row workers reused (`BenchmarkNV12ToRGBAAdjusted4K`) |
 | FLV opening-keyframe burst | ~30 MB allocated → ~15 MB | Single-allocation video tags; the silence fill ticks every fourth copy |
 | Android pointer-move burst (64 moves) | ~15–25 ms → one HTTP request | Consecutive queued moves are collapsed to the newest position; presses and releases keep their order |
+
+## Performance work (v0.10.12, in development)
+
+These numbers come from the 2026-12-23 performance/experience series of Go benchmarks and code changes and are not part of a released version yet; items that reuse the environment above say so.
+
+| Item | Figure | Notes |
+| :--- | :--- | :--- |
+| D3D11 shared textures (after the v0.10.11 colour fix, 2K) | ~0.6–0.8 ms/frame (conversion ~0.56–0.77 ms) | A TYPELESS shared texture filled through an intermediate texture with CopyResource; the 0.19 ms in v0.10.10 above was the direct UNORM output (which looked washed out) (`BenchmarkD3D11SharedTexture2K`) |
+| Banded NV12→RGBA conversion (4K, OBS CPU fallback and UI second-display path) | ~2.5 ms/frame (same before and after) | Now runs on the persistent row-worker pool; no goroutines spawned and no per-band result slice allocated per frame (`BenchmarkNV12ToRGBABands4K`) |
+| OBS plugin opening shared textures | One `gs_texture_open_shared` per frame → only for a new handle | Up to 8 opened textures are cached by (handle, width, height); the receiver bumps an epoch whenever it releases or replaces textures so the plugin flushes the cache |
+| GPU zero-copy after a completion timeout | Disabled for 1 s and escalating (up to 60 s) → retried after 200 ms | A timeout is treated as a busy GPU and no longer escalates the hard-error backoff; the first wait after device creation is 50 ms → 250 ms, so the first frame less often falls back to CPU RGBA |
+| Default audio endpoint switch while playing | Up to 2 s → ~250 ms | The default endpoint is probed every 250 ms while audio is playing; idle stays at 2 s |
+| Volume / mute changes | Applied immediately to audio already queued | The ring holds raw PCM; gain and mute are applied when the pump takes samples, and muting clears the queue |
+| scrcpy read cancellation watcher | One `context.AfterFunc` per packet → one per session | Video and audio reads with the same context share one cancellation watcher |
+| Mirror frame delivery | No per-frame socket read-deadline reset; the common path takes the lock once | The deadline is cleared once when a connection commits; frame accounting and state update under one lock |
+| FFmpeg runtime verification | Each DLL hashed once per startup (was twice) | The executable's own directory and its `ffmpeg` subdirectory are checked first; a complete runtime skips the cache directory |
+| Android multi-file push | Several files in one `adb push` | The batch falls back to one push per file only on failure, keeping per-file errors; the UI shows the count and current file |
+| Recording started mid-stream (quality setting) | The pre-opened encoder uses the configured recording quality | Quality changes reach the receiver immediately (`POST /api/record/quality`), so a mid-stream recording adopts the warm encoder at the right target |
+| Receiver shutdown | Graceful close instead of killing the child process | `POST /api/quit` answers first, then runs the shutdown path: mDNS goodbye and recording finalisation |
 
 ## Encoder and frame pipeline (v0.10.3 change notes)
 
