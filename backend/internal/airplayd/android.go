@@ -279,6 +279,9 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	m.mu.Lock()
 	if m.gen == gen && m.phase == androidLive && m.live != nil {
 		m.live.SetSource(recordSourceAndroid, false, audioOK)
+		if m.rec != nil {
+			m.rec.SetSource(recordSourceAndroid)
+		}
 	}
 	m.mu.Unlock()
 	var streamErr error

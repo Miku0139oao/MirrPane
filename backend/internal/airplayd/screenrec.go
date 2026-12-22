@@ -151,6 +151,25 @@ type screenRecorder struct {
 	// encoderAvailable reports whether the FFmpeg runtime carries the H.264
 	// encoder; tests replace it to exercise the passthrough fallback.
 	encoderAvailable func() bool
+	// Warm encoder for an AirPlay stream with no recording armed. Opening the
+	// GPU H.264 encoder takes about 0.75 s, so once the stream is past its
+	// opening keyframe one decoded picture pre-opens it in the background and
+	// a recording armed later adopts it instead of waiting. Only a hardware
+	// encoder stays warm: the software fallback reserves hundreds of
+	// megabytes. warmTried stops a failed or software pre-open from repeating
+	// until the stream resets; warmGen invalidates an open that a reset, stop
+	// or size change superseded.
+	streamSource string
+	warmWant     bool
+	warmTried    bool
+	warmOpening  bool
+	warmEnc      recordVideoEncoder
+	warmCfg      *record.VideoConfig
+	warmW, warmH int
+	warmFormat   int32
+	warmQuality  int
+	warmGen      uint64
+	warmDone     chan struct{}
 
 	path      string // final recording path reported to the user
 	workPath  string // where the Matroska writer writes (== path for MKV)
@@ -294,6 +313,15 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.cfg = r.streamCfg
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
+	if r.encode {
+		if err := r.adoptWarmLocked(); err != nil {
+			r.path, r.workPath, r.format, r.source = "", "", "", ""
+			r.encode = false
+			return "", err
+		}
+	} else {
+		r.clearWarmLocked()
+	}
 	r.active.Store(true)
 	mode := "passthrough"
 	if opt.audioOnly {
@@ -419,12 +447,20 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 				r.stopLocked("畫面格式變更，已自動結束錄影")
 				return
 			}
+		} else if changed && !r.active.Load() {
+			r.warmFormatChangedLocked()
 		}
 	}
 	if picture && r.streamPictures < 1<<30 {
 		r.streamPictures++
 	}
-	if !r.active.Load() || r.audioOnly {
+	if !r.active.Load() {
+		if picture {
+			r.maybePreopenLocked()
+		}
+		return
+	}
+	if r.audioOnly {
 		return
 	}
 	if !picture {
@@ -523,30 +559,41 @@ func cloneNALs(in [][]byte) [][]byte {
 	return out
 }
 
-// WantsPictures reports whether an encoding recording needs the decoded
-// pictures: the sink then hands every decoded frame to WritePicture.
+// WantsPictures reports whether the frame sink should hand the current
+// decoded picture to WritePicture: every picture while an encoding recording
+// runs (the first one starts opening the encoder), and one picture to open
+// the warm encoder of an AirPlay stream with no recording armed. No picture
+// is needed while an encoder open is in flight.
 func (r *screenRecorder) WantsPictures() bool {
-	if r == nil || !r.active.Load() {
+	if r == nil {
 		return false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.active.Load() && r.encode
+	if r.active.Load() {
+		return r.encode && !r.encOpening
+	}
+	return r.warmWant && r.warmEnc == nil && !r.warmOpening
 }
 
-// WritePicture feeds one decoded picture to an encoding recording. The first
+// WritePicture feeds one decoded picture to an encoding recording, or starts
+// the warm encoder of an idle AirPlay stream. For a recording the first
 // picture starts opening the H.264 encoder and the Matroska file in the
 // background; pictures that arrive while the encoder is still opening are
 // skipped. Afterwards each picture is copied into the encoder worker's queue,
 // which encodes it and writes the packets as video blocks on the recording's
 // wall clock without blocking the frame sink.
 func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
-	if r == nil || !r.active.Load() {
+	if r == nil || frame.Width <= 0 || frame.Height <= 0 {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.active.Load() || !r.encode || frame.Width <= 0 || frame.Height <= 0 {
+	if !r.active.Load() {
+		r.warmPictureLocked(frame)
+		return
+	}
+	if !r.encode {
 		return
 	}
 	if r.enc == nil {
@@ -688,6 +735,185 @@ func (r *screenRecorder) waitEncoder() {
 	}
 }
 
+// SetSource announces which source owns the display when a session goes live,
+// so the recorder knows whether a recording armed later would re-encode and
+// can pre-open the encoder. A source change drops any warm encoder.
+func (r *screenRecorder) SetSource(source string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.streamSource == source {
+		return
+	}
+	r.streamSource = source
+	r.clearWarmLocked()
+}
+
+// maybePreopenLocked marks an AirPlay video stream that is past its opening
+// keyframe for a warm encoder: the next decoded picture starts the open, so a
+// recording armed mid-stream adopts the encoder instead of waiting about
+// 0.75 s for it. The caller holds r.mu.
+func (r *screenRecorder) maybePreopenLocked() {
+	if r.warmTried || r.warmWant || r.streamSource != recordSourceAirPlay || r.streamPictures <= 1 {
+		return
+	}
+	if r.encoderAvailable == nil || !r.encoderAvailable() {
+		return
+	}
+	r.warmTried = true
+	r.warmWant = true
+}
+
+// warmFormatChangedLocked drops a warm encoder opened for the previous picture
+// size after the stream announced new SPS/PPS (rotation or resize); the next
+// picture reopens it at the new size. The caller holds r.mu.
+func (r *screenRecorder) warmFormatChangedLocked() {
+	if r.streamCfg == nil || (r.warmEnc == nil && !r.warmOpening) {
+		return
+	}
+	if r.streamCfg.Width != r.warmW || r.streamCfg.Height != r.warmH {
+		r.closeWarmEncoderLocked()
+	}
+}
+
+// warmPictureLocked drives the warm encoder while no recording runs: it
+// starts the background open once for the stream's picture size, or reopens
+// it when the size or pixel format changed. The caller holds r.mu.
+func (r *screenRecorder) warmPictureLocked(frame decode.SystemFrame) {
+	if !r.warmWant {
+		return
+	}
+	if r.warmEnc != nil {
+		if frame.Width == r.warmW && frame.Height == r.warmH && frame.Format == r.warmFormat {
+			return
+		}
+		r.closeWarmEncoderLocked()
+	}
+	if r.warmOpening {
+		if frame.Width == r.warmW && frame.Height == r.warmH && frame.Format == r.warmFormat {
+			return
+		}
+		r.closeWarmEncoderLocked()
+	}
+	r.startWarmOpenLocked(frame.Width, frame.Height, frame.Format)
+}
+
+// startWarmOpenLocked opens a hardware H.264 encoder in the background for a
+// future mid-stream recording. The caller holds r.mu.
+func (r *screenRecorder) startWarmOpenLocked(width, height int, format int32) {
+	r.warmGen++
+	gen := r.warmGen
+	r.warmOpening = true
+	r.warmW, r.warmH, r.warmFormat = width, height, format
+	r.warmQuality, _ = recordQualityTarget("")
+	done := make(chan struct{})
+	r.warmDone = done
+	go func() {
+		defer close(done)
+		if decode.H264HardwareEncoderUnavailable(format) {
+			r.mu.Lock()
+			if r.warmGen == gen {
+				r.warmOpening = false
+				r.warmWant = false
+			}
+			r.mu.Unlock()
+			return
+		}
+		enc, cfg, err := openH264Encoder(width, height, format, r.warmQuality, 0)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.warmGen != gen {
+			if enc != nil {
+				enc.Close()
+			}
+			return
+		}
+		r.warmOpening = false
+		// Only a hardware encoder stays warm; a failed open or the software
+		// fallback is closed and not retried until the stream resets.
+		if err != nil || enc == nil || !enc.Hardware() {
+			if enc != nil {
+				enc.Close()
+			}
+			r.warmWant = false
+			return
+		}
+		r.warmEnc = enc
+		r.warmCfg = cfg
+	}()
+}
+
+// adoptWarmLocked hands the pre-opened encoder to the recording Start is
+// arming, when its quality matches; the recording file is created at once and
+// the first picture starts the timeline. The warm state is consumed either
+// way. The caller holds r.mu.
+func (r *screenRecorder) adoptWarmLocked() error {
+	if r.warmEnc == nil || r.warmCfg == nil || r.warmQuality != r.quality {
+		r.clearWarmLocked()
+		return nil
+	}
+	cfg := r.warmCfg
+	writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
+		Width:  cfg.Width,
+		Height: cfg.Height,
+		AvcC:   cfg.AvcC,
+	}, r.withAudio)
+	if err != nil {
+		r.clearWarmLocked()
+		return fmt.Errorf("無法建立錄影檔：%w", err)
+	}
+	r.enc = r.newRecordEncoder(r.warmEnc, writer)
+	r.writer = writer
+	r.picW, r.picH = r.warmW, r.warmH
+	r.base = time.Time{}
+	r.lastVideoTS = 0
+	r.lastAudioTS = 0
+	r.startTickerLocked()
+	r.warmEnc, r.warmCfg = nil, nil
+	r.clearWarmLocked()
+	r.log.Printf("record: adopted the pre-opened encoder (%dx%d)", r.picW, r.picH)
+	return nil
+}
+
+// closeWarmEncoderLocked closes the warm encoder and invalidates an open in
+// flight, keeping the pre-open request for the next picture. The caller holds
+// r.mu.
+func (r *screenRecorder) closeWarmEncoderLocked() {
+	r.warmGen++
+	r.warmOpening = false
+	r.warmCfg = nil
+	r.warmW, r.warmH, r.warmFormat = 0, 0, 0
+	if r.warmEnc != nil {
+		r.warmEnc.Close()
+		r.warmEnc = nil
+	}
+}
+
+// clearWarmLocked drops the warm encoder and the pre-open request. The caller
+// holds r.mu.
+func (r *screenRecorder) clearWarmLocked() {
+	r.closeWarmEncoderLocked()
+	r.warmWant = false
+	r.warmTried = false
+}
+
+// waitWarmEncoder blocks until the background pre-open of the idle encoder
+// finishes. Tests use it; the frame path never waits.
+func (r *screenRecorder) waitWarmEncoder() {
+	for {
+		r.mu.Lock()
+		opening := r.warmOpening
+		done := r.warmDone
+		r.mu.Unlock()
+		if !opening || done == nil {
+			return
+		}
+		<-done
+	}
+}
+
 // WriteAudio feeds decoded 48 kHz stereo PCM (interleaved signed 16-bit).
 // AirPlay and Android both deliver this format to the speaker; tapping it
 // here keeps the soundtrack in the file even while the PC is muted.
@@ -816,6 +1042,10 @@ func (r *screenRecorder) StopSource(source, note string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.streamSource == source {
+		r.streamSource = ""
+		r.clearWarmLocked()
+	}
 	if !r.active.Load() || r.source != source {
 		return
 	}
@@ -850,12 +1080,17 @@ func (r *screenRecorder) ResetStream() {
 	}
 	r.streamSPS, r.streamPPS, r.streamCfg = nil, nil, nil
 	r.streamPictures = 0
+	r.streamSource = ""
+	r.clearWarmLocked()
 }
 
 // Close finalizes an active recording during orderly process shutdown and
 // waits for an MP4 conversion already under way so the file is complete.
 func (r *screenRecorder) Close() {
 	r.StopAuto("")
+	r.mu.Lock()
+	r.clearWarmLocked()
+	r.mu.Unlock()
 	r.convertWG.Wait()
 }
 
@@ -933,6 +1168,9 @@ func (r *screenRecorder) stopLocked(note string) {
 	r.cfg = nil
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
+	// A stream that stays live after a recording ends pre-opens the encoder
+	// again for the next recording.
+	r.clearWarmLocked()
 
 	if savedPath != "" && format == recordFormatMP4 {
 		r.converting = true

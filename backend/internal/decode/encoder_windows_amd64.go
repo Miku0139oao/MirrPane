@@ -112,7 +112,10 @@ type encoderOpenKey struct {
 var encoderOpen struct {
 	mu    sync.Mutex
 	known map[encoderOpenKey]encoderAttempt
-	live  int
+	// hwFailed records, per picture format, that a hardware attempt failed
+	// and the open fell back to the software encoder.
+	hwFailed map[int32]bool
+	live     int
 }
 
 // encoderAttempts lists the ways to open the encoder for key in the order to
@@ -139,6 +142,16 @@ func encoderAttempts(key encoderOpenKey) (attempts []encoderAttempt, cached bool
 		return append(out, hw...), false
 	}
 	return all, false
+}
+
+// H264HardwareEncoderUnavailable reports whether a hardware encoder open for
+// format already failed in this process and fell back to the software one. It
+// is a hint for callers that only want to keep a hardware encoder warm (see
+// Hardware): they can skip an open that would only produce a software encoder.
+func H264HardwareEncoderUnavailable(format int32) bool {
+	encoderOpen.mu.Lock()
+	defer encoderOpen.mu.Unlock()
+	return encoderOpen.hwFailed[format]
 }
 
 // H264EncoderAvailable reports whether the loaded FFmpeg runtime carries the
@@ -204,8 +217,17 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 			e.hardware = a.hardware
 			e.counted = true
 			encoderOpen.known[key] = a
+			if a.hardware {
+				delete(encoderOpen.hwFailed, opts.Format)
+			}
 			encoderOpen.live++
 			break
+		}
+		if a.hardware {
+			if encoderOpen.hwFailed == nil {
+				encoderOpen.hwFailed = make(map[int32]bool)
+			}
+			encoderOpen.hwFailed[opts.Format] = true
 		}
 		lastErr = err
 		if i == 0 && cached && encoderOpen.live > 0 {

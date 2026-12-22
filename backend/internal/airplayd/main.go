@@ -125,6 +125,7 @@ func (w *receiverWiring) handleState(s receiver.Status, reason string) {
 		w.live.SourceEnded(recordSourceAirPlay)
 	} else {
 		w.live.SetSource(recordSourceAirPlay, reason == "audio", true)
+		w.recorder.SetSource(recordSourceAirPlay)
 	}
 	w.state.set(s, reason)
 	log.Printf("state: %v (%s)", s, reason)

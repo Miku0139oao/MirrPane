@@ -983,6 +983,139 @@ func TestScreenRecorderAirPlayMidStreamEncodes(t *testing.T) {
 	}
 }
 
+// An AirPlay stream past its opening keyframe pre-opens the hardware encoder
+// while nothing records, so a recording armed mid-stream starts at once
+// instead of waiting for the encoder's open; after the recording ends the
+// still-live stream pre-opens it again, and a source end drops it.
+func TestScreenRecorderPreopensEncoderForMidStreamRecording(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	r.SetSource(recordSourceAirPlay)
+	r.WriteVideo(fx.aus[0], true) // the stream's opening IDR: still at the keyframe
+	if r.WantsPictures() {
+		t.Fatal("the opening keyframe already requested the warm encoder")
+	}
+	r.WriteVideo(fx.aus[1], true) // past the opening keyframe
+	if !r.WantsPictures() {
+		t.Fatal("an idle AirPlay stream past its keyframe did not request the warm encoder")
+	}
+	const w, h = 160, 90
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 0))
+	r.waitWarmEncoder()
+	if r.warmEnc == nil {
+		t.Skip("no hardware H.264 encoder to keep warm")
+	}
+	if r.WantsPictures() {
+		t.Fatal("WantsPictures is true with the warm encoder open")
+	}
+
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: true})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if r.enc == nil || r.writer == nil {
+		t.Fatal("Start did not adopt the pre-opened encoder")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the adopted encoder did not create the file: %v", err)
+	}
+	if !r.WantsPictures() {
+		t.Fatal("the adopted recording does not want pictures")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 0))
+	*clock = clock.Add(20 * time.Millisecond)
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 9))
+	r.waitEncoder()
+	if st := r.Status(); !st.Active || st.Bytes == 0 {
+		t.Fatalf("active status = %+v", st)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	rec := parseRecordingFile(t, path)
+	var video int
+	for _, b := range rec.blocks {
+		if b.track == 1 {
+			video++
+		}
+	}
+	if video < 2 {
+		t.Fatalf("video blocks = %d, want the encoded pictures", video)
+	}
+
+	// The stream is still live: the next picture pre-opens the encoder again.
+	r.WriteVideo(fx.aus[2], true)
+	if !r.WantsPictures() {
+		t.Fatal("a stopped recording on a live stream did not request the warm encoder again")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 3))
+	r.waitWarmEncoder()
+	if r.warmEnc == nil {
+		t.Fatal("the warm encoder was not reopened after Stop")
+	}
+	// The stream ending drops the warm encoder.
+	r.StopSource(recordSourceAirPlay, "AirPlay 鏡像已結束")
+	if r.warmEnc != nil || r.WantsPictures() {
+		t.Fatal("StopSource kept the warm encoder")
+	}
+	r.ResetStream()
+}
+
+// A new SPS/PPS with a different picture size drops the warm encoder so the
+// next picture reopens it at the new size, and a recording started before
+// that picture does not adopt an encoder of the old size.
+func TestScreenRecorderWarmEncoderFollowsRotation(t *testing.T) {
+	if !decode.H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	r, _ := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	r.SetSource(recordSourceAirPlay)
+	r.WriteVideo(fx.aus[0], true)
+	r.WriteVideo(fx.aus[1], true)
+	if !r.WantsPictures() {
+		t.Fatal("no warm encoder requested")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	r.waitWarmEncoder()
+	if r.warmEnc == nil {
+		t.Skip("no hardware H.264 encoder to keep warm")
+	}
+	newSPS := mustHexBytes(t, "67640032acd94044012de5f0110000030001000003003c0f183196")
+	newPPS := mustHexBytes(t, "68ebe3cb22c0")
+	r.WriteVideo(packAnnexB(newSPS, newPPS), true)
+	if r.warmEnc != nil {
+		t.Fatal("the warm encoder survived a picture size change")
+	}
+	if !r.WantsPictures() {
+		t.Fatal("the warm encoder was not requested again at the new size")
+	}
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if r.enc != nil {
+		t.Fatal("Start adopted an encoder of the old picture size")
+	}
+	if !r.WantsPictures() {
+		t.Fatal("the fresh recording does not want pictures")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	r.waitEncoder()
+	if r.enc == nil {
+		t.Fatal("the fresh recording did not open its encoder")
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("a recording without encoded pictures left a file behind: %v", err)
+	}
+}
+
 // An encoding recording ends with the reason when the picture size or the
 // stream's SPS/PPS changes: one Matroska track cannot change format.
 func TestScreenRecorderEncodeStopsOnFormatChange(t *testing.T) {
