@@ -252,6 +252,8 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 
 6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0`, building and self-testing the OBS plugin (`obs-plugin\build.ps1`) first. Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary.
 
+7. **Releases**: pushing a `v<version>` tag (matching `VERSION`) triggers the Release workflow, which builds and publishes an official release. Test builds push a `v<version>-beta.<n>` tag instead (for example `v0.10.12-beta.1`, with `VERSION` holding the upcoming official version `0.10.12`): they publish as a GitHub Pre-release, never become Latest, and are never offered by the in-app update check. One `VERSION` can carry any number of `-beta.1`, `-beta.2`… tags without spending official version numbers.
+
 </details>
 
 <details>

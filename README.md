@@ -252,6 +252,8 @@ MirrPane/
 
 6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端、建置並測試 OBS 外掛（`obs-plugin\build.ps1`）後打包；Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。
 
+7. **發佈**：推送 `v<version>` 標籤（需與 `VERSION` 相同）會觸發 Release workflow，建置並發佈正式版。測試版改推送 `v<version>-beta.<n>` 標籤（例如 `v0.10.12-beta.1`，`VERSION` 保持下一個正式版號 `0.10.12`）：會發佈為 GitHub Pre-release，不會成為 Latest，正式版的更新提示也不會看到；同一個 `VERSION` 可連續發 `-beta.1`、`-beta.2`…，不佔用正式版版號。
+
 </details>
 
 <details>

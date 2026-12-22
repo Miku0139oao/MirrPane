@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to rebuild; the v<version> tag must already exist'
+        description: 'Version to rebuild, for example 0.10.12 or 0.10.12-beta.1; the v<version> tag must already exist'
         required: true
         type: string
 
@@ -47,6 +47,13 @@ jobs:
           $clean = $raw.Trim().TrimStart('v', 'V')
           if ($clean -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "invalid release version: $raw" }
           $tag = "v$clean"
+          # A prerelease tag such as v0.10.12-beta.1 publishes a GitHub
+          # pre-release and shares the upcoming version's core number with
+          # VERSION (0.10.12), so any number of betas can be cut from the same
+          # VERSION without spending official version numbers. An official tag
+          # must match VERSION exactly.
+          $core = $clean -replace '-.*$', ''
+          $prerelease = $clean -cne $core
           # workflow_dispatch may select any ref, so never trust it: resolve the
           # tag and build exactly the commit it names. A manual run can only
           # rebuild an existing tag, never manufacture a release for a branch.
@@ -61,10 +68,17 @@ jobs:
           if (@(& git status --porcelain).Count -ne 0) { throw "working tree is not clean at $tag" }
           if (-not (Test-Path -LiteralPath 'VERSION')) { throw 'VERSION file missing at the tag commit' }
           $declared = (Get-Content -LiteralPath 'VERSION' -Raw).Trim()
-          if ($clean -cne $declared) { throw "release version $clean does not match VERSION at $tag ($declared)" }
+          if ($prerelease) {
+            if ($declared -cne $core) {
+              throw "prerelease $clean must share the upcoming version in VERSION at $tag ($core); VERSION is $declared"
+            }
+          } elseif ($clean -cne $declared) {
+            throw "release version $clean does not match VERSION at $tag ($declared)"
+          }
           "version=$clean" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "commit=$commit" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prerelease=$($prerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Refuse to replace a published release
         shell: pwsh
@@ -173,19 +187,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
           RELEASE_COMMIT: ${{ steps.ver.outputs.commit }}
+          RELEASE_PRERELEASE: ${{ steps.ver.outputs.prerelease }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $tag = $env:RELEASE_TAG
+          $isPre = $env:RELEASE_PRERELEASE -ceq 'true'
+          $preFlag = $isPre.ToString().ToLowerInvariant()
           $repoApi = "repos/$env:GITHUB_REPOSITORY"
           if ((gh api "$repoApi/commits/$tag" --jq .sha) -cne $env:RELEASE_COMMIT) { throw "tag $tag moved after checkout" }
           if ($env:DRAFT_RELEASE_ID) {
             $release = gh api "$repoApi/releases/$env:DRAFT_RELEASE_ID" | ConvertFrom-Json
           } else {
-            $release = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:RELEASE_COMMIT" -f "name=鏡屏 MirrPane $tag" -F draft=true -F generate_release_notes=true | ConvertFrom-Json
+            $release = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:RELEASE_COMMIT" -f "name=鏡屏 MirrPane $tag" -F draft=true -F "prerelease=$preFlag" -F generate_release_notes=true | ConvertFrom-Json
           }
           if (-not $release.draft -or $release.tag_name -cne $tag) { throw "expected an unpublished draft for $tag" }
           $releaseApi = "$repoApi/releases/$($release.id)"
+          # A reused draft may predate the prerelease flag; make it match the tag.
+          if ($release.prerelease -ne $isPre) {
+            $release = gh api -X PATCH $releaseApi -F "prerelease=$preFlag" | ConvertFrom-Json
+          }
           $base = "MirrPane-$($tag.Substring(1))"
           $names = @(
             "$base-win64.zip",
@@ -219,5 +240,5 @@ jobs:
             if ($digest -cne $expected) { throw "draft asset $name differs from this tagged build" }
           }
           if ((gh api "$repoApi/commits/$tag" --jq .sha) -cne $env:RELEASE_COMMIT) { throw "tag $tag moved during upload" }
-          $published = gh api -X PATCH $releaseApi -F draft=false | ConvertFrom-Json
-          if ($published.draft -or $published.tag_name -cne $tag) { throw "release $tag was not published" }
+          $published = gh api -X PATCH $releaseApi -F draft=false -F "prerelease=$preFlag" | ConvertFrom-Json
+          if ($published.draft -or $published.tag_name -cne $tag -or $published.prerelease -ne $isPre) { throw "release $tag was not published" }
