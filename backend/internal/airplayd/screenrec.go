@@ -481,7 +481,8 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 func (r *screenRecorder) writerAddVideo(ts int64, keyframe bool, sample []byte) error {
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
-	return r.writer.AddVideo(ts, keyframe, sample)
+	// sample is a fresh AVCCSample buffer the caller hands over.
+	return r.writer.AddVideoOwned(ts, keyframe, sample)
 }
 
 // rememberParameterSets updates the cached stream configuration from the
@@ -591,7 +592,8 @@ func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, writer *record
 				ts = lastTS
 			}
 			lastTS = ts
-			if err := writer.AddVideo(ts, s.keyframe, s.data); err != nil {
+			// s.data is a fresh AVCCSample buffer from convertRecordPackets.
+			if err := writer.AddVideoOwned(ts, s.keyframe, s.data); err != nil {
 				return err
 			}
 		}

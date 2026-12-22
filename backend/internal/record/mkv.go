@@ -224,8 +224,20 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 
 // AddVideo queues one length-prefixed AVC sample at tsMs. timestamps must be
 // milliseconds on the recording timeline; non-increasing values are clamped.
-// keyframe marks an IDR sample so players can seek to it.
+// keyframe marks an IDR sample so players can seek to it. The sample is
+// copied, so the caller may reuse it after the call.
 func (w *Writer) AddVideo(tsMs int64, keyframe bool, sample []byte) error {
+	return w.addVideo(tsMs, keyframe, sample, true)
+}
+
+// AddVideoOwned is AddVideo for a caller that hands the sample over: the
+// writer queues the slice as is instead of copying it, so the caller must not
+// modify or reuse sample after the call.
+func (w *Writer) AddVideoOwned(tsMs int64, keyframe bool, sample []byte) error {
+	return w.addVideo(tsMs, keyframe, sample, false)
+}
+
+func (w *Writer) addVideo(tsMs int64, keyframe bool, sample []byte, copySample bool) error {
 	if w.closed {
 		return errors.New("record: writer is closed")
 	}
@@ -254,7 +266,10 @@ func (w *Writer) AddVideo(tsMs int64, keyframe bool, sample []byte) error {
 		w.lastVideoTS = tsMs
 		w.lastVideoDur = 33
 	}
-	data := append([]byte(nil), sample...)
+	data := sample
+	if copySample {
+		data = append([]byte(nil), sample...)
+	}
 	w.pending = append(w.pending, block{ts: tsMs, track: 1, key: keyframe, data: data})
 	if tsMs > w.maxSeen {
 		w.maxSeen = tsMs
@@ -377,7 +392,11 @@ func (w *Writer) flushPending(limit int64) {
 func (w *Writer) startCluster(ts int64) {
 	w.clusterActive = true
 	w.clusterTS = ts
-	w.clusterBuf = w.clusterBuf[:0]
+	// The cluster element is built in place: ID, eight-byte size placeholder
+	// (patched when the cluster is flushed) and its Timestamp element.
+	w.clusterBuf = append(w.clusterBuf[:0], idCluster...)
+	w.clusterBuf = appendSize8(w.clusterBuf, 0)
+	w.clusterBuf = appendUint(w.clusterBuf, idTimestamp, uint64(ts))
 	w.clusterRelPos = w.pos - w.segmentDataStart
 	w.clusterHasKey = false
 	w.clusterKeyTS = 0
@@ -424,10 +443,11 @@ func (w *Writer) flushCluster() {
 	if !w.clusterActive {
 		return
 	}
-	var body []byte
-	body = appendUint(body, idTimestamp, uint64(w.clusterTS))
-	body = append(body, w.clusterBuf...)
-	w.write(appendElem(nil, idCluster, body))
+	// Patch the Cluster element size into the eight-byte VINT placeholder:
+	// marker 0x01 in the top byte, then the payload size in the low 56 bits.
+	size := uint64(len(w.clusterBuf) - len(idCluster) - 8)
+	binary.BigEndian.PutUint64(w.clusterBuf[len(idCluster):len(idCluster)+8], uint64(1)<<56|size)
+	w.write(w.clusterBuf)
 	if w.clusterHasKey {
 		w.cues = append(w.cues, cue{time: w.clusterKeyTS, pos: w.clusterRelPos})
 	}

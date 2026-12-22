@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/airplayd"
+	"github.com/Miku0139oao/MirrPane/backend/internal/framefeed"
 )
 
 // Phase represents the UI state machine derived from the sidecar lifecycle and
@@ -343,7 +344,9 @@ func (s *Sidecar) emitFor(gen uint64, snap Snapshot) {
 	}
 }
 
-// Start launches the receiver child and starts polling /api/state every 350ms.
+// Start launches the receiver child and starts polling /api/state: every
+// 350ms while idle or live, every 50ms while a connection is in progress, and
+// immediately when the receiver publishes a frame or the UI triggers a poll.
 func (s *Sidecar) Start() {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -590,7 +593,7 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 	}
 }
 
-func signalPoll(ch chan struct{}) {
+func signalPoll(ch chan<- struct{}) {
 	if ch == nil {
 		return
 	}
@@ -600,19 +603,103 @@ func signalPoll(ch chan struct{}) {
 	}
 }
 
-func (s *Sidecar) pollLoop(ctx context.Context, gen uint64, trigger <-chan struct{}) {
-	s.tickFor(ctx, gen)
-	ticker := time.NewTicker(350 * time.Millisecond)
-	defer ticker.Stop()
+// Poll intervals for /api/state. The live interval keeps idle CPU low; while
+// the receiver reports a connection in progress the poll runs faster so the
+// switch to the live screen is not delayed by a full interval.
+const (
+	pollInterval           = 350 * time.Millisecond
+	pollIntervalConnecting = 50 * time.Millisecond
+	frameWatchRetry        = 100 * time.Millisecond
+)
 
+func (s *Sidecar) pollLoop(ctx context.Context, gen uint64, trigger chan struct{}) {
+	var watchCancel context.CancelFunc
+	stopWatch := func() {
+		if watchCancel != nil {
+			watchCancel()
+			watchCancel = nil
+		}
+	}
+	defer stopWatch()
+	// A frame-arrival watcher wakes the poll as soon as the receiver publishes
+	// a picture, so the first frame of a session is noticed within a
+	// millisecond instead of at the next periodic poll. It runs only while the
+	// receiver is not live: once live, every frame would otherwise trigger a
+	// poll.
+	apply := func(delay time.Duration, live bool) time.Duration {
+		if live || s.mapping == "" {
+			stopWatch()
+		} else if watchCancel == nil {
+			var wctx context.Context
+			wctx, watchCancel = context.WithCancel(ctx)
+			go s.watchFrames(wctx, gen, trigger)
+		}
+		return delay
+	}
+	delay, live := s.tickFor(ctx, gen)
+	timer := time.NewTimer(apply(delay, live))
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			s.tickFor(ctx, gen)
+		case <-timer.C:
+			delay, live = s.tickFor(ctx, gen)
+			timer.Reset(apply(delay, live))
 		case <-trigger:
-			s.tickFor(ctx, gen)
+			delay, live = s.tickFor(ctx, gen)
+			delay = apply(delay, live)
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(delay)
+		}
+	}
+}
+
+// watchFrames waits on the shared-memory frame wake event and triggers a
+// state poll whenever the receiver publishes a picture. It runs until its
+// context is cancelled (the receiver turned live, or the launch ended).
+func (s *Sidecar) watchFrames(ctx context.Context, gen uint64, trigger chan<- struct{}) {
+	name := s.mapping
+	if name == "" {
+		name = framefeed.DefaultMappingName
+	}
+	var reader *framefeed.Reader
+	defer func() {
+		if reader != nil {
+			_ = reader.Close()
+		}
+	}()
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if reader == nil {
+			r, err := framefeed.Open(name)
+			if err != nil {
+				// The receiver creates the section during startup; retry until
+				// it exists or the watcher is stopped.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(frameWatchRetry):
+				}
+				continue
+			}
+			reader = r
+		}
+		if reader.Wait(500 * time.Millisecond) {
+			s.mu.Lock()
+			current := !s.stopped && !s.closed && s.gen == gen
+			s.mu.Unlock()
+			if !current {
+				return
+			}
+			signalPoll(trigger)
 		}
 	}
 }
@@ -636,48 +723,50 @@ func (s *Sidecar) tick(ctx context.Context) {
 	s.tickFor(ctx, gen)
 }
 
-func (s *Sidecar) tickFor(ctx context.Context, gen uint64) {
+// tickFor polls the current launch once and reports the delay before the next
+// poll and whether the receiver is live.
+func (s *Sidecar) tickFor(ctx context.Context, gen uint64) (time.Duration, bool) {
 	s.mu.Lock()
 	live := !s.stopped && !s.closed && s.gen == gen
 	baseURL := s.baseURL
 	s.mu.Unlock()
 	if !live {
-		return
+		return pollInterval, false
 	}
 	if baseURL == "" {
 		// The child has not announced its API yet. Keep the startup deadline
 		// running instead of polling a port we do not know.
 		s.handlePollError(gen)
-		return
+		return pollInterval, false
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/state", nil)
 	if err != nil {
-		return
+		return pollInterval, false
 	}
 	resp, err := s.pollClient.Do(req)
 	if err != nil {
 		s.handlePollError(gen)
-		return
+		return pollInterval, false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		s.handlePollError(gen)
-		return
+		return pollInterval, false
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		s.handlePollError(gen)
-		return
+		return pollInterval, false
 	}
 
 	state := defaultReceiverState()
 	if err := json.Unmarshal(body, &state); err != nil {
 		s.handlePollError(gen)
-		return
+		return pollInterval, false
 	}
 
 	s.mu.Lock()
@@ -694,13 +783,15 @@ func (s *Sidecar) tickFor(ctx context.Context, gen uint64) {
 	}
 	s.mu.Unlock()
 	if !live {
-		return
+		return pollInterval, false
 	}
 
-	s.emitFor(gen, Snapshot{
-		Phase: phaseFromStatus(state.Status),
-		State: &state,
-	})
+	phase := phaseFromStatus(state.Status)
+	s.emitFor(gen, Snapshot{Phase: phase, State: &state})
+	if phase == PhaseConnecting {
+		return pollIntervalConnecting, false
+	}
+	return pollInterval, phase == PhaseLive
 }
 
 // FetchArtwork downloads the current track's cover picture from the receiver.

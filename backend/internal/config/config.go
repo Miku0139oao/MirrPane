@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -258,7 +259,7 @@ func WritePrivateFile(path string, data []byte) error {
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return fmt.Errorf("config: write %s: %w", tmpName, err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
+	if err := renameReplace(tmpName, path); err != nil {
 		return fmt.Errorf("config: rename %s: %w", path, err)
 	}
 	cleanup = false
@@ -269,6 +270,25 @@ func WritePrivateFile(path string, data []byte) error {
 		return fmt.Errorf("config: restrict %s: %w", path, err)
 	}
 	return nil
+}
+
+// renameReplace renames tmp over path, retrying briefly when the target is
+// momentarily held open by another reader (on Windows an open handle or a
+// scanner makes MoveFileEx fail with access denied). A short retry keeps a
+// preference save from being lost to a transient reader.
+func renameReplace(tmp, path string) error {
+	delay := 2 * time.Millisecond
+	var err error
+	for attempt := 0; attempt < 6; attempt++ {
+		if err = os.Rename(tmp, path); err == nil {
+			return nil
+		}
+		if attempt < 5 {
+			time.Sleep(delay)
+			delay *= 2
+		}
+	}
+	return err
 }
 
 // Seed decodes the stored 32-byte Ed25519 seed.
