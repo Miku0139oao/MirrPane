@@ -193,7 +193,12 @@ try {
             # builds, as `mygo build` release mode does: F12 and Ctrl+Shift+I
             # no longer open a developer panel for end users. Development
             # builds (`go build` without tags) keep it.
-            go build -trimpath -tags mygo_noinspector -ldflags "-s -w -H windowsgui -X main.appVersion=$Version" -o $uiExe ./cmd/mirrpane
+            # nethttpomithttp2 leaves net/http's bundled HTTP/2 client and
+            # server out of the binary. Nothing here speaks HTTP/2: the local
+            # API and live stream are plain HTTP/1.1 on loopback, and HTTPS
+            # clients fall back to HTTP/1.1. It saves about 0.6 MB of exe
+            # (about 0.45 MB compressed in the zip).
+            go build -trimpath -tags "mygo_noinspector nethttpomithttp2" -ldflags "-s -w -H windowsgui -X main.appVersion=$Version" -o $uiExe ./cmd/mirrpane
             if ($LASTEXITCODE -ne 0) { throw 'MirrPane build failed' }
         }
         finally {
@@ -348,7 +353,9 @@ MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
     # replaced until every piece exists, so a failure here leaves the previous
     # complete output set untouched.
     $tempZip = Join-Path $stagingParent ("MirrPane-$Version-win64-{0}.zip" -f [guid]::NewGuid().ToString('N'))
-    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $tempZip -CompressionLevel Optimal
+    # SmallestSize is deflate level 9 (Compress-Archive's Optimal stops at
+    # level 6), which saves about 0.2 MB on MirrPane.exe alone.
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $tempZip, [IO.Compression.CompressionLevel]::SmallestSize, $false)
     $hash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
     $zipSize = (Get-Item -LiteralPath $tempZip).Length / 1MB
     $tempSha = Join-Path $stagingParent ("MirrPane-$Version-win64-{0}.sha256" -f [guid]::NewGuid().ToString('N'))
