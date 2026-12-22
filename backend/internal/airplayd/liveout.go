@@ -1126,6 +1126,7 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 	if cfgTag == nil || videoTag == nil {
 		return // payload does not fit a 24-bit FLV tag size
 	}
+	sent := false
 	for sub := range o.subs {
 		if sub.encoded != encoded {
 			continue
@@ -1161,9 +1162,14 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 		if o.sendToLocked(sub, videoTag) {
 			sub.burstFrames++
 			o.videoStarted = true
+			sent = true
 		}
 	}
-	if o.videoStarted {
+	// Audio only advances with a picture that reached a subscriber of this
+	// stream kind: a source frame that was skipped because every consumer
+	// receives the re-encoded stream must not move the audio timeline (or
+	// emit audio tags the encoder's packets do not account for).
+	if sent {
 		o.audioTickLocked(ts)
 	}
 	if o.source == recordSourceAndroid && !o.audioOnly && !o.encode {

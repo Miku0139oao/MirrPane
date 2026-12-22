@@ -892,6 +892,34 @@ func TestLiveOutputMidStreamEncode(t *testing.T) {
 	}
 }
 
+// A source frame that reaches no consumer because every consumer of an
+// AirPlay tap receives the re-encoded stream must not move the audio timeline:
+// the audio track follows the encoder's picture timestamps, and a source frame
+// that was skipped must not emit audio tags on its own.
+func TestLiveOutputPassthroughFrameSkippedWhileEncodingDoesNotTickAudio(t *testing.T) {
+	live, clock, _ := newTestLiveOutputWithFakeEncoder(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[1], true) // past the opening keyframe
+	sub, _ := live.addSub()
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // opens the encoder
+	live.waitEncoder()
+	clock.advance(29 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 7))
+	live.waitEncoder()
+	expectMetadata(t, takeLiveTag(t, sub), true, true)
+	if cfgTag := takeLiveTag(t, sub); cfgTag.typ != 9 || cfgTag.data[1] != 0 {
+		t.Fatalf("first encoder tag is not an AVC sequence header: % x", cfgTag.data[:5])
+	}
+	expectVideoTag(t, takeVideoTag(t, sub), 29, true)
+
+	// A source frame well past the keyframe: the subscriber is on the
+	// re-encoded stream, so it receives neither the frame nor an audio tick.
+	clock.advance(50 * time.Millisecond)
+	live.WriteVideo(fx.aus[0], true)
+	expectNoLiveTag(t, sub)
+}
+
 // A consumer that stops reading is dropped at the queue boundary, exactly
 // when one more tag than liveSubscriberBuffer is queued; a second consumer
 // that keeps reading is unaffected and the tap stays active for it.
