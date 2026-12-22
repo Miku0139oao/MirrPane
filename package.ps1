@@ -73,7 +73,10 @@ if ($SkipBuild) {
 
 function Get-RunningUnder([string]$Directory) {
     # Matches processes whose executable lives anywhere below $Directory, so a
-    # running UI and its self-re-executed receiver both protect the folder.
+    # running UI and its self-re-executed receiver both protect the folder, and
+    # processes that merely loaded a DLL from it: the DirectShow virtual camera
+    # DLL is registered inside the install folder, so whichever app has the
+    # camera open (a streaming program, ffmpeg, ...) holds a file there.
     $prefix = [IO.Path]::GetFullPath($Directory).TrimEnd('\', '/') + '\'
     $cimPaths = @{}
     try {
@@ -86,9 +89,22 @@ function Get-RunningUnder([string]$Directory) {
         $path = $null
         try { $path = $process.Path } catch { }
         if (-not $path) { $path = $cimPaths[[int]$process.Id] }
-        if (-not $path) { continue }
-        try { $resolved = [IO.Path]::GetFullPath($path) } catch { continue }
-        if ($resolved.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $hits += $process }
+        $inUse = $false
+        if ($path) {
+            try { $resolved = [IO.Path]::GetFullPath($path) } catch { $resolved = $null }
+            if ($resolved -and $resolved.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $inUse = $true }
+        }
+        if (-not $inUse) {
+            try {
+                foreach ($module in @($process.Modules)) {
+                    if ($module.FileName -and $module.FileName.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                        $inUse = $true
+                        break
+                    }
+                }
+            } catch { }
+        }
+        if ($inUse) { $hits += $process }
     }
     return $hits
 }
@@ -98,7 +114,7 @@ function Assert-NoRunningInstall([string]$Directory) {
     $running = @(Get-RunningUnder $Directory)
     if ($running.Count -gt 0) {
         $names = ($running | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', '
-        throw "refusing to replace $Directory while it is in use by $names; stop the app or package a different -Version"
+        throw "refusing to replace $Directory while it is in use by $names; stop the app and any app using the virtual camera (such as a streaming program), or package a different -Version"
     }
 }
 
@@ -498,7 +514,12 @@ MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
             Write-Warning "kept the previous installation, including its user files, at $stageBackup"
         }
         else {
-            Remove-Item -LiteralPath $stageBackup -Recurse -Force
+            try {
+                Remove-Item -LiteralPath $stageBackup -Recurse -Force
+            }
+            catch {
+                Write-Warning "could not remove the previous installation at $stageBackup ($($_.Exception.Message)); an app using the virtual camera (for example a streaming program) may still have its DLL loaded. Close it and delete that folder."
+            }
         }
     }
 
