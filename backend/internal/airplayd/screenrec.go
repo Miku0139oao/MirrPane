@@ -128,6 +128,8 @@ type screenRecorder struct {
 	// audioPCM is the little-endian PCM scratch buffer WriteAudio fills from
 	// the samples; the writer copies them, so it is reused under mu.
 	audioPCM []byte
+	// nals is the SplitAnnexBInto scratch for WriteVideo, reused under mu.
+	nals [][]byte
 	// wmu serializes access to the record.Writer. Most writer calls already
 	// hold mu; the encoder worker writes video samples under wmu alone, so
 	// stopLocked can wait for the worker while holding mu without deadlocking.
@@ -398,8 +400,10 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	nals := record.SplitAnnexB(data)
-	sps, pps := record.ExtractParameterSets(nals)
+	// The header scan reads only the parameter sets and the first coded
+	// slice: an inactive tap (or one waiting for its first IDR) never walks
+	// the slice body.
+	sps, pps, picture, keyframe := record.ScanAnnexBHead(data)
 	if len(sps) > 0 || len(pps) > 0 {
 		changed := r.rememberParameterSets(sps, pps)
 		if r.active.Load() && !r.audioOnly {
@@ -417,7 +421,6 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 			}
 		}
 	}
-	picture, keyframe := accessUnitFlags(nals)
 	if picture && r.streamPictures < 1<<30 {
 		r.streamPictures++
 	}
@@ -433,7 +436,10 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 	if r.writer == nil && (!keyframe || r.cfg == nil) {
 		return // wait for an IDR with a complete decoder configuration
 	}
-	// Only a unit that is actually written is repacked into an AVC sample.
+	// Only a unit that is actually written is split into NAL units and
+	// repacked into an AVC sample.
+	nals := record.SplitAnnexBInto(r.nals, data)
+	r.nals = nals
 	sample, _, has := record.AVCCSample(nals)
 	if !has || len(sample) == 0 {
 		return

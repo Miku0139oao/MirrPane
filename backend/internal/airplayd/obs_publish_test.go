@@ -180,11 +180,12 @@ func TestFrameSinkPublishesGPUSlotToOBSPlugin(t *testing.T) {
 	defer sink.Close()
 
 	// First picture: the UI gate's immediate probe is published to both
-	// sections, and a CPU frame cannot also be a GPU slot.
+	// sections. With D3D11VA the OBS plugin takes the GPU zero-copy path
+	// while the UI section receives NV12 planes from the same decoded
+	// picture; without it both sections get CPU pictures.
 	var idr []byte
 	for _, u := range units {
-		sink.Handle(&mirror.Frame{Valid: true, Data: u})
-		if _, ok := consumer.Latest(); ok {
+		if sink.Handle(&mirror.Frame{Valid: true, Data: u}) {
 			idr = u
 			break
 		}
@@ -192,15 +193,26 @@ func TestFrameSinkPublishesGPUSlotToOBSPlugin(t *testing.T) {
 	if idr == nil {
 		t.Fatal("fixture produced no picture")
 	}
-	if _, format, ok := obsPub.LatestSlot(); !ok || format != obsfeed.FormatRGBA {
-		t.Fatalf("shared first picture: ok=%v format=%d, want RGBA", ok, format)
+	_, format, ok := obsPub.LatestSlot()
+	if !ok {
+		t.Fatal("shared first picture missing from the OBS section")
+	}
+	if dec.Hardware() {
+		if format != obsfeed.FormatDXGIBGRA {
+			t.Fatalf("shared first picture: format=%d, want GPU slot while the UI is live", format)
+		}
+		if pic, uiOK := uiPub.Latest(); !uiOK || pic.Format != frames.FormatNV12 {
+			t.Fatalf("UI section with OBS GPU slot: ok=%v format=%d, want NV12", uiOK, pic.Format)
+		}
+	} else if format != obsfeed.FormatRGBA {
+		t.Fatalf("shared first picture: format=%d, want RGBA", format)
 	}
 
 	// Second picture: the UI gate holds off, so the OBS plugin alone gets it.
 	if !sink.Handle(&mirror.Frame{Valid: true, Data: idr}) {
 		t.Fatal("second picture was not produced")
 	}
-	_, format, ok := obsPub.LatestSlot()
+	_, format, ok = obsPub.LatestSlot()
 	if !ok {
 		t.Fatal("second picture missing from the OBS section")
 	}

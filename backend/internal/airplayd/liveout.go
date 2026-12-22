@@ -86,6 +86,8 @@ type liveOutput struct {
 	// so a passthrough stream keeps its SPS/PPS across rotation.
 	streamSPS, streamPPS [][]byte
 	streamCfg            *record.VideoConfig
+	// nals is the SplitAnnexBInto scratch for WriteVideo, reused under mu.
+	nals [][]byte
 	// streamPictures counts picture access units since the last stream reset:
 	// picture 1 is the stream's opening keyframe. Once past it, an AirPlay tap
 	// must encode decoded pictures for a consumer that still waits for its
@@ -745,15 +747,15 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 		return
 	}
 	o.expireWarmLocked()
-	nals := record.SplitAnnexB(data)
-	picture, keyframe := accessUnitFlags(nals)
+	// The header scan reads only the parameter sets and the first coded
+	// slice, so a tap with no subscriber does not walk the slice body.
+	sps, pps, picture, keyframe := record.ScanAnnexBHead(data)
 	if picture && o.streamPictures < 1<<30 {
 		o.streamPictures++
 	}
 	// Parameter sets are cached even while nobody is watching: an AirPlay tap
 	// that has to fall back to passthrough (no H.264 encoder available) needs
 	// the stream configuration the moment a consumer connects.
-	sps, pps := record.ExtractParameterSets(nals)
 	if len(sps) > 0 || len(pps) > 0 {
 		o.rememberParameterSetsLocked(sps, pps)
 	}
@@ -762,6 +764,8 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	// copies of it (see broadcastOpeningLocked).
 	opening := o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures == 1
 	if opening && keyframe && picture && o.streamCfg != nil {
+		nals := record.SplitAnnexBInto(o.nals, data)
+		o.nals = nals
 		if sample, key, has := record.AVCCSample(nals); key && has && len(sample) > 0 {
 			o.openingSample = sample
 		}
@@ -784,6 +788,8 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 		o.broadcastOpeningLocked(ts, o.openingSample, cfg)
 		return
 	}
+	nals := record.SplitAnnexBInto(o.nals, data)
+	o.nals = nals
 	o.broadcastVideoLocked(ts, keyframe, nals, cfg, false)
 }
 

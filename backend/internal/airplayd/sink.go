@@ -298,22 +298,27 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	}
 	// OBS plugin GPU zero-copy: the plugin accepts DXGI shared textures and
 	// D3D11VA is active, so convert NV12 straight into a shared BGRA texture
-	// the plugin samples with no CPU copy. Only when the UI section is not
-	// also being written this frame: one decoded picture fills one GPU pool
-	// slot. The OBS ring uses its own pool range (GPURingSlots..2*GPURingSlots)
-	// so the UI ring's CPU fallbacks never release a texture this ring still
-	// advertises.
-	if obsClaim != nil && uiClaim == nil && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
+	// the plugin samples with no CPU copy. The decoded picture stays available
+	// for the UI download below, so the plugin keeps the GPU path while the
+	// MirrPane window is visible too. The OBS ring uses its own pool range
+	// (GPURingSlots..2*GPURingSlots) so the UI ring's CPU fallbacks never
+	// release a texture this ring still advertises.
+	obsGPURendered := false
+	if obsClaim != nil && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
 		surf, gpuErr := s.dec.RenderFrameGPU(obsGPUSlot(obsClaim.Index()))
 		if gpuErr == nil {
 			obsClaim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
+			obsGPURendered = true
 			s.zeroCopy = true
-			s.countPicture(width, height)
-			s.refreshMode(true)
-			s.metrics.record(decodeTime, surf.Timings, s.obs.LastPublishNanos())
-			return true
+			if uiClaim == nil {
+				s.countPicture(width, height)
+				s.refreshMode(true)
+				s.metrics.record(decodeTime, surf.Timings, s.obs.LastPublishNanos())
+				return true
+			}
+		} else {
+			s.errRate.printf("video: obs gpu zero-copy unavailable (%v); falling back to CPU readback", gpuErr)
 		}
-		s.errRate.printf("video: obs gpu zero-copy unavailable (%v); falling back to CPU readback", gpuErr)
 	}
 	// CPU readback. The UI slot carries NV12 planes, which the UI's GPU
 	// renderer converts to RGB while sampling: the download copies the
@@ -329,15 +334,20 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	}
 	if err != nil {
 		uiClaim.Cancel()
-		obsClaim.Cancel()
+		obsClaim.Cancel() // no-op when the OBS slot was already committed as GPU
 		if uiLive {
 			s.gate.Published(false)
 		}
 		s.errRate.printf("video: convert: %v", err)
 		s.refreshMode(true)
+		if obsGPURendered {
+			// The OBS plugin already received this picture as a GPU slot.
+			s.countPicture(width, height)
+			return true
+		}
 		return false
 	}
-	if uiClaim != nil && obsClaim != nil {
+	if uiClaim != nil && obsClaim != nil && !obsGPURendered {
 		if _, convErr := s.dec.NV12ToRGBA(uiClaim.Pixels(), uiClaim.UV(), width, height,
 			uiClaim.Stride(), uiClaim.Stride(), color, obsClaim.Pixels(), obsClaim.Stride()); convErr != nil {
 			uiClaim.Cancel()
@@ -352,7 +362,7 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		s.dec.ReleaseGPUSlot(uiClaim.Index())
 		uiClaim.CommitNV12(color)
 	}
-	if obsClaim != nil {
+	if obsClaim != nil && !obsGPURendered {
 		// The CPU picture replaces whatever GPU pool texture this ring's slot
 		// index held (an OBS plugin holding the shared texture keeps its own
 		// reference).

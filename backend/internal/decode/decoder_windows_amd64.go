@@ -82,6 +82,13 @@ type Decoder struct {
 	gpu           *d3d11Pool
 	gpuRetryAt    time.Time
 	gpuRetryDelay time.Duration
+
+	packets packetPool
+	// download copies D3D11VA NV12 surfaces straight into the destination
+	// planes; directOff disables it after a failure so the FFmpeg transfer
+	// path takes over until the decoder is rebuilt.
+	download  d3d11Downloader
+	directOff bool
 }
 
 func NewDecoder() (*Decoder, error) {
@@ -94,6 +101,7 @@ func NewDecoderWithOptions(opts Options) (*Decoder, error) {
 		return nil, err
 	}
 	d := &Decoder{ff: f, options: opts, hardwareFormat: pixelNone, health: newHWFailureTracker()}
+	d.packets.ff = f
 	if !opts.PreferHardware {
 		d.reason = "hardware decoding not requested"
 		d.health.forceSoftware()
@@ -283,7 +291,10 @@ func (d *Decoder) RenderFrameGPU(slotIndex int) (GPUSurface, error) {
 	}
 	d.gpuRetryAt = time.Time{}
 	d.gpuRetryDelay = 0
-	d.frameReady = false
+	// The picture stays available for a following CPU download: the sink
+	// publishes the same decoded picture to the OBS plugin as a GPU shared
+	// texture and to the UI window as NV12 planes. The next access unit or a
+	// download consumes it.
 	d.health.success()
 	return surf, nil
 }
@@ -321,8 +332,12 @@ func (d *Decoder) receiveAccessUnit(data []byte) error {
 		primed := make([]byte, 0, len(d.params)+len(data))
 		data = append(append(primed, d.params...), data...)
 	}
-	if err := d.ff.packet(d.packet, data); err != nil {
+	if used, err := d.packets.fill(d.packet, data); err != nil {
 		return err
+	} else if !used {
+		if err := d.ff.packet(d.packet, data); err != nil {
+			return err
+		}
 	}
 	ret := d.ff.sendPacket(d.ctx, d.packet)
 	d.ff.packetUnref(d.packet)
@@ -459,12 +474,7 @@ func (d *Decoder) CopyNV12To(y, uv []byte, yStride, uvStride int) (DecodeTimings
 
 func (d *Decoder) copyNV12To(y, uv []byte, yStride, uvStride int) (DecodeTimings, yuv.Color, error) {
 	var timings DecodeTimings
-	src, transferNanos, err := d.systemFrame()
-	timings.TransferNanos = transferNanos
-	if err != nil {
-		return timings, 0, err
-	}
-	w, h := int(src.Width), int(src.Height)
+	w, h := int(d.frame.Width), int(d.frame.Height)
 	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
 		return timings, 0, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
 	}
@@ -483,6 +493,48 @@ func (d *Decoder) copyNV12To(y, uv []byte, yStride, uvStride int) (DecodeTimings
 	}
 	matrix, full := d.colorConversion()
 	color := nv12ColorOf(matrix, full != 0)
+	// A D3D11VA picture that was not already downloaded for an encoder is
+	// copied straight from a staging texture into the destination planes: one
+	// GPU copy and one row copy, with no intermediate AVFrame. If the direct
+	// path is unavailable (other pixel format, driver refusal), the FFmpeg
+	// transfer below takes over for the rest of this decoder's life.
+	if d.hardwareFormat != pixelNone && d.frame.Format == d.hardwareFormat && !d.downloaded && !d.directOff {
+		transfer, convert, derr := d.download.downloadNV12(d3d11Picture{
+			texture:    (*comObject)(unsafe.Pointer(d.frame.Data[0])),
+			arraySlice: *(*uintptr)(unsafe.Pointer(&d.frame.Data[1])),
+			width:      int32(w),
+			height:     int32(h),
+		}, y, uv, yStride, uvStride)
+		if derr == nil {
+			timings.TransferNanos = transfer
+			timings.ConvertNanos = convert
+			return timings, color, nil
+		}
+		d.directOff = true
+		log.Printf("decode: direct D3D11 download unavailable (%v); using FFmpeg transfer", derr)
+	}
+	src, transferNanos, err := d.systemFrame()
+	timings.TransferNanos = transferNanos
+	if err != nil {
+		return timings, 0, err
+	}
+	w, h = int(src.Width), int(src.Height)
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return timings, 0, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	}
+	cw, ch = (w+1)/2, (h+1)/2
+	if yStride < w {
+		return timings, 0, fmt.Errorf("%w: luma stride %d shorter than a row (%d)", errShortDestination, yStride, w)
+	}
+	if uvStride < 2*cw || uvStride%2 != 0 {
+		return timings, 0, fmt.Errorf("%w: chroma stride %d cannot hold a row of %d bytes", errShortDestination, uvStride, 2*cw)
+	}
+	if len(y) < yStride*h {
+		return timings, 0, fmt.Errorf("%w: luma buffer is %d bytes, need %d", errShortDestination, len(y), yStride*h)
+	}
+	if len(uv) < uvStride*ch {
+		return timings, 0, fmt.Errorf("%w: chroma buffer is %d bytes, need %d", errShortDestination, len(uv), uvStride*ch)
+	}
 	convertStart := qpcNow()
 	switch src.Format {
 	case pixelNV12, pixelYUV420P, pixelYUVJ420P:

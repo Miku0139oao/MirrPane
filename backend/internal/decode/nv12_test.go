@@ -68,6 +68,9 @@ func TestCopyNV12ToMatchesRGBA(t *testing.T) {
 			if timings.TransferNanos < 0 || timings.ConvertNanos < 0 {
 				t.Fatalf("negative timings: %+v", timings)
 			}
+			if hw && a.directOff {
+				t.Fatal("hardware NV12 download fell back to the FFmpeg transfer")
+			}
 			wantMatrix, wantFull := a.colorConversion()
 			if want := nv12ColorOf(wantMatrix, wantFull != 0); color != want {
 				t.Fatalf("color = %#x, want %#x", color, want)

@@ -27,7 +27,13 @@ const (
 // are removed and zero padding between NAL units is trimmed. The returned
 // slices alias data. Parameter sets are returned alongside picture data.
 func SplitAnnexB(data []byte) [][]byte {
-	nals := make([][]byte, 0, 4)
+	return SplitAnnexBInto(make([][]byte, 0, 4), data)
+}
+
+// SplitAnnexBInto is SplitAnnexB writing into dst[:0], reusing its backing
+// array so a steady stream allocates nothing. The returned slices alias data.
+func SplitAnnexBInto(dst [][]byte, data []byte) [][]byte {
+	nals := dst[:0]
 	pos := 0
 	for {
 		sc := findStartCode(data, pos)
@@ -52,6 +58,50 @@ func SplitAnnexB(data []byte) [][]byte {
 		pos = next
 	}
 	return nals
+}
+
+// ScanAnnexBHead reads only the NAL units of an Annex-B access unit up to its
+// first coded slice: the parameter sets and the picture and keyframe flags are
+// known there, because parameter sets precede the slices they configure and an
+// IDR picture contains only IDR slices. It lets a tap that will not write the
+// frame (no recording, no subscriber) skip walking the slice body. The
+// returned parameter-set slices alias data.
+func ScanAnnexBHead(data []byte) (sps, pps [][]byte, picture, keyframe bool) {
+	pos := 0
+	for {
+		sc := findStartCode(data, pos)
+		if sc < 0 {
+			return sps, pps, false, false
+		}
+		start := sc + 3
+		if start >= len(data) {
+			return sps, pps, false, false
+		}
+		t := data[start] & 0x1f
+		if t >= nalTypeSlice && t <= nalTypeIDR {
+			return sps, pps, true, t == nalTypeIDR
+		}
+		next := findStartCode(data, start)
+		end := len(data)
+		if next >= 0 {
+			end = next
+		}
+		for end > start && data[end-1] == 0 {
+			end--
+		}
+		if end > start {
+			switch t {
+			case nalTypeSPS:
+				sps = append(sps, data[start:end])
+			case nalTypePPS:
+				pps = append(pps, data[start:end])
+			}
+		}
+		if next < 0 {
+			return sps, pps, false, false
+		}
+		pos = next
+	}
 }
 
 // annexBStartCode is the three-byte start-code prefix; a four-byte start code

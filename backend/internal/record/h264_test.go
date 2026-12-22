@@ -470,3 +470,74 @@ func BenchmarkSplitAnnexB(b *testing.B) {
 		}
 	}
 }
+
+// ScanAnnexBHead must agree with SplitAnnexB + ExtractParameterSets +
+// accessUnitFlags on real access units without touching the slice body.
+func TestScanAnnexBHeadMatchesFullSplit(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("testdata", "tiny.h264"))
+	if err != nil {
+		t.Skipf("fixture missing: %v", err)
+	}
+	nals := SplitAnnexB(data)
+	sps, pps := ExtractParameterSets(nals)
+	if len(sps) == 0 || len(pps) == 0 {
+		t.Fatal("fixture has no parameter sets")
+	}
+	// Split the fixture into access units at each AUD/SPS boundary the way
+	// AVCCSample consumers see them: an IDR unit with SPS/PPS and the P units.
+	units := [][]byte{
+		append(append(append([]byte{0, 0, 0, 1, 0x09, 0xF0}, annexB(sps[0])...), annexB(pps[0])...), annexB(nals[3])...),
+		annexB(nals[4]),
+		annexB(nals[5]),
+	}
+	for i, u := range units {
+		full := SplitAnnexB(u)
+		fsps, fpps := ExtractParameterSets(full)
+		fpic, fkey := accessUnitFlagsForTest(full)
+		hsps, hpps, hpic, hkey := ScanAnnexBHead(u)
+		if len(hsps) != len(fsps) || len(hpps) != len(fpps) {
+			t.Fatalf("unit %d: head parameter sets = %d/%d, full = %d/%d", i, len(hsps), len(hpps), len(fsps), len(fpps))
+		}
+		for j := range fsps {
+			if !bytes.Equal(hsps[j], fsps[j]) {
+				t.Fatalf("unit %d: SPS %d differs", i, j)
+			}
+		}
+		for j := range fpps {
+			if !bytes.Equal(hpps[j], fpps[j]) {
+				t.Fatalf("unit %d: PPS %d differs", i, j)
+			}
+		}
+		if hpic != fpic || hkey != fkey {
+			t.Fatalf("unit %d: head flags = %v/%v, full = %v/%v", i, hpic, hkey, fpic, fkey)
+		}
+	}
+	// Non-picture units (parameter sets only) report no picture.
+	if _, _, pic, key := ScanAnnexBHead(annexB(sps[0])); pic || key {
+		t.Fatalf("parameter-set-only unit: picture=%v keyframe=%v", pic, key)
+	}
+	if _, _, pic, key := ScanAnnexBHead(nil); pic || key {
+		t.Fatal("empty unit reported a picture")
+	}
+}
+
+func annexB(nal []byte) []byte {
+	return append([]byte{0, 0, 0, 1}, nal...)
+}
+
+// accessUnitFlagsForTest mirrors airplayd's accessUnitFlags.
+func accessUnitFlagsForTest(nals [][]byte) (picture, keyframe bool) {
+	for _, nal := range nals {
+		if len(nal) == 0 {
+			continue
+		}
+		typ := nal[0] & 0x1f
+		if typ == 5 {
+			return true, true
+		}
+		if typ >= 1 && typ <= 4 {
+			picture = true
+		}
+	}
+	return picture, false
+}

@@ -91,12 +91,13 @@ const (
 	vtblDevice5CreateFence = 68
 
 	// ID3D11DeviceContext
-	vtblContextMap          = 14
-	vtblContextUnmap        = 15
-	vtblContextEnd          = 28
-	vtblContextGetData      = 29
-	vtblContextCopyResource = 47
-	vtblContextFlush        = 111
+	vtblContextMap                   = 14
+	vtblContextUnmap                 = 15
+	vtblContextEnd                   = 28
+	vtblContextGetData               = 29
+	vtblContextCopySubresourceRegion = 46
+	vtblContextCopyResource          = 47
+	vtblContextFlush                 = 111
 
 	// ID3D11DeviceContext4 (inherits ID3D11DeviceContext3)
 	vtblContext4Signal = 147
@@ -256,6 +257,20 @@ type winRect struct {
 
 var _ [16 - unsafe.Sizeof(winRect{})]byte
 var _ [unsafe.Sizeof(winRect{}) - 16]byte
+
+// d3d11Box is D3D11_BOX (six UINTs). A four-field RECT is not a valid
+// substitute: the runtime reads Bottom and Back past it.
+type d3d11Box struct {
+	Left   uint32
+	Top    uint32
+	Front  uint32
+	Right  uint32
+	Bottom uint32
+	Back   uint32
+}
+
+var _ [24 - unsafe.Sizeof(d3d11Box{})]byte
+var _ [unsafe.Sizeof(d3d11Box{}) - 24]byte
 
 type dxgiAdapterDesc struct {
 	Description           [128]uint16
@@ -1238,6 +1253,184 @@ func (p *d3d11Pool) readbackSurface(slot *d3d11SlotSurface) (Image, error) {
 		Stride: rowBytes,
 		Pixels: rgba,
 	}, nil
+}
+
+// d3d11Downloader copies D3D11VA NV12 decoder surfaces straight into NV12
+// planes through one cached staging texture: CopySubresourceRegion, Map and
+// row copies. FFmpeg's av_hwframe_transfer_data does the same GPU copy but
+// lands the picture in an intermediate AVFrame that the caller then copies
+// again, so this saves one full-picture copy per frame.
+type d3d11Downloader struct {
+	device      *comObject // addRef'd from the frame's texture
+	context     *comObject // addRef'd immediate context
+	multithread *comObject
+	staging     *comObject
+	width       uint32 // staging texture size
+	height      uint32
+}
+
+// close releases the staging texture and the device references.
+func (dl *d3d11Downloader) close() {
+	dl.staging.release()
+	dl.staging = nil
+	dl.multithread.release()
+	dl.multithread = nil
+	dl.context.release()
+	dl.context = nil
+	dl.device.release()
+	dl.device = nil
+	dl.width, dl.height = 0, 0
+}
+
+// downloadNV12 copies pic's D3D11VA NV12 texture into y and uv (NV12 planes
+// with yStride and uvStride row strides) and reports the GPU copy plus wait
+// time and the row-copy time. It writes nothing and returns an error when the
+// surface is not a D3D11 NV12 texture or the staging copy fails, so the caller
+// can fall back to FFmpeg's transfer.
+func (dl *d3d11Downloader) downloadNV12(pic d3d11Picture, y, uv []byte, yStride, uvStride int) (transferNanos, convertNanos int64, err error) {
+	if pic.texture == nil {
+		return 0, 0, errors.New("decode: missing D3D11 texture in hardware frame")
+	}
+	w, h := int(pic.width), int(pic.height)
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return 0, 0, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	}
+	srcTex := pic.texture
+	var srcDesc d3d11Texture2DDesc
+	_, _, _ = syscall.SyscallN(
+		srcTex.method(vtblTexture2DGetDesc),
+		uintptr(unsafe.Pointer(srcTex)),
+		uintptr(unsafe.Pointer(&srcDesc)),
+	)
+	if srcDesc.Format != dxgiFormatNV12 {
+		return 0, 0, fmt.Errorf("decode: D3D11 frame format %d is not NV12", srcDesc.Format)
+	}
+	if srcDesc.Width < uint32(w) || srcDesc.Height < uint32(h) {
+		return 0, 0, fmt.Errorf("decode: D3D11 texture %dx%d smaller than frame %dx%d",
+			srcDesc.Width, srcDesc.Height, w, h)
+	}
+	if pic.arraySlice >= uintptr(srcDesc.ArraySize) {
+		return 0, 0, fmt.Errorf("decode: D3D11 array slice %d >= %d", pic.arraySlice, srcDesc.ArraySize)
+	}
+
+	var dev *comObject
+	_, _, _ = syscall.SyscallN(
+		srcTex.method(vtblDeviceChildGetDevice),
+		uintptr(unsafe.Pointer(srcTex)),
+		uintptr(unsafe.Pointer(&dev)),
+	)
+	if dev == nil {
+		return 0, 0, errors.New("decode: ID3D11Texture2D::GetDevice returned nil")
+	}
+	if dev != dl.device {
+		dl.close()
+		dl.device = dev // adopted
+		var ctx *comObject
+		_, _, _ = syscall.SyscallN(
+			dev.method(vtblDeviceGetImmediateContext),
+			uintptr(unsafe.Pointer(dev)),
+			uintptr(unsafe.Pointer(&ctx)),
+		)
+		if ctx == nil {
+			dl.close()
+			return 0, 0, errors.New("decode: ID3D11Device::GetImmediateContext returned nil")
+		}
+		dl.context = ctx
+		if mt, qiErr := dev.queryInterface(&iidID3D10Multithread); qiErr == nil {
+			_, _, _ = syscall.SyscallN(mt.method(vtblMultithreadSetProtected), uintptr(unsafe.Pointer(mt)), 1)
+			dl.multithread = mt
+		}
+	} else {
+		dev.release()
+	}
+
+	if dl.staging == nil || dl.width != srcDesc.Width || dl.height != srcDesc.Height {
+		dl.staging.release()
+		dl.staging = nil
+		sdesc := d3d11Texture2DDesc{
+			Width:          srcDesc.Width,
+			Height:         srcDesc.Height,
+			MipLevels:      1,
+			ArraySize:      1,
+			Format:         dxgiFormatNV12,
+			SampleCount:    1,
+			Usage:          d3d11UsageStaging,
+			CPUAccessFlags: d3d11CPUAccessRead,
+		}
+		var staging *comObject
+		r1, _, _ := syscall.SyscallN(
+			dl.device.method(vtblDeviceCreateTexture2D),
+			uintptr(unsafe.Pointer(dl.device)),
+			uintptr(unsafe.Pointer(&sdesc)),
+			0,
+			uintptr(unsafe.Pointer(&staging)),
+		)
+		if hrFailed(r1) || staging == nil {
+			dl.width, dl.height = 0, 0
+			return 0, 0, hresultErr("CreateTexture2D(NV12 staging)", r1)
+		}
+		dl.staging = staging
+		dl.width, dl.height = srcDesc.Width, srcDesc.Height
+	}
+
+	if dl.multithread != nil {
+		runtime.LockOSThread()
+		_, _, _ = syscall.SyscallN(dl.multithread.method(vtblMultithreadEnter), uintptr(unsafe.Pointer(dl.multithread)))
+	}
+	defer func() {
+		if dl.multithread != nil {
+			_, _, _ = syscall.SyscallN(dl.multithread.method(vtblMultithreadLeave), uintptr(unsafe.Pointer(dl.multithread)))
+			runtime.UnlockOSThread()
+		}
+	}()
+
+	start := qpcNow()
+	box := d3d11Box{Left: 0, Top: 0, Front: 0, Right: uint32(w), Bottom: uint32(h), Back: 1}
+	_, _, _ = syscall.SyscallN(
+		dl.context.method(vtblContextCopySubresourceRegion),
+		uintptr(unsafe.Pointer(dl.context)),
+		uintptr(unsafe.Pointer(dl.staging)),
+		0, 0, 0, 0,
+		uintptr(unsafe.Pointer(srcTex)),
+		pic.arraySlice,
+		uintptr(unsafe.Pointer(&box)),
+	)
+	var mapped d3d11MappedSubresource
+	r1, _, _ := syscall.SyscallN(
+		dl.context.method(vtblContextMap),
+		uintptr(unsafe.Pointer(dl.context)),
+		uintptr(unsafe.Pointer(dl.staging)),
+		0,
+		uintptr(d3d11MapRead),
+		0,
+		uintptr(unsafe.Pointer(&mapped)),
+	)
+	if hrFailed(r1) || mapped.PData == nil {
+		return 0, 0, hresultErr("ID3D11DeviceContext::Map(NV12 staging)", r1)
+	}
+	defer syscall.SyscallN(
+		dl.context.method(vtblContextUnmap),
+		uintptr(unsafe.Pointer(dl.context)),
+		uintptr(unsafe.Pointer(dl.staging)),
+		0,
+	)
+	// Map returns once the GPU copy has completed: this wait is the decode
+	// completion the old transfer also paid.
+	transferNanos = qpcElapsedNanos(start)
+
+	copyStart := qpcNow()
+	pitch := int(mapped.RowPitch)
+	cw, ch := (w+1)/2, (h+1)/2
+	if pitch < w || pitch < 2*cw {
+		return transferNanos, 0, fmt.Errorf("decode: mapped NV12 pitch %d too short for %d", pitch, w)
+	}
+	copyPlane(y, yStride, unsafe.Slice((*byte)(mapped.PData), pitch*h), pitch, w, h)
+	// The chroma plane starts after RowPitch * texture height (the texture can
+	// be taller than the frame when the driver pads the surface).
+	uvBase := unsafe.Add(mapped.PData, uintptr(pitch)*uintptr(dl.height))
+	copyPlane(uv, uvStride, unsafe.Slice((*byte)(uvBase), pitch*ch), pitch, 2*cw, ch)
+	convertNanos = qpcElapsedNanos(copyStart)
+	return transferNanos, convertNanos, nil
 }
 
 func (p *d3d11Pool) close() {

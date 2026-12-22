@@ -24,6 +24,11 @@ type ffmpegAPI struct {
 	logSetLevel       func(int32)
 	strerror          func(int32, *byte, uintptr) int32
 	mallocz           func(uintptr) *byte
+	malloc            func(uintptr) *byte
+	free              func(*byte)
+	bufferCreate      func(*byte, uintptr, uintptr, uintptr, int32) uintptr
+	bufferRefCount    func(uintptr) int32
+	bufferDefaultFree uintptr // native av_buffer_default_free address for av_buffer_create
 	findDecoder       func(int32) uintptr
 	allocContext      func(uintptr) *codecContext
 	openCodec         func(*codecContext, uintptr, uintptr) int32
@@ -168,6 +173,10 @@ func openFFmpeg(dir string) (_ *ffmpegAPI, err error) {
 		{"avutil-61.dll", "av_log_set_level", &f.logSetLevel},
 		{"avutil-61.dll", "av_strerror", &f.strerror},
 		{"avutil-61.dll", "av_mallocz", &f.mallocz},
+		{"avutil-61.dll", "av_malloc", &f.malloc},
+		{"avutil-61.dll", "av_free", &f.free},
+		{"avutil-61.dll", "av_buffer_create", &f.bufferCreate},
+		{"avutil-61.dll", "av_buffer_get_ref_count", &f.bufferRefCount},
 		{"avcodec-63.dll", "avcodec_find_decoder", &f.findDecoder},
 		{"avcodec-63.dll", "avcodec_alloc_context3", &f.allocContext},
 		{"avcodec-63.dll", "avcodec_open2", &f.openCodec},
@@ -218,6 +227,12 @@ func openFFmpeg(dir string) (_ *ffmpegAPI, err error) {
 	optional("avutil-61.dll", "av_opt_set", &f.optSet)
 	optional("avutil-61.dll", "av_opt_set_int", &f.optSetInt)
 	optional("avutil-61.dll", "av_frame_get_buffer", &f.frameGetBuffer)
+	// Address of FFmpeg's default buffer free callback, passed to
+	// av_buffer_create for pooled packet buffers.
+	f.bufferDefaultFree, err = windows.GetProcAddress(libs["avutil-61.dll"], "av_buffer_default_free")
+	if err != nil {
+		return nil, fmt.Errorf("decode: av_buffer_default_free: %w", err)
+	}
 	f.logSetLevel(logError)
 	// One callback for the process, not one per connection: Windows callbacks
 	// cannot be released. Opaque holds an integer pixel-format tag, never a Go

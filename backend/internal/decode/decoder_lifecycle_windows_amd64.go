@@ -280,6 +280,11 @@ func (d *Decoder) release() {
 	if d.ctx != nil {
 		d.ff.freeContext(&d.ctx)
 	}
+	// The codec no longer holds packet references: drop the pooled buffers
+	// (FFmpeg frees each buffer when its last reference goes away).
+	d.packets.close()
+	d.download.close()
+	d.directOff = false
 	if d.device != 0 {
 		d.ff.bufferUnref(&d.device)
 	}
