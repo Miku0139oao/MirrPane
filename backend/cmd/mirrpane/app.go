@@ -1367,10 +1367,27 @@ func (a *mirrpaneApp) refreshAndroidDevices() {
 		a.androidLoading = true
 		a.androidErr = ""
 		go func() {
-			devices, err := a.sidecar.AndroidDevices()
-			// mDNS discovery feeds the wireless section; losing it only costs
-			// the auto-fill, so its error is not shown as the dialog's error.
-			services, _ := a.sidecar.AndroidMdns()
+			// Both are separate adb CLI runs (~50 ms each); run them
+			// concurrently so the list appears in about one adb spawn.
+			var (
+				devices  []AndroidDevice
+				services []AndroidMdnsService
+				err      error
+				wg       sync.WaitGroup
+			)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				devices, err = a.sidecar.AndroidDevices()
+			}()
+			go func() {
+				defer wg.Done()
+				// mDNS discovery feeds the wireless section; losing it only
+				// costs the auto-fill, so its error is not shown as the
+				// dialog's error.
+				services, _ = a.sidecar.AndroidMdns()
+			}()
+			wg.Wait()
 			msg := ""
 			if err != nil {
 				msg = err.Error()

@@ -1033,7 +1033,6 @@ func (s *Sidecar) AndroidDevices() ([]AndroidDevice, error) {
 	if err := s.requestJSON(http.MethodGet, "/api/android/devices", nil, &resp, 12*time.Second); err != nil {
 		return nil, err
 	}
-	s.triggerPoll()
 	if resp.Error != "" {
 		return resp.Devices, errors.New(resp.Error)
 	}
