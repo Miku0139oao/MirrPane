@@ -137,6 +137,24 @@ if (Test-Path -LiteralPath $scrcpyLicense -PathType Leaf) {
     $lines.Add('')
 }
 
+# The OBS plugin (obs-plugin\MirrPaneOBS.dll) is built against libobs headers
+# from OBS Studio 31.0.3, which are licensed GPL-2.0-or-later.
+$obsLicense = Join-Path $root 'obs-plugin\LICENSE-OBS.txt'
+if (Test-Path -LiteralPath $obsLicense -PathType Leaf) {
+    $lines.Add(('=' * 78))
+    $lines.Add('OBS Studio libobs headers 31.0.3 (obs-plugin\MirrPaneOBS.dll)')
+    $lines.Add(('=' * 78))
+    $lines.Add('')
+    $lines.Add('MirrPaneOBS.dll is built from the headers in obs-plugin\include\obs,')
+    $lines.Add('taken from OBS Studio 31.0.3 (https://github.com/obsproject/obs-studio),')
+    $lines.Add('licensed under the GNU General Public License version 2 or later.')
+    $lines.Add('')
+    $lines.Add('--- LICENSE-OBS.txt ---')
+    $lines.Add('')
+    $lines.Add((Get-Content -LiteralPath $obsLicense -Raw).TrimEnd())
+    $lines.Add('')
+}
+
 # The Go toolchain statically links its standard library, whose licence is not
 # part of any module directory.
 if ($goRoot) {

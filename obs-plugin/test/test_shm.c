@@ -1,0 +1,502 @@
+/*
+ * Self-test for the shared-memory reader: builds without OBS and exercises
+ * the picture claim protocol and the audio ring against a fake section laid
+ * out exactly as backend/internal/obsfeed/obsfeed.go publishes it.
+ */
+#include "../src/mirrpane_shm.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(cond)                                                              \
+	do {                                                                     \
+		if (!(cond)) {                                                   \
+			fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+			failures++;                                              \
+		}                                                                \
+	} while (0)
+
+#define SLOT_STRIDE 0x2400000ull
+#define SECTION_SIZE (MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * SLOT_STRIDE)
+
+static LONG section_counter;
+
+struct fake_section {
+	wchar_t name[128];
+	HANDLE mapping;
+	uint8_t *base;
+	struct mirrpane_header *hdr;
+};
+
+static void fill_header(struct mirrpane_header *h)
+{
+	memset(h, 0, MIRRPANE_HEADER_BYTES);
+	h->magic = MIRRPANE_OBS_MAGIC;
+	h->version = MIRRPANE_OBS_VERSION;
+	h->header_bytes = MIRRPANE_HEADER_BYTES;
+	h->slot_count = MIRRPANE_SLOT_COUNT;
+	h->slot_align = MIRRPANE_SLOT_ALIGN;
+	h->slot_data_offset = MIRRPANE_SLOT_DATA_OFFSET;
+	h->slot_stride = SLOT_STRIDE;
+	h->audio_offset = MIRRPANE_AUDIO_OFFSET;
+	h->audio_ring_bytes = MIRRPANE_AUDIO_RING_BYTES;
+	h->audio_rate = MIRRPANE_AUDIO_RATE;
+	h->audio_channels = MIRRPANE_AUDIO_CHANNELS;
+	h->audio_format = MIRRPANE_AUDIO_FORMAT_S16LE;
+	h->producer_pid = GetCurrentProcessId();
+	h->generation = 1;
+	h->audio_epoch = 1;
+}
+
+static bool create_fake(struct fake_section *f, const wchar_t *label, bool valid_header)
+{
+	memset(f, 0, sizeof(*f));
+	LONG n = InterlockedIncrement(&section_counter);
+	swprintf(f->name, sizeof(f->name) / sizeof(f->name[0]), L"Local\\MirrPaneOBS-selftest-%ls-%lu-%ld", label,
+		 (unsigned long)GetCurrentProcessId(), (long)n);
+	f->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(SECTION_SIZE >> 32),
+					(DWORD)SECTION_SIZE, f->name);
+	if (!f->mapping)
+		return false;
+	if (GetLastError() == ERROR_ALREADY_EXISTS) {
+		CloseHandle(f->mapping);
+		f->mapping = NULL;
+		return false;
+	}
+	f->base = (uint8_t *)MapViewOfFile(f->mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)SECTION_SIZE);
+	if (!f->base) {
+		CloseHandle(f->mapping);
+		f->mapping = NULL;
+		return false;
+	}
+	f->hdr = (struct mirrpane_header *)f->base;
+	if (valid_header) {
+		fill_header(f->hdr);
+	} else {
+		memset(f->hdr, 0, MIRRPANE_HEADER_BYTES);
+		f->hdr->magic = 0x1122334455667788ull;
+	}
+	return true;
+}
+
+static void destroy_fake(struct fake_section *f)
+{
+	if (f->base)
+		UnmapViewOfFile(f->base);
+	if (f->mapping)
+		CloseHandle(f->mapping);
+	memset(f, 0, sizeof(*f));
+}
+
+static void test_layout(void)
+{
+	CHECK(sizeof(struct mirrpane_slot) == 64);
+	CHECK(sizeof(struct mirrpane_header) == MIRRPANE_HEADER_BYTES);
+	CHECK(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER);
+	CHECK(MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * SLOT_STRIDE == 0x6C50000ull);
+}
+
+static void test_open(void)
+{
+	struct mirrpane_reader r;
+	struct fake_section f;
+
+	/* Missing section. */
+	CHECK(!mirrpane_open_named(&r, L"Local\\MirrPaneOBS-selftest-does-not-exist"));
+	CHECK(r.hdr == NULL);
+
+	/* Wrong magic is rejected and leaves the reader closed. */
+	CHECK(create_fake(&f, L"bad", false));
+	CHECK(!mirrpane_open_named(&r, f.name));
+	CHECK(r.hdr == NULL && r.base == NULL && r.mapping == NULL);
+	destroy_fake(&f);
+
+	/* A valid section opens and reports its producer facts. */
+	CHECK(create_fake(&f, L"good", true));
+	f.hdr->producer_pid = 4242;
+	f.hdr->generation = 9;
+	f.hdr->adapter_luid = 0x0000000100001234ull;
+	CHECK(mirrpane_open_named(&r, f.name));
+	CHECK(r.hdr != NULL && r.hdr->magic == MIRRPANE_OBS_MAGIC);
+	CHECK(r.slot_stride == SLOT_STRIDE);
+	CHECK(mirrpane_producer_pid(&r) == 4242);
+	CHECK(mirrpane_generation(&r) == 9);
+	CHECK(mirrpane_adapter_luid(&r) == 0x0000000100001234ull);
+	CHECK(mirrpane_publish(&r) == 0);
+
+	/* Attach stamps pid, flags and the heartbeat. */
+	mirrpane_attach(&r, MIRRPANE_CONSUMER_ATTACHED | MIRRPANE_CONSUMER_WANT_GPU, 111);
+	CHECK(f.hdr->consumer_pid == (uint32_t)GetCurrentProcessId());
+	CHECK(f.hdr->consumer_flags == (MIRRPANE_CONSUMER_ATTACHED | MIRRPANE_CONSUMER_WANT_GPU));
+	CHECK(f.hdr->consumer_ns == 111);
+	mirrpane_set_flags(&r, MIRRPANE_CONSUMER_ATTACHED);
+	CHECK(f.hdr->consumer_flags == MIRRPANE_CONSUMER_ATTACHED);
+	CHECK(mirrpane_consumer_flags(&r) == MIRRPANE_CONSUMER_ATTACHED);
+	CHECK(f.hdr->consumer_ns == 111);
+	mirrpane_heartbeat(&r, 222);
+	CHECK(f.hdr->consumer_ns == 222);
+	CHECK(f.hdr->consumer_flags == MIRRPANE_CONSUMER_ATTACHED);
+
+	/* Detach only clears a consumer recorded by this process. */
+	f.hdr->consumer_pid = 7;
+	mirrpane_detach(&r);
+	CHECK(f.hdr->consumer_flags == MIRRPANE_CONSUMER_ATTACHED);
+	f.hdr->consumer_pid = (uint32_t)GetCurrentProcessId();
+	mirrpane_detach(&r);
+	CHECK(f.hdr->consumer_flags == 0);
+
+	mirrpane_close(&r);
+	CHECK(r.hdr == NULL && r.base == NULL && r.mapping == NULL);
+	destroy_fake(&f);
+}
+
+static void test_picture(void)
+{
+	struct mirrpane_reader r;
+	struct mirrpane_picture pic;
+	struct fake_section f;
+	CHECK(create_fake(&f, L"pic", true));
+	CHECK(mirrpane_open_named(&r, f.name));
+
+	/* Nothing published. */
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+
+	/* CPU RGBA picture in slot 1. */
+	struct mirrpane_slot *slot = &f.hdr->slots[1];
+	slot->width = 320;
+	slot->height = 240;
+	slot->stride = 320 * 4;
+	slot->format = MIRRPANE_FORMAT_RGBA;
+	slot->frame_seq = 7;
+	mirrpane_store64(&f.hdr->publish, (7ull << 2) | 1);
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.width == 320 && pic.height == 240 && pic.stride == 1280);
+	CHECK(pic.format == MIRRPANE_FORMAT_RGBA);
+	CHECK(pic.seq == 7 && pic.slot == 1);
+	CHECK(pic.pixels != NULL && (uint64_t)(pic.pixels - r.base) == MIRRPANE_SLOT_DATA_OFFSET + SLOT_STRIDE);
+	CHECK(slot->claim == MIRRPANE_CLAIM_READER);
+	CHECK(slot->reader_pid == (uint32_t)GetCurrentProcessId());
+	memset(pic.pixels, 0x5a, pic.stride * pic.height);
+	CHECK(f.base[MIRRPANE_SLOT_DATA_OFFSET + SLOT_STRIDE + 123] == 0x5a);
+
+	/* The claim blocks the producer while held: it can only claim a free slot. */
+	CHECK(InterlockedCompareExchange((volatile LONG *)&slot->claim, MIRRPANE_CLAIM_WRITER, MIRRPANE_CLAIM_FREE) !=
+	      MIRRPANE_CLAIM_FREE);
+	CHECK(slot->claim == MIRRPANE_CLAIM_READER);
+
+	mirrpane_unlock_picture(&r, &pic, true);
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
+	CHECK(f.hdr->consumer_adopted == 1);
+	CHECK(f.hdr->consumer_width == 320 && f.hdr->consumer_height == 240);
+	/* Not adopted: claim still released, counters unchanged even when the
+	   picture has a different size. */
+	slot->width = 100;
+	slot->height = 50;
+	slot->stride = 400;
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.width == 100 && pic.height == 50);
+	mirrpane_unlock_picture(&r, &pic, false);
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
+	CHECK(f.hdr->consumer_adopted == 1);
+	CHECK(f.hdr->consumer_width == 320 && f.hdr->consumer_height == 240);
+	slot->width = 320;
+	slot->height = 240;
+	slot->stride = 1280;
+
+	/* A busy slot yields no picture and its claim is left alone. A failed
+	   attempt also puts the holder's PID back, so a dead owner's claim is
+	   not made to look owned by this live reader. */
+	slot->reader_pid = 4242;
+	slot->claim = MIRRPANE_CLAIM_WRITER;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_WRITER);
+	CHECK(slot->reader_pid == 4242);
+	slot->reader_pid = 777;
+	slot->claim = MIRRPANE_CLAIM_READER;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_READER);
+	CHECK(slot->reader_pid == 777);
+	slot->claim = MIRRPANE_CLAIM_FREE;
+
+	/* The slot capacity is a byte budget, not a per-dimension limit: a portrait
+	   phone (1080 x 2400) or a wide picture fits as long as the RGBA rows do. */
+	slot->width = 1080;
+	slot->height = 2400;
+	slot->stride = 1080 * 4;
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.width == 1080 && pic.height == 2400 && pic.pixels != NULL);
+	mirrpane_unlock_picture(&r, &pic, false);
+	slot->width = 5000;
+	slot->height = 1887; /* 37,740,000 bytes: the last wide size that fits */
+	slot->stride = 5000 * 4;
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	mirrpane_unlock_picture(&r, &pic, false);
+
+	/* A picture past the slot's bytes is rejected and the claim is returned. */
+	slot->width = 5000;
+	slot->height = 1888; /* 37,760,000 bytes > 37,748,736 */
+	slot->stride = 5000 * 4;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
+	slot->width = 4096;
+	slot->height = 2305;
+	slot->stride = 4096 * 4;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
+	slot->width = 320;
+	slot->height = 240;
+	slot->stride = 1280;
+
+	/* Padded stride is not accepted for CPU pictures. */
+	slot->stride = 1280 + 64;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
+	slot->stride = 1280;
+
+	/* Retracted picture. */
+	mirrpane_store64(&f.hdr->publish, 0);
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+
+	/* Out-of-range slot index in the publish word. */
+	mirrpane_store64(&f.hdr->publish, (8ull << 2) | 3);
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+
+	/* GPU shared texture in slot 2. */
+	struct mirrpane_slot *gpu = &f.hdr->slots[2];
+	gpu->width = 1920;
+	gpu->height = 1080;
+	gpu->stride = 1920 * 4;
+	gpu->format = MIRRPANE_FORMAT_DXGI_BGRA;
+	gpu->shared_handle = 0x1234;
+	mirrpane_store64(&f.hdr->publish, (11ull << 2) | 2);
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.format == MIRRPANE_FORMAT_DXGI_BGRA && pic.pixels == NULL);
+	CHECK(pic.shared_handle == 0x1234 && pic.width == 1920 && pic.height == 1080 && pic.seq == 11 && pic.slot == 2);
+	CHECK(gpu->claim == MIRRPANE_CLAIM_READER);
+	mirrpane_unlock_picture(&r, &pic, true);
+	CHECK(gpu->claim == MIRRPANE_CLAIM_FREE);
+	CHECK(f.hdr->consumer_adopted == 2);
+
+	/* A GPU slot without a handle is unusable. */
+	gpu->shared_handle = 0;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(gpu->claim == MIRRPANE_CLAIM_FREE);
+
+	mirrpane_close(&r);
+	destroy_fake(&f);
+}
+
+static uint64_t record_len(uint32_t frames)
+{
+	return (MIRRPANE_AUDIO_RECORD_HEADER + (uint64_t)frames * MIRRPANE_AUDIO_CHANNELS * 2 + 7) & ~(uint64_t)7;
+}
+
+static uint64_t put_record(uint8_t *ring, uint64_t pos, uint64_t ts, uint32_t frames, uint8_t fill)
+{
+	struct mirrpane_audio_record *rec = (struct mirrpane_audio_record *)(ring + pos);
+	memset(rec, 0, sizeof(*rec));
+	rec->magic = MIRRPANE_AUDIO_RECORD_MAGIC;
+	rec->timestamp_ns = ts;
+	rec->frames = frames;
+	rec->channels = MIRRPANE_AUDIO_CHANNELS;
+	rec->rate = MIRRPANE_AUDIO_RATE;
+	uint64_t data_len = (uint64_t)frames * MIRRPANE_AUDIO_CHANNELS * 2;
+	memset(ring + pos + MIRRPANE_AUDIO_RECORD_HEADER, fill, (size_t)data_len);
+	return record_len(frames);
+}
+
+static void put_skip(uint8_t *ring, uint64_t pos)
+{
+	struct mirrpane_audio_record *rec = (struct mirrpane_audio_record *)(ring + pos);
+	memset(rec, 0, sizeof(*rec));
+	rec->magic = MIRRPANE_AUDIO_RECORD_MAGIC;
+	rec->flags = MIRRPANE_AUDIO_RECORD_FLAG_SKIP;
+}
+
+static uint8_t pcm_byte(const struct mirrpane_audio_chunk *chunk, size_t i)
+{
+	return ((const uint8_t *)chunk->pcm)[i];
+}
+
+static void test_audio(void)
+{
+	struct mirrpane_reader r;
+	struct mirrpane_audio_chunk chunks[8];
+	struct fake_section f;
+	CHECK(create_fake(&f, L"audio", true));
+	CHECK(mirrpane_open_named(&r, f.name));
+	uint8_t *ring = f.base + MIRRPANE_AUDIO_OFFSET;
+	uint64_t pos = 0;
+	uint64_t total = 0;
+
+	/* Empty ring. */
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+
+	/* One record, read back with its timestamp and payload. */
+	uint64_t rec_len = put_record(ring, pos, 5000, 4, 0xa1);
+	pos += rec_len;
+	total += rec_len;
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+	CHECK(chunks[0].timestamp_ns == 5000 && chunks[0].frames == 4);
+	CHECK(chunks[0].channels == 2 && chunks[0].rate == 48000);
+	for (int i = 0; i < 16; i++)
+		CHECK(pcm_byte(&chunks[0], (size_t)i) == 0xa1);
+	/* The PCM was copied out of the ring: overwriting the ring afterwards
+	   leaves the chunk intact. */
+	memset(ring + MIRRPANE_AUDIO_RECORD_HEADER, 0, 16);
+	for (int i = 0; i < 16; i++)
+		CHECK(pcm_byte(&chunks[0], (size_t)i) == 0xa1);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+
+	/* A record whose bytes are not all committed yet waits. */
+	rec_len = put_record(ring, pos, 6000, 4, 0xb2);
+	mirrpane_store64(&f.hdr->audio_write, total + MIRRPANE_AUDIO_RECORD_HEADER);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	mirrpane_store64(&f.hdr->audio_write, total + rec_len);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+	CHECK(chunks[0].timestamp_ns == 6000 && pcm_byte(&chunks[0], 15) == 0xb2);
+	pos += rec_len;
+	total += rec_len;
+
+	/* The max limit leaves the remaining records for the next call. */
+	uint64_t len_a = put_record(ring, pos, 7000, 2, 0xc3);
+	pos += len_a;
+	uint64_t len_b = put_record(ring, pos, 8000, 2, 0xd4);
+	pos += len_b;
+	total += len_a + len_b;
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 1) == 1);
+	CHECK(chunks[0].timestamp_ns == 7000);
+	CHECK(mirrpane_read_audio(&r, chunks, 1) == 1);
+	CHECK(chunks[0].timestamp_ns == 8000);
+	CHECK(mirrpane_read_audio(&r, chunks, 1) == 0);
+
+	/* Wrap: keep producing 4096-frame records and reading each one; the
+	   producer pads the tail of the ring with a skip record when the next
+	   record does not fit. */
+	bool saw_skip = false;
+	for (int i = 0; i < 40; i++) {
+		uint64_t len = record_len(4096);
+		if (pos + len > MIRRPANE_AUDIO_RING_BYTES) {
+			put_skip(ring, pos);
+			total += MIRRPANE_AUDIO_RING_BYTES - pos;
+			pos = 0;
+			saw_skip = true;
+		}
+		len = put_record(ring, pos, 100000 + (uint64_t)i, 4096, (uint8_t)i);
+		pos += len;
+		if (pos == MIRRPANE_AUDIO_RING_BYTES)
+			pos = 0;
+		total += len;
+		mirrpane_store64(&f.hdr->audio_write, total);
+		CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+		CHECK(chunks[0].timestamp_ns == 100000 + (uint64_t)i && chunks[0].frames == 4096);
+		CHECK(pcm_byte(&chunks[0], 0) == (uint8_t)i && pcm_byte(&chunks[0], 4096 * 4 - 1) == (uint8_t)i);
+		CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	}
+	CHECK(saw_skip);
+
+	/* Overrun: more than a ring of audio waiting drops the backlog and
+	   resynchronises at the next record. */
+	for (int i = 0; i < 20; i++) {
+		uint64_t len = record_len(4096);
+		if (pos + len > MIRRPANE_AUDIO_RING_BYTES) {
+			put_skip(ring, pos);
+			total += MIRRPANE_AUDIO_RING_BYTES - pos;
+			pos = 0;
+		}
+		len = put_record(ring, pos, 200000 + (uint64_t)i, 4096, 0x77);
+		pos += len;
+		if (pos == MIRRPANE_AUDIO_RING_BYTES)
+			pos = 0;
+		total += len;
+	}
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	rec_len = put_record(ring, pos, 300000, 8, 0x99);
+	pos += rec_len;
+	total += rec_len;
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+	CHECK(chunks[0].timestamp_ns == 300000 && chunks[0].frames == 8 && pcm_byte(&chunks[0], 0) == 0x99);
+
+	/* Near-overrun: once half a ring is unread the producer is about to lap
+	   the reader, so the backlog is dropped before any record can be
+	   overwritten mid-read. 9 x 4096-frame records are 147,744 bytes: less
+	   than the ring holds, more than the ring minus the margin. */
+	for (int i = 0; i < 9; i++) {
+		uint64_t len = record_len(4096);
+		if (pos + len > MIRRPANE_AUDIO_RING_BYTES) {
+			put_skip(ring, pos);
+			total += MIRRPANE_AUDIO_RING_BYTES - pos;
+			pos = 0;
+		}
+		len = put_record(ring, pos, 250000 + (uint64_t)i, 4096, 0x66);
+		pos += len;
+		if (pos == MIRRPANE_AUDIO_RING_BYTES)
+			pos = 0;
+		total += len;
+	}
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	rec_len = put_record(ring, pos, 260000, 8, 0x55);
+	pos += rec_len;
+	total += rec_len;
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+	CHECK(chunks[0].timestamp_ns == 260000 && pcm_byte(&chunks[0], 0) == 0x55);
+
+	/* A corrupt record header drops the rest and resynchronises. */
+	mirrpane_store32(ring + pos, 0xdeadbeefu);
+	mirrpane_store64(&f.hdr->audio_write, total + MIRRPANE_AUDIO_RECORD_HEADER);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	total += MIRRPANE_AUDIO_RECORD_HEADER;
+	pos += MIRRPANE_AUDIO_RECORD_HEADER;
+	rec_len = put_record(ring, pos, 400000, 8, 0x42);
+	pos += rec_len;
+	total += rec_len;
+	mirrpane_store64(&f.hdr->audio_write, total);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+	CHECK(chunks[0].timestamp_ns == 400000 && pcm_byte(&chunks[0], 0) == 0x42);
+
+	/* A new audio epoch restarts the timeline at the beginning of the ring. */
+	mirrpane_store32(&f.hdr->audio_epoch, 2);
+	mirrpane_store64(&f.hdr->audio_write, 0);
+	rec_len = put_record(ring, 0, 500000, 8, 0x24);
+	mirrpane_store64(&f.hdr->audio_write, rec_len);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
+	CHECK(chunks[0].timestamp_ns == 500000 && chunks[0].frames == 8 && pcm_byte(&chunks[0], 0) == 0x24);
+
+	mirrpane_close(&r);
+	destroy_fake(&f);
+}
+
+static void test_gpu_retry(void)
+{
+	/* A CPU commit clears the header's adapter LUID: zero must not look like
+	   a different adapter, or a failed GPU open would be retried forever. */
+	CHECK(!mirrpane_gpu_retry_due(0, 0x1234));
+	CHECK(!mirrpane_gpu_retry_due(0, 0));
+	CHECK(!mirrpane_gpu_retry_due(0x1234, 0x1234));
+	CHECK(mirrpane_gpu_retry_due(0x5678, 0x1234));
+	CHECK(mirrpane_gpu_retry_due(0x1234, 0));
+}
+
+int main(void)
+{
+	test_layout();
+	test_open();
+	test_picture();
+	test_audio();
+	test_gpu_retry();
+	if (failures) {
+		fprintf(stderr, "%d check(s) failed\n", failures);
+		return 1;
+	}
+	printf("mirrpane_shm self-test passed\n");
+	return 0;
+}

@@ -13,7 +13,16 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const gpuSlotCount = 3
+// GPURingSlots is the number of shared textures each published picture ring
+// owns in the pool. The UI section's slot indices 0..GPURingSlots-1 map to
+// pool slots 0..GPURingSlots-1; the OBS section's slot indices map to the next
+// GPURingSlots pool slots (see the airplayd frame sink). Keeping the two rings
+// apart means a CPU picture published into one ring never releases a shared
+// texture that the other ring's section still advertises.
+const GPURingSlots = 3
+
+// gpuSlotCount is the pool's total number of shared textures.
+const gpuSlotCount = 2 * GPURingSlots
 
 // DXGI / D3D11 constants from dxgiformat.h, dxgicommon.h, d3d11.h.
 const (

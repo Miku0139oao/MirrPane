@@ -17,6 +17,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/adb"
 	"github.com/Miku0139oao/MirrPane/backend/internal/audioout"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 	"github.com/Miku0139oao/MirrPane/backend/internal/scrcpy"
 )
 
@@ -45,12 +46,16 @@ type androidManager struct {
 	speaker *audioout.Player
 	rec     *screenRecorder
 	live    *liveOutput
+	obs     *obsfeed.Publisher
 
 	mu     sync.Mutex
 	client *adb.Client
 	sess   *scrcpy.Session
 	cancel context.CancelFunc
-	gen    uint64
+	// runDone is closed when the session goroutine started by Connect returns,
+	// after its audio and clipboard pumps have been joined. Stop waits on it.
+	runDone chan struct{}
+	gen     uint64
 
 	phase  string
 	reason string
@@ -86,11 +91,11 @@ type apiAndroid struct {
 	DisplayOff bool `json:"displayOff"`
 }
 
-func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder, live *liveOutput) *androidManager {
+func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder, live *liveOutput, obs *obsfeed.Publisher) *androidManager {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, rec: rec, live: live, phase: androidIdle}
+	return &androidManager{log: logger, sink: sink, state: state, speaker: speaker, rec: rec, live: live, obs: obs, phase: androidIdle}
 }
 
 func (m *androidManager) androidClient() (*adb.Client, error) {
@@ -184,9 +189,14 @@ func (m *androidManager) Connect(serial string, opt scrcpy.Options) error {
 	m.displayOff = false
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
+	done := make(chan struct{})
+	m.runDone = done
 	m.mu.Unlock()
 
-	go m.run(ctx, gen, serial, opt)
+	go func() {
+		defer close(done)
+		m.run(ctx, gen, serial, opt)
+	}()
 	return nil
 }
 
@@ -236,8 +246,15 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
+	// pumpWG joins the audio and clipboard pumps: both read from the session,
+	// which is closed before the wait below, so they exit promptly.
+	var pumpWG sync.WaitGroup
 	if audioOK && m.speaker != nil {
-		go m.pumpAudio(runCtx, sess)
+		pumpWG.Add(1)
+		go func() {
+			defer pumpWG.Done()
+			m.pumpAudio(runCtx, sess)
+		}()
 	}
 	if clip != nil {
 		clip.setSend(func(text string) error {
@@ -248,7 +265,11 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 			return ctrl.SetClipboard(text, false)
 		})
 		clip.Start()
-		go m.pumpClipboard(runCtx, clip)
+		pumpWG.Add(1)
+		go func() {
+			defer pumpWG.Done()
+			m.pumpClipboard(runCtx, clip)
+		}()
 	}
 
 	m.sink.ResetStream()
@@ -290,14 +311,18 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 		})
 	}
 	cancelRun()
-	if m.speaker != nil {
-		m.speaker.Flush()
-	}
 	// Close the session on every exit, not only through Stop: it restores a
 	// blanked panel and removes the adb forward, and Stop's own Close is
 	// idempotent. Closing before finish means the manager never reports the
 	// panel on (displayOff reset) before the restore has been attempted.
 	_ = sess.Close()
+	// Wait for the pumps before anything downstream is flushed or closed:
+	// pumpAudio writes to the speaker, recorder, live output and the OBS
+	// shared-memory ring.
+	pumpWG.Wait()
+	if m.speaker != nil {
+		m.speaker.Flush()
+	}
 	if streamErr != nil {
 		m.fail(gen, streamErr)
 	}
@@ -335,6 +360,9 @@ func (m *androidManager) pumpAudio(ctx context.Context, sess androidAudioReader)
 		}
 		if m.live != nil {
 			m.live.WriteAudio(samples, 48000, 2)
+		}
+		if m.obs != nil {
+			m.obs.WriteAudio(samples, 48000, 2)
 		}
 	}
 }
@@ -499,11 +527,13 @@ func (m *androidManager) finish(gen uint64, keepError bool) {
 }
 
 // Stop ends the session, if any, and returns once its goroutine can no longer
-// publish. It is safe to call repeatedly.
+// publish: the audio pump is joined before the session goroutine returns and
+// Stop waits for it. It is safe to call repeatedly.
 func (m *androidManager) Stop() {
 	m.mu.Lock()
 	cancel := m.cancel
 	sess := m.sess
+	done := m.runDone
 	// An idle manager owns nothing: /api/android/disconnect and the AirPlay
 	// preemption both call Stop unconditionally, and resetting the shared sink
 	// (or stopping a recording) then would tear down the live AirPlay stream.
@@ -523,6 +553,9 @@ func (m *androidManager) Stop() {
 	}
 	if sess != nil {
 		_ = sess.Close()
+	}
+	if done != nil {
+		<-done
 	}
 	if !active {
 		return

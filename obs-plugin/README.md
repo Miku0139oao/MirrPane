@@ -1,0 +1,116 @@
+# MirrPane OBS plugin
+
+`MirrPaneOBS.dll` is a native OBS Studio source that shows the MirrPane
+receiver's pictures and plays its audio straight from shared memory. Nothing is
+encoded, sent over a socket, probed or decoded again on this path: the receiver
+writes decoded frames into a named section and the plugin draws them.
+
+- **CPU path** — the receiver converts each picture to RGBA in shared memory and
+  the plugin uploads it into a dynamic texture.
+- **GPU zero-copy path** — when D3D11VA decoding is active, OBS runs on the
+  same adapter as the decoder, and the MirrPane window is not displaying the
+  picture (minimized or hidden), the receiver renders NV12 into a DXGI shared
+  BGRA texture and the plugin samples it with `gs_texture_open_shared()`. No
+  CPU copy of the picture is made. While the MirrPane window shows the picture
+  too, the receiver publishes CPU RGBA so one decode feeds both consumers; if
+  OBS cannot open the shared texture (for example a laptop with two GPUs), the
+  plugin falls back to CPU pictures.
+- **Audio** — 48 kHz stereo PCM records from a ring buffer in the same section
+  are forwarded to `obs_source_output_audio()`, so OBS mixes and records the
+  sound like any other audio source.
+
+The source is synchronous: `video_render` stamps the plugin heartbeat, adopts
+the newest published picture and draws it. The receiver publishes only while
+that heartbeat is fresh, so an OBS that is not showing the source costs nothing
+(one probe picture per second for the UI window only).
+
+## Installing
+
+Release archives carry the DLL as `obs-plugin\MirrPaneOBS.dll` next to
+`MirrPane.exe`.
+
+- **Normal OBS**: in MirrPane open **設定 → 錄影與 OBS → OBS 輸出** and press
+  **安裝 OBS 外掛** (close OBS first), or copy the DLL to
+  `%ProgramData%\obs-studio\plugins\MirrPaneOBS\bin\64bit\MirrPaneOBS.dll`
+  yourself. OBS looks for user plugins under ProgramData, not `%APPDATA%`.
+  Restart OBS, then add the source **鏡屏 MirrPane（低延遲）**.
+- **Portable OBS**: copy the DLL into `<OBS folder>\obs-plugins\64bit\`.
+  Portable installs ignore the plugins folder under ProgramData.
+
+The source's properties have a single switch, **輸出音訊**, to turn the audio
+output off.
+
+## Building
+
+```
+.\obs-plugin\build.ps1
+```
+
+Needs the MSVC x64 toolchain (Visual Studio 2022 Build Tools with the C++
+workload) and PowerShell 7. OBS Studio is not needed to build: the plugin
+links against an import library generated from `src\mirrpane_obs.def` and
+imports `obs.dll` only when OBS loads it. The script also builds and runs the C
+self-test (`test\test_shm.c`) against a fake section.
+
+Output: `obs-plugin\build\MirrPaneOBS.dll` (statically linked CRT, depends on
+`obs.dll` and `KERNEL32.dll` only). `package.ps1` stages it into the release
+archives and CI builds it before packaging.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src\mirrpane_obs.c` | OBS module and the `mirrpane_source` source (render, GPU/CPU adoption, audio worker, properties) |
+| `src\mirrpane_shm.c/.h` | Shared-memory protocol reader; offsets pinned by compile-time assertions |
+| `src\mirrpane_obs.def` | `obs.dll` import list |
+| `include\obs\` | libobs headers from OBS Studio 31.0.3 (GPL-2.0-or-later, see `LICENSE-OBS.txt`) |
+| `test\test_shm.c` | Self-test for the picture claim protocol and the audio ring |
+| `build.ps1` | Builds the plugin and runs the self-test |
+
+## Protocol
+
+The section is `Local\MirrPaneOBS` with the wake-up event
+`Local\MirrPaneOBS.frame`; the receiver side lives in
+`backend/internal/obsfeed/obsfeed.go`, which documents the layout: a 4 KiB
+control page, a 256 KiB audio ring, and three 64 KiB-aligned picture slots.
+`obsfeed_test.go` and `test\test_shm.c` pin the same offsets from both sides.
+
+- A slot is claimed with a compare-and-swap (free → writer / reader) before it
+  is written or read and released afterwards; the publish word names the newest
+  slot so a reader never sees a half-written picture. A reader stamps its PID
+  into the slot before claiming it and puts the old value back if the claim
+  fails, so a claim left behind by a force-killed OBS is taken back by the
+  receiver once that process is gone — the receiver checks for dead claims on
+  every acquire, even while other slots are free.
+- The plugin attaches by stamping `ConsumerPID`, `ConsumerFlags` (attached,
+  and want-GPU when it will try the shared texture) and `ConsumerNS` in every
+  `video_render`, and re-stamps the flags whenever the header word differs
+  (another source instance detaching clears it). The receiver publishes only
+  while that heartbeat is younger than 2 seconds.
+- A restarted receiver reuses the section and bumps `Generation`; the plugin
+  resets its read state when it sees the new value. The plugin keeps the
+  section alive while OBS runs, and checks the producer process so a closed
+  receiver clears the picture instead of leaving a frozen frame.
+- Audio records are self-describing (32-byte header: magic `AUDR`, timestamp,
+  frames, channels, rate) followed by 16-bit PCM padded to 8 bytes; a skip
+  record pads the tail when the next record would wrap. The reader copies each
+  record's PCM out of the ring, and once half a ring is unread it drops the
+  backlog and restarts at the producer's write position, so a stalled reader
+  never reads a record the producer is already overwriting. Timestamps are
+  nanoseconds on the QueryPerformanceCounter clock, the same clock as OBS's
+  `os_gettime_ns()`.
+- A CPU commit clears the header's `AdapterLUID`, so the plugin only retries a
+  failed shared-texture open when a non-zero adapter LUID different from the
+  one that failed appears (a decoder on another adapter).
+
+Known limitation: ownership is checked by process ID only. If Windows recycles
+a dead receiver's PID for an unrelated live process while OBS still holds the
+section open, a new receiver refuses to reuse the section and the plugin path
+stays off until OBS and MirrPane are restarted; a recycled reader PID likewise
+leaves that one slot unreclaimed (the other slots keep rotating).
+
+## Licence
+
+The plugin is part of MirrPane and licensed under GPL-3.0 (see `..\LICENSE`).
+It is built against libobs headers from OBS Studio, licensed GPL-2.0-or-later
+(`LICENSE-OBS.txt`).

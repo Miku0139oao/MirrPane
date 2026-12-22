@@ -119,6 +119,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
 
+      - name: Build and test the OBS plugin
+        shell: pwsh
+        run: .\obs-plugin\build.ps1
+
       - name: Build and package release
         shell: pwsh
         run: |
@@ -153,6 +157,14 @@ jobs:
             $expected = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
             $recorded = ((Get-Content -LiteralPath $shaPath -Raw).Trim() -split '\s+')[0]
             if ($recorded -cne $expected) { throw "SHA256 file does not match $name" }
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($zipName in @("MirrPane-$ver-win64.zip", "MirrPane-$ver-win64-lite.zip")) {
+            $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path 'dist' $zipName))
+            try {
+              $entry = @($zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq 'obs-plugin/MirrPaneOBS.dll' })
+              if ($entry.Count -ne 1 -or $entry[0].Length -le 0) { throw "$zipName is missing obs-plugin/MirrPaneOBS.dll" }
+            } finally { $zip.Dispose() }
           }
 
       - name: Verify draft assets and publish the tag

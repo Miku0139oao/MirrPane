@@ -34,7 +34,7 @@
 | **iPhone / iPad 無線鏡像** | 同一個 Wi-Fi 下打開控制中心「螢幕鏡像輸出」就能連；AAC-ELD 音訊經 Windows 原生 `winmm waveOut` 低延遲播放，可在「設定 → 音訊」選擇輸出裝置，支援音量、靜音與三檔抗抖動（低延遲／平衡／穩定）。 |
 | **Android 鏡像與操控** | 支援 USB 偵錯與 Android 11+ 無線偵錯，直接用滑鼠點按、拖曳、滾輪與鍵盤操作；Android 11+ 音訊同步播放。**熄屏操控**（`Ctrl+O`）可關閉手機面板繼續鏡像與操作，連線期間預設保持手機清醒。內嵌 scrcpy server 5.0.1；系統沒有 `adb` 時，可在「Android 裝置」對話框一鍵下載（下載 Google Platform Tools 並依 Google 儲存庫資訊清單驗證校驗碼）。鏡像期間可雙向同步文字剪貼簿，也可把檔案拖到視窗直接傳到手機的 `Download` 資料夾。 |
 | **螢幕錄影（MP4 / MKV）** | 工具列或 `Ctrl+R` 一鍵錄影；錄影中按鈕展開為停止計時膠囊，畫面下方顯示 `REC mm:ss`、即時大小與檔名（工具列隱藏時仍可見）。預設存成 **MP4**（H.264 + AAC-LC 256 kbps），也可改存 **MKV**（無損 PCM，需用 VLC／MPV 播放），並可選品質（高／標準／精簡）、自訂檔名範本（如 `{date:yyyy-MM-dd}-{source}`）與儲存資料夾。 |
-| **OBS 原生畫質輸出** | 鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。沒有用戶端時不編碼、不佔 CPU，且只限本機連線。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822，未加密、請僅在可信任的區域網路開啟）。 |
+| **OBS 原生畫質輸出** | 隨附原生 OBS 外掛 `obs-plugin\MirrPaneOBS.dll`：在「設定 → 錄影與 OBS」一鍵安裝後，於 OBS 新增「鏡屏 MirrPane（低延遲）」來源，畫面與聲音直接從共享記憶體讀取（D3D11VA、同一張顯卡且鏡屏視窗未顯示畫面時 GPU 零複製），不經編碼、網路或 FFmpeg 分析，延遲最低。另外鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。沒有用戶端時不編碼、不佔 CPU，且只限本機連線。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822，未加密、請僅在可信任的區域網路開啟）。 |
 | **流暢、乾淨的原生介面** | D3D11VA 硬體加速解碼（可退回軟解）、原生 MyGo 介面與零 CGO 單一 `MirrPane.exe`。工具列可一鍵隱藏（`B`；滑鼠移到畫面上緣 40 DIP 或按 `F10` 叫回），六個分頁設定視窗（一般、圖形與解碼、畫面、音訊、錄影與 OBS、系統）、記住視窗位置與尺寸、旋轉時自動調整視窗比例（可關閉）、截圖（`Ctrl+S`）自動複製到剪貼簿與完整快捷鍵一應俱全。 |
 | **好安裝、好攜帶、安心用** | 提供免管理員安裝檔與便攜版（設定存在程式資料夾，預設不寫登錄檔；只有開啟「開機時自動啟動」時寫入目前使用者的 HKCU Run 項目），可選擇關閉視窗時縮到系統匣並隨 Windows 啟動。自動管理固定版 FFmpeg runtime（精簡版首次啟動自動下載並以 SHA-256 驗證）。支援自動檢查更新、單一實例、選用首次連線人工核准與配對信任名單。 |
 
@@ -75,7 +75,7 @@
 3. **選擇「鏡屏」開始鏡像** — 在 iPhone / iPad 開啟「控制中心 → 螢幕鏡像輸出」，點選「**鏡屏**」。已配對的裝置預設會自動加入信任名單，不必再到電腦按核准。
 
 - **接 Android 手機**：開啟手機 USB 或無線偵錯，在待機頁按「**Android 裝置**」選擇手機即可；系統沒有 `adb` 時，對話框會提供一鍵下載（也可自行以 `winget install --id Google.PlatformTools -e` 安裝）。
-- **接到 OBS 直播或錄影**：鏡像開始後，在 OBS 新增「媒體來源」、取消勾選「本機檔案」，貼上「設定 → 錄影與 OBS → OBS 輸出」顯示的網址（預設 `http://127.0.0.1:47821/live.flv`，可一鍵複製；網路緩衝設為 0、FFmpeg 選項填入 `fpsprobesize=0`）。要用虛擬攝影機時，用同一個媒體來源接上後再按 OBS 的「啟動虛擬攝影機」；需要視窗擷取時可開啟無框「純畫面視窗」。詳細步驟與延遲說明見[使用教學：OBS 輸出](docs/guide.md#55-obs-輸出原生畫質)。
+- **接到 OBS 直播或錄影**：最推薦的是原生 OBS 外掛——在「設定 → 錄影與 OBS → OBS 輸出」按「安裝 OBS 外掛」（先關閉 OBS），重新啟動 OBS 後新增來源「鏡屏 MirrPane（低延遲）」，畫面與聲音直接從共享記憶體讀取，延遲最低。也可以改用「媒體來源」：鏡像開始後，在 OBS 新增「媒體來源」、取消勾選「本機檔案」，貼上「設定 → 錄影與 OBS → OBS 輸出」顯示的網址（預設 `http://127.0.0.1:47821/live.flv`，可一鍵複製；網路緩衝設為 0、FFmpeg 選項填入 `fpsprobesize=0`）。要用虛擬攝影機時，用同一個媒體來源接上後再按 OBS 的「啟動虛擬攝影機」；需要視窗擷取時可開啟無框「純畫面視窗」。詳細步驟與延遲說明見[使用教學：OBS 輸出](docs/guide.md#55-obs-輸出原生畫質)。
 
 ---
 
@@ -191,7 +191,7 @@ MirrPane/
 
 <br>
 
-需求：**Go `1.27.3+`**（`go.mod` 會透過 `GOTOOLCHAIN=auto` 自動選用）、Windows x64 PowerShell；UI 與接收器皆以 `CGO_ENABLED=0` 建置，無需 Visual Studio C++ 或 MinGW。
+需求：**Go `1.27.3+`**（`go.mod` 會透過 `GOTOOLCHAIN=auto` 自動選用）、Windows x64 PowerShell；UI 與接收器皆以 `CGO_ENABLED=0` 建置，無需 Visual Studio C++ 或 MinGW。打包發行檔前另需建置 OBS 外掛（`obs-plugin\build.ps1`），這一步使用 MSVC x64 工具鏈，需要 Visual Studio 2022 Build Tools 的 C++ 工作負載。
 
 1. **下載固定版 FFmpeg 共享函式庫**（自動驗證 SHA-256）：
 
@@ -219,7 +219,15 @@ MirrPane/
    go run ./cmd/mirrpane -install-dir "..\dist\鏡屏-$version"
    ```
 
-3. **打包發行檔**：
+3. **建置 OBS 外掛**（打包前需要）：
+
+   ```powershell
+   .\obs-plugin\build.ps1   # 產生 obs-plugin\build\MirrPaneOBS.dll 並執行 C 自我測試
+   ```
+
+   需要 Visual Studio 2022 Build Tools（C++ 工作負載）；`package.ps1` 會把 DLL 放進發行檔的 `obs-plugin\`，在「設定 → 錄影與 OBS」一鍵安裝到 OBS。
+
+4. **打包發行檔**：
 
    ```powershell
    .\package.ps1          # 完整便攜包：dist\鏡屏-<version>\ 與 dist\MirrPane-<version>-win64.zip
@@ -230,7 +238,7 @@ MirrPane/
 
    打包會在獨立 `dist\.staging` 資料夾內進行，不覆寫執行中的資料夾；重新打包既有資料夾時會保留 `config\`、`logs\`、`screenshots\` 與未知使用者檔案，並備份舊安裝至 `dist\.staging\previous-*`。`-SkipBuild` 僅為相容舊命令保留，仍會執行快取建置。
 
-4. **重拍文件截圖（選用）**：
+5. **重拍文件截圖（選用）**：
 
    ```powershell
    cd backend
@@ -242,7 +250,7 @@ MirrPane/
 
    Demo 模式不啟動接收器，可與執行中的鏡屏並存。
 
-5. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端並打包；Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。
+6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端、建置並測試 OBS 外掛（`obs-plugin\build.ps1`）後打包；Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。
 
 </details>
 
@@ -309,7 +317,7 @@ MirrPane/
 - **金鑰保護**：Windows 以 DPAPI 保護接收器配對金鑰種子，並以檔案權限限制設定與信任名單存取。
 - **本機服務防護**：管理 API 僅監聽 loopback 並檢查 `Host` 與 `Origin`；OBS 的 HTTP-FLV 串流僅監聽 `127.0.0.1` 並拒絕非本機請求。
 - **Android 與更新**：Android 只透過本機 `adb` 與所選裝置通訊，並驗證序號與無線位址格式；自動檢查更新只讀取 GitHub 公開版本資訊，不上傳任何本機資料，可隨時關閉。
-- **便攜與快取**：便攜版設定、偏好與金鑰皆留在程式資料夾，唯一例外是 MyGo 於首次啟動建立在 `%LOCALAPPDATA%\MyGo\ShaderCache` 的著色器快取；若開啟「開機時自動啟動」，會寫入目前使用者（HKCU）的 Run 項目。
+- **便攜與快取**：便攜版設定、偏好與金鑰皆留在程式資料夾；唯二的例外是 MyGo 於首次啟動建立在 `%LOCALAPPDATA%\MyGo\ShaderCache` 的著色器快取，以及按「安裝 OBS 外掛」時寫入 `%ProgramData%\obs-studio\plugins\MirrPaneOBS\` 的外掛 DLL；若開啟「開機時自動啟動」，會寫入目前使用者（HKCU）的 Run 項目。
 
 </details>
 

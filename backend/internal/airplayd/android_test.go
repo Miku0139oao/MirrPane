@@ -24,7 +24,7 @@ import (
 // reports the phone as the live source so the UI needs no second state model.
 func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
 	am.phase = androidLive
 	am.device = "Pixel 9"
 	am.serial = "R58M12345"
@@ -73,7 +73,7 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 	state := newRuntimeState()
 	state.set(receiver.StatusLive, "")
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
 	if err := am.Connect("R58M12345", scrcpy.Options{}); err == nil {
 		t.Fatal("connect was accepted during an AirPlay session")
 	}
@@ -84,7 +84,7 @@ func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 
 func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
 	am.phase = androidLive
 	am.serial = "R58M12345"
 	am.displayOff = true
@@ -148,7 +148,7 @@ func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 // writes. Sessions built this way exercise the actual wire bytes.
 func pipeAndroidSession(t *testing.T) (*androidManager, chan []byte) {
 	t.Helper()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil, nil)
 	vClient, vServer := net.Pipe()
 	cClient, cServer := net.Pipe()
 	sess := scrcpy.NewSessionWithConns(vClient, cClient, scrcpy.Info{
@@ -285,7 +285,7 @@ func TestAndroidBackWhileDisplayOffInjectsRawBack(t *testing.T) {
 // stream ends on its own (clear) and when the user disconnects (Stop).
 func TestAndroidDisplayOffResetsWhenSessionEnds(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
 
 	am.phase = androidLive
 	am.gen = 1
@@ -327,7 +327,7 @@ func TestAndroidInputValidators(t *testing.T) {
 }
 
 func TestAndroidInputNeedsLiveSession(t *testing.T) {
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil, nil)
 	if err := am.Input(androidInput{Kind: "back"}); err == nil {
 		t.Fatal("input reached a session that does not exist")
 	}
@@ -350,7 +350,7 @@ func TestPCM16LEConversion(t *testing.T) {
 // /api/state reports the failure; Stop moves the generation on and clears it.
 func TestAndroidNaturalEndKeepsErrorPhase(t *testing.T) {
 	state := newRuntimeState()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
 	am.mu.Lock()
 	am.gen = 7
 	am.phase = androidLive

@@ -30,6 +30,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/frames"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mdns"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 	"github.com/Miku0139oao/MirrPane/backend/internal/pairing"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
@@ -52,6 +53,7 @@ type receiverWiring struct {
 	speaker     *audioout.Player
 	recorder    *screenRecorder
 	live        *liveOutput
+	obs         *obsfeed.Publisher
 	state       *runtimeState
 	android     *androidManager
 	frameCount  *atomic.Uint64
@@ -93,6 +95,7 @@ func (w *receiverWiring) events() receiver.Events {
 			w.speaker.Write(f.Samples)
 			w.recorder.WriteAudio(f.Samples, f.SampleRate, f.Channels)
 			w.live.WriteAudio(f.Samples, f.SampleRate, f.Channels)
+			w.obs.WriteAudio(f.Samples, f.SampleRate, f.Channels)
 			n := w.audioFrames.Add(1)
 			if !w.chatty {
 				return
@@ -262,6 +265,17 @@ func Main() {
 		os.Exit(1)
 	}
 
+	// The MirrPane OBS plugin reads pictures and audio from a fixed-name
+	// section. A failure (for example a second receiver already owning the
+	// name) only disables the plugin path; the UI and the live stream still
+	// work.
+	obsPub, obsErr := obsfeed.NewPublisher(obsfeed.DefaultName)
+	if obsErr != nil {
+		note("obs plugin: %v", obsErr)
+	} else {
+		defer obsPub.Close()
+	}
+
 	// The port is advertised over mDNS, so clients follow whatever we bind. Port
 	// 7000 is the AirPlay convention; any free port works when it is taken.
 	controlPort, err := listenControl(*port)
@@ -312,14 +326,14 @@ func Main() {
 	defer recorder.Close()
 	live := newLiveOutput(log.Default())
 	defer live.Close()
-	sink := newFrameSink(dec, pub, rec, recorder, live)
+	sink := newFrameSink(dec, pub, rec, recorder, live, obsPub)
 	state := newRuntimeState()
 
 	speaker := audioout.NewReceiverPlayer(cfg.AudioBuffer)
 	speaker.SetDevice(cfg.AudioDevice)
 	defer speaker.Close()
 
-	android := newAndroidManager(log.Default(), sink, state, speaker, recorder, live)
+	android := newAndroidManager(log.Default(), sink, state, speaker, recorder, live, obsPub)
 	defer android.Stop()
 	live.requestKeyframe = android.RequestKeyframe
 
@@ -329,6 +343,7 @@ func Main() {
 		speaker:     speaker,
 		recorder:    recorder,
 		live:        live,
+		obs:         obsPub,
 		state:       state,
 		android:     android,
 		frameCount:  &frameCount,

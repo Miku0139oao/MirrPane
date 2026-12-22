@@ -1,0 +1,286 @@
+/*
+ * Shared-memory reader for the MirrPane OBS plugin.
+ *
+ * MirrPane's receiver process publishes decoded pictures and PCM audio into a
+ * fixed-name section. The layout and the claim/publish rules are defined by
+ * backend/internal/obsfeed/obsfeed.go; this header mirrors them and pins every
+ * offset with a static assertion, so a change on either side breaks the build
+ * (or the C self-test) instead of reading the wrong bytes.
+ *
+ * All timestamps are nanoseconds on the QueryPerformanceCounter clock, the
+ * same clock OBS uses for os_gettime_ns().
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <windows.h>
+
+#define MIRRPANE_OBS_SECTION L"Local\\MirrPaneOBS"
+#define MIRRPANE_OBS_EVENT L"Local\\MirrPaneOBS.frame"
+
+#define MIRRPANE_OBS_MAGIC 0x31304D4853424F4DULL /* "MOBSHM01" little endian */
+#define MIRRPANE_OBS_VERSION 1u
+
+#define MIRRPANE_HEADER_BYTES 0x1000u
+#define MIRRPANE_SLOT_COUNT 3u
+#define MIRRPANE_SLOT_ALIGN 0x10000u
+#define MIRRPANE_AUDIO_OFFSET 0x1000u
+#define MIRRPANE_AUDIO_RING_BYTES 0x40000u
+#define MIRRPANE_SLOT_DATA_OFFSET 0x50000u
+/* The slot capacity is a byte budget: 4096 x 2304 x 4 bytes. Any picture whose
+   tightly packed RGBA rows fit (for example a 1080 x 2400 portrait phone) is
+   accepted, matching the producer's own check. */
+#define MIRRPANE_SLOT_CAPACITY_WIDTH 4096u
+#define MIRRPANE_SLOT_CAPACITY_HEIGHT 2304u
+#define MIRRPANE_SLOT_CAPACITY_BYTES (0x2400000ull)
+
+#define MIRRPANE_FORMAT_RGBA 1u
+#define MIRRPANE_FORMAT_DXGI_BGRA 2u /* DXGI shared B8G8R8A8_UNORM handle */
+
+#define MIRRPANE_AUDIO_RATE 48000u
+#define MIRRPANE_AUDIO_CHANNELS 2u
+#define MIRRPANE_AUDIO_FORMAT_S16LE 1u
+#define MIRRPANE_AUDIO_RECORD_MAGIC 0x52445541u /* "AUDR" little endian */
+#define MIRRPANE_AUDIO_RECORD_HEADER 32u
+#define MIRRPANE_AUDIO_RECORD_FLAG_SKIP 1u
+#define MIRRPANE_AUDIO_MAX_FRAMES 4096u
+
+#define MIRRPANE_CONSUMER_ATTACHED (1u << 0)
+#define MIRRPANE_CONSUMER_WANT_GPU (1u << 1)
+
+#define MIRRPANE_CLAIM_FREE 0u
+#define MIRRPANE_CLAIM_WRITER 1u
+#define MIRRPANE_CLAIM_READER 2u
+
+struct mirrpane_slot {
+	uint64_t seq;
+	uint32_t claim;
+	uint32_t flags;
+	uint64_t frame_seq;
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t format;
+	uint64_t write_ns;
+	uint32_t writer_pid;
+	uint32_t reader_pid; /* process holding the reader claim; stamped before the CAS, restored if it fails */
+	uint64_t shared_handle;
+};
+
+struct mirrpane_header {
+	uint64_t magic; /* 0x000 */
+	uint32_t version; /* 0x008 */
+	uint32_t header_bytes; /* 0x00C */
+	uint32_t slot_count; /* 0x010 */
+	uint32_t slot_align; /* 0x014 */
+	uint64_t slot_data_offset; /* 0x018 */
+	uint64_t slot_stride; /* 0x020 */
+	uint64_t audio_offset; /* 0x028 */
+	uint32_t audio_ring_bytes; /* 0x030 */
+	uint32_t audio_rate; /* 0x034 */
+	uint32_t audio_channels; /* 0x038 */
+	uint32_t audio_format; /* 0x03C */
+	uint32_t producer_pid; /* 0x040 */
+	uint32_t flags; /* 0x044 */
+	uint64_t generation; /* 0x048 */
+	uint64_t publish; /* 0x050: seq << 2 | slot, 0 = no picture */
+	uint64_t frame_seq; /* 0x058 */
+	uint64_t last_publish_ns; /* 0x060 */
+	uint64_t heartbeat_ns; /* 0x068 */
+	uint32_t width; /* 0x070 */
+	uint32_t height; /* 0x074 */
+	uint32_t stride; /* 0x078 */
+	uint32_t pixel_format; /* 0x07C */
+	uint64_t adapter_luid; /* 0x080 */
+	uint64_t dropped; /* 0x088 */
+	uint64_t audio_write; /* 0x090: bytes committed since audio_epoch */
+	uint32_t audio_epoch; /* 0x098 */
+	uint32_t reserved0; /* 0x09C */
+	uint32_t consumer_pid; /* 0x0A0 */
+	uint32_t consumer_flags; /* 0x0A4 */
+	uint64_t consumer_ns; /* 0x0A8: plugin heartbeat */
+	uint64_t consumer_adopted; /* 0x0B0 */
+	uint32_t consumer_width; /* 0x0B8 */
+	uint32_t consumer_height; /* 0x0BC */
+	uint64_t reserved1[8]; /* 0x0C0 */
+	struct mirrpane_slot slots[MIRRPANE_SLOT_COUNT]; /* 0x100 */
+	uint8_t tail[MIRRPANE_HEADER_BYTES - 0x1C0];
+};
+
+struct mirrpane_audio_record {
+	uint32_t magic;
+	uint32_t flags;
+	uint64_t timestamp_ns;
+	uint32_t frames;
+	uint32_t channels;
+	uint32_t rate;
+	uint32_t reserved;
+};
+
+#define MP_STATIC_ASSERT(cond, name) typedef char mp_assert_##name[(cond) ? 1 : -1]
+#define MP_OFFSETOF(type, field) ((size_t)&(((type *)0)->field))
+
+MP_STATIC_ASSERT(sizeof(struct mirrpane_slot) == 64, slot_size);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, claim) == 0x08, slot_claim);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, frame_seq) == 0x10, slot_frame_seq);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, width) == 0x18, slot_width);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, stride) == 0x20, slot_stride);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, format) == 0x24, slot_format);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, write_ns) == 0x28, slot_write_ns);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, writer_pid) == 0x30, slot_writer_pid);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, reader_pid) == 0x34, slot_reader_pid);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_slot, shared_handle) == 0x38, slot_handle);
+
+MP_STATIC_ASSERT(sizeof(struct mirrpane_header) == MIRRPANE_HEADER_BYTES, header_size);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, magic) == 0x000, hdr_magic);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, version) == 0x008, hdr_version);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, header_bytes) == 0x00C, hdr_header_bytes);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slot_count) == 0x010, hdr_slot_count);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slot_align) == 0x014, hdr_slot_align);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slot_data_offset) == 0x018, hdr_slot_data_offset);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slot_stride) == 0x020, hdr_slot_stride);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_offset) == 0x028, hdr_audio_offset);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_ring_bytes) == 0x030, hdr_audio_ring_bytes);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_rate) == 0x034, hdr_audio_rate);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_channels) == 0x038, hdr_audio_channels);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_format) == 0x03C, hdr_audio_format);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, producer_pid) == 0x040, hdr_producer_pid);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, generation) == 0x048, hdr_generation);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, publish) == 0x050, hdr_publish);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, frame_seq) == 0x058, hdr_frame_seq);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, last_publish_ns) == 0x060, hdr_last_publish_ns);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, heartbeat_ns) == 0x068, hdr_heartbeat_ns);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, width) == 0x070, hdr_width);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, adapter_luid) == 0x080, hdr_adapter_luid);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, dropped) == 0x088, hdr_dropped);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_write) == 0x090, hdr_audio_write);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, audio_epoch) == 0x098, hdr_audio_epoch);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_pid) == 0x0A0, hdr_consumer_pid);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_flags) == 0x0A4, hdr_consumer_flags);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_ns) == 0x0A8, hdr_consumer_ns);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_adopted) == 0x0B0, hdr_consumer_adopted);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_width) == 0x0B8, hdr_consumer_width);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slots) == 0x100, hdr_slots);
+MP_STATIC_ASSERT(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER, record_size);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_audio_record, timestamp_ns) == 0x08, rec_ts);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_audio_record, frames) == 0x10, rec_frames);
+
+/* Atomic word access: the producer is another process writing concurrently. */
+static __inline uint32_t mirrpane_load32(const void *ptr)
+{
+	return (uint32_t)InterlockedCompareExchange((volatile LONG *)ptr, 0, 0);
+}
+
+static __inline uint64_t mirrpane_load64(const void *ptr)
+{
+	return (uint64_t)InterlockedCompareExchange64((volatile LONG64 *)ptr, 0, 0);
+}
+
+static __inline void mirrpane_store32(void *ptr, uint32_t value)
+{
+	InterlockedExchange((volatile LONG *)ptr, (LONG)value);
+}
+
+static __inline void mirrpane_store64(void *ptr, uint64_t value)
+{
+	InterlockedExchange64((volatile LONG64 *)ptr, (LONG64)value);
+}
+
+struct mirrpane_reader {
+	HANDLE mapping;
+	uint8_t *base;
+	struct mirrpane_header *hdr;
+	uint64_t slot_stride;
+	uint32_t pid;
+
+	/* Audio cursor; owned by the thread that reads audio. */
+	uint32_t audio_epoch;
+	uint64_t audio_read_total;
+	uint64_t audio_read_pos;
+	bool audio_started;
+};
+
+struct mirrpane_picture {
+	uint8_t *pixels; /* CPU RGBA only: height rows of stride bytes */
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t format;
+	uint64_t seq;
+	uint64_t shared_handle; /* DXGI shared HANDLE when format is DXGI_BGRA */
+	uint32_t slot;
+};
+
+struct mirrpane_audio_chunk {
+	uint64_t timestamp_ns;
+	uint32_t frames;
+	uint32_t channels;
+	uint32_t rate;
+	/* Copied out of the ring by mirrpane_read_audio, so the producer can
+	   reuse the ring space without corrupting a chunk the caller still holds. */
+	int16_t pcm[MIRRPANE_AUDIO_MAX_FRAMES * MIRRPANE_AUDIO_CHANNELS];
+};
+
+/* Opens the section (NULL/zeroed reader on failure). */
+bool mirrpane_open(struct mirrpane_reader *r);
+
+/* Opens a section with an explicit name; the self-test uses unique names. */
+bool mirrpane_open_named(struct mirrpane_reader *r, const wchar_t *name);
+
+/* Closes the mapping. A zeroed reader is left zeroed. */
+void mirrpane_close(struct mirrpane_reader *r);
+
+/* Stamps ConsumerPID, ConsumerFlags and ConsumerNS (attach). */
+void mirrpane_attach(struct mirrpane_reader *r, uint32_t flags, uint64_t now_ns);
+
+/* Replaces ConsumerFlags without touching the heartbeat. */
+void mirrpane_set_flags(struct mirrpane_reader *r, uint32_t flags);
+
+/* The ConsumerFlags word currently in the header. */
+uint32_t mirrpane_consumer_flags(const struct mirrpane_reader *r);
+
+/* Stamps ConsumerNS: the producer publishes while this stays fresh. */
+void mirrpane_heartbeat(struct mirrpane_reader *r, uint64_t now_ns);
+
+/* Clears ConsumerFlags when this process is the recorded consumer. */
+void mirrpane_detach(struct mirrpane_reader *r);
+
+uint32_t mirrpane_producer_pid(const struct mirrpane_reader *r);
+uint64_t mirrpane_generation(const struct mirrpane_reader *r);
+uint64_t mirrpane_adapter_luid(const struct mirrpane_reader *r);
+
+/* Whether a failed GPU shared-texture open should be retried. The header's
+   adapter LUID is zero after a CPU commit, so only a non-zero LUID that differs
+   from the one that failed (a decoder on another adapter) asks for a retry. */
+bool mirrpane_gpu_retry_due(uint64_t adapter_luid, uint64_t failed_luid);
+
+/* The current publish word: seq << 2 | slot, or 0 when no picture is shown. */
+uint64_t mirrpane_publish(const struct mirrpane_reader *r);
+
+/*
+ * Claims the newest published slot as a reader. On success the slot stays
+ * claimed until mirrpane_unlock_picture, so the producer cannot overwrite the
+ * pixels or replace the shared texture meanwhile. The reader's PID is stamped
+ * into the slot before the claim so the producer can take the slot back if
+ * this process dies while holding it. Returns false when no picture is
+ * published, the slot is busy, or the format or size is invalid.
+ */
+bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *out);
+
+/*
+ * Releases the claim. When adopted is true the picture is counted in
+ * ConsumerAdopted and its size in ConsumerWidth/Height.
+ */
+void mirrpane_unlock_picture(struct mirrpane_reader *r, const struct mirrpane_picture *pic, bool adopted);
+
+/*
+ * Reads the PCM records committed since the last call (up to max chunks) into
+ * the caller's chunk buffers and advances the cursor. When the producer is
+ * within half a ring of lapping the reader (more than the ring holds minus that
+ * margin waiting), the backlog is dropped and reading restarts at the next
+ * committed record, so a stalled reader never reads a record the producer is
+ * already overwriting. A new audio epoch restarts at the beginning of the ring.
+ */
+size_t mirrpane_read_audio(struct mirrpane_reader *r, struct mirrpane_audio_chunk *out, size_t max);

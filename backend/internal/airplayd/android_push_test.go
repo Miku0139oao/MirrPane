@@ -28,7 +28,7 @@ var errTestPush = errors.New("adb push: device offline")
 // SCAN_FILE messages (type 22) sent by PushFiles.
 func pushTestSession(t *testing.T) (*androidManager, chan string) {
 	t.Helper()
-	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil)
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil, nil)
 	am.client = &adb.Client{Path: "adb"}
 	vClient, vServer := net.Pipe()
 	cClient, cServer := net.Pipe()
@@ -170,7 +170,7 @@ func TestAndroidPushAPIRejectsBadRequests(t *testing.T) {
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
 
 	// No session: a valid request is a conflict, not a crash.
-	idle := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil)
+	idle := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil, nil)
 	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", idle, nil, nil, nil)
 	if rec := pushAPIRequest(t, h, http.MethodPost, `{"paths":["C:\\a.txt"]}`); rec.Code != http.StatusConflict {
 		t.Fatalf("push without a session = %d, want 409: %s", rec.Code, rec.Body.String())

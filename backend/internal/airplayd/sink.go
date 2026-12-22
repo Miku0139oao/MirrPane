@@ -14,6 +14,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
 	"github.com/Miku0139oao/MirrPane/backend/internal/frames"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 )
 
 // frameSink owns everything a decoded picture touches: the H.264 decoder, the
@@ -29,6 +30,7 @@ type frameSink struct {
 
 	dec    *decode.Decoder
 	pub    *frames.Publisher
+	obs    *obsfeed.Publisher
 	rec    *streamRecorder
 	screen *screenRecorder
 	live   *liveOutput
@@ -95,11 +97,22 @@ type SinkStats struct {
 	RawDropped      uint64
 }
 
-func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput) *frameSink {
+func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput, obs *obsfeed.Publisher) *frameSink {
 	if pub != nil {
 		pub.ClearPicture()
 	}
-	return &frameSink{dec: dec, pub: pub, rec: rec, screen: screen, live: live, gate: frames.DefaultConsumerGate()}
+	return &frameSink{dec: dec, pub: pub, obs: obs, rec: rec, screen: screen, live: live, gate: frames.DefaultConsumerGate()}
+}
+
+// ObsPluginActive reports whether the MirrPane OBS plugin is attached and
+// rendering the published pictures.
+func (s *frameSink) ObsPluginActive() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.closed && s.obs != nil && s.obs.ConsumerActive()
 }
 
 // ResetStream runs at a media ownership boundary, serialized with Handle and
@@ -121,6 +134,9 @@ func (s *frameSink) ResetStream() {
 	}
 	if s.pub != nil {
 		s.pub.ClearPicture()
+	}
+	if s.obs != nil {
+		s.obs.ResetStream()
 	}
 	s.gate = frames.DefaultConsumerGate()
 	s.metrics = frameMetrics{}
@@ -156,6 +172,9 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		// decoder that is waiting for a keyframe is visible in the heartbeat.
 		s.pub.Heartbeat()
 	}
+	if s.obs != nil {
+		s.obs.Heartbeat()
+	}
 
 	s.rec.Write(f.Data, f.Valid)
 	if s.screen != nil {
@@ -170,14 +189,18 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 
 	// Decide before decoding so the decoder can skip the download and
 	// conversion in the same call, without ever skipping the decode.
-	live := s.pub != nil && s.gate.Allow(s.pub.ConsumerStats())
+	// The UI window and the OBS plugin are independent consumers: the picture
+	// is produced when either one is live.
+	uiLive := s.pub != nil && s.gate.Allow(s.pub.ConsumerStats())
+	obsLive := s.obs != nil && s.obs.ConsumerActive()
+	live := uiLive || obsLive
 
 	decodeStart := time.Now()
 	s.decoderUsed = true
 	err := s.dec.ReceiveAccessUnit(f.Data, live)
 	decodeTime := time.Since(decodeStart)
 	if err != nil {
-		if live {
+		if uiLive {
 			// The probe (or a full-rate picture) produced no frame: return the
 			// slot in the probe schedule instead of wasting the interval.
 			s.gate.Published(false)
@@ -191,7 +214,7 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 
 	width, height := s.dec.FrameSize()
 	if width <= 0 || height <= 0 {
-		if live {
+		if uiLive {
 			s.gate.Published(false)
 		}
 		return false
@@ -227,23 +250,41 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 
 	// Render straight into the published slot: no heap frame and no second copy
 	// of the whole picture.
-	claim, err := s.pub.Acquire(width, height)
-	if err != nil {
-		s.gate.Published(false)
-		if !errors.Is(err, frames.ErrNoSlot) {
+	var uiClaim *frames.Claim
+	if uiLive {
+		c, err := s.pub.Acquire(width, height)
+		if err == nil {
+			uiClaim = c
+		} else if !errors.Is(err, frames.ErrNoSlot) {
 			s.errRate.printf("video: publish: %v", err)
+		}
+	}
+	var obsClaim *obsfeed.Claim
+	if obsLive {
+		c, err := s.obs.Acquire(width, height)
+		if err == nil {
+			obsClaim = c
+		} else if !errors.Is(err, obsfeed.ErrNoSlot) {
+			s.errRate.printf("video: obs publish: %v", err)
+		}
+	}
+	if uiClaim == nil && obsClaim == nil {
+		if uiLive {
+			s.gate.Published(false)
 		}
 		s.refreshMode(true)
 		return false
 	}
 	// Prefer GPU-only NV12 -> shared BGRA8888 texture conversion when D3D11VA
-	// is active and the UI consumer accepts DXGI shared handles. If the GPU
-	// video processor fails or the UI reports cross-adapter incompatibility,
-	// fall straight through to CopyImageTo on the same decoded frame.
-	if s.pub.ConsumerAllowsGPUShare() && s.dec.CanRenderGPU() {
-		surf, gpuErr := s.dec.RenderFrameGPU(claim.Index())
+	// is active and the UI consumer accepts DXGI shared handles. The OBS
+	// section carries CPU pixels, so a live OBS plugin takes the readback
+	// path instead. If the GPU video processor fails or the UI reports
+	// cross-adapter incompatibility, fall straight through to CopyImageTo on
+	// the same decoded frame.
+	if uiClaim != nil && obsClaim == nil && s.pub.ConsumerAllowsGPUShare() && s.dec.CanRenderGPU() {
+		surf, gpuErr := s.dec.RenderFrameGPU(uiClaim.Index())
 		if gpuErr == nil {
-			claim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
+			uiClaim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
 			s.zeroCopy = true
 			s.gate.Published(true)
 			s.countPicture(width, height)
@@ -253,25 +294,79 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		}
 		s.errRate.printf("video: gpu zero-copy unavailable (%v); falling back to CPU readback", gpuErr)
 	}
-	timings, err := s.dec.CopyImageTo(claim.Pixels(), claim.Stride())
+	// OBS plugin GPU zero-copy: the plugin accepts DXGI shared textures and
+	// D3D11VA is active, so convert NV12 straight into a shared BGRA texture
+	// the plugin samples with no CPU copy. Only when the UI section is not
+	// also being written this frame: one decoded picture fills one GPU pool
+	// slot. The OBS ring uses its own pool range (GPURingSlots..2*GPURingSlots)
+	// so the UI ring's CPU fallbacks never release a texture this ring still
+	// advertises.
+	if obsClaim != nil && uiClaim == nil && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
+		surf, gpuErr := s.dec.RenderFrameGPU(obsGPUSlot(obsClaim.Index()))
+		if gpuErr == nil {
+			obsClaim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
+			s.zeroCopy = true
+			s.countPicture(width, height)
+			s.refreshMode(true)
+			s.metrics.record(decodeTime, surf.Timings, s.obs.LastPublishNanos())
+			return true
+		}
+		s.errRate.printf("video: obs gpu zero-copy unavailable (%v); falling back to CPU readback", gpuErr)
+	}
+	// Convert once and copy the pixels into the other slot when both
+	// consumers are live.
+	var dst []byte
+	var dstStride int
+	if obsClaim != nil {
+		dst, dstStride = obsClaim.Pixels(), obsClaim.Stride()
+	} else {
+		dst, dstStride = uiClaim.Pixels(), uiClaim.Stride()
+	}
+	timings, err := s.dec.CopyImageTo(dst, dstStride)
 	if err != nil {
-		claim.Cancel()
-		s.gate.Published(false)
+		uiClaim.Cancel()
+		obsClaim.Cancel()
+		if uiLive {
+			s.gate.Published(false)
+		}
 		s.errRate.printf("video: convert: %v", err)
 		s.refreshMode(true)
 		return false
 	}
-	s.dec.ReleaseGPUSlot(claim.Index())
-	claim.Commit()
+	if uiClaim != nil {
+		if obsClaim != nil {
+			copy(uiClaim.Pixels(), obsClaim.Pixels())
+		}
+		s.dec.ReleaseGPUSlot(uiClaim.Index())
+		uiClaim.Commit()
+	}
+	if obsClaim != nil {
+		// The CPU picture replaces whatever GPU pool texture this ring's slot
+		// index held (an OBS plugin holding the shared texture keeps its own
+		// reference).
+		s.dec.ReleaseGPUSlot(obsGPUSlot(obsClaim.Index()))
+		obsClaim.Commit()
+	}
 	s.zeroCopy = false
-	s.gate.Published(true)
+	if uiLive {
+		s.gate.Published(true)
+	}
 	s.countPicture(width, height)
 	// Conversion may have triggered a hardware fallback, so report the mode
 	// only after the picture was produced.
 	s.refreshMode(true)
-	s.metrics.record(decodeTime, timings, s.pub.LastPublishNanos())
+	publishNanos := s.obs.LastPublishNanos()
+	if uiClaim != nil {
+		publishNanos = s.pub.LastPublishNanos()
+	}
+	s.metrics.record(decodeTime, timings, publishNanos)
 	return true
 }
+
+// obsGPUSlot maps an OBS section slot index to its slot in the decoder's GPU
+// pool. The UI ring owns the first GPURingSlots pool slots, the OBS ring the
+// next GPURingSlots.
+func obsGPUSlot(index int) int { return index + decode.GPURingSlots }
 
 // countPicture updates the picture counter and logs the first frame.
 func (s *frameSink) countPicture(width, height int) {
@@ -431,6 +526,9 @@ func (s *frameSink) Close() {
 	}
 	if s.pub != nil {
 		s.pub.Close()
+	}
+	if s.obs != nil {
+		s.obs.ClearPicture()
 	}
 	if s.rec != nil {
 		s.rec.Close()

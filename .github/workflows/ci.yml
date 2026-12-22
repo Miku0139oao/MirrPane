@@ -76,6 +76,10 @@ jobs:
           go vet ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build and test the OBS plugin
+        shell: pwsh
+        run: .\obs-plugin\build.ps1
+
       - name: Check MyGo UI with mygo vet and migrate-ui
         shell: pwsh
         working-directory: backend

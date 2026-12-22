@@ -97,6 +97,10 @@ type mirrpaneApp struct {
 	settingsConfirmTab     int
 	settingsDiscardConfirm bool
 	settingsScroll         ui.ScrollState
+	// obsPluginStatusAt and obsPluginStatusCache cache the installed OBS plugin
+	// check (see obs_plugin.go); UI-thread only.
+	obsPluginStatusAt    time.Time
+	obsPluginStatusCache obsPluginState
 
 	// Live-view presentation state.
 	quarterTurns int
@@ -619,6 +623,7 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		!equalRecordingState(a.Recording, b.Recording) ||
 		a.ObsURL != b.ObsURL ||
 		a.ObsClients != b.ObsClients ||
+		a.ObsPlugin != b.ObsPlugin ||
 		a.SRTURL != b.SRTURL ||
 		a.SRTPort != b.SRTPort ||
 		a.SRTClients != b.SRTClients ||
@@ -5200,11 +5205,12 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 	})
 
 	settingsCard(c, func() {
-		obsURL, obsClients := "", 0
+		obsURL, obsClients, obsPlugin := "", 0, false
 		mirroring := a.snap.Phase == PhaseLive
 		if st := a.snap.State; st != nil {
 			obsURL = st.ObsURL
 			obsClients = st.ObsClients
+			obsPlugin = st.ObsPlugin
 			mirroring = mirroring || st.Status == "live"
 		}
 		obsStatus, obsDot, obsTextCol := "OBS 輸出未啟動", colFaint, colMuted
@@ -5214,6 +5220,14 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 			obsStatus, obsNote = "接收器啟動中…", ""
 		case a.snap.State == nil:
 			obsStatus, obsNote = "接收器未啟動", "接收器就緒後會顯示 OBS 輸出網址。"
+		case obsPlugin && mirroring:
+			// The plugin path is the low-latency one; report it over the FLV
+			// status when both are connected.
+			obsDot, obsTextCol = colOK, colOK
+			obsStatus = "OBS 外掛已連線"
+		case obsPlugin:
+			obsDot, obsTextCol = colWarn, colMuted
+			obsStatus = "OBS 外掛已連線・等待鏡像"
 		case obsURL == "":
 			// Receiver is running but the listener could not start.
 		case obsClients > 0 && mirroring:
@@ -5252,7 +5266,35 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 		} else if obsNote != "" {
 			ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
 		}
-		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。").
+		pluginStatus, pluginCol, pluginButton := "未安裝", colMuted, "安裝 OBS 外掛"
+		switch a.obsPluginStatus() {
+		case obsPluginInstalled:
+			pluginStatus, pluginCol, pluginButton = "已安裝", colOK, "重新安裝"
+		case obsPluginOutdated:
+			pluginStatus, pluginCol, pluginButton = "有新版可更新", colWarn, "更新外掛"
+		case obsPluginBundledMissing:
+			pluginStatus, pluginCol, pluginButton = "此建置未隨附外掛檔", colFaint, ""
+		}
+		well(c).Row().FillWidth().Padding(4, 6, 4, 8).AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, "OBS 外掛（低延遲）").FontSize(13).TextColor(colInk)
+			statusDot(c, pluginCol, 6)
+			ui.Text(c, pluginStatus).FontSize(12.5).TextColor(pluginCol).SingleLine()
+			ui.Spacer(c)
+			if pluginButton != "" {
+				if softButton(c, "obs-plugin-install", nil, pluginButton, false, func() {
+					if err := installOBSPlugin(a.obsPluginBundledPath()); err != nil {
+						c.Toast("OBS 外掛安裝失敗：" + err.Error())
+						return
+					}
+					a.invalidateOBSPluginStatus()
+					c.Toast("已安裝 OBS 外掛，重新啟動 OBS 後在來源新增「鏡屏 MirrPane（低延遲）」")
+				}) {
+				}
+			}
+		})
+		ui.Text(c, "在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼、與 OBS 同一張顯卡且鏡屏視窗沒有顯示畫面（最小化或隱藏）時走 GPU 零複製，鏡屏視窗同時顯示畫面時改以 CPU 複製同時供應兩邊。安裝或更新前請先關閉 OBS；免安裝版 OBS 請改把 DLL 放進 obs-plugins\\64bit。").
+			FontSize(12).TextColor(colFaint)
+		ui.Text(c, "或使用「媒體來源」（FLV）：OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。").
 			FontSize(12.5).TextColor(colMuted)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 			label := "開啟純畫面視窗"
