@@ -39,9 +39,9 @@ Measured with OBS 31.0.3's bundled FFmpeg libavformat reading the FLV directly:
 - `fpsprobesize=0` lets FFmpeg skip reading about 40 frames to determine the H.264 frame rate; analysis needs only a few frames.
 - Both settings are shown on MirrPane's OBS output page and in [User Guide 5.5](guide.en.md#55-obs-output-native-quality).
 
-## Performance work (in development, main branch)
+## Performance work (v0.10.10)
 
-These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 performance series and Go benchmarks; they are not yet in a released version. Items that reuse the environment above say so.
+These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 performance series and Go benchmarks, released in v0.10.10. Items that reuse the environment above say so.
 
 | Item | Figure | Notes |
 | :--- | :--- | :--- |
