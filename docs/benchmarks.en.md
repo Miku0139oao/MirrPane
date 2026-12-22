@@ -73,9 +73,9 @@ These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 perf
 | FLV opening-keyframe burst | ~30 MB allocated → ~15 MB | Single-allocation video tags; the silence fill ticks every fourth copy |
 | Android pointer-move burst (64 moves) | ~15–25 ms → one HTTP request | Consecutive queued moves are collapsed to the newest position; presses and releases keep their order |
 
-## Performance work (v0.10.12, in development)
+## Performance work (v0.10.12)
 
-These numbers come from the 2026-12-23 performance/experience series of Go benchmarks and code changes and are not part of a released version yet; items that reuse the environment above say so.
+These numbers come from the 2026-12-23 performance/experience series of Go benchmarks and code changes, released in v0.10.12. Items that reuse the environment above say so.
 
 | Item | Figure | Notes |
 | :--- | :--- | :--- |
