@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1415,5 +1416,39 @@ func TestReadPacketBufReusesBuffer(t *testing.T) {
 	}
 	if &a2.Data[0] != afirst {
 		t.Fatal("second audio packet did not reuse the session buffer")
+	}
+}
+
+// connectVideoWithRetry must not sit on a long backoff while the scrcpy server
+// is still starting: the delay caps at 25 ms, so a server that accepts within
+// a few hundred milliseconds is dialed many times in that window.
+func TestConnectVideoWithRetryCapsBackoff(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var accepts atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepts.Add(1)
+			// Close without the dummy byte: each dial fails and is retried.
+			_ = conn.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	procDone := make(chan struct{})
+	if _, err := connectVideoWithRetry(ctx, ln.Addr().String(), procDone, func() error { return nil }); err == nil {
+		t.Fatal("connectVideoWithRetry succeeded without the dummy byte")
+	}
+	// With the 25 ms cap the dials land at 0, 10, 30, 55, 80, ... ms: about 24
+	// attempts in 600 ms, where the earlier 100 ms cap allowed about 9.
+	if n := accepts.Load(); n < 15 {
+		t.Fatalf("connectVideoWithRetry made %d attempts in 600 ms, want at least 15 (backoff cap too high)", n)
 	}
 }

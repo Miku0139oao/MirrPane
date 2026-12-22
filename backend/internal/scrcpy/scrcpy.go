@@ -733,14 +733,16 @@ func buildServerArgs(opt Options, scidHex, logLevel string) []string {
 }
 
 // connectVideoWithRetry dials the forwarded video socket until the server
-// accepts it. Retries back off exponentially from 10 ms to 100 ms: the server
-// usually starts listening within a few hundred milliseconds of app_process
-// starting, so the first attempts should not each wait a full 100 ms.
+// accepts it. Retries back off exponentially from 10 ms and cap at 25 ms: the
+// server usually starts listening within a few hundred milliseconds of
+// app_process starting, so a longer cap only adds dead time before the first
+// successful dial. The attempt budget keeps roughly the same total wait as
+// before (about 10 s).
 func connectVideoWithRetry(ctx context.Context, addr string, procDone <-chan struct{}, getProcErr func() error) (net.Conn, error) {
 	const (
-		maxAttempts = 100
+		maxAttempts = 400
 		minDelay    = 10 * time.Millisecond
-		maxDelay    = 100 * time.Millisecond
+		maxDelay    = 25 * time.Millisecond
 	)
 
 	dialer := net.Dialer{Timeout: 2 * time.Second}
