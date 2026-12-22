@@ -234,6 +234,40 @@ static void TestFormatMath()
 		CHECK_EQ_INT(nv2[5], 179);
 	}
 
+	/* NV12 chroma follows each column pair across the row, not just the first
+	   pair: an 8x2 frame with red on the left half and green on the right half
+	   must keep red chroma (U=102, V=240) on the left pairs and green chroma
+	   (U=42, V=26) on the right pairs, on both UV rows. */
+	{
+		uint8_t lr[8 * 2 * 4];
+		for (int y = 0; y < 2; y++) {
+			for (int x = 0; x < 8; x++) {
+				uint8_t *p = lr + (y * 8 + x) * 4;
+				if (x < 4) {
+					p[0] = 255;
+					p[1] = 0;
+					p[2] = 0;
+				} else {
+					p[0] = 0;
+					p[1] = 255;
+					p[2] = 0;
+				}
+				p[3] = 255;
+			}
+		}
+		uint8_t nvlr[8 * 2 * 3 / 2];
+		memset(nvlr, 0xAA, sizeof(nvlr));
+		vircam_render(lr, 8, 2, 32, 0, nvlr, 8, 2, VIRCAM_NV12);
+		const int wantU[4] = {102, 102, 42, 42};
+		const int wantV[4] = {240, 240, 26, 26};
+		bool chromaOk = true;
+		for (int i = 0; i < 4; i++) {
+			chromaOk = chromaOk && nvlr[16 + i * 2] == wantU[i];
+			chromaOk = chromaOk && nvlr[16 + i * 2 + 1] == wantV[i];
+		}
+		CHECK(chromaOk);
+	}
+
 	/* RGB24 is bottom-up B,G,R: top row white, bottom row black. */
 	uint8_t two[2 * 2 * 4];
 	uint8_t white[4] = {255, 255, 255, 255};

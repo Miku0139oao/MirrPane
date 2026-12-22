@@ -254,6 +254,7 @@ static void blend_row(const uint8_t *ra, const uint8_t *rb, uint32_t fy, int fw,
 				uvrow[0] = (uint8_t)((uvpend[0] + u + 1) >> 1);
 				uvrow[1] = (uint8_t)((uvpend[1] + v + 1) >> 1);
 				uvrow += 2;
+				uvpend += 2;
 			} else {
 				uvpend[0] = (uint8_t)u;
 				uvpend[1] = (uint8_t)v;
