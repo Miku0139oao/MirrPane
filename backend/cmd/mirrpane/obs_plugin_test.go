@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -245,5 +246,41 @@ func TestInstallOBSPluginReplaceFailureMessage(t *testing.T) {
 	}
 	if _, statErr := os.Stat(target + ".tmp"); !os.IsNotExist(statErr) {
 		t.Fatalf("temporary file left behind: %v", statErr)
+	}
+}
+
+// obsPluginStatus revalidates its cached verdict by file metadata only: a
+// content change that keeps size and modification time is not re-read, while a
+// new size or modification time is noticed on the next revalidation.
+func TestOBSPluginStatusCachesByMetadata(t *testing.T) {
+	appdata := t.TempDir()
+	t.Setenv("ProgramData", appdata)
+	installDir := t.TempDir()
+	bundled := filepath.Join(installDir, "obs-plugin", "MirrPaneOBS.dll")
+	writeTestFile(t, bundled, "plugin v1")
+	if err := installOBSPlugin(bundled); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	a := newMirrPaneApp(installDir, &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	if got := a.obsPluginStatus(); got != obsPluginInstalled {
+		t.Fatalf("status = %v, want installed", got)
+	}
+	info, err := os.Stat(bundled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, bundled, "plugin v2") // same size, different bytes
+	if err := os.Chtimes(bundled, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	a.obsPluginStatusAt = time.Time{} // let the one-second cache lapse
+	if got := a.obsPluginStatus(); got != obsPluginInstalled {
+		t.Fatalf("status after an invisible change = %v, want the cached installed", got)
+	}
+	writeTestFile(t, bundled, "plugin v3 longer")
+	a.obsPluginStatusAt = time.Time{}
+	if got := a.obsPluginStatus(); got != obsPluginOutdated {
+		t.Fatalf("status after a changed DLL = %v, want outdated", got)
 	}
 }

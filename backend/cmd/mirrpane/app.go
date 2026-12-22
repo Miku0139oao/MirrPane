@@ -110,6 +110,8 @@ type mirrpaneApp struct {
 	// check (see obs_plugin.go); UI-thread only.
 	obsPluginStatusAt    time.Time
 	obsPluginStatusCache obsPluginState
+	obsPluginStatusSig   obsPluginSignature
+	obsPluginStatusValid bool
 
 	// Live-view presentation state.
 	quarterTurns int

@@ -61,20 +61,59 @@ func detectOBSPluginState(bundled string) obsPluginState {
 	return obsPluginOutdated
 }
 
+// obsPluginSignature identifies the bundled and installed plugin files by
+// metadata (existence, size and modification time) without reading them.
+type obsPluginSignature struct {
+	bundled, installed fileStamp
+}
+
+type fileStamp struct {
+	exists bool
+	size   int64
+	mod    time.Time
+}
+
+func stampOf(path string) fileStamp {
+	info, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}
+	}
+	return fileStamp{exists: true, size: info.Size(), mod: info.ModTime()}
+}
+
+func obsPluginSignatureOf(bundled string) obsPluginSignature {
+	sig := obsPluginSignature{bundled: stampOf(bundled)}
+	if installed, err := obsPluginInstallPath(); err == nil {
+		sig.installed = stampOf(installed)
+	}
+	return sig
+}
+
 // obsPluginStatus caches the installed-plugin check for a second: the settings
-// view runs every frame and reading both DLLs each time is wasteful.
+// view runs every frame and reading both DLLs each time is wasteful. The
+// cached verdict is revalidated once a second by file metadata only; the DLLs
+// are read again only when their size or modification time changed, so an
+// install or a new build is still noticed within a second.
 func (a *mirrpaneApp) obsPluginStatus() obsPluginState {
 	now := time.Now()
 	if now.Before(a.obsPluginStatusAt) {
 		return a.obsPluginStatusCache
 	}
-	a.obsPluginStatusCache = detectOBSPluginState(a.obsPluginBundledPath())
 	a.obsPluginStatusAt = now.Add(time.Second)
+	bundled := a.obsPluginBundledPath()
+	sig := obsPluginSignatureOf(bundled)
+	if a.obsPluginStatusValid && sig == a.obsPluginStatusSig {
+		return a.obsPluginStatusCache
+	}
+	a.obsPluginStatusCache = detectOBSPluginState(bundled)
+	a.obsPluginStatusSig = sig
+	a.obsPluginStatusValid = true
 	return a.obsPluginStatusCache
 }
 
 func (a *mirrpaneApp) invalidateOBSPluginStatus() {
 	a.obsPluginStatusAt = time.Time{}
+	a.obsPluginStatusValid = false
 }
 
 // installOBSPlugin copies the bundled plugin DLL into the per-user OBS plugins
