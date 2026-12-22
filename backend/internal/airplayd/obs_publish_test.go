@@ -247,6 +247,110 @@ func TestFrameSinkPublishesGPUSlotToOBSPlugin(t *testing.T) {
 	}
 }
 
+// An attached DirectShow virtual camera is a consumer on its own: the sink
+// publishes CPU RGBA pictures with no OBS plugin and no UI window live. If the
+// OBS plugin attaches alongside asking for GPU slots, the section keeps CPU
+// RGBA while the camera is attached; once the camera detaches, the plugin gets
+// GPU slots again.
+func TestFrameSinkPublishesToVirtualCamera(t *testing.T) {
+	stream, err := os.ReadFile(filepath.Join("..", "decode", "testdata", "sample.h264"))
+	if err != nil {
+		t.Fatalf("fixture missing: %v", err)
+	}
+	units := splitTestAccessUnits(stream)
+	if len(units) == 0 {
+		t.Fatal("fixture has no access units")
+	}
+
+	obsPub, cam := openOBSPlugin(t, "vircam")
+	cam.Detach() // the OBS plugin is not attached; only the virtual camera is
+	cam.AttachVirtualCamera(obsfeed.VCamFlagAttached)
+	t.Cleanup(cam.DetachVirtualCamera)
+	if obsPub.ConsumerActive() {
+		t.Fatal("OBS plugin reported active with only the virtual camera attached")
+	}
+	if !obsPub.VCamActive() {
+		t.Fatal("virtual camera not active after AttachVirtualCamera")
+	}
+
+	dec, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	sink := newFrameSink(dec, nil, nil, nil, nil, obsPub)
+	defer sink.Close()
+	if sink.ObsPluginActive() || !sink.VirtualCameraActive() {
+		t.Fatalf("sink reports OBS plugin=%v virtual camera=%v, want false/true",
+			sink.ObsPluginActive(), sink.VirtualCameraActive())
+	}
+
+	var idr []byte
+	for _, u := range units {
+		if sink.Handle(&mirror.Frame{Valid: true, Data: u}) {
+			idr = u
+			break
+		}
+	}
+	if idr == nil {
+		t.Fatal("fixture produced no picture")
+	}
+	_, format, ok := obsPub.LatestSlot()
+	if !ok || format != obsfeed.FormatRGBA {
+		t.Fatalf("virtual camera picture: ok=%v format=%d, want CPU RGBA", ok, format)
+	}
+	pic, ok := cam.Latest()
+	if !ok || pic.Width != 320 || pic.Height != 240 || pic.Stride != 320*4 || len(pic.Pixels) != 320*240*4 {
+		t.Fatalf("virtual camera picture: ok=%v %dx%d stride %d (%d bytes)", ok, pic.Width, pic.Height, pic.Stride, len(pic.Pixels))
+	}
+
+	// The OBS plugin attaches too and asks for GPU slots; the camera keeps the
+	// section on CPU RGBA so it can read the picture.
+	plugin, err := obsfeed.OpenConsumer(obsPub.Name())
+	if err != nil {
+		t.Fatalf("OpenConsumer: %v", err)
+	}
+	t.Cleanup(plugin.Close)
+	plugin.SetWantGPU(true)
+	if !obsPub.ConsumerActive() || !obsPub.ConsumerStats().WantGPU || !sink.ObsPluginActive() {
+		t.Fatal("OBS plugin not reported active alongside the virtual camera")
+	}
+	if !sink.Handle(&mirror.Frame{Valid: true, Data: idr}) {
+		t.Fatal("picture was not produced with both consumers attached")
+	}
+	_, format, ok = obsPub.LatestSlot()
+	if !ok || format != obsfeed.FormatRGBA {
+		t.Fatalf("picture with plugin and camera attached: ok=%v format=%d, want CPU RGBA", ok, format)
+	}
+	if pic, ok = cam.Latest(); !ok || pic.Width != 320 || pic.Height != 240 {
+		t.Fatalf("virtual camera picture alongside plugin: ok=%v %dx%d", ok, pic.Width, pic.Height)
+	}
+
+	// The camera detaches: the plugin's GPU request takes effect again.
+	cam.DetachVirtualCamera()
+	if sink.VirtualCameraActive() {
+		t.Fatal("virtual camera still reported active after detach")
+	}
+	if !sink.Handle(&mirror.Frame{Valid: true, Data: idr}) {
+		t.Fatal("picture was not produced after the camera detached")
+	}
+	_, format, ok = obsPub.LatestSlot()
+	if !ok {
+		t.Fatal("picture missing after the camera detached")
+	}
+	if format != obsfeed.FormatDXGIBGRA {
+		// No D3D11VA device (software decoding or GPU conversion refused):
+		// the sink stays on the CPU path, which the plugin reads too.
+		if dec.Hardware() && sink.Stats().GPUZeroCopy {
+			t.Fatalf("reported zero-copy with slot format %d", format)
+		}
+		t.Logf("GPU zero-copy unavailable here (%s); CPU picture published", sink.Mode())
+		return
+	}
+	if _, ok := plugin.Latest(); ok {
+		t.Fatal("GPU slot was reported as a CPU RGBA picture")
+	}
+}
+
 // The Android audio pump feeds the plugin ring alongside the recorder and live
 // output.
 func TestAndroidPumpAudioFeedsOBSPlugin(t *testing.T) {

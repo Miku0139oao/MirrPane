@@ -97,6 +97,10 @@ const (
 	ConsumerFlagWantGPU  uint32 = 1 << 1
 )
 
+// VCamFlagAttached is the attached bit of the virtual camera flags packed into
+// the high 32 bits of Reserved1[1].
+const VCamFlagAttached uint32 = 1 << 0
+
 // ConsumerActiveWindow is how long a plugin heartbeat keeps the consumer
 // active. The plugin stamps it on every video_render, so an OBS that is not
 // rendering the source lets it lapse within this window.
@@ -164,7 +168,7 @@ type header struct {
 	ConsumerAdopted uint64                    // 0x0B0
 	ConsumerWidth   uint32                    // 0x0B8
 	ConsumerHeight  uint32                    // 0x0BC
-	Reserved1       [8]uint64                 // 0x0C0; [0] = texture epoch (see BumpTextureEpoch)
+	Reserved1       [8]uint64                 // 0x0C0; [0] texture epoch, [1] vcam pid | flags<<32, [2] vcam heartbeat
 	Slots           [SlotCount]slotEntry      // 0x100
 	Tail            [HeaderBytes - 0x1C0]byte // 0x1C0
 }
@@ -480,6 +484,25 @@ func (p *Publisher) ConsumerActive() bool {
 		return false
 	}
 	ns := int64(atomic.LoadUint64(&p.hdr.ConsumerNS))
+	if ns == 0 {
+		return false
+	}
+	return p.now()-ns < int64(ConsumerActiveWindow)
+}
+
+// VCamActive reports whether the MirrPane DirectShow virtual camera is
+// attached and stamped a heartbeat within ConsumerActiveWindow. The camera
+// keeps its pid, flags and heartbeat in Reserved1[1..2] rather than the
+// Consumer* words, so it never competes with the OBS plugin over whether the
+// published picture is a GPU shared texture or CPU RGBA.
+func (p *Publisher) VCamActive() bool {
+	if p == nil || p.hdr == nil {
+		return false
+	}
+	if uint32(atomic.LoadUint64(&p.hdr.Reserved1[1])>>32)&VCamFlagAttached == 0 {
+		return false
+	}
+	ns := int64(atomic.LoadUint64(&p.hdr.Reserved1[2]))
 	if ns == 0 {
 		return false
 	}
@@ -939,6 +962,49 @@ func (c *Consumer) Detach() {
 	}
 	if atomic.LoadUint32(&c.hdr.ConsumerPID) == c.pid {
 		atomic.StoreUint32(&c.hdr.ConsumerFlags, 0)
+	}
+}
+
+// AttachVirtualCamera stamps the DirectShow virtual camera words
+// (Reserved1[1..2]) as this process, leaving the OBS plugin's Consumer* words
+// untouched. The C filter mirrors this and the two other virtual camera calls.
+func (c *Consumer) AttachVirtualCamera(flags uint32) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	atomic.StoreUint64(&c.hdr.Reserved1[2], uint64(c.now()))
+	atomic.StoreUint64(&c.hdr.Reserved1[1], uint64(flags)<<32|uint64(c.pid))
+}
+
+// VirtualCameraHeartbeat stamps the virtual camera's liveness; the producer
+// publishes while it stays fresh. When another camera instance or a detach
+// replaced the PID/flags word, it stamps this process's attach again, so one
+// camera stopping never leaves the others detached.
+func (c *Consumer) VirtualCameraHeartbeat() {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	atomic.StoreUint64(&c.hdr.Reserved1[2], uint64(c.now()))
+	if uint32(atomic.LoadUint64(&c.hdr.Reserved1[1])) != c.pid {
+		atomic.StoreUint64(&c.hdr.Reserved1[1], uint64(VCamFlagAttached)<<32|uint64(c.pid))
+	}
+}
+
+// DetachVirtualCamera clears the virtual camera words when this process is the
+// recorded virtual camera. The compare-and-swap leaves a word another instance
+// wrote concurrently untouched.
+func (c *Consumer) DetachVirtualCamera() {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	for {
+		old := atomic.LoadUint64(&c.hdr.Reserved1[1])
+		if uint32(old) != c.pid {
+			return
+		}
+		if atomic.CompareAndSwapUint64(&c.hdr.Reserved1[1], old, 0) {
+			return
+		}
 	}
 }
 

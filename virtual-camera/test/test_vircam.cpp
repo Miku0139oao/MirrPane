@@ -1,0 +1,1310 @@
+/*
+ * Self-test for the MirrPane DirectShow virtual camera.
+ *
+ * Part 1 exercises the pure pixel conversion and scaling in vircam_format.cpp.
+ * Part 2 drives the COM filter end to end: enumeration and IAMStreamConfig
+ * caps, connecting to a fake input pin, the Pause preroll sample, Run frame
+ * pacing and timestamps, picking up a new shared-memory picture, the attach
+ * and heartbeat words in the shared header, Stop and resume, and Disconnect.
+ * It uses a section of its own (MIRRPANE_VIRCAM_SECTION), so a running
+ * MirrPane on this machine is never touched.
+ */
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <dshow.h>
+#include <dvdmedia.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <string>
+#include <vector>
+
+#include "mirrpane_shm.h"
+#include "vircam_format.h"
+
+/* Keep in sync with src/mirrpane_vircam.cpp. */
+static const CLSID kVircamCLSID = {0x7c4e2b1a, 0x5d3f, 0x4a96, {0x9e, 0x2c, 0x1b, 0x8f, 0x6d, 0x3a, 0x4e, 0x57}};
+
+static int g_failures = 0;
+
+#define CHECK(cond)                                                              \
+	do {                                                                         \
+		if (!(cond)) {                                                           \
+			printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);               \
+			g_failures++;                                                        \
+		}                                                                        \
+	} while (0)
+
+#define CHECK_EQ_INT(got, want)                                                  \
+	do {                                                                         \
+		long long g_ = (long long)(got), w_ = (long long)(want);                 \
+		if (g_ != w_) {                                                          \
+			printf("FAIL %s:%d: %s = %lld, want %lld\n", __FILE__, __LINE__, #got, g_, w_); \
+			g_failures++;                                                        \
+		}                                                                        \
+	} while (0)
+
+#define CHECK_HR(hr)                                                             \
+	do {                                                                         \
+		HRESULT h_ = (hr);                                                       \
+		if (FAILED(h_)) {                                                        \
+			printf("FAIL %s:%d: %s = 0x%08lX\n", __FILE__, __LINE__, #hr, (unsigned long)h_); \
+			g_failures++;                                                        \
+		}                                                                        \
+	} while (0)
+
+/* ---------------------------------------------------------------------- */
+/* Part 1: format conversion                                               */
+
+static void TestFormatMath()
+{
+	CHECK_EQ_INT(vircam_frame_bytes(1920, 1080, VIRCAM_NV12), 1920 * 1080 * 3 / 2);
+	CHECK_EQ_INT(vircam_frame_bytes(1920, 1080, VIRCAM_YUY2), 1920 * 1080 * 2);
+	CHECK_EQ_INT(vircam_frame_bytes(640, 480, VIRCAM_RGB24), 640 * 480 * 3);
+	CHECK_EQ_INT(vircam_frame_bytes(0, 480, VIRCAM_RGB24), 0);
+
+	int w = 0, h = 0;
+	CHECK(vircam_supported_size(0, &w, &h));
+	CHECK_EQ_INT(w, 1920);
+	CHECK_EQ_INT(h, 1080);
+	CHECK(vircam_supported_size(2, &w, &h));
+	CHECK_EQ_INT(w, 640);
+	CHECK_EQ_INT(h, 480);
+	CHECK(!vircam_supported_size(3, &w, &h));
+	CHECK(!vircam_supported_size(-1, &w, &h));
+
+	struct {
+		int sw, sh, dw, dh;
+		int x, y, w, h;
+	} fits[] = {
+		{1920, 1080, 1920, 1080, 0, 0, 1920, 1080},
+		{1920, 1080, 1280, 720, 0, 0, 1280, 720},
+		{1080, 2400, 1920, 1080, 716, 0, 486, 1080}, /* portrait phone letterboxed */
+		{640, 480, 1280, 720, 160, 0, 960, 720},     /* 4:3 into 16:9 */
+		{1920, 1080, 640, 480, 0, 60, 640, 360},     /* 16:9 into 4:3 */
+		{4, 4, 64, 36, 14, 0, 36, 36},
+		{4, 2, 8, 8, 0, 2, 8, 4},
+	};
+	for (size_t i = 0; i < sizeof(fits) / sizeof(fits[0]); i++) {
+		struct vircam_rect r = vircam_fit_rect(fits[i].sw, fits[i].sh, fits[i].dw, fits[i].dh);
+		if (r.x != fits[i].x || r.y != fits[i].y || r.w != fits[i].w || r.h != fits[i].h) {
+			printf("FAIL fit_rect(%d,%d -> %d,%d) = %d,%d %dx%d, want %d,%d %dx%d\n",
+			       fits[i].sw, fits[i].sh, fits[i].dw, fits[i].dh, r.x, r.y, r.w, r.h,
+			       fits[i].x, fits[i].y, fits[i].w, fits[i].h);
+			g_failures++;
+		}
+		CHECK((r.x & 1) == 0 && (r.y & 1) == 0 && (r.w & 1) == 0 && (r.h & 1) == 0);
+	}
+
+	uint8_t nv12[8 * 8 * 3 / 2];
+	memset(nv12, 0xAA, sizeof(nv12));
+	vircam_fill_black(nv12, 8, 8, VIRCAM_NV12);
+	bool blackOk = true;
+	for (int i = 0; i < 64; i++)
+		blackOk = blackOk && nv12[i] == 16;
+	for (int i = 64; i < 96; i++)
+		blackOk = blackOk && nv12[i] == 128;
+	CHECK(blackOk);
+
+	uint8_t yuy2[4 * 2 * 2];
+	memset(yuy2, 0xAA, sizeof(yuy2));
+	vircam_fill_black(yuy2, 4, 2, VIRCAM_YUY2);
+	for (int i = 0; i < 4 * 2; i++) {
+		CHECK_EQ_INT(yuy2[i * 2], 16);
+		CHECK_EQ_INT(yuy2[i * 2 + 1], 128);
+	}
+
+	uint8_t rgb[4 * 4 * 3];
+	memset(rgb, 0xAA, sizeof(rgb));
+	vircam_fill_black(rgb, 4, 4, VIRCAM_RGB24);
+	bool rgbZero = true;
+	for (size_t i = 0; i < sizeof(rgb); i++)
+		rgbZero = rgbZero && rgb[i] == 0;
+	CHECK(rgbZero);
+
+	/* Solid red 4x4 RGBA -> 4x4 NV12: BT.709 studio range Y=63, U=102, V=240. */
+	uint8_t red[4 * 4 * 4];
+	for (int i = 0; i < 16; i++) {
+		red[i * 4 + 0] = 255;
+		red[i * 4 + 1] = 0;
+		red[i * 4 + 2] = 0;
+		red[i * 4 + 3] = 255;
+	}
+	uint8_t out[64];
+	memset(out, 0xAA, sizeof(out));
+	vircam_render(red, 4, 4, 16, 0, out, 4, 4, VIRCAM_NV12);
+	for (int i = 0; i < 16; i++)
+		CHECK_EQ_INT(out[i], 63);
+	for (int i = 0; i < 4; i++) {
+		CHECK_EQ_INT(out[16 + i * 2], 102); /* U */
+		CHECK_EQ_INT(out[16 + i * 2 + 1], 240); /* V */
+	}
+
+	/* BGRA input: bytes 0,0,255 are red. */
+	uint8_t bgra[4 * 4 * 4];
+	for (int i = 0; i < 16; i++) {
+		bgra[i * 4 + 0] = 0;
+		bgra[i * 4 + 1] = 0;
+		bgra[i * 4 + 2] = 255;
+		bgra[i * 4 + 3] = 255;
+	}
+	memset(out, 0xAA, sizeof(out));
+	vircam_render(bgra, 4, 4, 16, 1, out, 4, 4, VIRCAM_NV12);
+	for (int i = 0; i < 16; i++)
+		CHECK_EQ_INT(out[i], 63);
+
+	/* Solid blue -> Y=32, U=240, V=118. */
+	for (int i = 0; i < 16; i++) {
+		red[i * 4 + 0] = 0;
+		red[i * 4 + 2] = 255;
+	}
+	memset(out, 0xAA, sizeof(out));
+	vircam_render(red, 4, 4, 16, 0, out, 4, 4, VIRCAM_NV12);
+	for (int i = 0; i < 16; i++)
+		CHECK_EQ_INT(out[i], 32);
+	CHECK_EQ_INT(out[16], 240); /* U */
+	CHECK_EQ_INT(out[17], 118); /* V */
+
+	/* Solid green -> YUY2 Y=172, U=42, V=26. */
+	for (int i = 0; i < 16; i++) {
+		red[i * 4 + 0] = 0;
+		red[i * 4 + 1] = 255;
+		red[i * 4 + 2] = 0;
+	}
+	memset(out, 0xAA, sizeof(out));
+	vircam_render(red, 4, 4, 16, 0, out, 4, 4, VIRCAM_YUY2);
+	for (int i = 0; i < 8; i++) {
+		CHECK_EQ_INT(out[i * 4 + 0], 172);
+		CHECK_EQ_INT(out[i * 4 + 1], 42);
+		CHECK_EQ_INT(out[i * 4 + 2], 172);
+		CHECK_EQ_INT(out[i * 4 + 3], 26);
+	}
+
+	/* BT.709 studio-range checks: white, mid grey, yellow and cyan. The U
+	   weights sum to zero, so neutral white and grey land exactly on U=128,
+	   and yellow sits at the bottom of the studio chroma range (U=16). */
+	{
+		struct {
+			uint8_t r, g, b;
+			int y, u, v;
+		} colors[] = {
+			{255, 255, 255, 235, 128, 128},
+			{128, 128, 128, 126, 128, 128},
+			{255, 255, 0, 219, 16, 138},
+			{0, 255, 255, 188, 154, 16},
+		};
+		for (size_t ci = 0; ci < sizeof(colors) / sizeof(colors[0]); ci++) {
+			for (int i = 0; i < 16; i++) {
+				red[i * 4 + 0] = colors[ci].r;
+				red[i * 4 + 1] = colors[ci].g;
+				red[i * 4 + 2] = colors[ci].b;
+				red[i * 4 + 3] = 255;
+			}
+			memset(out, 0xAA, sizeof(out));
+			vircam_render(red, 4, 4, 16, 0, out, 4, 4, VIRCAM_NV12);
+			for (int i = 0; i < 16; i++)
+				CHECK_EQ_INT(out[i], colors[ci].y);
+			CHECK_EQ_INT(out[16], colors[ci].u);
+			CHECK_EQ_INT(out[17], colors[ci].v);
+		}
+	}
+
+	/* NV12 chroma averages each 2x2 block: a red top row over a blue bottom
+	   row gives U=(102+240+1)/2=171 and V=(240+118+1)/2=179 on the shared UV
+	   row, with luma rows red (63) and blue (32). */
+	{
+		uint8_t rb[2 * 2 * 4];
+		uint8_t redPx[4] = {255, 0, 0, 255};
+		uint8_t bluePx[4] = {0, 0, 255, 255};
+		memcpy(rb, redPx, 4);
+		memcpy(rb + 4, redPx, 4);
+		memcpy(rb + 8, bluePx, 4);
+		memcpy(rb + 12, bluePx, 4);
+		uint8_t nv2[6];
+		memset(nv2, 0xAA, sizeof(nv2));
+		vircam_render(rb, 2, 2, 8, 0, nv2, 2, 2, VIRCAM_NV12);
+		CHECK_EQ_INT(nv2[0], 63);
+		CHECK_EQ_INT(nv2[1], 63);
+		CHECK_EQ_INT(nv2[2], 32);
+		CHECK_EQ_INT(nv2[3], 32);
+		CHECK_EQ_INT(nv2[4], 171);
+		CHECK_EQ_INT(nv2[5], 179);
+	}
+
+	/* RGB24 is bottom-up B,G,R: top row white, bottom row black. */
+	uint8_t two[2 * 2 * 4];
+	uint8_t white[4] = {255, 255, 255, 255};
+	uint8_t black[4] = {0, 0, 0, 255};
+	memcpy(two, white, 4);
+	memcpy(two + 4, white, 4);
+	memcpy(two + 8, black, 4);
+	memcpy(two + 12, black, 4);
+	uint8_t rgb24[2 * 2 * 3];
+	memset(rgb24, 0xAA, sizeof(rgb24));
+	vircam_render(two, 2, 2, 8, 0, rgb24, 2, 2, VIRCAM_RGB24);
+	for (int i = 0; i < 3; i++) {
+		CHECK_EQ_INT(rgb24[i], 0);         /* first row in memory = bottom (black) */
+		CHECK_EQ_INT(rgb24[6 + i], 255);   /* second row = top (white) */
+	}
+	/* Red 2x2 -> RGB24: memory holds B,G,R. */
+	uint8_t red2[2 * 2 * 4];
+	for (int i = 0; i < 4; i++) {
+		red2[i * 4] = 255;
+		red2[i * 4 + 1] = 0;
+		red2[i * 4 + 2] = 0;
+		red2[i * 4 + 3] = 255;
+	}
+	memset(rgb24, 0xAA, sizeof(rgb24));
+	vircam_render(red2, 2, 2, 8, 0, rgb24, 2, 2, VIRCAM_RGB24);
+	CHECK_EQ_INT(rgb24[0], 0);
+	CHECK_EQ_INT(rgb24[1], 0);
+	CHECK_EQ_INT(rgb24[2], 255);
+	CHECK_EQ_INT(rgb24[3], 0);
+	CHECK_EQ_INT(rgb24[4], 0);
+	CHECK_EQ_INT(rgb24[5], 255);
+
+	/* Letterboxing: 4x2 red into 8x8 NV12 -> rows 0..1 and 6..7 black, 2..5 red. */
+	uint8_t lsrc[4 * 2 * 4];
+	for (int i = 0; i < 8; i++) {
+		lsrc[i * 4] = 255;
+		lsrc[i * 4 + 1] = 0;
+		lsrc[i * 4 + 2] = 0;
+		lsrc[i * 4 + 3] = 255;
+	}
+	uint8_t box[8 * 8 * 3 / 2];
+	memset(box, 0xAA, sizeof(box));
+	vircam_render(lsrc, 4, 2, 16, 0, box, 8, 8, VIRCAM_NV12);
+	bool boxOk = true;
+	for (int y = 0; y < 8; y++) {
+		int wantY = (y >= 2 && y < 6) ? 63 : 16;
+		for (int x = 0; x < 8; x++)
+			boxOk = boxOk && box[y * 8 + x] == wantY;
+	}
+	for (int row = 0; row < 4; row++) {
+		int wantU = (row == 1 || row == 2) ? 102 : 128;
+		int wantV = (row == 1 || row == 2) ? 240 : 128;
+		for (int x = 0; x < 8; x += 2) {
+			boxOk = boxOk && box[64 + row * 8 + x] == wantU;
+			boxOk = boxOk && box[64 + row * 8 + x + 1] == wantV;
+		}
+	}
+	CHECK(boxOk);
+
+	/* Scaling: a 2x2 solid green picture to 8x8 YUY2 is solid green everywhere. */
+	uint8_t g2[2 * 2 * 4];
+	memset(g2, 0, sizeof(g2));
+	for (int i = 0; i < 4; i++) {
+		g2[i * 4 + 1] = 255;
+		g2[i * 4 + 3] = 255;
+	}
+	uint8_t yuy2out[8 * 8 * 2];
+	vircam_render(g2, 2, 2, 8, 0, yuy2out, 8, 8, VIRCAM_YUY2);
+	CHECK_EQ_INT(yuy2out[0], 172);
+	CHECK_EQ_INT(yuy2out[1], 42);
+	CHECK_EQ_INT(yuy2out[sizeof(yuy2out) - 2], 172);
+	CHECK_EQ_INT(yuy2out[sizeof(yuy2out) - 1], 26);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Part 2: COM filter                                                      */
+
+static void FreeAmMediaTypeFields(AM_MEDIA_TYPE* mt)
+{
+	if (!mt)
+		return;
+	if (mt->pbFormat)
+		CoTaskMemFree(mt->pbFormat);
+	if (mt->pUnk)
+		mt->pUnk->Release();
+	mt->pbFormat = nullptr;
+	mt->pUnk = nullptr;
+}
+
+/* Frees a type allocated with CoTaskMemAlloc (GetFormat / GetStreamCaps /
+   IEnumMediaTypes::Next). */
+static void FreeAmMediaType(AM_MEDIA_TYPE* mt)
+{
+	if (!mt)
+		return;
+	FreeAmMediaTypeFields(mt);
+	CoTaskMemFree(mt);
+}
+
+static bool ValidVideoType(const AM_MEDIA_TYPE* pmt)
+{
+	if (!pmt || !pmt->pbFormat)
+		return false;
+	if (!IsEqualGUID(pmt->majortype, MEDIATYPE_Video))
+		return false;
+	if (!IsEqualGUID(pmt->formattype, FORMAT_VideoInfo))
+		return false;
+	if (pmt->cbFormat < sizeof(VIDEOINFOHEADER))
+		return false;
+	return IsEqualGUID(pmt->subtype, MEDIASUBTYPE_NV12) || IsEqualGUID(pmt->subtype, MEDIASUBTYPE_YUY2) ||
+	       IsEqualGUID(pmt->subtype, MEDIASUBTYPE_RGB24);
+}
+
+static AM_MEDIA_TYPE MakeFormat(int width, int height, REFERENCE_TIME avg, const GUID& subtype)
+{
+	AM_MEDIA_TYPE mt;
+	ZeroMemory(&mt, sizeof(mt));
+	mt.majortype = MEDIATYPE_Video;
+	mt.subtype = subtype;
+	mt.bFixedSizeSamples = TRUE;
+	mt.bTemporalCompression = FALSE;
+	mt.lSampleSize = width * height * 3 / 2;
+	mt.formattype = FORMAT_VideoInfo;
+	mt.cbFormat = sizeof(VIDEOINFOHEADER);
+	VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)CoTaskMemAlloc(sizeof(VIDEOINFOHEADER));
+	ZeroMemory(vih, sizeof(*vih));
+	vih->AvgTimePerFrame = avg;
+	vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	vih->bmiHeader.biWidth = width;
+	vih->bmiHeader.biHeight = height;
+	vih->bmiHeader.biPlanes = 1;
+	vih->bmiHeader.biBitCount = 12;
+	vih->bmiHeader.biCompression = MAKEFOURCC('N', 'V', '1', '2');
+	vih->bmiHeader.biSizeImage = mt.lSampleSize;
+	mt.pbFormat = (BYTE*)vih;
+	return mt;
+}
+
+class FakeInputPin : public IPin, public IMemInputPin {
+public:
+	struct Sample {
+		std::vector<uint8_t> data;
+		REFERENCE_TIME start;
+		REFERENCE_TIME stop;
+		long length;
+		bool sync;
+		bool preroll;
+		bool sample2Ok;
+	};
+
+	FakeInputPin()
+		: m_ref(1),
+		  m_connected(nullptr),
+		  m_hasMt(false),
+		  m_notified(nullptr),
+		  m_allocatorNotified(false),
+		  m_newSegmentCalls(0),
+		  m_beginFlushCalls(0),
+		  m_endFlushCalls(0),
+		  m_disconnectCalls(0),
+		  m_receiveConnectionCalls(0)
+	{
+		InitializeCriticalSection(&m_cs);
+		ZeroMemory(&m_mt, sizeof(m_mt));
+	}
+
+	~FakeInputPin()
+	{
+		if (m_connected)
+			m_connected->Release();
+		if (m_notified)
+			m_notified->Release();
+		if (m_mt.pbFormat)
+			CoTaskMemFree(m_mt.pbFormat);
+		if (m_mt.pUnk)
+			m_mt.pUnk->Release();
+		DeleteCriticalSection(&m_cs);
+	}
+
+	/* IUnknown */
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+	{
+		if (!ppv)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IPin))) {
+			*ppv = static_cast<IPin*>(this);
+			AddRef();
+			return S_OK;
+		}
+		if (IsEqualIID(riid, __uuidof(IMemInputPin))) {
+			*ppv = static_cast<IMemInputPin*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		LONG n = InterlockedDecrement(&m_ref);
+		if (n == 0) {
+			delete this;
+			return 0;
+		}
+		return (ULONG)n;
+	}
+
+	/* IPin */
+	HRESULT STDMETHODCALLTYPE Connect(IPin*, const AM_MEDIA_TYPE*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE ReceiveConnection(IPin* pConnector, const AM_MEDIA_TYPE* pmt) override
+	{
+		if (!pConnector || !pmt)
+			return E_POINTER;
+		EnterCriticalSection(&m_cs);
+		m_receiveConnectionCalls++;
+		if (m_connected) {
+			LeaveCriticalSection(&m_cs);
+			return VFW_E_ALREADY_CONNECTED;
+		}
+		if (!ValidVideoType(pmt)) {
+			LeaveCriticalSection(&m_cs);
+			return VFW_E_TYPE_NOT_ACCEPTED;
+		}
+		m_mt = *pmt;
+		m_mt.pUnk = nullptr;
+		m_mt.pbFormat = (BYTE*)CoTaskMemAlloc(pmt->cbFormat);
+		if (!m_mt.pbFormat) {
+			LeaveCriticalSection(&m_cs);
+			return E_OUTOFMEMORY;
+		}
+		memcpy(m_mt.pbFormat, pmt->pbFormat, pmt->cbFormat);
+		m_hasMt = true;
+		m_connected = pConnector;
+		m_connected->AddRef();
+		LeaveCriticalSection(&m_cs);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Disconnect() override
+	{
+		EnterCriticalSection(&m_cs);
+		m_disconnectCalls++;
+		bool was = m_connected != nullptr;
+		if (m_connected) {
+			m_connected->Release();
+			m_connected = nullptr;
+		}
+		if (m_mt.pbFormat) {
+			CoTaskMemFree(m_mt.pbFormat);
+			m_mt.pbFormat = nullptr;
+		}
+		m_hasMt = false;
+		LeaveCriticalSection(&m_cs);
+		return was ? S_OK : S_FALSE;
+	}
+	HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** ppPin) override
+	{
+		if (!ppPin)
+			return E_POINTER;
+		EnterCriticalSection(&m_cs);
+		if (!m_connected) {
+			*ppPin = nullptr;
+			LeaveCriticalSection(&m_cs);
+			return VFW_E_NOT_CONNECTED;
+		}
+		*ppPin = m_connected;
+		m_connected->AddRef();
+		LeaveCriticalSection(&m_cs);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE QueryPinInfo(PIN_INFO* pInfo) override
+	{
+		if (!pInfo)
+			return E_POINTER;
+		pInfo->pFilter = nullptr;
+		pInfo->dir = PINDIR_INPUT;
+		wcsncpy_s(pInfo->achName, L"Input", _TRUNCATE);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE QueryDirection(PIN_DIRECTION* pPinDir) override
+	{
+		if (!pPinDir)
+			return E_POINTER;
+		*pPinDir = PINDIR_INPUT;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE QueryId(LPWSTR* Id) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE* pmt) override
+	{
+		return ValidVideoType(pmt) ? S_OK : S_FALSE;
+	}
+	HRESULT STDMETHODCALLTYPE EnumMediaTypes(IEnumMediaTypes** ppEnum) override
+	{
+		if (ppEnum)
+			*ppEnum = nullptr;
+		return E_NOTIMPL;
+	}
+	HRESULT STDMETHODCALLTYPE QueryInternalConnections(IPin**, ULONG* nPin) override
+	{
+		if (nPin)
+			*nPin = 0;
+		return E_NOTIMPL;
+	}
+	HRESULT STDMETHODCALLTYPE EndOfStream() override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE BeginFlush() override
+	{
+		InterlockedIncrement(&m_beginFlushCalls);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE EndFlush() override
+	{
+		InterlockedIncrement(&m_endFlushCalls);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override
+	{
+		InterlockedIncrement(&m_newSegmentCalls);
+		return S_OK;
+	}
+
+	/* IMemInputPin */
+	HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator** ppAllocator) override
+	{
+		if (ppAllocator)
+			*ppAllocator = nullptr;
+		return VFW_E_NOT_CONNECTED; /* let the filter create its own */
+	}
+	HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator* pAllocator, BOOL bReadOnly) override
+	{
+		if (!pAllocator || bReadOnly)
+			return E_INVALIDARG;
+		EnterCriticalSection(&m_cs);
+		if (m_notified)
+			m_notified->Release();
+		m_notified = pAllocator;
+		m_notified->AddRef();
+		m_allocatorNotified = true;
+		LeaveCriticalSection(&m_cs);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetAllocatorRequirements(ALLOCATOR_PROPERTIES*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Receive(IMediaSample* pSample) override
+	{
+		if (!pSample)
+			return E_POINTER;
+		BYTE* p = nullptr;
+		if (FAILED(pSample->GetPointer(&p)) || !p)
+			return E_POINTER;
+		long len = pSample->GetActualDataLength();
+		if (len < 0 || len > pSample->GetSize())
+			return E_FAIL;
+		Sample s;
+		s.data.assign(p, p + len);
+		s.length = len;
+		pSample->GetTime(&s.start, &s.stop);
+		s.sync = pSample->IsSyncPoint() == S_OK;
+		s.preroll = pSample->IsPreroll() == S_OK;
+		s.sample2Ok = false;
+		IMediaSample2* s2 = nullptr;
+		if (SUCCEEDED(pSample->QueryInterface(__uuidof(IMediaSample2), (void**)&s2)) && s2) {
+			AM_SAMPLE2_PROPERTIES props;
+			ZeroMemory(&props, sizeof(props));
+			if (SUCCEEDED(s2->GetProperties(sizeof(props), (BYTE*)&props))) {
+				s.sample2Ok = props.cbData == sizeof(AM_SAMPLE2_PROPERTIES) &&
+				              props.tStart == s.start && props.tStop == s.stop &&
+				              props.cbBuffer == pSample->GetSize() && props.lActual == len &&
+				              (props.dwSampleFlags & AM_SAMPLE_TIMEVALID) != 0 &&
+				              (props.dwSampleFlags & AM_SAMPLE_ENDOFSTREAM) == 0;
+			}
+			s2->Release();
+		}
+		EnterCriticalSection(&m_cs);
+		m_samples.push_back(std::move(s));
+		LeaveCriticalSection(&m_cs);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE ReceiveMultiple(IMediaSample** pSamples, long nSamples, long* nProcessed) override
+	{
+		long n = 0;
+		for (long i = 0; i < nSamples; i++) {
+			if (FAILED(Receive(pSamples[i])))
+				break;
+			n++;
+		}
+		if (nProcessed)
+			*nProcessed = n;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE ReceiveCanBlock() override { return S_OK; }
+
+	/* Test accessors */
+	size_t SampleCount()
+	{
+		EnterCriticalSection(&m_cs);
+		size_t n = m_samples.size();
+		LeaveCriticalSection(&m_cs);
+		return n;
+	}
+	Sample SampleAt(size_t i)
+	{
+		EnterCriticalSection(&m_cs);
+		Sample s;
+		if (i < m_samples.size())
+			s = m_samples[i];
+		LeaveCriticalSection(&m_cs);
+		return s;
+	}
+	/* Index of the first non-preroll sample at or after index from whose
+	   start is at least minStart, and the sample count, read under one lock.
+	   The worker may skip ahead when it falls behind, so the first running
+	   sample is not guaranteed to start exactly at the Run start time. */
+	size_t FirstRunningFrom(REFERENCE_TIME minStart, size_t from, size_t* count)
+	{
+		EnterCriticalSection(&m_cs);
+		size_t found = m_samples.size();
+		for (size_t i = from; i < m_samples.size(); i++) {
+			if (!m_samples[i].preroll && m_samples[i].start >= minStart) {
+				found = i;
+				break;
+			}
+		}
+		*count = m_samples.size();
+		LeaveCriticalSection(&m_cs);
+		return found;
+	}
+	bool IsConnected()
+	{
+		EnterCriticalSection(&m_cs);
+		bool c = m_connected != nullptr;
+		LeaveCriticalSection(&m_cs);
+		return c;
+	}
+	bool ConnectedToPin(IPin* pin)
+	{
+		EnterCriticalSection(&m_cs);
+		bool c = m_connected == pin;
+		LeaveCriticalSection(&m_cs);
+		return c;
+	}
+	bool AllocatorNotified()
+	{
+		EnterCriticalSection(&m_cs);
+		bool c = m_allocatorNotified;
+		LeaveCriticalSection(&m_cs);
+		return c;
+	}
+	bool MediaSubtype(GUID* out)
+	{
+		EnterCriticalSection(&m_cs);
+		bool ok = m_hasMt;
+		if (ok && out)
+			*out = m_mt.subtype;
+		LeaveCriticalSection(&m_cs);
+		return ok;
+	}
+	long DisconnectCalls() { return m_disconnectCalls; }
+	long NewSegmentCalls() { return InterlockedCompareExchange(&m_newSegmentCalls, 0, 0); }
+	long BeginFlushCalls() { return InterlockedCompareExchange(&m_beginFlushCalls, 0, 0); }
+	long EndFlushCalls() { return InterlockedCompareExchange(&m_endFlushCalls, 0, 0); }
+
+private:
+	LONG m_ref;
+	CRITICAL_SECTION m_cs;
+	IPin* m_connected;
+	AM_MEDIA_TYPE m_mt;
+	bool m_hasMt;
+	IMemAllocator* m_notified;
+	bool m_allocatorNotified;
+	LONG m_newSegmentCalls;
+	LONG m_beginFlushCalls;
+	LONG m_endFlushCalls;
+	LONG m_disconnectCalls;
+	LONG m_receiveConnectionCalls;
+	std::vector<Sample> m_samples;
+};
+
+/* A fake receiver writing the shared section the C filter reads. */
+class FakeSection {
+public:
+	FakeSection() : m_mapping(nullptr), m_view(nullptr), m_seq(0) {}
+	~FakeSection() { Close(); }
+
+	bool Create()
+	{
+		wchar_t name[128];
+		swprintf_s(name, L"Local\\MirrPaneVircamTest-%lu-%llu", GetCurrentProcessId(),
+		           (unsigned long long)InterlockedIncrement(&g_sectionCounter));
+		m_name = name;
+		const ULONGLONG size = 0x50000ull + 0x2400000ull; /* header + one slot */
+		m_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+		                               (DWORD)(size >> 32), (DWORD)(size & 0xFFFFFFFF), name);
+		if (!m_mapping)
+			return false;
+		m_view = (uint8_t*)MapViewOfFile(m_mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+		if (!m_view) {
+			CloseHandle(m_mapping);
+			m_mapping = nullptr;
+			return false;
+		}
+		struct mirrpane_header* h = Header();
+		ZeroMemory(h, sizeof(*h));
+		h->magic = MIRRPANE_OBS_MAGIC;
+		h->version = MIRRPANE_OBS_VERSION;
+		h->header_bytes = MIRRPANE_HEADER_BYTES;
+		h->slot_count = MIRRPANE_SLOT_COUNT;
+		h->slot_align = MIRRPANE_SLOT_ALIGN;
+		h->slot_data_offset = MIRRPANE_SLOT_DATA_OFFSET;
+		h->slot_stride = 0x2400000ull;
+		h->audio_offset = MIRRPANE_AUDIO_OFFSET;
+		h->audio_ring_bytes = MIRRPANE_AUDIO_RING_BYTES;
+		h->audio_rate = MIRRPANE_AUDIO_RATE;
+		h->audio_channels = MIRRPANE_AUDIO_CHANNELS;
+		h->audio_format = MIRRPANE_AUDIO_FORMAT_S16LE;
+		h->producer_pid = (uint32_t)GetCurrentProcessId();
+		h->generation = 7;
+		SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", name);
+		return true;
+	}
+
+	void Close()
+	{
+		SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", nullptr);
+		if (m_view) {
+			UnmapViewOfFile(m_view);
+			m_view = nullptr;
+		}
+		if (m_mapping) {
+			CloseHandle(m_mapping);
+			m_mapping = nullptr;
+		}
+	}
+
+	struct mirrpane_header* Header() { return (struct mirrpane_header*)m_view; }
+
+	void PublishSolid(uint8_t r, uint8_t g, uint8_t b, int width, int height)
+	{
+		struct mirrpane_header* h = Header();
+		uint8_t* pixels = m_view + MIRRPANE_SLOT_DATA_OFFSET;
+		int stride = width * 4;
+		for (int y = 0; y < height; y++) {
+			uint8_t* row = pixels + (size_t)y * stride;
+			for (int x = 0; x < width; x++) {
+				row[x * 4 + 0] = r;
+				row[x * 4 + 1] = g;
+				row[x * 4 + 2] = b;
+				row[x * 4 + 3] = 255;
+			}
+		}
+		struct mirrpane_slot* slot = &h->slots[0];
+		slot->seq++;
+		slot->frame_seq = slot->seq;
+		slot->width = (uint32_t)width;
+		slot->height = (uint32_t)height;
+		slot->stride = (uint32_t)stride;
+		slot->format = MIRRPANE_FORMAT_RGBA;
+		slot->shared_handle = 0;
+		m_seq = slot->seq;
+		InterlockedExchange64((volatile LONG64*)&h->publish, (LONG64)(m_seq << 2));
+	}
+
+	void ClearPublish()
+	{
+		InterlockedExchange64((volatile LONG64*)&Header()->publish, 0);
+	}
+
+private:
+	static LONG g_sectionCounter;
+	HANDLE m_mapping;
+	uint8_t* m_view;
+	std::wstring m_name;
+	uint64_t m_seq;
+};
+
+LONG FakeSection::g_sectionCounter = 0;
+
+template <typename F>
+static bool WaitUntil(F fn, int timeoutMs)
+{
+	ULONGLONG start = GetTickCount64();
+	for (;;) {
+		if (fn())
+			return true;
+		if (GetTickCount64() - start >= (ULONGLONG)timeoutMs)
+			return fn();
+		Sleep(2);
+	}
+}
+
+static void TestComFilter(FakeSection& section)
+{
+	IClassFactory* factory = nullptr;
+	HRESULT hr = DllGetClassObject(kVircamCLSID, __uuidof(IClassFactory), (void**)&factory);
+	CHECK_HR(hr);
+	if (FAILED(hr) || !factory)
+		return;
+	CHECK(DllCanUnloadNow() == S_FALSE); /* the factory is a live object */
+
+	IBaseFilter* filter = nullptr;
+	CHECK_HR(factory->CreateInstance(nullptr, __uuidof(IBaseFilter), (void**)&filter));
+	CHECK(filter != nullptr);
+	if (!filter) {
+		factory->Release();
+		return;
+	}
+	factory->Release();
+	factory = nullptr;
+	CHECK(DllCanUnloadNow() == S_FALSE);
+
+	/* GetClassID */
+	IPersist* persist = nullptr;
+	CHECK_HR(filter->QueryInterface(__uuidof(IPersist), (void**)&persist));
+	if (persist) {
+		CLSID clsid;
+		CHECK_HR(persist->GetClassID(&clsid));
+		CHECK(IsEqualCLSID(clsid, kVircamCLSID));
+		persist->Release();
+	}
+
+	/* EnumPins: exactly one output pin named "Output". */
+	IEnumPins* enumPins = nullptr;
+	CHECK_HR(filter->EnumPins(&enumPins));
+	IPin* pin = nullptr;
+	if (enumPins) {
+		IPin* pins[2] = {nullptr, nullptr};
+		ULONG fetched = 0;
+		CHECK_HR(enumPins->Next(1, pins, &fetched));
+		CHECK_EQ_INT(fetched, 1);
+		pin = pins[0];
+		CHECK_EQ_INT(enumPins->Next(1, pins + 1, &fetched), S_FALSE);
+		CHECK_EQ_INT(fetched, 0);
+		enumPins->Reset();
+		CHECK_EQ_INT(enumPins->Skip(0), S_OK);
+		CHECK_EQ_INT(enumPins->Skip(1), S_OK);
+		CHECK_EQ_INT(enumPins->Skip(0), S_OK);
+		CHECK_EQ_INT(enumPins->Skip(1), S_FALSE);
+		enumPins->Reset();
+		CHECK_EQ_INT(enumPins->Skip(2), S_FALSE);
+		CHECK_EQ_INT(enumPins->Next(1, pins + 1, &fetched), S_FALSE);
+		CHECK_EQ_INT(fetched, 0);
+		enumPins->Reset();
+		CHECK_HR(enumPins->Next(1, pins + 1, &fetched));
+		CHECK_EQ_INT(fetched, 1);
+		if (pins[1])
+			pins[1]->Release();
+		enumPins->Release();
+	}
+	CHECK(pin != nullptr);
+	if (!pin) {
+		filter->Release();
+		return;
+	}
+	PIN_INFO info;
+	CHECK_HR(pin->QueryPinInfo(&info));
+	if (info.pFilter)
+		info.pFilter->Release();
+	CHECK(info.dir == PINDIR_OUTPUT);
+	CHECK(wcscmp(info.achName, L"Output") == 0);
+	PIN_DIRECTION dir;
+	CHECK_HR(pin->QueryDirection(&dir));
+	CHECK(dir == PINDIR_OUTPUT);
+	LPWSTR id = nullptr;
+	CHECK_HR(pin->QueryId(&id));
+	if (id) {
+		CHECK(wcscmp(id, L"Output") == 0);
+		CoTaskMemFree(id);
+	}
+	IPin* found = nullptr;
+	CHECK_HR(filter->FindPin(L"Output", &found));
+	CHECK(found == pin);
+	if (found)
+		found->Release();
+	CHECK_EQ_INT(filter->FindPin(L"NoSuchPin", &found), VFW_E_NOT_FOUND);
+
+	/* IAMStreamConfig caps. */
+	IAMStreamConfig* cfg = nullptr;
+	CHECK_HR(pin->QueryInterface(__uuidof(IAMStreamConfig), (void**)&cfg));
+	int capCount = 0, capSize = 0;
+	if (cfg) {
+		CHECK_HR(cfg->GetNumberOfCapabilities(&capCount, &capSize));
+		CHECK_EQ_INT(capCount, 18);
+		CHECK_EQ_INT(capSize, sizeof(VIDEO_STREAM_CONFIG_CAPS));
+		CHECK_HR(cfg->GetNumberOfCapabilities(&capCount, &capSize));
+		int sizes[3][2] = {{1920, 1080}, {1280, 720}, {640, 480}};
+		const GUID* subtypes[3] = {&MEDIASUBTYPE_NV12, &MEDIASUBTYPE_YUY2, &MEDIASUBTYPE_RGB24};
+		REFERENCE_TIME fps[2] = {333333, 166667};
+		bool capsOk = true;
+		for (int i = 0; i < 18; i++) {
+			AM_MEDIA_TYPE* mt = nullptr;
+			VIDEO_STREAM_CONFIG_CAPS caps;
+			ZeroMemory(&caps, sizeof(caps));
+			hr = cfg->GetStreamCaps(i, &mt, (BYTE*)&caps);
+			if (FAILED(hr) || !mt) {
+				capsOk = false;
+				continue;
+			}
+			const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)mt->pbFormat;
+			int fmt = i / 6;
+			int si = (i % 6) / 2;
+			int fi = i % 2;
+			capsOk = capsOk && ValidVideoType(mt);
+			capsOk = capsOk && IsEqualGUID(mt->subtype, *subtypes[fmt]);
+			capsOk = capsOk && vih->bmiHeader.biWidth == sizes[si][0] && vih->bmiHeader.biHeight == sizes[si][1];
+			capsOk = capsOk && vih->AvgTimePerFrame == fps[fi];
+			capsOk = capsOk && IsEqualGUID(caps.guid, FORMAT_VideoInfo);
+			capsOk = capsOk && caps.MinOutputSize.cx == sizes[si][0] && caps.MaxOutputSize.cy == sizes[si][1];
+			capsOk = capsOk && caps.MinFrameInterval == fps[fi] && caps.MaxFrameInterval == fps[fi];
+			CHECK(mt->lSampleSize ==
+			      vircam_frame_bytes(sizes[si][0], sizes[si][1], fmt == 0 ? VIRCAM_NV12 : (fmt == 1 ? VIRCAM_YUY2 : VIRCAM_RGB24)));
+			FreeAmMediaType(mt);
+		}
+		CHECK(capsOk);
+		AM_MEDIA_TYPE* bad = nullptr;
+		VIDEO_STREAM_CONFIG_CAPS badCaps;
+		CHECK_EQ_INT(cfg->GetStreamCaps(18, &bad, (BYTE*)&badCaps), E_INVALIDARG);
+		CHECK_EQ_INT(cfg->GetStreamCaps(-1, &bad, (BYTE*)&badCaps), E_INVALIDARG);
+
+		/* Default format is the first cap (1920x1080 NV12 30 fps). */
+		AM_MEDIA_TYPE* def = nullptr;
+		CHECK_HR(cfg->GetFormat(&def));
+		if (def) {
+			const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)def->pbFormat;
+			CHECK(IsEqualGUID(def->subtype, MEDIASUBTYPE_NV12));
+			CHECK_EQ_INT(vih->bmiHeader.biWidth, 1920);
+			CHECK_EQ_INT(vih->bmiHeader.biHeight, 1080);
+			CHECK_EQ_INT(vih->AvgTimePerFrame, 333333);
+			FreeAmMediaType(def);
+		}
+
+		/* SetFormat rejects bad types, accepts a custom even size. */
+		AM_MEDIA_TYPE odd = MakeFormat(63, 36, 333333, MEDIASUBTYPE_NV12);
+		CHECK_EQ_INT(cfg->SetFormat(&odd), VFW_E_TYPE_NOT_ACCEPTED);
+		FreeAmMediaTypeFields(&odd);
+		AM_MEDIA_TYPE badSub = MakeFormat(64, 36, 333333, MEDIASUBTYPE_RGB32);
+		CHECK_EQ_INT(cfg->SetFormat(&badSub), VFW_E_TYPE_NOT_ACCEPTED);
+		FreeAmMediaTypeFields(&badSub);
+		AM_MEDIA_TYPE tooFast = MakeFormat(64, 36, 100000, MEDIASUBTYPE_NV12);
+		CHECK_EQ_INT(cfg->SetFormat(&tooFast), VFW_E_TYPE_NOT_ACCEPTED);
+		FreeAmMediaTypeFields(&tooFast);
+		AM_MEDIA_TYPE pref = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+		CHECK_HR(cfg->SetFormat(&pref));
+		FreeAmMediaTypeFields(&pref);
+		AM_MEDIA_TYPE* after = nullptr;
+		CHECK_HR(cfg->GetFormat(&after));
+		if (after) {
+			const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)after->pbFormat;
+			CHECK_EQ_INT(vih->bmiHeader.biWidth, 64);
+			CHECK_EQ_INT(vih->bmiHeader.biHeight, 36);
+			CHECK_EQ_INT(vih->AvgTimePerFrame, 333333);
+			CHECK(IsEqualGUID(after->subtype, MEDIASUBTYPE_NV12));
+			FreeAmMediaType(after);
+		}
+		/* RGB24 is a DIB: its rows are 4-byte aligned, so custom widths must
+		   be a multiple of 4 (NV12 and YUY2 accept any even width). */
+		AM_MEDIA_TYPE rgbBad = MakeFormat(66, 36, 333333, MEDIASUBTYPE_RGB24);
+		CHECK_EQ_INT(cfg->SetFormat(&rgbBad), VFW_E_TYPE_NOT_ACCEPTED);
+		FreeAmMediaTypeFields(&rgbBad);
+		AM_MEDIA_TYPE rgbGood = MakeFormat(68, 36, 333333, MEDIASUBTYPE_RGB24);
+		CHECK_HR(cfg->SetFormat(&rgbGood));
+		FreeAmMediaTypeFields(&rgbGood);
+		AM_MEDIA_TYPE back = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+		CHECK_HR(cfg->SetFormat(&back));
+		FreeAmMediaTypeFields(&back);
+	}
+
+	/* EnumMediaTypes lists the same 18 types. */
+	IEnumMediaTypes* enumTypes = nullptr;
+	CHECK_HR(pin->EnumMediaTypes(&enumTypes));
+	if (enumTypes) {
+		int n = 0;
+		for (;;) {
+			AM_MEDIA_TYPE* mt = nullptr;
+			ULONG fetched = 0;
+			HRESULT r = enumTypes->Next(1, &mt, &fetched);
+			if (r != S_OK)
+				break;
+			CHECK(ValidVideoType(mt));
+			FreeAmMediaType(mt);
+			n++;
+		}
+		CHECK_EQ_INT(n, 18);
+		enumTypes->Reset();
+		CHECK_EQ_INT(enumTypes->Skip(0), S_OK);
+		CHECK_EQ_INT(enumTypes->Skip(10), S_OK);
+		CHECK_EQ_INT(enumTypes->Skip(8), S_OK);
+		AM_MEDIA_TYPE* none = nullptr;
+		ULONG fetched = 0;
+		CHECK_EQ_INT(enumTypes->Next(1, &none, &fetched), S_FALSE);
+		CHECK_EQ_INT(fetched, 0);
+		enumTypes->Reset();
+		CHECK_EQ_INT(enumTypes->Skip(0xFFFFFFFFu), S_FALSE);
+		enumTypes->Reset();
+		AM_MEDIA_TYPE* mt = nullptr;
+		CHECK_HR(enumTypes->Next(1, &mt, &fetched));
+		if (mt)
+			FreeAmMediaType(mt);
+		enumTypes->Release();
+	}
+	AM_MEDIA_TYPE accept = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(pin->QueryAccept(&accept));
+	FreeAmMediaTypeFields(&accept);
+	AM_MEDIA_TYPE reject = MakeFormat(64, 36, 333333, MEDIASUBTYPE_MPEG2_VIDEO);
+	CHECK_EQ_INT(pin->QueryAccept(&reject), S_FALSE);
+	FreeAmMediaTypeFields(&reject);
+
+	/* IKsPropertySet pin category: what capture apps (ffmpeg dshow) look for. */
+	IKsPropertySet* ks = nullptr;
+	CHECK_HR(pin->QueryInterface(__uuidof(IKsPropertySet), (void**)&ks));
+	if (ks) {
+		GUID category;
+		DWORD returned = 0;
+		CHECK_HR(ks->Get(AMPROPSETID_Pin, AMPROPERTY_PIN_CATEGORY, nullptr, 0, &category,
+		                  sizeof(category), &returned));
+		CHECK_EQ_INT(returned, sizeof(GUID));
+		CHECK(IsEqualGUID(category, PIN_CATEGORY_CAPTURE));
+		DWORD support = 0;
+		CHECK_HR(ks->QuerySupported(AMPROPSETID_Pin, AMPROPERTY_PIN_CATEGORY, &support));
+		CHECK_EQ_INT(support & 1, 1);
+		CHECK_EQ_INT(ks->Get(AMPROPSETID_Pin, AMPROPERTY_PIN_CATEGORY, nullptr, 0, nullptr, 0, &returned), S_OK);
+		CHECK_EQ_INT(returned, sizeof(GUID));
+		CHECK_EQ_INT(ks->Get(AMPROPSETID_Pin, AMPROPERTY_PIN_CATEGORY, nullptr, 0, &category, 2, &returned),
+		             E_INVALIDARG);
+		CHECK(FAILED(ks->Set(AMPROPSETID_Pin, AMPROPERTY_PIN_CATEGORY, nullptr, 0, &category, sizeof(category))));
+		ks->Release();
+	}
+
+	/* Connect to the fake input pin: the preferred format is used. */
+	FakeInputPin* fake = new FakeInputPin();
+	hr = pin->Connect(fake, nullptr);
+	CHECK_HR(hr);
+	GUID negotiated;
+	if (fake->MediaSubtype(&negotiated)) {
+		CHECK(IsEqualGUID(negotiated, MEDIASUBTYPE_NV12));
+	}
+	CHECK(fake->ConnectedToPin(pin));
+	CHECK(fake->AllocatorNotified());
+	IPin* connectedTo = nullptr;
+	CHECK_HR(pin->ConnectedTo(&connectedTo));
+	CHECK(connectedTo == fake);
+	if (connectedTo)
+		connectedTo->Release();
+	AM_MEDIA_TYPE connMt;
+	ZeroMemory(&connMt, sizeof(connMt));
+	CHECK_HR(pin->ConnectionMediaType(&connMt));
+	if (connMt.pbFormat) {
+		const VIDEOINFOHEADER* vih = (const VIDEOINFOHEADER*)connMt.pbFormat;
+		CHECK_EQ_INT(vih->bmiHeader.biWidth, 64);
+		CHECK_EQ_INT(vih->bmiHeader.biHeight, 36);
+		CoTaskMemFree(connMt.pbFormat);
+	}
+	/* Setting a format while connected is refused. */
+	AM_MEDIA_TYPE during = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_EQ_INT(cfg ? cfg->SetFormat(&during) : VFW_E_ALREADY_CONNECTED, VFW_E_ALREADY_CONNECTED);
+	FreeAmMediaTypeFields(&during);
+	/* A second connection is refused. */
+	FakeInputPin* second = new FakeInputPin();
+	CHECK_EQ_INT(pin->Connect(second, nullptr), VFW_E_ALREADY_CONNECTED);
+	second->Release();
+
+	const int width = 64;
+	const int height = 36;
+	const int frameBytes = vircam_frame_bytes(width, height, VIRCAM_NV12);
+	const REFERENCE_TIME dur = 333333;
+
+	section.PublishSolid(255, 0, 0, 4, 4); /* red source picture */
+
+	/* Pause: one preroll sample. */
+	CHECK_HR(filter->Pause());
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= 1; }, 2000));
+	CHECK_EQ_INT(fake->SampleCount() >= 1, 1);
+	if (fake->SampleCount() >= 1) {
+		FakeInputPin::Sample s = fake->SampleAt(0);
+		CHECK(s.preroll);
+		CHECK(s.sync);
+		CHECK(s.sample2Ok);
+		CHECK_EQ_INT(s.length, frameBytes);
+		CHECK_EQ_INT(s.start, 0);
+		CHECK_EQ_INT(s.stop, dur);
+	}
+	/* Paused does not keep producing frames. */
+	Sleep(120);
+	CHECK_EQ_INT(fake->SampleCount(), 1);
+
+	/* While attached, the virtual camera words are stamped and the OBS
+	   plugin consumer words stay untouched. */
+	struct mirrpane_header* hdr = section.Header();
+	uint64_t vcamWord = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
+	CHECK_EQ_INT((uint32_t)(vcamWord >> 32) & MIRRPANE_VCAM_ATTACHED, MIRRPANE_VCAM_ATTACHED);
+	CHECK_EQ_INT((uint32_t)vcamWord, (uint32_t)GetCurrentProcessId());
+	CHECK_EQ_INT(hdr->consumer_flags, 0);
+	uint64_t hb1 = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[2], 0, 0);
+	CHECK(hb1 != 0);
+
+	/* Run: paced frames with advancing timestamps. */
+	const REFERENCE_TIME runStart = 10000000; /* 1 second */
+	CHECK_HR(filter->Run(runStart));
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= 6; }, 2000));
+	size_t runCount = 0;
+	size_t base = fake->FirstRunningFrom(runStart, 0, &runCount);
+	CHECK(base + 2 < runCount);
+	if (base + 2 < runCount) {
+		FakeInputPin::Sample s0 = fake->SampleAt(base);
+		FakeInputPin::Sample s1 = fake->SampleAt(base + 1);
+		FakeInputPin::Sample s2 = fake->SampleAt(base + 2);
+		CHECK(!s0.preroll);
+		CHECK(s0.start >= runStart);
+		CHECK(s0.sync);
+		CHECK(s0.sample2Ok);
+		CHECK_EQ_INT(s0.stop - s0.start, dur);
+		/* Falling more than four frames behind makes the worker skip ahead,
+		   so consecutive starts are positive multiples of the interval. */
+		CHECK(s1.start > s0.start && (s1.start - s0.start) % dur == 0);
+		CHECK(s2.start > s1.start && (s2.start - s1.start) % dur == 0);
+		CHECK_EQ_INT(s1.stop, s1.start + dur);
+		CHECK_EQ_INT(s0.length, frameBytes);
+		/* Red 4x4 scaled into a 64x36 frame: fit rect 36x36 at x=14.
+		   NV12 top-down: Y plane then UV plane. */
+		const uint8_t* yplane = s0.data.data();
+		const uint8_t* uvplane = s0.data.data() + width * height;
+		CHECK_EQ_INT(yplane[18 * width + 32], 63); /* red centre */
+		CHECK_EQ_INT(yplane[18 * width + 5], 16);  /* black letterbox */
+		CHECK_EQ_INT(yplane[18 * width + 60], 16);
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 32], 102);     /* U */
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 32 + 1], 240); /* V */
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 4], 128);      /* black U */
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 5], 128);      /* black V */
+		CHECK_EQ_INT(uvplane[(0 / 2) * width + 4], 128);       /* left letterbox */
+	}
+	/* Heartbeat advances and the picture is adopted. */
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= 7; }, 2000));
+	uint64_t hb2 = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[2], 0, 0);
+	CHECK(hb2 != hb1);
+	CHECK(InterlockedCompareExchange64((volatile LONG64*)&hdr->consumer_adopted, 0, 0) > 0);
+
+	/* A new published picture reaches the camera (blue source). */
+	section.PublishSolid(0, 0, 255, 4, 4);
+	bool sawBlue = WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (s.start >= runStart && (size_t)s.length == (size_t)frameBytes &&
+				    s.data[18 * width + 32] == 32)
+					return true;
+			}
+			return false;
+		},
+		2000);
+	CHECK(sawBlue);
+	if (sawBlue) {
+		size_t n = fake->SampleCount();
+		FakeInputPin::Sample blue = fake->SampleAt(n - 1);
+		const uint8_t* uvplane = blue.data.data() + width * height;
+		CHECK_EQ_INT(blue.data[18 * width + 32], 32);
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 32], 240);
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 32 + 1], 118);
+	}
+
+	/* Another camera instance replaced the attach word (or a detach cleared
+	   it); the next heartbeat stamps this instance back. */
+	InterlockedExchange64((volatile LONG64*)&hdr->reserved1[1],
+	                      (LONG64)(((uint64_t)MIRRPANE_VCAM_ATTACHED << 32) | 424242u));
+	CHECK(WaitUntil(
+		[&] {
+			return (uint32_t)InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0) ==
+			       (uint32_t)GetCurrentProcessId();
+		},
+		2000));
+
+	/* Resetting the published picture (mirroring stopped) shows black, not
+	   the last picture. */
+	section.ClearPublish();
+	bool sawBlack = WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (s.start >= runStart && (size_t)s.length == (size_t)frameBytes &&
+				    s.data[18 * width + 32] == 16)
+					return true;
+			}
+			return false;
+		},
+		2000);
+	CHECK(sawBlack);
+	if (sawBlack) {
+		size_t n = fake->SampleCount();
+		FakeInputPin::Sample black = fake->SampleAt(n - 1);
+		const uint8_t* uvplane = black.data.data() + width * height;
+		CHECK_EQ_INT(black.data[18 * width + 32], 16);
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 32], 128);
+		CHECK_EQ_INT(uvplane[(18 / 2) * width + 32 + 1], 128);
+	}
+
+	/* Stop: no more samples, the virtual camera words are cleared. */
+	CHECK_HR(filter->Stop());
+	size_t stoppedAt = fake->SampleCount();
+	Sleep(100);
+	CHECK_EQ_INT(fake->SampleCount(), stoppedAt);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0), 0);
+	/* Detach leaves a word another instance wrote in the meantime alone. */
+	struct mirrpane_reader probe;
+	memset(&probe, 0, sizeof(probe));
+	probe.hdr = hdr;
+	probe.pid = (uint32_t)GetCurrentProcessId();
+	const uint64_t foreign = ((uint64_t)MIRRPANE_VCAM_ATTACHED << 32) | 424242u;
+	InterlockedExchange64((volatile LONG64*)&hdr->reserved1[1], (LONG64)foreign);
+	mirrpane_vcam_detach(&probe);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0), (LONG64)foreign);
+	InterlockedExchange64((volatile LONG64*)&hdr->reserved1[1], 0);
+	CHECK(fake->NewSegmentCalls() >= 1);
+	CHECK(fake->BeginFlushCalls() >= 1);
+	CHECK(fake->EndFlushCalls() >= 1);
+
+	/* Resume: Run again delivers from the new start time. */
+	const REFERENCE_TIME runStart2 = 5000000;
+	size_t beforeResume = fake->SampleCount();
+	CHECK_HR(filter->Run(runStart2));
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= beforeResume + 3; }, 2000));
+	size_t resumeCount = 0;
+	size_t resumeBase = fake->FirstRunningFrom(runStart2, beforeResume, &resumeCount);
+	CHECK(resumeBase + 2 < resumeCount);
+	if (resumeBase + 2 < resumeCount) {
+		FakeInputPin::Sample s0 = fake->SampleAt(resumeBase);
+		FakeInputPin::Sample s1 = fake->SampleAt(resumeBase + 1);
+		CHECK(!s0.preroll);
+		CHECK(s0.start >= runStart2);
+		CHECK_EQ_INT(s0.stop - s0.start, dur);
+		CHECK(s1.start > s0.start && (s1.start - s0.start) % dur == 0);
+	}
+	vcamWord = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
+	CHECK_EQ_INT((uint32_t)(vcamWord >> 32) & MIRRPANE_VCAM_ATTACHED, MIRRPANE_VCAM_ATTACHED);
+
+	/* Disconnect stops the stream and releases the connection. */
+	CHECK_HR(pin->Disconnect());
+	CHECK(!fake->IsConnected());
+	CHECK(fake->DisconnectCalls() >= 1);
+	CHECK_EQ_INT(pin->ConnectedTo(&connectedTo), VFW_E_NOT_CONNECTED);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0), 0);
+
+	CHECK(DllCanUnloadNow() == S_FALSE);
+	if (cfg)
+		cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+
+	/* Everything released: the DLL can unload. */
+	CHECK(DllCanUnloadNow() == S_OK);
+}
+
+int main()
+{
+	TestFormatMath();
+
+	HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+	FakeSection section;
+	if (!section.Create()) {
+		printf("FAIL cannot create fake shared section\n");
+		g_failures++;
+	} else {
+		TestComFilter(section);
+		section.Close();
+	}
+	if (SUCCEEDED(co))
+		CoUninitialize();
+
+	if (g_failures > 0) {
+		printf("test_vircam: %d failure(s)\n", g_failures);
+		return 1;
+	}
+	printf("test_vircam: all checks passed\n");
+	return 0;
+}

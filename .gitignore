@@ -29,5 +29,6 @@ legacy/
 /.preview/
 /design/console-rail/
 
-# OBS plugin build output
+# OBS plugin and virtual camera build output
 obs-plugin/build/
+virtual-camera/build/

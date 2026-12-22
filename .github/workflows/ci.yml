@@ -80,6 +80,10 @@ jobs:
         shell: pwsh
         run: .\obs-plugin\build.ps1
 
+      - name: Build and test the virtual camera filter
+        shell: pwsh
+        run: .\virtual-camera\build.ps1
+
       - name: Check MyGo UI with mygo vet and migrate-ui
         shell: pwsh
         working-directory: backend

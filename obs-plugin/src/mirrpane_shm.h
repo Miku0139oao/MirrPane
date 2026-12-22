@@ -17,6 +17,10 @@
 #include <stdint.h>
 #include <windows.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define MIRRPANE_OBS_SECTION L"Local\\MirrPaneOBS"
 #define MIRRPANE_OBS_EVENT L"Local\\MirrPaneOBS.frame"
 
@@ -49,6 +53,13 @@
 
 #define MIRRPANE_CONSUMER_ATTACHED (1u << 0)
 #define MIRRPANE_CONSUMER_WANT_GPU (1u << 1)
+
+/*
+ * The virtual camera filter keeps its own words in reserved1[1..2] so it never
+ * shares ConsumerFlags with the OBS plugin: the plugin asks for GPU slots
+ * there while the filter reads CPU RGBA pictures.
+ */
+#define MIRRPANE_VCAM_ATTACHED (1u << 0)
 
 #define MIRRPANE_CLAIM_FREE 0u
 #define MIRRPANE_CLAIM_WRITER 1u
@@ -104,7 +115,7 @@ struct mirrpane_header {
 	uint64_t consumer_adopted; /* 0x0B0 */
 	uint32_t consumer_width; /* 0x0B8 */
 	uint32_t consumer_height; /* 0x0BC */
-	uint64_t reserved1[8]; /* 0x0C0: [0] = texture epoch */
+	uint64_t reserved1[8]; /* 0x0C0: [0] texture epoch, [1] vcam pid | flags << 32, [2] vcam heartbeat */
 	struct mirrpane_slot slots[MIRRPANE_SLOT_COUNT]; /* 0x100 */
 	uint8_t tail[MIRRPANE_HEADER_BYTES - 0x1C0];
 };
@@ -163,6 +174,8 @@ MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_ns) == 0x0A8, hdr_
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_adopted) == 0x0B0, hdr_consumer_adopted);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_width) == 0x0B8, hdr_consumer_width);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) == 0x0C0, hdr_reserved1);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) + 8 == 0x0C8, hdr_reserved1_1);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) + 16 == 0x0D0, hdr_reserved1_2);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slots) == 0x100, hdr_slots);
 MP_STATIC_ASSERT(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER, record_size);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_audio_record, timestamp_ns) == 0x08, rec_ts);
@@ -248,6 +261,24 @@ void mirrpane_heartbeat(struct mirrpane_reader *r, uint64_t now_ns);
 /* Clears ConsumerFlags when this process is the recorded consumer. */
 void mirrpane_detach(struct mirrpane_reader *r);
 
+/* Stamps the virtual camera PID and flags, and its heartbeat (attach). */
+void mirrpane_vcam_attach(struct mirrpane_reader *r, uint32_t flags, uint64_t now_ns);
+
+/*
+ * Refreshes the virtual camera heartbeat (the producer publishes while this
+ * stays fresh), and re-stamps the PID/flags word when another camera instance
+ * or a detach replaced it. Every instance stamps itself each frame, so one
+ * camera stopping or overwriting the word never leaves the others detached.
+ */
+void mirrpane_vcam_heartbeat(struct mirrpane_reader *r, uint32_t flags, uint64_t now_ns);
+
+/*
+ * Clears the virtual camera word when it still holds this process's attach,
+ * using a compare-and-swap so a word another instance wrote in between is
+ * never cleared.
+ */
+void mirrpane_vcam_detach(struct mirrpane_reader *r);
+
 uint32_t mirrpane_producer_pid(const struct mirrpane_reader *r);
 uint64_t mirrpane_generation(const struct mirrpane_reader *r);
 uint64_t mirrpane_adapter_luid(const struct mirrpane_reader *r);
@@ -290,3 +321,7 @@ void mirrpane_unlock_picture(struct mirrpane_reader *r, const struct mirrpane_pi
  * already overwriting. A new audio epoch restarts at the beginning of the ring.
  */
 size_t mirrpane_read_audio(struct mirrpane_reader *r, struct mirrpane_audio_chunk *out, size_t max);
+
+#ifdef __cplusplus
+}
+#endif

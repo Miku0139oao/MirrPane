@@ -179,6 +179,17 @@ func (s *frameSink) ObsPluginActive() bool {
 	return !s.closed && s.obs != nil && s.obs.ConsumerActive()
 }
 
+// VirtualCameraActive reports whether the MirrPane DirectShow virtual camera
+// is attached and pulling the published pictures.
+func (s *frameSink) VirtualCameraActive() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !s.closed && s.obs != nil && s.obs.VCamActive()
+}
+
 // ResetStream runs at a media ownership boundary, serialized with Handle and
 // snapshotPicture. No picture is available until the new owner publishes one.
 // An open recording belongs to the old stream (its H.264 configuration and
@@ -300,10 +311,11 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 
 	// Decide before decoding so the decoder can skip the download and
 	// conversion in the same call, without ever skipping the decode.
-	// The UI window and the OBS plugin are independent consumers: the picture
-	// is produced when either one is live.
+	// The UI window, the OBS plugin and the DirectShow virtual camera are
+	// independent consumers: the picture is produced when any one is live.
 	uiLive := s.pub != nil && s.gate.Allow(s.pub.ConsumerStats())
-	obsLive := s.obs != nil && s.obs.ConsumerActive()
+	vcamActive := s.obs != nil && s.obs.VCamActive()
+	obsLive := s.obs != nil && (s.obs.ConsumerActive() || vcamActive)
 	live := uiLive || obsLive
 
 	decodeStart := time.Now()
@@ -414,8 +426,11 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// MirrPane window is visible too. The OBS ring uses its own pool range
 	// (GPURingSlots..2*GPURingSlots) so the UI ring's CPU fallbacks never
 	// release a texture this ring still advertises.
+	// The virtual camera reads CPU RGBA pictures, so while it is attached the
+	// OBS section always carries CPU RGBA (the OBS plugin falls back to the
+	// CPU path on its own when it sees an RGBA slot).
 	obsGPURendered := false
-	if obsClaim != nil && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
+	if obsClaim != nil && !vcamActive && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
 		s.cancelGPUReleaseLocked()
 		surf, gpuErr := s.dec.RenderFrameGPU(obsGPUSlot(obsClaim.Index()))
 		if gpuErr == nil {

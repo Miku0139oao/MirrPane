@@ -59,6 +59,8 @@ $stageFfmpeg = Join-Path $stage 'ffmpeg'
 $stageCopying = Join-Path $stage 'COPYING'
 $stageObsPlugin = Join-Path $stage 'obs-plugin\MirrPaneOBS.dll'
 $obsPluginBuild = Join-Path $root 'obs-plugin\build\MirrPaneOBS.dll'
+$stageVircam = Join-Path $stage 'virtual-camera\MirrPaneVirtualCamera.dll'
+$vircamBuild = Join-Path $root 'virtual-camera\build\MirrPaneVirtualCamera.dll'
 $ffmpegDlls = 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll', 'avcodec-63.dll'
 
 if (-not (Test-Path -LiteralPath $distRoot)) { New-Item -ItemType Directory -Path $distRoot -Force | Out-Null }
@@ -104,7 +106,7 @@ function Copy-UserContent([string]$Source, [string]$Destination) {
     # Carries every user-owned item from an existing install into the freshly
     # staged tree. Release files are replaced; everything else is preserved.
     $preserved = $false
-    $knownTop = @('MirrPane.exe', 'ffmpeg', 'obs-plugin', 'backend', 'config', 'logs', 'screenshots', 'LICENSE', 'COPYING', 'README.txt', 'SOURCE.txt', 'THIRD_PARTY_LICENSES.txt')
+    $knownTop = @('MirrPane.exe', 'ffmpeg', 'obs-plugin', 'virtual-camera', 'backend', 'config', 'logs', 'screenshots', 'LICENSE', 'COPYING', 'README.txt', 'SOURCE.txt', 'THIRD_PARTY_LICENSES.txt')
     $knownBackend = @('airplayd.exe', 'COPYING', 'SHA256SUMS') + $ffmpegDlls
 
     foreach ($name in @('config', 'logs', 'screenshots')) {
@@ -232,7 +234,16 @@ try {
     New-Item -ItemType Directory -Path (Split-Path -Parent $stageObsPlugin) -Force | Out-Null
     Copy-Item -LiteralPath $obsPluginBuild -Destination $stageObsPlugin -Force
 
-    $required = @($uiExe, $stageCopying, $stageObsPlugin)
+    # The DirectShow virtual camera (shared-memory source filter). The
+    # settings' virtual camera card registers it per user; build it first with
+    # virtual-camera\build.ps1.
+    if (-not (Test-Path -LiteralPath $vircamBuild -PathType Leaf)) {
+        throw "missing virtual camera build output $vircamBuild; run .\virtual-camera\build.ps1 first"
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $stageVircam) -Force | Out-Null
+    Copy-Item -LiteralPath $vircamBuild -Destination $stageVircam -Force
+
+    $required = @($uiExe, $stageCopying, $stageObsPlugin, $stageVircam)
     if (-not $Lite) {
         $required += (Join-Path $stageFfmpeg 'SHA256SUMS')
         foreach ($dll in $ffmpegDlls) { $required += Join-Path $stageFfmpeg $dll }
@@ -297,6 +308,8 @@ Application source: https://github.com/Miku0139oao/MirrPane
 Go modules compiled into MirrPane.exe: see THIRD_PARTY_LICENSES.txt.
 OBS plugin obs-plugin\MirrPaneOBS.dll: built from obs-plugin\src against the OBS Studio 31.0.3
 libobs headers (GPL-2.0-or-later, see obs-plugin\include\obs and THIRD_PARTY_LICENSES.txt).
+Virtual camera virtual-camera\MirrPaneVirtualCamera.dll: built from virtual-camera\src and
+obs-plugin\src\mirrpane_shm.c/.h (GPL-3.0, see LICENSE).
 FFmpeg shared runtime: $ffmpegBuildID; GNU LGPL version 2.1 or later; see COPYING.
 Pinned binary asset: $ffmpegAsset
 Pinned runtime release: https://github.com/Miku0139oao/MirrPane/releases/tag/$ffmpegTag
@@ -325,6 +338,8 @@ $ffmpegNote
   4. 首次連線時，在電腦上確認裝置名稱並按「允許連線」，再從手機或平板選取一次「鏡屏」。
   5. 使用 OBS：設定 → 錄影與 OBS → OBS 輸出按「安裝 OBS 外掛」（先關閉 OBS），重新啟動 OBS 後在來源新增
      「鏡屏 MirrPane（低延遲）」，畫面與聲音直接從共享記憶體讀取，延遲最低。
+  6. 使用其他直播或視訊軟體（例如抖音直播伴侶）：設定 → 錄影與 OBS → 虛擬攝影機 → 按「安裝虛擬攝影機」，
+     在應用程式的攝影機來源選擇「鏡屏 MirrPane」。虛擬攝影機只提供畫面，沒有聲音。
 
 若 Windows 防火牆詢問權限，請允許接收器在私人網路通訊。
 
@@ -333,6 +348,7 @@ $ffmpegNote
   logs\          接收器日誌 airplayd.log
   screenshots\   儲存的截圖
   obs-plugin\    OBS 外掛 MirrPaneOBS.dll（免安裝版 OBS 請改放進 obs-plugins\64bit）
+  virtual-camera\ 虛擬攝影機 MirrPaneVirtualCamera.dll（DirectShow，64 位元應用程式）
 MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
 
 授權
@@ -421,7 +437,7 @@ MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
         if ($actual -cne $hash -or $recorded -cne $hash) {
             throw 'published archive and checksum disagree'
         }
-        $requiredPublished = @((Join-Path $finalDir 'MirrPane.exe'), (Join-Path $finalDir 'obs-plugin\MirrPaneOBS.dll'))
+        $requiredPublished = @((Join-Path $finalDir 'MirrPane.exe'), (Join-Path $finalDir 'obs-plugin\MirrPaneOBS.dll'), (Join-Path $finalDir 'virtual-camera\MirrPaneVirtualCamera.dll'))
         if (-not $Lite) { $requiredPublished += (Join-Path $finalDir 'ffmpeg\avcodec-63.dll') }
         foreach ($required in $requiredPublished) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "published folder is incomplete: $required missing" }

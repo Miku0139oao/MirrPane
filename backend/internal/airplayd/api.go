@@ -279,12 +279,14 @@ func apiHandler(
 		var stats SinkStats
 		decoderMode := ""
 		obsPlugin := false
+		virtualCamera := false
 		if sink != nil {
 			width, height = sink.Size()
 			pictures = sink.Frames()
 			stats = sink.Stats()
 			decoderMode = sink.Mode()
 			obsPlugin = sink.ObsPluginActive()
+			virtualCamera = sink.VirtualCameraActive()
 		}
 		muted := false
 		volume := 1.0
@@ -353,6 +355,7 @@ func apiHandler(
 			RequireApproval: cfg.RequireApproval,
 			Android:         androidState,
 			ObsPlugin:       obsPlugin,
+			VirtualCamera:   virtualCamera,
 
 			FPS:                stats.FPS,
 			DecodeAvgMs:        stats.DecodeAvgMs,
