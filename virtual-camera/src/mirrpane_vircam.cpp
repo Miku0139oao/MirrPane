@@ -45,6 +45,11 @@ static const wchar_t kCategoryKey[] =
 
 static HINSTANCE g_hinst = nullptr;
 static volatile LONG g_cServerLocks = 0;
+/* Filter instances in this process that currently hold the virtual camera
+   attach word. Several apps (or several graphs in one app) may open the
+   camera; the word is only cleared when the last instance in this process
+   stops, so one instance stopping never detaches the others. */
+static volatile LONG g_vcamAttachments = 0;
 
 /* ---------------------------------------------------------------------- */
 /* Caps and media types                                                    */
@@ -220,6 +225,47 @@ static HRESULT CloneMediaType(const AM_MEDIA_TYPE* src, AM_MEDIA_TYPE** out)
 	return S_OK;
 }
 
+/* Frees a media type the sample owns (a CoTaskMemAlloc'd copy created by
+   CloneOwnedMediaType). */
+static void FreeOwnedMediaType(AM_MEDIA_TYPE* mt)
+{
+	if (!mt)
+		return;
+	if (mt->pbFormat)
+		CoTaskMemFree(mt->pbFormat);
+	if (mt->pUnk)
+		mt->pUnk->Release();
+	CoTaskMemFree(mt);
+}
+
+/* Allocates a self-contained copy of src for IMediaSample::SetMediaType; the
+   caller frees it with FreeOwnedMediaType. */
+static AM_MEDIA_TYPE* CloneOwnedMediaType(const AM_MEDIA_TYPE* src)
+{
+	if (!src)
+		return nullptr;
+	AM_MEDIA_TYPE* m = (AM_MEDIA_TYPE*)CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE));
+	if (!m)
+		return nullptr;
+	*m = *src;
+	m->pbFormat = nullptr;
+	m->cbFormat = 0;
+	if (src->pUnk)
+		src->pUnk->AddRef();
+	if (src->pbFormat && src->cbFormat > 0) {
+		m->pbFormat = (BYTE*)CoTaskMemAlloc(src->cbFormat);
+		if (!m->pbFormat) {
+			if (m->pUnk)
+				m->pUnk->Release();
+			CoTaskMemFree(m);
+			return nullptr;
+		}
+		memcpy(m->pbFormat, src->pbFormat, src->cbFormat);
+		m->cbFormat = src->cbFormat;
+	}
+	return m;
+}
+
 static bool ParseMediaType(const AM_MEDIA_TYPE* pmt, VircamFormat* out)
 {
 	if (!pmt || !out || !pmt->pbFormat)
@@ -369,6 +415,8 @@ VircamSample::VircamSample(VircamAllocator* alloc, BYTE* buffer, LONG size)
 
 VircamSample::~VircamSample()
 {
+	FreeOwnedMediaType(m_props.pMediaType);
+	m_props.pMediaType = nullptr;
 	if (m_buffer) {
 		free(m_buffer);
 		m_buffer = nullptr;
@@ -381,6 +429,7 @@ VircamSample::~VircamSample()
 
 void VircamSample::ResetForReuse()
 {
+	FreeOwnedMediaType(m_props.pMediaType);
 	m_props.dwSampleFlags = 0;
 	m_props.dwTypeSpecificFlags = 0;
 	m_props.lActual = 0;
@@ -501,17 +550,28 @@ HRESULT STDMETHODCALLTYPE VircamSample::GetMediaType(AM_MEDIA_TYPE** ppMediaType
 {
 	if (!ppMediaType)
 		return E_POINTER;
-	if (!m_props.pMediaType) {
-		*ppMediaType = nullptr;
-		return E_NOTIMPL;
-	}
-	*ppMediaType = m_props.pMediaType;
+	*ppMediaType = nullptr;
+	if (!m_props.pMediaType)
+		return S_FALSE; /* no media type on this sample */
+	/* The caller frees the returned copy with DeleteMediaType. */
+	AM_MEDIA_TYPE* copy = CloneOwnedMediaType(m_props.pMediaType);
+	if (!copy)
+		return E_OUTOFMEMORY;
+	*ppMediaType = copy;
 	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE VircamSample::SetMediaType(AM_MEDIA_TYPE* pMediaType)
 {
-	m_props.pMediaType = pMediaType;
+	/* Keep a private copy: the caller may free its type right after this call. */
+	AM_MEDIA_TYPE* copy = nullptr;
+	if (pMediaType) {
+		copy = CloneOwnedMediaType(pMediaType);
+		if (!copy)
+			return E_OUTOFMEMORY;
+	}
+	FreeOwnedMediaType(m_props.pMediaType);
+	m_props.pMediaType = copy;
 	return S_OK;
 }
 
@@ -726,26 +786,31 @@ HRESULT STDMETHODCALLTYPE VircamAllocator::GetBuffer(IMediaSample** ppBuffer, RE
 			Release();
 			return S_OK;
 		}
-		DWORD wait;
-		if (dwFlags == 0) {
+		/* dwFlags follows the IMemAllocator contract: zero (and flag-only
+		   values such as AM_GBF_NOTASYNCPOINT) wait until a sample is returned
+		   or the allocator is decommitted, AM_GBF_NOWAIT returns at once, and
+		   any other value is treated as a timeout in milliseconds. */
+		if (dwFlags & AM_GBF_NOWAIT) {
 			ReleaseSRWLockExclusive(&m_lock);
 			Release();
 			return VFW_E_TIMEOUT;
 		}
-		if (dwFlags == INFINITE) {
+		DWORD timeout = dwFlags & ~(DWORD)(AM_GBF_NOWAIT | AM_GBF_NOTASYNCPOINT);
+		DWORD wait;
+		if (timeout == 0) {
 			wait = INFINITE;
 		} else {
 			ULONGLONG elapsed = GetTickCount64() - startTick;
-			if (elapsed >= dwFlags) {
+			if (elapsed >= timeout) {
 				ReleaseSRWLockExclusive(&m_lock);
 				Release();
 				return VFW_E_TIMEOUT;
 			}
-			wait = (DWORD)(dwFlags - elapsed);
+			wait = (DWORD)(timeout - elapsed);
 		}
 		BOOL woken = SleepConditionVariableSRW(&m_cv, &m_lock, wait, 0);
 		if (!woken) {
-			if (GetLastError() == ERROR_TIMEOUT && dwFlags != INFINITE) {
+			if (GetLastError() == ERROR_TIMEOUT && timeout != 0) {
 				ReleaseSRWLockExclusive(&m_lock);
 				Release();
 				return VFW_E_TIMEOUT;
@@ -768,7 +833,7 @@ void VircamAllocator::ReturnSample(VircamSample* sample)
 		return;
 	AddRef();
 	AcquireSRWLockExclusive(&m_lock);
-	if (m_committed) {
+	if (m_committed && sample->m_props.cbBuffer == m_props.cbBuffer) {
 		/* Resurrect the zeroed refcount as the free list's reference. */
 		sample->m_ref = 1;
 		m_free.push_back(sample);
@@ -777,6 +842,8 @@ void VircamAllocator::ReturnSample(VircamSample* sample)
 		Release();
 		return;
 	}
+	/* Uncommitted, or a stale sample from a smaller format the allocator had
+	   before a re-negotiation: never hand it out for the current buffer size. */
 	ReleaseSRWLockExclusive(&m_lock);
 	delete sample; /* frees its buffer and releases the allocator */
 	Release();
@@ -933,7 +1000,7 @@ private:
 	REFERENCE_TIME NowRef();
 	bool EnsureReaderOpen();
 	void UpdateFrame();
-	bool DeliverFrame(bool preroll, REFERENCE_TIME start, REFERENCE_TIME end);
+	HRESULT DeliverFrame(bool preroll, REFERENCE_TIME start, REFERENCE_TIME end);
 
 	LONG m_ref;
 	CRITICAL_SECTION m_cs;
@@ -953,6 +1020,7 @@ private:
 	IMemInputPin* m_input;
 	IPin* m_peerPin; /* the downstream pin itself, for NewSegment and flushes */
 	IMemAllocator* m_alloc;
+	bool m_ownAlloc; /* m_alloc is the VircamAllocator this filter created */
 	VircamFormat m_format;
 	int m_frameBytes;
 	int m_outW;
@@ -1355,7 +1423,13 @@ HRESULT STDMETHODCALLTYPE VircamPin::QueryAccept(const AM_MEDIA_TYPE* pmt)
 	if (!pmt)
 		return E_POINTER;
 	VircamFormat f;
-	return ParseMediaType(pmt, &f) ? S_OK : S_FALSE;
+	if (!ParseMediaType(pmt, &f))
+		return S_FALSE;
+	/* A connected pin keeps delivering the format it connected with; another
+	   format needs Disconnect + Connect. */
+	if (m_connected && !SameFormat(f, m_format))
+		return S_FALSE;
+	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE VircamPin::EnumMediaTypes(IEnumMediaTypes** ppEnum)
@@ -1537,6 +1611,7 @@ VircamFilter::VircamFilter()
 	  m_input(nullptr),
 	  m_peerPin(nullptr),
 	  m_alloc(nullptr),
+	  m_ownAlloc(false),
 	  m_frameBytes(0),
 	  m_outW(0),
 	  m_outH(0),
@@ -1582,10 +1657,8 @@ VircamFilter::~VircamFilter()
 		m_clock->Release();
 		m_clock = nullptr;
 	}
-	if (m_graph) {
-		m_graph->Release();
-		m_graph = nullptr;
-	}
+	/* m_graph is stored without a reference (see JoinFilterGraph). */
+	m_graph = nullptr;
 	DeleteCriticalSection(&m_cs);
 	InterlockedDecrement(&g_cServerLocks);
 }
@@ -1666,8 +1739,13 @@ HRESULT STDMETHODCALLTYPE VircamFilter::Stop()
 	LeaveCriticalSection(&m_cs);
 	if (m_wake)
 		SetEvent(m_wake);
-	if (m_alloc)
-		m_alloc->Decommit(); /* wakes a worker blocked in GetBuffer */
+	/* Decommit only an allocator this filter created: our VircamAllocator's
+	   Decommit wakes a worker blocked in GetBuffer, while a peer-owned
+	   allocator has no such contract (the worker polls those instead). */
+	if (m_alloc && m_ownAlloc)
+		m_alloc->Decommit();
+	if (prev != State_Stopped && m_peerPin)
+		m_peerPin->BeginFlush(); /* lets a peer pin reject a sample the worker is delivering */
 	EnterCriticalSection(&m_cs);
 	HANDLE th = m_thread;
 	m_thread = nullptr;
@@ -1676,10 +1754,8 @@ HRESULT STDMETHODCALLTYPE VircamFilter::Stop()
 		WaitForSingleObject(th, INFINITE);
 		CloseHandle(th);
 	}
-	if (prev != State_Stopped && m_peerPin) {
-		m_peerPin->BeginFlush();
+	if (prev != State_Stopped && m_peerPin)
 		m_peerPin->EndFlush();
-	}
 	return S_OK;
 }
 
@@ -1808,15 +1884,13 @@ HRESULT STDMETHODCALLTYPE VircamFilter::QueryFilterInfo(FILTER_INFO* pInfo)
 
 HRESULT STDMETHODCALLTYPE VircamFilter::JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR pName)
 {
+	/* Like CBaseFilter, the graph is stored without AddRef: the graph owns its
+	   filters, so taking a reference here would form a filter<->graph cycle that
+	   keeps both alive after the host drops the graph. QueryFilterInfo AddRefs
+	   the pointer for its caller. The host clears m_graph (JoinFilterGraph(NULL),
+	   done by IFilterGraph::RemoveFilter) before releasing the graph. */
 	EnterCriticalSection(&m_cs);
-	if (m_graph) {
-		m_graph->Release();
-		m_graph = nullptr;
-	}
-	if (pGraph) {
-		m_graph = pGraph;
-		m_graph->AddRef();
-	}
+	m_graph = pGraph;
 	if (pName && *pName)
 		wcsncpy_s(m_name, pName, _TRUNCATE);
 	else
@@ -1841,6 +1915,7 @@ HRESULT VircamFilter::CompleteConnect(IPin* peerPin, const VircamFormat& f)
 		return VFW_E_TYPE_NOT_ACCEPTED;
 
 	IMemAllocator* alloc = nullptr;
+	bool ownAlloc = false;
 	hr = input->GetAllocator(&alloc);
 	if (FAILED(hr) || !alloc) {
 		alloc = new (std::nothrow) VircamAllocator();
@@ -1848,6 +1923,7 @@ HRESULT VircamFilter::CompleteConnect(IPin* peerPin, const VircamFormat& f)
 			input->Release();
 			return E_OUTOFMEMORY;
 		}
+		ownAlloc = true;
 		hr = input->NotifyAllocator(alloc, FALSE);
 		if (FAILED(hr)) {
 			alloc->Release();
@@ -1886,6 +1962,7 @@ HRESULT VircamFilter::CompleteConnect(IPin* peerPin, const VircamFormat& f)
 	m_peerPin = peerPin;
 	m_peerPin->AddRef();
 	m_alloc = alloc; /* owns the GetAllocator/new reference */
+	m_ownAlloc = ownAlloc;
 	m_format = f;
 	m_frameBytes = (int)need;
 	m_outW = f.width;
@@ -1899,6 +1976,7 @@ void VircamFilter::BreakConnect()
 	if (m_alloc) {
 		m_alloc->Release();
 		m_alloc = nullptr;
+		m_ownAlloc = false;
 	}
 	if (m_peerPin) {
 		m_peerPin->Release();
@@ -1996,8 +2074,14 @@ void VircamFilter::UpdateFrame()
 	uint64_t nowNs = QpcNowNs(m_qpcFreq);
 	uint64_t gen = mirrpane_generation(&m_reader);
 	if (!m_attached || gen != m_attachedGen) {
+		if (!m_attached) {
+			/* First attach of this reader: count this filter instance so the
+			   attach word is cleared only when the last instance in this
+			   process stops. */
+			InterlockedIncrement(&g_vcamAttachments);
+			m_attached = true;
+		}
 		mirrpane_vcam_attach(&m_reader, MIRRPANE_VCAM_ATTACHED, nowNs);
-		m_attached = true;
 		m_attachedGen = gen;
 		m_haveFrame = false;
 		m_frameSeq = 0;
@@ -2036,29 +2120,66 @@ void VircamFilter::UpdateFrame()
 		vircam_fill_black(m_frame, m_outW, m_outH, m_outFmt);
 }
 
-bool VircamFilter::DeliverFrame(bool preroll, REFERENCE_TIME start, REFERENCE_TIME end)
+/* Hands one frame to the downstream pin. S_OK when the frame was delivered or
+   deliberately dropped (the peer rejected it, for example while flushing);
+   a failure HRESULT when the stream should stop (allocator error, stale
+   sample, or IMemInputPin::Receive failed). */
+HRESULT VircamFilter::DeliverFrame(bool preroll, REFERENCE_TIME start, REFERENCE_TIME end)
 {
 	if (!m_input || !m_alloc || !m_frame)
-		return false;
+		return VFW_E_NOT_CONNECTED;
 	IMediaSample* sample = nullptr;
-	HRESULT hr = m_alloc->GetBuffer(&sample, nullptr, nullptr, INFINITE);
+	HRESULT hr;
+	if (m_ownAlloc) {
+		/* Our VircamAllocator's Decommit wakes a blocked GetBuffer (see Stop). */
+		hr = m_alloc->GetBuffer(&sample, nullptr, nullptr, 0);
+	} else {
+		/* Never block indefinitely in a peer-owned allocator: its Decommit has
+		   no wake contract, so Stop() could wait forever. Poll with
+		   AM_GBF_NOWAIT instead and re-check the stop request between tries. */
+		for (;;) {
+			if (InterlockedCompareExchange(&m_stopRequested, 0, 0) != 0)
+				return S_FALSE;
+			hr = m_alloc->GetBuffer(&sample, nullptr, nullptr, AM_GBF_NOWAIT);
+			if (SUCCEEDED(hr) && sample)
+				break;
+			if (hr == VFW_E_TIMEOUT) {
+				Sleep(2);
+				continue;
+			}
+			return FAILED(hr) ? hr : E_FAIL;
+		}
+	}
 	if (FAILED(hr) || !sample)
-		return false;
+		return FAILED(hr) ? hr : E_FAIL;
 	BYTE* dst = nullptr;
 	if (FAILED(sample->GetPointer(&dst)) || !dst) {
 		sample->Release();
-		return false;
+		return E_FAIL;
+	}
+	if (sample->GetSize() < m_frameBytes) {
+		/* A stale sample from a smaller format (or a peer allocator handing
+		   out undersized buffers): never copy past the sample's buffer. */
+		sample->Release();
+		return E_FAIL;
 	}
 	if (m_frameBytes > 0)
 		memcpy(dst, m_frame, (size_t)m_frameBytes);
-	sample->SetActualDataLength(m_frameBytes);
+	if (FAILED(sample->SetActualDataLength(m_frameBytes))) {
+		sample->Release();
+		return E_FAIL;
+	}
 	sample->SetTime(&start, &end);
 	sample->SetSyncPoint(TRUE);
 	sample->SetPreroll(preroll ? TRUE : FALSE);
 	sample->SetDiscontinuity(FALSE);
-	m_input->Receive(sample);
+	hr = m_input->Receive(sample);
 	sample->Release();
-	return true;
+	if (hr == S_FALSE) {
+		/* The peer rejected this sample: drop it and keep streaming. */
+		return S_OK;
+	}
+	return hr;
 }
 
 void VircamFilter::Worker()
@@ -2111,7 +2232,8 @@ void VircamFilter::Worker()
 				pausedPrerolled = true;
 				EnsureReaderOpen();
 				UpdateFrame();
-				DeliverFrame(true, 0, dur);
+				if (FAILED(DeliverFrame(true, 0, dur)))
+					break;
 			} else {
 				WaitForSingleObject(m_wake, 50);
 			}
@@ -2151,7 +2273,8 @@ void VircamFilter::Worker()
 		REFERENCE_TIME end = start + dur;
 		EnsureReaderOpen();
 		UpdateFrame();
-		DeliverFrame(false, start, end);
+		if (FAILED(DeliverFrame(false, start, end)))
+			break;
 		frameIndex++;
 	}
 
@@ -2160,7 +2283,13 @@ void VircamFilter::Worker()
 		m_frame = nullptr;
 	}
 	if (m_readerOpen) {
-		mirrpane_vcam_detach(&m_reader);
+		if (m_attached) {
+			m_attached = false;
+			/* Clear the attach word only when the last filter instance in
+			   this process stops; the others keep heartbeating it. */
+			if (InterlockedDecrement(&g_vcamAttachments) == 0)
+				mirrpane_vcam_detach(&m_reader);
+		}
 		mirrpane_close(&m_reader);
 		m_readerOpen = false;
 	}
@@ -2284,6 +2413,27 @@ static const BYTE kFilterData[] = {
 	0x00, 0x38, 0x9B, 0x71,
 };
 
+/* The per-user class root the registration lives under. The self-test points
+   MIRRPANE_VIRCAM_CLASSES_ROOT at a scratch key so exercising
+   DllRegisterServer never touches the real registration. */
+static void VircamClassesRoot(wchar_t* out, size_t count)
+{
+	wchar_t value[256];
+	DWORD n = GetEnvironmentVariableW(L"MIRRPANE_VIRCAM_CLASSES_ROOT", value, 256);
+	if (n == 0 || n >= 256) {
+		wcsncpy_s(out, count, L"Software\\Classes", _TRUNCATE);
+		return;
+	}
+	size_t len = wcslen(value);
+	while (len > 0 && value[len - 1] == L'\\')
+		value[--len] = L'\0';
+	if (len == 0) {
+		wcsncpy_s(out, count, L"Software\\Classes", _TRUNCATE);
+		return;
+	}
+	wcsncpy_s(out, count, value, _TRUNCATE);
+}
+
 STDAPI DllRegisterServer(void)
 {
 	wchar_t module[MAX_PATH];
@@ -2291,8 +2441,10 @@ STDAPI DllRegisterServer(void)
 	if (n == 0 || n >= MAX_PATH)
 		return HRESULT_FROM_WIN32(GetLastError());
 
+	wchar_t root[256];
+	VircamClassesRoot(root, 256);
 	wchar_t path[512];
-	swprintf_s(path, L"Software\\Classes\\%s", kClsidKey);
+	swprintf_s(path, L"%s\\%s", root, kClsidKey);
 	if (SetRegString(HKEY_CURRENT_USER, path, nullptr, kFriendlyName) != ERROR_SUCCESS)
 		return E_FAIL;
 	wchar_t inproc[600];
@@ -2302,7 +2454,7 @@ STDAPI DllRegisterServer(void)
 		return E_FAIL;
 
 	wchar_t instance[700];
-	swprintf_s(instance, L"Software\\Classes\\%s", kCategoryKey);
+	swprintf_s(instance, L"%s\\%s", root, kCategoryKey);
 	if (SetRegString(HKEY_CURRENT_USER, instance, L"CLSID", L"{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}") != ERROR_SUCCESS ||
 	    SetRegString(HKEY_CURRENT_USER, instance, L"FriendlyName", kFriendlyName) != ERROR_SUCCESS ||
 	    SetRegValue(HKEY_CURRENT_USER, instance, L"FilterData", REG_BINARY, kFilterData,
@@ -2313,10 +2465,12 @@ STDAPI DllRegisterServer(void)
 
 STDAPI DllUnregisterServer(void)
 {
+	wchar_t root[256];
+	VircamClassesRoot(root, 256);
 	wchar_t path[700];
-	swprintf_s(path, L"Software\\Classes\\%s", kCategoryKey);
+	swprintf_s(path, L"%s\\%s", root, kCategoryKey);
 	RegDeleteTreeW(HKEY_CURRENT_USER, path);
-	swprintf_s(path, L"Software\\Classes\\%s", kClsidKey);
+	swprintf_s(path, L"%s\\%s", root, kClsidKey);
 	RegDeleteTreeW(HKEY_CURRENT_USER, path);
 	return S_OK;
 }

@@ -308,6 +308,62 @@ static void TestFormatMath()
 		CHECK(yuyOk);
 	}
 
+	/* Vertical bilinear scaling: four grey rows {0,100,160,240} into 2x2
+	   samples rows 0/1 (weight 128 each), giving grey 50 and grey 200. Grey
+	   keeps U/V = 128; Y = ((220*grey + 128) >> 8) + 16. */
+	{
+		const uint8_t rows[4] = {0, 100, 160, 240};
+		uint8_t src[4 * 4 * 4];
+		for (int y = 0; y < 4; y++) {
+			for (int x = 0; x < 4; x++) {
+				uint8_t *p = src + (y * 4 + x) * 4;
+				p[0] = rows[y];
+				p[1] = rows[y];
+				p[2] = rows[y];
+				p[3] = 255;
+			}
+		}
+		uint8_t down[2 * 2 * 3 / 2];
+		memset(down, 0xAA, sizeof(down));
+		vircam_render(src, 4, 4, 16, 0, down, 2, 2, VIRCAM_NV12);
+		CHECK_EQ_INT(down[0], 59);  /* grey 50 */
+		CHECK_EQ_INT(down[1], 59);
+		CHECK_EQ_INT(down[2], 188); /* grey 200 */
+		CHECK_EQ_INT(down[3], 188);
+		CHECK_EQ_INT(down[4], 128);
+		CHECK_EQ_INT(down[5], 128);
+	}
+
+	/* Source rows are read at src_stride, not tightly packed: the same grey
+	   ramp stored with a 16-byte gap between rows (filled 0xFF) must scale
+	   identically into 8x4. */
+	{
+		const uint8_t ramp[4] = {0, 85, 170, 255};
+		const int stride = 32;
+		uint8_t padded[2 * 32];
+		memset(padded, 0xFF, sizeof(padded));
+		for (int y = 0; y < 2; y++) {
+			for (int x = 0; x < 4; x++) {
+				uint8_t *p = padded + y * stride + x * 4;
+				p[0] = ramp[x];
+				p[1] = ramp[x];
+				p[2] = ramp[x];
+				p[3] = 255;
+			}
+		}
+		const uint8_t wantY[8] = {16, 34, 71, 107, 144, 180, 217, 235};
+		uint8_t out[8 * 4 * 3 / 2];
+		memset(out, 0xAA, sizeof(out));
+		vircam_render(padded, 4, 2, stride, 0, out, 8, 4, VIRCAM_NV12);
+		bool strideOk = true;
+		for (int y = 0; y < 4; y++)
+			for (int x = 0; x < 8; x++)
+				strideOk = strideOk && out[y * 8 + x] == wantY[x];
+		for (int i = 0; i < 16; i++)
+			strideOk = strideOk && out[32 + i] == 128;
+		CHECK(strideOk);
+	}
+
 	/* Letterboxing RGB24 and YUY2: a 4x2 picture (red top row, green bottom
 	   row) into 8x8 is scaled to 8x4 and centred at rows 2..5, so the
 	   bottom-up RGB24 rows and the YUY2 chroma must both keep the offset. */
@@ -499,6 +555,37 @@ static AM_MEDIA_TYPE MakeFormat(int width, int height, REFERENCE_TIME avg, const
 	return mt;
 }
 
+/* Exercises IMediaSample::SetMediaType / GetMediaType on a sample the filter
+   handed out: GetMediaType answers S_FALSE when no type is set, returns a deep
+   copy (not the caller's pointer) after SetMediaType, and S_FALSE again after
+   clearing. */
+static bool ProbeSampleMediaType(IMediaSample* pSample)
+{
+	AM_MEDIA_TYPE* none = (AM_MEDIA_TYPE*)pSample; /* non-null sentinel */
+	bool ok = pSample->GetMediaType(&none) == S_FALSE && none == nullptr;
+	AM_MEDIA_TYPE src = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	ok = ok && pSample->SetMediaType(&src) == S_OK;
+	AM_MEDIA_TYPE* got = nullptr;
+	HRESULT gh = pSample->GetMediaType(&got);
+	ok = ok && gh == S_OK && got != nullptr && got != &src && got->pbFormat != nullptr &&
+	     got->pbFormat != src.pbFormat && got->cbFormat == src.cbFormat &&
+	     memcmp(got->pbFormat, src.pbFormat, src.cbFormat) == 0 &&
+	     IsEqualGUID(got->subtype, MEDIASUBTYPE_NV12);
+	if (got)
+		FreeAmMediaType(got);
+	FreeAmMediaTypeFields(&src); /* the sample must have kept its own copy */
+	AM_MEDIA_TYPE* got2 = nullptr;
+	ok = ok && pSample->GetMediaType(&got2) == S_OK && got2 != nullptr && got2->pbFormat != nullptr &&
+	     ((const VIDEOINFOHEADER*)got2->pbFormat)->bmiHeader.biWidth == 64 &&
+	     ((const VIDEOINFOHEADER*)got2->pbFormat)->bmiHeader.biHeight == 36;
+	if (got2)
+		FreeAmMediaType(got2);
+	ok = ok && pSample->SetMediaType(nullptr) == S_OK;
+	AM_MEDIA_TYPE* gone = (AM_MEDIA_TYPE*)pSample;
+	ok = ok && pSample->GetMediaType(&gone) == S_FALSE && gone == nullptr;
+	return ok;
+}
+
 class FakeInputPin : public IPin, public IMemInputPin {
 public:
 	struct Sample {
@@ -506,9 +593,11 @@ public:
 		REFERENCE_TIME start;
 		REFERENCE_TIME stop;
 		long length;
+		long size;
 		bool sync;
 		bool preroll;
 		bool sample2Ok;
+		bool mediaTypeNone;
 	};
 
 	FakeInputPin()
@@ -521,7 +610,16 @@ public:
 		  m_beginFlushCalls(0),
 		  m_endFlushCalls(0),
 		  m_disconnectCalls(0),
-		  m_receiveConnectionCalls(0)
+		  m_receiveConnectionCalls(0),
+		  m_receiveCalls(0),
+		  m_receiveFailCalls(0),
+		  m_failReceive(0),
+		  m_holdSamples(false),
+		  m_returnNotified(false),
+		  m_injectedAlloc(nullptr),
+		  m_probeMediaType(false),
+		  m_mediaTypeProbed(false),
+		  m_mediaTypeOk(false)
 	{
 		InitializeCriticalSection(&m_cs);
 		ZeroMemory(&m_mt, sizeof(m_mt));
@@ -529,10 +627,13 @@ public:
 
 	~FakeInputPin()
 	{
+		ReleaseHeld();
 		if (m_connected)
 			m_connected->Release();
 		if (m_notified)
 			m_notified->Release();
+		if (m_injectedAlloc)
+			m_injectedAlloc->Release();
 		if (m_mt.pbFormat)
 			CoTaskMemFree(m_mt.pbFormat);
 		if (m_mt.pUnk)
@@ -685,9 +786,23 @@ public:
 	/* IMemInputPin */
 	HRESULT STDMETHODCALLTYPE GetAllocator(IMemAllocator** ppAllocator) override
 	{
-		if (ppAllocator)
-			*ppAllocator = nullptr;
-		return VFW_E_NOT_CONNECTED; /* let the filter create its own */
+		if (!ppAllocator)
+			return E_POINTER;
+		*ppAllocator = nullptr;
+		EnterCriticalSection(&m_cs);
+		IMemAllocator* a = nullptr;
+		if (m_returnNotified && m_notified) {
+			a = m_notified;
+			a->AddRef();
+		} else if (m_injectedAlloc) {
+			a = m_injectedAlloc;
+			a->AddRef();
+		}
+		LeaveCriticalSection(&m_cs);
+		if (!a)
+			return VFW_E_NOT_CONNECTED; /* let the filter create its own */
+		*ppAllocator = a;
+		return S_OK;
 	}
 	HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator* pAllocator, BOOL bReadOnly) override
 	{
@@ -707,15 +822,34 @@ public:
 	{
 		if (!pSample)
 			return E_POINTER;
+		InterlockedIncrement(&m_receiveCalls);
+		if (InterlockedCompareExchange(&m_failReceive, 0, 0) != 0) {
+			InterlockedIncrement(&m_receiveFailCalls);
+			return E_FAIL;
+		}
 		BYTE* p = nullptr;
 		if (FAILED(pSample->GetPointer(&p)) || !p)
 			return E_POINTER;
 		long len = pSample->GetActualDataLength();
-		if (len < 0 || len > pSample->GetSize())
+		long size = pSample->GetSize();
+		if (len < 0 || len > size)
 			return E_FAIL;
+		/* A sample handed out by the filter carries no media type until the
+		   peer sets one: GetMediaType must answer S_FALSE (not a failure). */
+		AM_MEDIA_TYPE* mt = (AM_MEDIA_TYPE*)pSample; /* non-null sentinel */
+		HRESULT mhr = pSample->GetMediaType(&mt);
+		bool mediaTypeNone = mhr == S_FALSE && mt == nullptr;
+		if (mhr == S_OK && mt)
+			FreeAmMediaType(mt);
+		if (m_probeMediaType && !m_mediaTypeProbed) {
+			m_mediaTypeProbed = true;
+			m_mediaTypeOk = ProbeSampleMediaType(pSample);
+		}
 		Sample s;
 		s.data.assign(p, p + len);
 		s.length = len;
+		s.size = size;
+		s.mediaTypeNone = mediaTypeNone;
 		pSample->GetTime(&s.start, &s.stop);
 		s.sync = pSample->IsSyncPoint() == S_OK;
 		s.preroll = pSample->IsPreroll() == S_OK;
@@ -727,7 +861,7 @@ public:
 			if (SUCCEEDED(s2->GetProperties(sizeof(props), (BYTE*)&props))) {
 				s.sample2Ok = props.cbData == sizeof(AM_SAMPLE2_PROPERTIES) &&
 				              props.tStart == s.start && props.tStop == s.stop &&
-				              props.cbBuffer == pSample->GetSize() && props.lActual == len &&
+				              props.cbBuffer == size && props.lActual == len &&
 				              (props.dwSampleFlags & AM_SAMPLE_TIMEVALID) != 0 &&
 				              (props.dwSampleFlags & AM_SAMPLE_ENDOFSTREAM) == 0;
 			}
@@ -735,6 +869,10 @@ public:
 		}
 		EnterCriticalSection(&m_cs);
 		m_samples.push_back(std::move(s));
+		if (m_holdSamples) {
+			pSample->AddRef();
+			m_held.push_back(pSample);
+		}
 		LeaveCriticalSection(&m_cs);
 		return S_OK;
 	}
@@ -821,6 +959,54 @@ public:
 	long NewSegmentCalls() { return InterlockedCompareExchange(&m_newSegmentCalls, 0, 0); }
 	long BeginFlushCalls() { return InterlockedCompareExchange(&m_beginFlushCalls, 0, 0); }
 	long EndFlushCalls() { return InterlockedCompareExchange(&m_endFlushCalls, 0, 0); }
+	long ReceiveCalls() { return InterlockedCompareExchange(&m_receiveCalls, 0, 0); }
+	long ReceiveFailCalls() { return InterlockedCompareExchange(&m_receiveFailCalls, 0, 0); }
+	bool MediaTypeOk()
+	{
+		EnterCriticalSection(&m_cs);
+		bool ok = m_mediaTypeOk;
+		LeaveCriticalSection(&m_cs);
+		return ok;
+	}
+	void SetReceiveFail(bool fail) { InterlockedExchange(&m_failReceive, fail ? 1 : 0); }
+	void SetHoldSamples(bool hold)
+	{
+		EnterCriticalSection(&m_cs);
+		m_holdSamples = hold;
+		LeaveCriticalSection(&m_cs);
+	}
+	void SetProbeMediaType(bool probe)
+	{
+		EnterCriticalSection(&m_cs);
+		m_probeMediaType = probe;
+		LeaveCriticalSection(&m_cs);
+	}
+	void SetReturnNotified(bool ret)
+	{
+		EnterCriticalSection(&m_cs);
+		m_returnNotified = ret;
+		LeaveCriticalSection(&m_cs);
+	}
+	void InjectAllocator(IMemAllocator* alloc)
+	{
+		if (alloc)
+			alloc->AddRef();
+		EnterCriticalSection(&m_cs);
+		if (m_injectedAlloc)
+			m_injectedAlloc->Release();
+		m_injectedAlloc = alloc;
+		LeaveCriticalSection(&m_cs);
+	}
+	/* Releases every sample the pin kept with SetHoldSamples(true). */
+	void ReleaseHeld()
+	{
+		std::vector<IMediaSample*> held;
+		EnterCriticalSection(&m_cs);
+		held.swap(m_held);
+		LeaveCriticalSection(&m_cs);
+		for (IMediaSample* s : held)
+			s->Release();
+	}
 
 private:
 	LONG m_ref;
@@ -835,8 +1021,352 @@ private:
 	LONG m_endFlushCalls;
 	LONG m_disconnectCalls;
 	LONG m_receiveConnectionCalls;
+	LONG m_receiveCalls;
+	LONG m_receiveFailCalls;
+	LONG m_failReceive;
+	bool m_holdSamples;
+	bool m_returnNotified;
+	IMemAllocator* m_injectedAlloc;
+	bool m_probeMediaType;
+	bool m_mediaTypeProbed;
+	bool m_mediaTypeOk;
 	std::vector<Sample> m_samples;
+	std::vector<IMediaSample*> m_held;
 };
+
+/* A fake IFilterGraph that only counts references: the filter must store the
+   graph without AddRef (the graph owns its filters) and only hand out a
+   reference from QueryFilterInfo. */
+static LONG g_fakeGraphAlive = 0;
+
+class FakeFilterGraph : public IFilterGraph {
+public:
+	FakeFilterGraph() : m_ref(1) { InterlockedIncrement(&g_fakeGraphAlive); }
+	~FakeFilterGraph() { InterlockedDecrement(&g_fakeGraphAlive); }
+	LONG RefCount() { return InterlockedCompareExchange(&m_ref, 0, 0); }
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+	{
+		if (!ppv)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IFilterGraph))) {
+			*ppv = static_cast<IFilterGraph*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		LONG n = InterlockedDecrement(&m_ref);
+		if (n == 0) {
+			delete this;
+			return 0;
+		}
+		return (ULONG)n;
+	}
+	HRESULT STDMETHODCALLTYPE AddFilter(IBaseFilter*, LPCWSTR) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE RemoveFilter(IBaseFilter*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE EnumFilters(IEnumFilters**) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE FindFilterByName(LPCWSTR, IBaseFilter**) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE ConnectDirect(IPin*, IPin*, const AM_MEDIA_TYPE*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Reconnect(IPin*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE Disconnect(IPin*) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE SetDefaultSyncSource() override { return E_NOTIMPL; }
+
+private:
+	LONG m_ref;
+};
+
+/* A peer-owned allocator and sample, used to exercise the paths where the
+   downstream pin supplies its own IMemAllocator: its Decommit does not wake a
+   blocked GetBuffer (no such contract exists), so the filter must never block
+   indefinitely in it. */
+class HoldAllocator;
+
+class HoldSample : public IMediaSample {
+public:
+	HoldSample(HoldAllocator* alloc, LONG size)
+		: m_ref(1), m_alloc(alloc), m_buffer((size_t)(size > 0 ? size : 1)), m_actual(0), m_start(0), m_stop(0),
+		  m_sync(false), m_preroll(false), m_disc(false)
+	{
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+	{
+		if (!ppv)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMediaSample))) {
+			*ppv = static_cast<IMediaSample*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG STDMETHODCALLTYPE Release() override;
+
+	HRESULT STDMETHODCALLTYPE GetPointer(BYTE** ppBuffer) override
+	{
+		if (!ppBuffer)
+			return E_POINTER;
+		*ppBuffer = m_buffer.data();
+		return S_OK;
+	}
+	long STDMETHODCALLTYPE GetSize() override { return (long)m_buffer.size(); }
+	HRESULT STDMETHODCALLTYPE GetTime(REFERENCE_TIME* s, REFERENCE_TIME* e) override
+	{
+		if (s)
+			*s = m_start;
+		if (e)
+			*e = m_stop;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE SetTime(REFERENCE_TIME* s, REFERENCE_TIME* e) override
+	{
+		if (s)
+			m_start = *s;
+		if (e)
+			m_stop = *e;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE IsSyncPoint() override { return m_sync ? S_OK : S_FALSE; }
+	HRESULT STDMETHODCALLTYPE SetSyncPoint(BOOL b) override
+	{
+		m_sync = b != FALSE;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE IsPreroll() override { return m_preroll ? S_OK : S_FALSE; }
+	HRESULT STDMETHODCALLTYPE SetPreroll(BOOL b) override
+	{
+		m_preroll = b != FALSE;
+		return S_OK;
+	}
+	long STDMETHODCALLTYPE GetActualDataLength() override { return m_actual; }
+	HRESULT STDMETHODCALLTYPE SetActualDataLength(long len) override
+	{
+		if (len < 0 || len > (long)m_buffer.size())
+			return E_INVALIDARG;
+		m_actual = len;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetMediaType(AM_MEDIA_TYPE** pp) override
+	{
+		if (!pp)
+			return E_POINTER;
+		*pp = nullptr;
+		return S_FALSE;
+	}
+	HRESULT STDMETHODCALLTYPE SetMediaType(AM_MEDIA_TYPE*) override { return S_OK; }
+	HRESULT STDMETHODCALLTYPE IsDiscontinuity() override { return m_disc ? S_OK : S_FALSE; }
+	HRESULT STDMETHODCALLTYPE SetDiscontinuity(BOOL b) override
+	{
+		m_disc = b != FALSE;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetMediaTime(LONGLONG* s, LONGLONG* e) override
+	{
+		if (s)
+			*s = 0;
+		if (e)
+			*e = 0;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE SetMediaTime(LONGLONG*, LONGLONG*) override { return S_OK; }
+
+private:
+	friend class HoldAllocator;
+	LONG m_ref;
+	HoldAllocator* m_alloc;
+	std::vector<BYTE> m_buffer;
+	long m_actual;
+	REFERENCE_TIME m_start, m_stop;
+	bool m_sync, m_preroll, m_disc;
+};
+
+class HoldAllocator : public IMemAllocator {
+public:
+	HoldAllocator(LONG buffers, LONG cbBuffer)
+		: m_ref(1), m_cBuffers(buffers), m_cbBuffer(cbBuffer), m_committed(true)
+	{
+		InitializeSRWLock(&m_lock);
+		InitializeConditionVariable(&m_cv);
+		for (LONG i = 0; i < buffers; i++)
+			m_free.push_back(new HoldSample(this, cbBuffer));
+	}
+	~HoldAllocator()
+	{
+		for (HoldSample* s : m_free)
+			delete s;
+	}
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+	{
+		if (!ppv)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IMemAllocator))) {
+			*ppv = static_cast<IMemAllocator*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		LONG n = InterlockedDecrement(&m_ref);
+		if (n == 0) {
+			delete this;
+			return 0;
+		}
+		return (ULONG)n;
+	}
+
+	HRESULT STDMETHODCALLTYPE SetProperties(ALLOCATOR_PROPERTIES* pRequest, ALLOCATOR_PROPERTIES* pActual) override
+	{
+		if (!pRequest)
+			return E_POINTER;
+		AcquireSRWLockExclusive(&m_lock);
+		if (m_committed) {
+			ReleaseSRWLockExclusive(&m_lock);
+			return VFW_E_ALREADY_COMMITTED;
+		}
+		m_cBuffers = pRequest->cBuffers > 0 ? pRequest->cBuffers : 1;
+		m_cbBuffer = pRequest->cbBuffer;
+		ALLOCATOR_PROPERTIES actual;
+		actual.cBuffers = m_cBuffers;
+		actual.cbBuffer = m_cbBuffer;
+		actual.cbAlign = 1;
+		actual.cbPrefix = 0;
+		ReleaseSRWLockExclusive(&m_lock);
+		if (pActual)
+			*pActual = actual;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetProperties(ALLOCATOR_PROPERTIES* pProps) override
+	{
+		if (!pProps)
+			return E_POINTER;
+		AcquireSRWLockShared(&m_lock);
+		pProps->cBuffers = m_cBuffers;
+		pProps->cbBuffer = m_cbBuffer;
+		pProps->cbAlign = 1;
+		pProps->cbPrefix = 0;
+		ReleaseSRWLockShared(&m_lock);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Commit() override
+	{
+		AcquireSRWLockExclusive(&m_lock);
+		m_committed = true;
+		ReleaseSRWLockExclusive(&m_lock);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Decommit() override
+	{
+		/* Deliberately does not wake a waiter: a peer allocator has no wake
+		   contract, which is what the filter must not rely on. */
+		std::vector<HoldSample*> drop;
+		AcquireSRWLockExclusive(&m_lock);
+		m_committed = false;
+		drop.swap(m_free);
+		ReleaseSRWLockExclusive(&m_lock);
+		for (HoldSample* s : drop) {
+			s->m_alloc = nullptr;
+			delete s;
+		}
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetBuffer(IMediaSample** ppBuffer, REFERENCE_TIME*, REFERENCE_TIME*, DWORD dwFlags) override
+	{
+		if (!ppBuffer)
+			return E_POINTER;
+		*ppBuffer = nullptr;
+		AddRef();
+		AcquireSRWLockExclusive(&m_lock);
+		for (;;) {
+			if (!m_committed) {
+				ReleaseSRWLockExclusive(&m_lock);
+				Release();
+				return VFW_E_NOT_COMMITTED;
+			}
+			if (!m_free.empty()) {
+				HoldSample* s = m_free.back();
+				m_free.pop_back();
+				ReleaseSRWLockExclusive(&m_lock);
+				s->m_ref = 1;
+				*ppBuffer = s;
+				Release();
+				return S_OK;
+			}
+			/* Only the exact NOWAIT flag returns at once; anything else waits
+			   for a released buffer (capped at 3 s so a regressed filter fails
+			   the test instead of hanging it). */
+			if (dwFlags == AM_GBF_NOWAIT) {
+				ReleaseSRWLockExclusive(&m_lock);
+				Release();
+				return VFW_E_TIMEOUT;
+			}
+			if (!SleepConditionVariableSRW(&m_cv, &m_lock, 3000, 0)) {
+				ReleaseSRWLockExclusive(&m_lock);
+				Release();
+				return VFW_E_TIMEOUT;
+			}
+		}
+	}
+	HRESULT STDMETHODCALLTYPE ReleaseBuffer(IMediaSample* pBuffer) override
+	{
+		if (!pBuffer)
+			return E_POINTER;
+		pBuffer->Release();
+		return S_OK;
+	}
+
+	void ReturnSample(HoldSample* s)
+	{
+		AddRef();
+		AcquireSRWLockExclusive(&m_lock);
+		if (m_committed) {
+			s->m_ref = 1;
+			m_free.push_back(s);
+			ReleaseSRWLockExclusive(&m_lock);
+			WakeAllConditionVariable(&m_cv);
+			Release();
+			return;
+		}
+		ReleaseSRWLockExclusive(&m_lock);
+		s->m_alloc = nullptr;
+		delete s;
+		Release();
+	}
+
+private:
+	friend class HoldSample;
+	LONG m_ref;
+	SRWLOCK m_lock;
+	CONDITION_VARIABLE m_cv;
+	LONG m_cBuffers;
+	LONG m_cbBuffer;
+	bool m_committed;
+	std::vector<HoldSample*> m_free;
+};
+
+ULONG STDMETHODCALLTYPE HoldSample::Release()
+{
+	LONG n = InterlockedDecrement(&m_ref);
+	if (n == 0) {
+		if (m_alloc)
+			m_alloc->ReturnSample(this);
+		else
+			delete this;
+		return 0;
+	}
+	return (ULONG)n;
+}
 
 /* A fake receiver writing the shared section the C filter reads. */
 class FakeSection {
@@ -1215,6 +1745,17 @@ static void TestComFilter(FakeSection& section)
 	AM_MEDIA_TYPE during = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
 	CHECK_EQ_INT(cfg ? cfg->SetFormat(&during) : VFW_E_ALREADY_CONNECTED, VFW_E_ALREADY_CONNECTED);
 	FreeAmMediaTypeFields(&during);
+	/* A connected pin only accepts the format it connected with: another
+	   parseable format needs Disconnect + Connect, so QueryAccept says no. */
+	AM_MEDIA_TYPE sameFmt = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(pin->QueryAccept(&sameFmt));
+	FreeAmMediaTypeFields(&sameFmt);
+	AM_MEDIA_TYPE otherFmt = MakeFormat(128, 72, 333333, MEDIASUBTYPE_NV12);
+	CHECK_EQ_INT(pin->QueryAccept(&otherFmt), S_FALSE);
+	FreeAmMediaTypeFields(&otherFmt);
+	AM_MEDIA_TYPE otherSub = MakeFormat(64, 36, 333333, MEDIASUBTYPE_YUY2);
+	CHECK_EQ_INT(pin->QueryAccept(&otherSub), S_FALSE);
+	FreeAmMediaTypeFields(&otherSub);
 	/* A second connection is refused. */
 	FakeInputPin* second = new FakeInputPin();
 	CHECK_EQ_INT(pin->Connect(second, nullptr), VFW_E_ALREADY_CONNECTED);
@@ -1412,9 +1953,328 @@ static void TestComFilter(FakeSection& section)
 	CHECK(DllCanUnloadNow() == S_OK);
 }
 
+/* Creates a filter and finds its output pin and IAMStreamConfig. */
+static bool NewVircamFilter(IBaseFilter** filter, IPin** pin, IAMStreamConfig** cfg)
+{
+	*filter = nullptr;
+	*pin = nullptr;
+	*cfg = nullptr;
+	IClassFactory* factory = nullptr;
+	if (FAILED(DllGetClassObject(kVircamCLSID, __uuidof(IClassFactory), (void**)&factory)) || !factory)
+		return false;
+	HRESULT hr = factory->CreateInstance(nullptr, __uuidof(IBaseFilter), (void**)filter);
+	factory->Release();
+	if (FAILED(hr) || !*filter)
+		return false;
+	hr = (*filter)->FindPin(L"Output", pin);
+	if (FAILED(hr) || !*pin) {
+		(*filter)->Release();
+		*filter = nullptr;
+		return false;
+	}
+	hr = (*pin)->QueryInterface(__uuidof(IAMStreamConfig), (void**)cfg);
+	if (FAILED(hr) || !*cfg) {
+		(*pin)->Release();
+		*pin = nullptr;
+		(*filter)->Release();
+		*filter = nullptr;
+		return false;
+	}
+	return true;
+}
+
+/* JoinFilterGraph must not AddRef the graph: the graph owns its filters, so a
+   filter-held reference forms a cycle that leaks both. QueryFilterInfo still
+   hands the caller its own reference. */
+static void TestFilterGraphLifetime()
+{
+	IClassFactory* factory = nullptr;
+	CHECK_HR(DllGetClassObject(kVircamCLSID, __uuidof(IClassFactory), (void**)&factory));
+	if (!factory)
+		return;
+	IBaseFilter* filter = nullptr;
+	CHECK_HR(factory->CreateInstance(nullptr, __uuidof(IBaseFilter), (void**)&filter));
+	factory->Release();
+	if (!filter)
+		return;
+
+	FakeFilterGraph* g1 = new FakeFilterGraph();
+	CHECK_EQ_INT(g1->RefCount(), 1);
+	CHECK_HR(filter->JoinFilterGraph(g1, L"Vircam Test"));
+	CHECK_EQ_INT(g1->RefCount(), 1);
+	FILTER_INFO info;
+	ZeroMemory(&info, sizeof(info));
+	CHECK_HR(filter->QueryFilterInfo(&info));
+	CHECK(info.pGraph == g1);
+	CHECK_EQ_INT(g1->RefCount(), 2);
+	CHECK(wcscmp(info.achName, L"Vircam Test") == 0);
+	if (info.pGraph)
+		info.pGraph->Release();
+	CHECK_EQ_INT(g1->RefCount(), 1);
+	/* The host drops the graph while the filter is still alive: without a
+	   cycle the graph is destroyed at once. */
+	g1->Release();
+	CHECK_EQ_INT(InterlockedCompareExchange(&g_fakeGraphAlive, 0, 0), 0);
+
+	FakeFilterGraph* g2 = new FakeFilterGraph();
+	CHECK_HR(filter->JoinFilterGraph(g2, nullptr));
+	ZeroMemory(&info, sizeof(info));
+	CHECK_HR(filter->QueryFilterInfo(&info));
+	CHECK(info.pGraph == g2);
+	CHECK_EQ_INT(g2->RefCount(), 2);
+	if (info.pGraph)
+		info.pGraph->Release();
+	CHECK(wcscmp(info.achName, L"鏡屏 MirrPane") == 0);
+	CHECK_HR(filter->JoinFilterGraph(nullptr, nullptr));
+	ZeroMemory(&info, sizeof(info));
+	CHECK_HR(filter->QueryFilterInfo(&info));
+	CHECK(info.pGraph == nullptr);
+	CHECK(wcscmp(info.achName, L"鏡屏 MirrPane") == 0);
+	CHECK_EQ_INT(g2->RefCount(), 1);
+	g2->Release();
+	CHECK_EQ_INT(InterlockedCompareExchange(&g_fakeGraphAlive, 0, 0), 0);
+
+	filter->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+}
+
+/* A downstream pin that supplies its own committed allocator and holds its
+   only sample: the filter's worker finds the pool empty. Stop() must still
+   return promptly (blocking in the peer's GetBuffer would wait for a Decommit
+   that has no wake contract). */
+static void TestForeignAllocator()
+{
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		return;
+	}
+	AM_MEDIA_TYPE pref = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&pref));
+	FreeAmMediaTypeFields(&pref);
+
+	const int frameBytes = vircam_frame_bytes(64, 36, VIRCAM_NV12);
+	HoldAllocator* alloc = new HoldAllocator(1, frameBytes);
+	FakeInputPin* fake = new FakeInputPin();
+	fake->InjectAllocator(alloc);
+	IMediaSample* held = nullptr;
+	CHECK_HR(alloc->GetBuffer(&held, nullptr, nullptr, 0));
+	CHECK(held != nullptr);
+
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK(!fake->AllocatorNotified()); /* the peer's allocator was accepted */
+	CHECK_HR(filter->Run(10000000));
+	Sleep(80);
+	CHECK_EQ_INT(fake->SampleCount(), 0); /* pool empty: nothing delivered */
+	ULONGLONG t0 = GetTickCount64();
+	CHECK_HR(filter->Stop());
+	ULONGLONG dt = GetTickCount64() - t0;
+	CHECK(dt < 2000);
+
+	/* Once the peer frees its sample, frames flow through its allocator. */
+	if (held)
+		alloc->ReleaseBuffer(held);
+	held = nullptr;
+	CHECK_HR(filter->Run(20000000));
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= 2; }, 2000));
+	if (fake->SampleCount() >= 2) {
+		FakeInputPin::Sample s = fake->SampleAt(fake->SampleCount() - 1);
+		CHECK_EQ_INT(s.length, frameBytes);
+		CHECK_EQ_INT(s.size, frameBytes);
+		CHECK(s.mediaTypeNone);
+		CHECK(!s.preroll);
+	}
+	CHECK_HR(filter->Stop());
+	CHECK_HR(pin->Disconnect());
+
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	alloc->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+}
+
+/* Reconnecting with a larger format on the allocator the downstream kept
+   (as a BaseClasses input pin does) must not hand out the old, smaller
+   samples: a stale sample returned after the new Commit is dropped, and
+   every delivered sample has the new size. Also checks the IMediaSample
+   media-type contract on the filter's own samples. */
+static void TestReconnectLargerFormat()
+{
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		return;
+	}
+	AM_MEDIA_TYPE pref = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&pref));
+	FreeAmMediaTypeFields(&pref);
+
+	FakeInputPin* fake = new FakeInputPin();
+	fake->SetReturnNotified(true); /* the pin keeps and returns the filter's allocator */
+	fake->SetHoldSamples(true);    /* the downstream still holds its samples */
+	fake->SetProbeMediaType(true);
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK(fake->AllocatorNotified());
+	CHECK_HR(filter->Run(10000000));
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= 2; }, 2000));
+	CHECK(fake->MediaTypeOk());
+	CHECK_HR(filter->Stop()); /* both samples are held; Decommit wakes the blocked worker */
+	CHECK_HR(pin->Disconnect());
+
+	AM_MEDIA_TYPE big = MakeFormat(128, 72, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&big));
+	FreeAmMediaTypeFields(&big);
+	CHECK_HR(pin->Connect(fake, nullptr));
+	const int bigBytes = vircam_frame_bytes(128, 72, VIRCAM_NV12);
+	size_t before = fake->SampleCount();
+	CHECK_HR(filter->Run(20000000));
+	/* Return the two stale 64x36 samples while the allocator is committed for
+	   128x72: they must be dropped, not reused. */
+	fake->ReleaseHeld();
+	fake->SetHoldSamples(false);
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= before + 2; }, 2000));
+	bool allBig = fake->SampleCount() >= before + 2;
+	for (size_t i = before; i < fake->SampleCount(); i++) {
+		FakeInputPin::Sample s = fake->SampleAt(i);
+		allBig = allBig && s.size == bigBytes && s.length == bigBytes && !s.preroll;
+	}
+	CHECK(allBig);
+	CHECK_HR(filter->Stop());
+	CHECK_HR(pin->Disconnect());
+
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+}
+
+/* A downstream Receive failure stops the worker instead of spinning on a
+   failing sink; Stop still joins it. */
+static void TestReceiveFailure()
+{
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		return;
+	}
+	AM_MEDIA_TYPE pref = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&pref));
+	FreeAmMediaTypeFields(&pref);
+	FakeInputPin* fake = new FakeInputPin();
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK_HR(filter->Run(10000000));
+	CHECK(WaitUntil([&] { return fake->SampleCount() >= 2; }, 2000));
+	fake->SetReceiveFail(true);
+	CHECK(WaitUntil([&] { return fake->ReceiveFailCalls() >= 1; }, 2000));
+	long failedAt = fake->ReceiveCalls();
+	Sleep(200);
+	CHECK_EQ_INT(fake->ReceiveCalls(), failedAt);
+	CHECK_HR(filter->Stop());
+	CHECK_HR(pin->Disconnect());
+
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+}
+
+static bool RegReadString(HKEY root, const wchar_t* subkey, const wchar_t* value, std::wstring* out)
+{
+	HKEY k = nullptr;
+	if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+		return false;
+	DWORD type = 0, bytes = 0;
+	bool ok = false;
+	if (RegQueryValueExW(k, value, nullptr, &type, nullptr, &bytes) == ERROR_SUCCESS && type == REG_SZ &&
+	    bytes >= sizeof(wchar_t)) {
+		std::wstring s(bytes / sizeof(wchar_t), L'\0');
+		if (RegQueryValueExW(k, value, nullptr, &type, (BYTE*)&s[0], &bytes) == ERROR_SUCCESS) {
+			while (!s.empty() && s.back() == L'\0')
+				s.pop_back();
+			*out = s;
+			ok = true;
+		}
+	}
+	RegCloseKey(k);
+	return ok;
+}
+
+static bool RegKeyExists(HKEY root, const wchar_t* subkey)
+{
+	HKEY k = nullptr;
+	if (RegOpenKeyExW(root, subkey, 0, KEY_QUERY_VALUE, &k) != ERROR_SUCCESS)
+		return false;
+	RegCloseKey(k);
+	return true;
+}
+
+/* DllRegisterServer / DllUnregisterServer against a scratch per-user root
+   (MIRRPANE_VIRCAM_CLASSES_ROOT): the keys and values must match what the
+   app's Go registration writes, and unregistering must remove them. */
+static void TestDllRegistration()
+{
+	const wchar_t* kClsid = L"{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}";
+	const wchar_t* kCategory = L"{860BB310-5D01-11d0-BD3B-00A0C911CE86}";
+	wchar_t root[128];
+	swprintf_s(root, L"Software\\MirrPaneVircamSelfTest-%lu", GetCurrentProcessId());
+	wchar_t clsidKey[256], inprocKey[300], categoryKey[320], instanceKey[400];
+	swprintf_s(clsidKey, L"%s\\CLSID\\%s", root, kClsid);
+	swprintf_s(inprocKey, L"%s\\InprocServer32", clsidKey);
+	swprintf_s(categoryKey, L"%s\\CLSID\\%s", root, kCategory);
+	swprintf_s(instanceKey, L"%s\\Instance\\%s", categoryKey, kClsid);
+	RegDeleteTreeW(HKEY_CURRENT_USER, clsidKey);
+	RegDeleteTreeW(HKEY_CURRENT_USER, categoryKey);
+	RegDeleteTreeW(HKEY_CURRENT_USER, root);
+
+	SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_CLASSES_ROOT", root);
+	CHECK_EQ_INT(DllRegisterServer(), S_OK);
+
+	std::wstring v;
+	CHECK(RegReadString(HKEY_CURRENT_USER, clsidKey, nullptr, &v) && v == L"鏡屏 MirrPane");
+	wchar_t module[MAX_PATH];
+	DWORD n = GetModuleFileNameW(nullptr, module, MAX_PATH);
+	std::wstring mod(module, n);
+	CHECK(RegReadString(HKEY_CURRENT_USER, inprocKey, nullptr, &v) && v == mod);
+	CHECK(RegReadString(HKEY_CURRENT_USER, inprocKey, L"ThreadingModel", &v) && v == L"Both");
+	CHECK(RegReadString(HKEY_CURRENT_USER, instanceKey, L"CLSID", &v) && v == kClsid);
+	CHECK(RegReadString(HKEY_CURRENT_USER, instanceKey, L"FriendlyName", &v) && v == L"鏡屏 MirrPane");
+	HKEY k = nullptr;
+	if (RegOpenKeyExW(HKEY_CURRENT_USER, instanceKey, 0, KEY_QUERY_VALUE, &k) == ERROR_SUCCESS) {
+		BYTE data[128];
+		DWORD type = 0, bytes = sizeof(data);
+		CHECK(RegQueryValueExW(k, L"FilterData", nullptr, &type, data, &bytes) == ERROR_SUCCESS);
+		CHECK_EQ_INT(type, REG_BINARY);
+		CHECK_EQ_INT(bytes, 88);
+		RegCloseKey(k);
+	} else {
+		CHECK(false);
+	}
+
+	CHECK_EQ_INT(DllUnregisterServer(), S_OK);
+	CHECK(!RegKeyExists(HKEY_CURRENT_USER, clsidKey));
+	CHECK(!RegKeyExists(HKEY_CURRENT_USER, instanceKey));
+
+	RegDeleteTreeW(HKEY_CURRENT_USER, categoryKey);
+	RegDeleteTreeW(HKEY_CURRENT_USER, root);
+	SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_CLASSES_ROOT", nullptr);
+	CHECK(!RegKeyExists(HKEY_CURRENT_USER, root));
+}
+
 int main()
 {
 	TestFormatMath();
+	TestDllRegistration();
+	TestFilterGraphLifetime();
 
 	HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	FakeSection section;
@@ -1423,6 +2283,9 @@ int main()
 		g_failures++;
 	} else {
 		TestComFilter(section);
+		TestForeignAllocator();
+		TestReconnectLargerFormat();
+		TestReceiveFailure();
 		section.Close();
 	}
 	if (SUCCEEDED(co))
