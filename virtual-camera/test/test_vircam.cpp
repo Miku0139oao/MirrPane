@@ -268,6 +268,99 @@ static void TestFormatMath()
 		CHECK(chromaOk);
 	}
 
+	/* Bilinear scaling of a non-uniform 4x1 grey ramp {0,85,170,255} into
+	   8x2: the 16.16 source positions clamp at both edges and interpolate
+	   with 8-bit weights 64/192, so the luma row pins map_coord, the
+	   rounding and the resample_row interpolation (grey keeps U/V = 128). */
+	{
+		const uint8_t ramp[4] = {0, 85, 170, 255};
+		uint8_t src4[4 * 1 * 4];
+		for (int x = 0; x < 4; x++) {
+			src4[x * 4 + 0] = ramp[x];
+			src4[x * 4 + 1] = ramp[x];
+			src4[x * 4 + 2] = ramp[x];
+			src4[x * 4 + 3] = 255;
+		}
+		const uint8_t wantY[8] = {16, 34, 71, 107, 144, 180, 217, 235};
+		uint8_t scaled[8 * 2 * 3 / 2];
+		memset(scaled, 0xAA, sizeof(scaled));
+		vircam_render(src4, 4, 1, 16, 0, scaled, 8, 2, VIRCAM_NV12);
+		bool rampOk = true;
+		for (int y = 0; y < 2; y++)
+			for (int x = 0; x < 8; x++)
+				rampOk = rampOk && scaled[y * 8 + x] == wantY[x];
+		for (int i = 0; i < 8; i++)
+			rampOk = rampOk && scaled[16 + i] == 128;
+		CHECK(rampOk);
+
+		uint8_t yuy[8 * 2 * 2];
+		memset(yuy, 0xAA, sizeof(yuy));
+		vircam_render(src4, 4, 1, 16, 0, yuy, 8, 2, VIRCAM_YUY2);
+		bool yuyOk = true;
+		for (int y = 0; y < 2; y++) {
+			for (int x = 0; x < 8; x += 2) {
+				yuyOk = yuyOk && yuy[(y * 8 + x) * 2] == wantY[x];
+				yuyOk = yuyOk && yuy[(y * 8 + x) * 2 + 1] == 128;
+				yuyOk = yuyOk && yuy[(y * 8 + x) * 2 + 2] == wantY[x + 1];
+				yuyOk = yuyOk && yuy[(y * 8 + x) * 2 + 3] == 128;
+			}
+		}
+		CHECK(yuyOk);
+	}
+
+	/* Letterboxing RGB24 and YUY2: a 4x2 picture (red top row, green bottom
+	   row) into 8x8 is scaled to 8x4 and centred at rows 2..5, so the
+	   bottom-up RGB24 rows and the YUY2 chroma must both keep the offset. */
+	{
+		uint8_t rg[4 * 2 * 4];
+		for (int i = 0; i < 8; i++) {
+			uint8_t *p = rg + i * 4;
+			p[0] = i < 4 ? 255 : 0;
+			p[1] = i < 4 ? 0 : 255;
+			p[2] = 0;
+			p[3] = 255;
+		}
+		uint8_t rgbBox[8 * 8 * 3];
+		memset(rgbBox, 0xAA, sizeof(rgbBox));
+		vircam_render(rg, 4, 2, 16, 0, rgbBox, 8, 8, VIRCAM_RGB24);
+		/* Memory row 0 is frame row 7 (black pad), row 2 is frame row 5
+		   (green), row 4 is frame row 3 (red/green blend), row 7 is frame
+		   row 0 (black pad). */
+		bool rgbBoxOk = true;
+		for (int i = 0; i < 8 * 3; i++) {
+			rgbBoxOk = rgbBoxOk && rgbBox[i] == 0;                 /* row 0 */
+			rgbBoxOk = rgbBoxOk && rgbBox[7 * 8 * 3 + i] == 0;     /* row 7 */
+		}
+		for (int x = 0; x < 8; x++) {
+			const uint8_t *green = rgbBox + (2 * 8 + x) * 3;
+			rgbBoxOk = rgbBoxOk && green[0] == 0 && green[1] == 255 && green[2] == 0;
+			/* frame row 3: 0.75 red + 0.25 green = RGB(191,64,0), BGR in memory */
+			const uint8_t *blend = rgbBox + (4 * 8 + x) * 3;
+			rgbBoxOk = rgbBoxOk && blend[0] == 0 && blend[1] == 64 && blend[2] == 191;
+		}
+		CHECK(rgbBoxOk);
+
+		uint8_t yuyBox[8 * 8 * 2];
+		memset(yuyBox, 0xAA, sizeof(yuyBox));
+		vircam_render(rg, 4, 2, 16, 0, yuyBox, 8, 8, VIRCAM_YUY2);
+		bool yuyBoxOk = true;
+		for (int x = 0; x < 8; x += 2) {
+			for (int i = 0; i < 2; i++) { /* pad rows 0, 1 and 6, 7 */
+				const uint8_t *p0 = yuyBox + (i * 8 + x) * 2;
+				const uint8_t *p1 = yuyBox + ((6 + i) * 8 + x) * 2;
+				yuyBoxOk = yuyBoxOk && p0[0] == 16 && p0[1] == 128 && p0[2] == 16 && p0[3] == 128;
+				yuyBoxOk = yuyBoxOk && p1[0] == 16 && p1[1] == 128 && p1[2] == 16 && p1[3] == 128;
+			}
+			/* Row 2 is pure red (Y=63, U=102, V=240); row 5 is pure green
+			   (Y=172, U=42, V=26). */
+			const uint8_t *red = yuyBox + (2 * 8 + x) * 2;
+			yuyBoxOk = yuyBoxOk && red[0] == 63 && red[1] == 102 && red[2] == 63 && red[3] == 240;
+			const uint8_t *green = yuyBox + (5 * 8 + x) * 2;
+			yuyBoxOk = yuyBoxOk && green[0] == 172 && green[1] == 42 && green[2] == 172 && green[3] == 26;
+		}
+		CHECK(yuyBoxOk);
+	}
+
 	/* RGB24 is bottom-up B,G,R: top row white, bottom row black. */
 	uint8_t two[2 * 2 * 4];
 	uint8_t white[4] = {255, 255, 255, 255};
