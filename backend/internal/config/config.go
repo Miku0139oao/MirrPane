@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -225,15 +226,26 @@ func (c *Config) Save(dir string) error {
 	return WritePrivateFile(filepath.Join(dir, FileName), append(data, '\n'))
 }
 
+// restrictedDirs remembers the directories whose DACL WritePrivateFile has
+// already restricted in this process, so a burst of preference saves (a
+// slider drag) does not call SetNamedSecurityInfo on the directory every
+// time. The first write of each process run still restricts it.
+var restrictedDirs sync.Map
+
 // WritePrivateFile atomically replaces a file inside the receiver's private
-// configuration directory. Protect the temporary copy before writing any data.
+// configuration directory. Protect the temporary copy before writing any data:
+// the rename moves that protected DACL onto the final name, so the file is
+// never readable by others under any name.
 func WritePrivateFile(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("config: create %s: %w", dir, err)
 	}
-	if err := RestrictDirACL(dir); err != nil {
-		return fmt.Errorf("config: restrict dir %s: %w", dir, err)
+	if _, ok := restrictedDirs.Load(dir); !ok {
+		if err := RestrictDirACL(dir); err != nil {
+			return fmt.Errorf("config: restrict dir %s: %w", dir, err)
+		}
+		restrictedDirs.Store(dir, struct{}{})
 	}
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
@@ -259,16 +271,13 @@ func WritePrivateFile(path string, data []byte) error {
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return fmt.Errorf("config: write %s: %w", tmpName, err)
 	}
+	// The temp file's 0600 mode and protected DACL travel with the rename
+	// (NTFS keeps the security descriptor when a file moves within a
+	// volume), so the final path needs no second Chmod/RestrictFileACL.
 	if err := renameReplace(tmpName, path); err != nil {
 		return fmt.Errorf("config: rename %s: %w", path, err)
 	}
 	cleanup = false
-	if err := os.Chmod(path, 0o600); err != nil {
-		return fmt.Errorf("config: chmod %s: %w", path, err)
-	}
-	if err := RestrictFileACL(path); err != nil {
-		return fmt.Errorf("config: restrict %s: %w", path, err)
-	}
 	return nil
 }
 
