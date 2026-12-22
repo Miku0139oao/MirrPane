@@ -38,6 +38,20 @@
 #define MP_FALLBACK_WIDTH 1920u
 #define MP_FALLBACK_HEIGHT 1080u
 
+/* How many opened DXGI shared textures to keep. The decoder alternates two
+   textures per OBS section slot (six handles for the three slots); the spare
+   entries absorb a handle change before the producer's texture epoch bump
+   flushes the cache. */
+#define MP_TEX_CACHE_SIZE 8
+
+struct mp_tex_entry {
+	gs_texture_t *tex;
+	uint64_t handle;
+	uint32_t width;
+	uint32_t height;
+	uint64_t stamp; /* use order, for evicting the least recently used */
+};
+
 struct mirrpane_source {
 	obs_source_t *source;
 
@@ -53,12 +67,17 @@ struct mirrpane_source {
 	uint64_t next_proc_check_ns;
 	bool producer_alive;
 
-	/* Graphics thread only. */
-	gs_texture_t *tex;
+	/* Graphics thread only (hide/deactivate flush the cache under the
+	   graphics lock, which serialises them against video_render). */
+	gs_texture_t *tex; /* current picture: owned CPU upload or borrowed cache entry */
+	bool tex_owned;
 	uint64_t tex_seq;
 	uint32_t tex_w;
 	uint32_t tex_h;
 	uint32_t tex_format;
+	uint64_t tex_epoch; /* last texture epoch seen in the header */
+	uint64_t tex_clock; /* cache LRU stamps */
+	struct mp_tex_entry tex_cache[MP_TEX_CACHE_SIZE];
 	uint64_t generation;
 	bool want_gpu;
 	uint64_t gpu_failed_luid;
@@ -136,12 +155,15 @@ static bool producer_alive(struct mirrpane_source *s, uint64_t now_ns, bool forc
 	return s->producer_alive;
 }
 
+/* Drops the currently displayed texture. An owned CPU upload texture is
+   destroyed; a texture borrowed from the shared-texture cache stays alive
+   because the cache owns it. */
 static void clear_texture(struct mirrpane_source *s)
 {
-	if (s->tex) {
+	if (s->tex && s->tex_owned)
 		gs_texture_destroy(s->tex);
-		s->tex = NULL;
-	}
+	s->tex = NULL;
+	s->tex_owned = false;
 	s->tex_seq = 0;
 	s->tex_w = 0;
 	s->tex_h = 0;
@@ -150,41 +172,130 @@ static void clear_texture(struct mirrpane_source *s)
 	mirrpane_store32(&s->height, 0);
 }
 
+/* Destroys every cached shared texture. A picture currently borrowed from the
+   cache is forgotten and re-adopted on the next render. The caller must hold
+   the graphics context. */
+static void flush_texture_cache(struct mirrpane_source *s)
+{
+	if (s->tex && !s->tex_owned) {
+		s->tex = NULL;
+		s->tex_seq = 0;
+		s->tex_w = 0;
+		s->tex_h = 0;
+		s->tex_format = 0;
+		mirrpane_store32(&s->width, 0);
+		mirrpane_store32(&s->height, 0);
+	}
+	for (size_t i = 0; i < MP_TEX_CACHE_SIZE; i++) {
+		if (s->tex_cache[i].tex)
+			gs_texture_destroy(s->tex_cache[i].tex);
+		s->tex_cache[i] = (struct mp_tex_entry){0};
+	}
+}
+
+/* Drops the current picture and every cached shared texture. */
+static void drop_picture(struct mirrpane_source *s)
+{
+	flush_texture_cache(s);
+	clear_texture(s);
+}
+
+static struct mp_tex_entry *cache_find(struct mirrpane_source *s, uint64_t handle, uint32_t width, uint32_t height)
+{
+	for (size_t i = 0; i < MP_TEX_CACHE_SIZE; i++) {
+		struct mp_tex_entry *e = &s->tex_cache[i];
+		if (e->tex && e->handle == handle && e->width == width && e->height == height) {
+			e->stamp = ++s->tex_clock;
+			return e;
+		}
+	}
+	return NULL;
+}
+
+/* Stores an opened shared texture, evicting the least recently used entry when
+   the cache is full. The caller has already dropped any reference to the
+   evicted entry (s->tex is not borrowed while this runs). */
+static struct mp_tex_entry *cache_insert(struct mirrpane_source *s, gs_texture_t *tex, uint64_t handle,
+					 uint32_t width, uint32_t height)
+{
+	struct mp_tex_entry *slot = &s->tex_cache[0];
+	for (size_t i = 0; i < MP_TEX_CACHE_SIZE; i++) {
+		struct mp_tex_entry *e = &s->tex_cache[i];
+		if (!e->tex) {
+			slot = e;
+			break;
+		}
+		if (e->stamp < slot->stamp)
+			slot = e;
+	}
+	if (slot->tex)
+		gs_texture_destroy(slot->tex);
+	slot->tex = tex;
+	slot->handle = handle;
+	slot->width = width;
+	slot->height = height;
+	slot->stamp = ++s->tex_clock;
+	return slot;
+}
+
 static bool adopt_gpu(struct mirrpane_source *s, const struct mirrpane_picture *pic)
 {
 	if (!s->want_gpu || pic->shared_handle > 0xFFFFFFFFull)
 		return false;
-	gs_texture_t *tex = gs_texture_open_shared((uint32_t)pic->shared_handle);
-	if (!tex) {
-		/* A receiver that exited just now leaves a handle that can no
-		   longer be opened; that is not a GPU incompatibility. */
-		if (!producer_alive(s, os_gettime_ns(), true))
+	uint64_t handle = pic->shared_handle;
+	uint32_t width = pic->width;
+	uint32_t height = pic->height;
+	/* A different picture size means the decoder allocated new textures. */
+	if (s->tex_w != 0 && (s->tex_w != width || s->tex_h != height))
+		flush_texture_cache(s);
+	struct mp_tex_entry *entry = cache_find(s, handle, width, height);
+	if (!entry) {
+		gs_texture_t *tex = gs_texture_open_shared((uint32_t)handle);
+		if (!tex) {
+			/* The handle may have been released since it was published:
+			   drop every cached open so the next picture opens fresh. */
+			flush_texture_cache(s);
+			/* A receiver that exited just now leaves a handle that can no
+			   longer be opened; that is not a GPU incompatibility. */
+			if (!producer_alive(s, os_gettime_ns(), true))
+				return false;
+			/* The OBS device cannot open the decoder's shared texture,
+			   typically because it runs on a different adapter. Use CPU
+			   pictures until the producer's adapter changes or the source
+			   is activated again. */
+			s->want_gpu = false;
+			s->gpu_failed_luid = mirrpane_adapter_luid(&s->reader);
+			blog(LOG_WARNING, "[MirrPane] cannot open the shared GPU texture; using CPU pictures");
 			return false;
-		/* The OBS device cannot open the decoder's shared texture,
-		   typically because it runs on a different adapter. Use CPU
-		   pictures until the producer's adapter changes or the source
-		   is activated again. */
-		s->want_gpu = false;
-		s->gpu_failed_luid = mirrpane_adapter_luid(&s->reader);
-		blog(LOG_WARNING, "[MirrPane] cannot open the shared GPU texture; using CPU pictures");
-		return false;
+		}
+		/* Destroy an owned CPU upload texture and forget a borrowed cached
+		   one before inserting, so an eviction cannot leave s->tex dangling. */
+		clear_texture(s);
+		entry = cache_insert(s, tex, handle, width, height);
+	} else {
+		clear_texture(s);
 	}
-	clear_texture(s);
-	s->tex = tex;
-	s->tex_w = pic->width;
-	s->tex_h = pic->height;
+	s->tex = entry->tex;
+	s->tex_owned = false;
+	s->tex_w = width;
+	s->tex_h = height;
 	s->tex_format = pic->format;
 	return true;
 }
 
 static bool adopt_cpu(struct mirrpane_source *s, const struct mirrpane_picture *pic)
 {
-	if (!s->tex || s->tex_format != MIRRPANE_FORMAT_RGBA || s->tex_w != pic->width || s->tex_h != pic->height) {
+	/* A CPU picture replaces the GPU zero-copy path: the decoder may release
+	   its shared textures from now on, so cached opens are not kept. */
+	flush_texture_cache(s);
+	if (!s->tex || !s->tex_owned || s->tex_format != MIRRPANE_FORMAT_RGBA || s->tex_w != pic->width ||
+	    s->tex_h != pic->height) {
 		gs_texture_t *tex = gs_texture_create(pic->width, pic->height, GS_RGBA, 1, NULL, GS_DYNAMIC);
 		if (!tex)
 			return false;
 		clear_texture(s);
 		s->tex = tex;
+		s->tex_owned = true;
 		s->tex_w = pic->width;
 		s->tex_h = pic->height;
 		s->tex_format = MIRRPANE_FORMAT_RGBA;
@@ -215,7 +326,7 @@ static void mirrpane_render(void *data, gs_effect_t *effect)
 	struct mirrpane_source *s = data;
 	uint64_t now = os_gettime_ns();
 	if (!ensure_open(s, now)) {
-		clear_texture(s);
+		drop_picture(s);
 		return;
 	}
 	struct mirrpane_reader *r = &s->reader;
@@ -225,12 +336,12 @@ static void mirrpane_render(void *data, gs_effect_t *effect)
 		/* A restarted receiver reused the section: forget the old
 		   picture and retry the GPU path. */
 		s->generation = gen;
-		s->tex_seq = 0;
+		drop_picture(s);
 		s->want_gpu = true;
 		s->next_proc_check_ns = 0;
 	}
 	if (!producer_alive(s, now, false)) {
-		clear_texture(s);
+		drop_picture(s);
 		return;
 	}
 
@@ -250,9 +361,19 @@ static void mirrpane_render(void *data, gs_effect_t *effect)
 	/* The producer publishes only while this heartbeat is fresh. */
 	mirrpane_heartbeat(r, now);
 
+	/* The producer bumps the texture epoch whenever it may release or replace
+	   the shared textures it published. Cached opens of those handles are
+	   stale from then on: Windows can recycle a released handle value for a
+	   new texture while OBS's open reference keeps the old one alive. */
+	uint64_t epoch = mirrpane_texture_epoch(r);
+	if (epoch != s->tex_epoch) {
+		s->tex_epoch = epoch;
+		flush_texture_cache(s);
+	}
+
 	uint64_t publish = mirrpane_publish(r);
 	if (publish == 0) {
-		clear_texture(s);
+		drop_picture(s);
 		return;
 	}
 	uint64_t seq = publish >> 2;
@@ -265,7 +386,9 @@ static void mirrpane_render(void *data, gs_effect_t *effect)
 			else if (pic.format == MIRRPANE_FORMAT_RGBA)
 				adopted = adopt_cpu(s, &pic);
 			if (adopted) {
-				s->tex_seq = seq;
+				/* pic.seq is the publish word lock_picture actually read,
+				   which may be newer than the one loaded above. */
+				s->tex_seq = pic.seq;
 				mirrpane_store32(&s->width, pic.width);
 				mirrpane_store32(&s->height, pic.height);
 			}
@@ -328,6 +451,17 @@ static void mirrpane_activate(void *data)
 		s->want_gpu = true;
 		s->gpu_failed_luid = 0;
 	}
+}
+
+/* Called when the source is hidden or deactivated: drop the opened shared
+   textures so the receiver can free its GPU pool while nothing displays it.
+   The callback can run off the graphics thread, hence the graphics lock. */
+static void mirrpane_release_textures(void *data)
+{
+	struct mirrpane_source *s = data;
+	obs_enter_graphics();
+	flush_texture_cache(s);
+	obs_leave_graphics();
 }
 
 /* Forwards the audio ring's PCM records to OBS. mirrpane_read_audio copies the
@@ -414,7 +548,7 @@ static void mirrpane_destroy(void *data)
 		CloseHandle(s->producer_proc);
 
 	obs_enter_graphics();
-	clear_texture(s);
+	drop_picture(s);
 	obs_leave_graphics();
 
 	AcquireSRWLockExclusive(&s->lock);
@@ -437,6 +571,8 @@ struct obs_source_info mirrpane_source_info = {
 	.get_properties = mirrpane_properties,
 	.update = mirrpane_update,
 	.activate = mirrpane_activate,
+	.deactivate = mirrpane_release_textures,
+	.hide = mirrpane_release_textures,
 	.video_render = mirrpane_render,
 	.icon_type = OBS_ICON_TYPE_DESKTOP_CAPTURE,
 	.video_get_color_space = mirrpane_get_color_space,

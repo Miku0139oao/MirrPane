@@ -96,6 +96,7 @@ static void test_layout(void)
 	CHECK(sizeof(struct mirrpane_slot) == 64);
 	CHECK(sizeof(struct mirrpane_header) == MIRRPANE_HEADER_BYTES);
 	CHECK(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER);
+	CHECK(MP_OFFSETOF(struct mirrpane_header, reserved1) == 0x0C0);
 	CHECK(MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * SLOT_STRIDE == 0x6C50000ull);
 }
 
@@ -126,6 +127,13 @@ static void test_open(void)
 	CHECK(mirrpane_generation(&r) == 9);
 	CHECK(mirrpane_adapter_luid(&r) == 0x0000000100001234ull);
 	CHECK(mirrpane_publish(&r) == 0);
+
+	/* The texture epoch lives in Reserved1[0] and is read atomically. */
+	CHECK(mirrpane_texture_epoch(&r) == 0);
+	mirrpane_store64(&f.hdr->reserved1[0], 7);
+	CHECK(mirrpane_texture_epoch(&r) == 7);
+	CHECK(mirrpane_texture_epoch(NULL) == 0);
+	mirrpane_store64(&f.hdr->reserved1[0], 0);
 
 	/* Attach stamps pid, flags and the heartbeat. */
 	mirrpane_attach(&r, MIRRPANE_CONSUMER_ATTACHED | MIRRPANE_CONSUMER_WANT_GPU, 111);
@@ -271,7 +279,15 @@ static void test_picture(void)
 	gpu->stride = 1920 * 4;
 	gpu->format = MIRRPANE_FORMAT_DXGI_BGRA;
 	gpu->shared_handle = 0x1234;
+	gpu->frame_seq = 11;
 	mirrpane_store64(&f.hdr->publish, (11ull << 2) | 2);
+	/* A slot rewritten after the publish word was read carries a newer
+	   frame_seq: the stale publish is rejected and the claim returned, so the
+	   caller picks up the newer picture on its next call. */
+	gpu->frame_seq = 12;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(gpu->claim == MIRRPANE_CLAIM_FREE);
+	gpu->frame_seq = 11;
 	CHECK(mirrpane_lock_picture(&r, &pic));
 	CHECK(pic.format == MIRRPANE_FORMAT_DXGI_BGRA && pic.pixels == NULL);
 	CHECK(pic.shared_handle == 0x1234 && pic.width == 1920 && pic.height == 1080 && pic.seq == 11 && pic.slot == 2);

@@ -129,6 +129,11 @@ uint64_t mirrpane_publish(const struct mirrpane_reader *r)
 	return (r && r->hdr) ? mirrpane_load64(&r->hdr->publish) : 0;
 }
 
+uint64_t mirrpane_texture_epoch(const struct mirrpane_reader *r)
+{
+	return (r && r->hdr) ? mirrpane_load64(&r->hdr->reserved1[0]) : 0;
+}
+
 bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *out)
 {
 	if (!out)
@@ -153,6 +158,16 @@ bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *o
 	if (InterlockedCompareExchange((volatile LONG *)&slot->claim, MIRRPANE_CLAIM_READER, MIRRPANE_CLAIM_FREE) !=
 	    MIRRPANE_CLAIM_FREE) {
 		InterlockedCompareExchange((volatile LONG *)&slot->reader_pid, prev, (LONG)r->pid);
+		return false;
+	}
+
+	/* The producer fills the slot before publishing it, so between reading the
+	   publish word and claiming the slot the slot may have been rewritten and
+	   republished: its frame_seq then names a newer picture than the publish
+	   word we read. Reject that stale publish and give the claim back; the
+	   caller adopts the newer picture on its next call. */
+	if (mirrpane_load64(&slot->frame_seq) != (publish >> 2)) {
+		InterlockedExchange((volatile LONG *)&slot->claim, MIRRPANE_CLAIM_FREE);
 		return false;
 	}
 

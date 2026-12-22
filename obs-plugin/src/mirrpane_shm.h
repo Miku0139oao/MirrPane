@@ -104,7 +104,7 @@ struct mirrpane_header {
 	uint64_t consumer_adopted; /* 0x0B0 */
 	uint32_t consumer_width; /* 0x0B8 */
 	uint32_t consumer_height; /* 0x0BC */
-	uint64_t reserved1[8]; /* 0x0C0 */
+	uint64_t reserved1[8]; /* 0x0C0: [0] = texture epoch */
 	struct mirrpane_slot slots[MIRRPANE_SLOT_COUNT]; /* 0x100 */
 	uint8_t tail[MIRRPANE_HEADER_BYTES - 0x1C0];
 };
@@ -162,6 +162,7 @@ MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_flags) == 0x0A4, h
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_ns) == 0x0A8, hdr_consumer_ns);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_adopted) == 0x0B0, hdr_consumer_adopted);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_width) == 0x0B8, hdr_consumer_width);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) == 0x0C0, hdr_reserved1);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slots) == 0x100, hdr_slots);
 MP_STATIC_ASSERT(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER, record_size);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_audio_record, timestamp_ns) == 0x08, rec_ts);
@@ -258,6 +259,11 @@ bool mirrpane_gpu_retry_due(uint64_t adapter_luid, uint64_t failed_luid);
 
 /* The current publish word: seq << 2 | slot, or 0 when no picture is shown. */
 uint64_t mirrpane_publish(const struct mirrpane_reader *r);
+
+/* The texture epoch word (Reserved1[0]). The producer bumps it whenever the
+   decoder may release or replace the shared textures it published; a changed
+   epoch means any cached shared-texture opens are stale. */
+uint64_t mirrpane_texture_epoch(const struct mirrpane_reader *r);
 
 /*
  * Claims the newest published slot as a reader. On success the slot stays

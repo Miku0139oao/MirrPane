@@ -164,7 +164,7 @@ type header struct {
 	ConsumerAdopted uint64                    // 0x0B0
 	ConsumerWidth   uint32                    // 0x0B8
 	ConsumerHeight  uint32                    // 0x0BC
-	Reserved1       [8]uint64                 // 0x0C0
+	Reserved1       [8]uint64                 // 0x0C0; [0] = texture epoch (see BumpTextureEpoch)
 	Slots           [SlotCount]slotEntry      // 0x100
 	Tail            [HeaderBytes - 0x1C0]byte // 0x1C0
 }
@@ -406,6 +406,20 @@ func (p *Publisher) ClearPicture() {
 		return
 	}
 	atomic.StoreUint64(&p.hdr.Publish, 0)
+}
+
+// BumpTextureEpoch advances the texture epoch word (Reserved1[0]). The plugin
+// caches the DXGI shared textures it opened, keyed by handle and size, because
+// the decoder alternates between two textures per section slot. The producer
+// bumps the epoch whenever the decoder may release or replace a shared texture
+// it published: Windows can recycle a released handle value for a new texture,
+// and the plugin's open reference keeps the old one alive, so a cached entry
+// would otherwise sample a frozen picture.
+func (p *Publisher) BumpTextureEpoch() {
+	if p == nil || p.hdr == nil {
+		return
+	}
+	atomic.AddUint64(&p.hdr.Reserved1[0], 1)
 }
 
 // ResetStream ends the current stream: the picture is retracted and the audio
