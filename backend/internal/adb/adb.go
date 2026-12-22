@@ -377,6 +377,28 @@ func (c *Client) Push(ctx context.Context, serial, localPath, remotePath string)
 	return nil
 }
 
+// PushMany copies several local files to remoteDir on the device identified by
+// serial in a single `adb push` invocation. remoteDir must end with "/" so adb
+// treats it as a directory (for example "/sdcard/Download/"); it is passed
+// through unchanged.
+func (c *Client) PushMany(ctx context.Context, serial string, locals []string, remoteDir string) error {
+	if serial == "" {
+		return errors.New("adb push: empty serial")
+	}
+	if len(locals) == 0 {
+		return errors.New("adb push: no local files")
+	}
+	args := make([]string, 0, 3+len(locals)+1)
+	args = append(args, "-s", serial, "push")
+	args = append(args, locals...)
+	args = append(args, remoteDir)
+	stdout, stderr, err := c.run(ctx, args...)
+	if err != nil {
+		return formatCmdError("adb push", err, stdout, stderr)
+	}
+	return nil
+}
+
 // Forward sets up `adb -s <serial> forward <local> <remote>`.
 // When local is "tcp:0", adb prints the allocated port on stdout and Forward returns it.
 func (c *Client) Forward(ctx context.Context, serial, local, remote string) (int, error) {

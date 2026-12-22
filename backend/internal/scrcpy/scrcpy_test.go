@@ -1,6 +1,7 @@
 package scrcpy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -536,6 +537,115 @@ func TestSessionPipeDrainAndConcurrentClose(t *testing.T) {
 	}
 	if err := sess.Control().Rotate(); err == nil {
 		t.Fatal("expected error writing to closed controller")
+	}
+}
+
+// A cancelled read context must still unblock a blocked ReadVideo promptly.
+// The session arms one watcher for the first context and reuses it on later
+// reads; a different context falls back to a per-call watcher.
+func TestReadVideoHonorsContextCancel(t *testing.T) {
+	newPipeSession := func(t *testing.T) (*Session, net.Conn) {
+		t.Helper()
+		vClient, vServer := net.Pipe()
+		t.Cleanup(func() { _ = vServer.Close() })
+		sess := NewSessionWithConns(vClient, nil, Info{
+			DeviceName: "TestDevice",
+			Codec:      "h264",
+			Width:      1080,
+			Height:     1920,
+		})
+		t.Cleanup(func() { _ = sess.Close() })
+		return sess, vServer
+	}
+	readOne := func(t *testing.T, sess *Session, vServer net.Conn, ctx context.Context) {
+		t.Helper()
+		go func() {
+			var buf bytes.Buffer
+			appendVideoPacket(&buf, 1000, false, true, []byte{0x00, 0x00, 0x00, 0x01, 0x65})
+			_, _ = vServer.Write(buf.Bytes())
+		}()
+		if _, err := sess.ReadVideo(ctx); err != nil {
+			t.Fatalf("first ReadVideo: %v", err)
+		}
+	}
+
+	t.Run("same context reuses the session watcher", func(t *testing.T) {
+		sess, vServer := newPipeSession(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		readOne(t, sess, vServer, ctx)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := sess.ReadVideo(ctx)
+			done <- err
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ReadVideo after cancel = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadVideo stayed blocked after its context was cancelled")
+		}
+	})
+
+	t.Run("different context falls back to a per-call watcher", func(t *testing.T) {
+		sess, vServer := newPipeSession(t)
+		firstCtx, firstCancel := context.WithCancel(context.Background())
+		defer firstCancel()
+		readOne(t, sess, vServer, firstCtx)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			_, err := sess.ReadVideo(ctx)
+			done <- err
+		}()
+		time.Sleep(30 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ReadVideo after cancel = %v, want context.Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("ReadVideo stayed blocked after its context was cancelled")
+		}
+	})
+}
+
+// ReadAudio shares the session-wide watcher: cancelling its context expires the
+// audio read deadline and unblocks the read.
+func TestReadAudioHonorsContextCancel(t *testing.T) {
+	vClient, vServer := net.Pipe()
+	aClient, aServer := net.Pipe()
+	defer vServer.Close()
+	defer aServer.Close()
+	sess := NewSessionWithConns(vClient, nil, Info{})
+	sess.audioConn = aClient
+	sess.audioReader = bufio.NewReaderSize(aClient, 64*1024)
+	sess.audioOK = true
+	defer sess.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sess.ReadAudio(ctx)
+		done <- err
+	}()
+	time.Sleep(30 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ReadAudio after cancel = %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReadAudio stayed blocked after its context was cancelled")
 	}
 }
 

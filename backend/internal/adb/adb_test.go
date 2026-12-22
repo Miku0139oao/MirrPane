@@ -312,6 +312,15 @@ func main() {
 		os.Stdout.WriteString(args[1] + " tcp:27183 localabstract:scrcpy_12345678\n")
 	case len(args) >= 5 && args[0] == "-s" && args[2] == "forward" && args[3] == "--remove":
 		os.Exit(0)
+	case len(args) >= 5 && args[0] == "-s" && args[2] == "push":
+		if mode == "push_fail" {
+			os.Stderr.WriteString("adb: error: failed to copy\n")
+			os.Exit(1)
+		}
+		if out := os.Getenv("FAKE_ADB_PUSH_OUT"); out != "" {
+			_ = os.WriteFile(out, []byte(strings.Join(args, "\n")), 0o600)
+		}
+		os.Stdout.WriteString("pushed\n")
 	case len(args) >= 1 && args[0] == "sleep":
 		time.Sleep(5 * time.Second)
 	default:
@@ -439,6 +448,39 @@ func TestClientWithFakeADB(t *testing.T) {
 		}
 		if err := client.ForwardRemove(ctx, "SER123", "tcp:27183"); err != nil {
 			t.Fatalf("ForwardRemove: %v", err)
+		}
+	})
+
+	t.Run("PushMany", func(t *testing.T) {
+		t.Setenv("FAKE_ADB_MODE", "")
+		record := filepath.Join(t.TempDir(), "push-args.txt")
+		t.Setenv("FAKE_ADB_PUSH_OUT", record)
+
+		locals := []string{`C:\tmp\a.jpg`, `C:\tmp\b.jpg`}
+		if err := client.PushMany(ctx, "SER123", locals, "/sdcard/Download/"); err != nil {
+			t.Fatalf("PushMany: %v", err)
+		}
+		raw, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatalf("read recorded push args: %v", err)
+		}
+		want := strings.Join([]string{"-s", "SER123", "push", locals[0], locals[1], "/sdcard/Download/"}, "\n")
+		if got := string(raw); got != want {
+			t.Fatalf("push args = %q, want %q", got, want)
+		}
+
+		t.Setenv("FAKE_ADB_MODE", "push_fail")
+		err = client.PushMany(ctx, "SER123", []string{"a.jpg"}, "/sdcard/Download/")
+		if err == nil || !strings.Contains(err.Error(), "failed to copy") {
+			t.Fatalf("PushMany failure = %v, want adb stderr", err)
+		}
+
+		t.Setenv("FAKE_ADB_MODE", "")
+		if err := client.PushMany(ctx, "", locals, "/sdcard/Download/"); err == nil || !strings.Contains(err.Error(), "empty serial") {
+			t.Fatalf("PushMany empty serial = %v", err)
+		}
+		if err := client.PushMany(ctx, "SER123", nil, "/sdcard/Download/"); err == nil || !strings.Contains(err.Error(), "no local files") {
+			t.Fatalf("PushMany empty locals = %v", err)
 		}
 	})
 

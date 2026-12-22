@@ -130,6 +130,14 @@ type Session struct {
 	abortMu  sync.Mutex
 	abortErr error
 
+	// watchMu guards the session-wide read-deadline watcher armed by the first
+	// context ReadVideo/ReadAudio see. The receiver drives both pumps with one
+	// run context, so arming it once per session avoids a context.AfterFunc
+	// registration (and its allocations) for every packet.
+	watchMu   sync.Mutex
+	watchDone <-chan struct{}
+	watchStop func() bool
+
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
@@ -392,6 +400,52 @@ func (s *Session) AudioInfo() (AudioInfo, bool) {
 	return s.audioInfo, s.audioOK
 }
 
+// watchRead arms cancellation of a blocking stream read. The first context a
+// session reads with installs one session-wide context.AfterFunc that expires
+// both the video and audio read deadlines when the context is done; later reads
+// with the same context (the normal case: one run context shared by both
+// pumps) reuse it instead of registering a watcher per packet. A read with a
+// different context falls back to a per-call watcher, and a nil context or one
+// without a Done channel needs none. The returned stop, when non-nil, must be
+// called once the read returns.
+func (s *Session) watchRead(ctx context.Context, conn net.Conn) (stop func() bool) {
+	if ctx == nil || conn == nil {
+		return nil
+	}
+	done := ctx.Done()
+	if done == nil {
+		return nil
+	}
+
+	s.watchMu.Lock()
+	if s.closed.Load() {
+		s.watchMu.Unlock()
+		return nil
+	}
+	if s.watchDone == nil {
+		s.watchDone = done
+		s.watchStop = context.AfterFunc(ctx, func() {
+			now := time.Now()
+			if s.videoConn != nil {
+				_ = s.videoConn.SetReadDeadline(now)
+			}
+			if s.audioConn != nil {
+				_ = s.audioConn.SetReadDeadline(now)
+			}
+		})
+		s.watchMu.Unlock()
+		return nil
+	}
+	same := s.watchDone == done
+	s.watchMu.Unlock()
+	if same {
+		return nil
+	}
+	return context.AfterFunc(ctx, func() {
+		_ = conn.SetReadDeadline(time.Now())
+	})
+}
+
 // ReadAudio returns the next audio packet. Raw mode packets are PCM s16le,
 // 48 kHz stereo, length-aligned to whole samples. It returns io.EOF when the
 // session has no audio or the stream ends. The packet's Data aliases a buffer
@@ -406,12 +460,7 @@ func (s *Session) ReadAudio(ctx context.Context) (AudioPacket, error) {
 		}
 	}
 
-	var stop func() bool
-	if ctx != nil && ctx.Done() != nil {
-		stop = context.AfterFunc(ctx, func() {
-			_ = s.audioConn.SetReadDeadline(time.Now())
-		})
-	}
+	stop := s.watchRead(ctx, s.audioConn)
 
 	pkt, buf, err := readAudioPacketBuf(s.audioReader, s.audioBuf)
 	s.audioBuf = buf
@@ -518,12 +567,7 @@ func (s *Session) ReadVideo(ctx context.Context) (VideoPacket, error) {
 		}
 	}
 
-	var stop func() bool
-	if ctx != nil && ctx.Done() != nil {
-		stop = context.AfterFunc(ctx, func() {
-			_ = s.videoConn.SetReadDeadline(time.Now())
-		})
-	}
+	stop := s.watchRead(ctx, s.videoConn)
 
 	pkt, buf, err := readVideoPacketBuf(s.videoReader, s.videoBuf, func(w, h int) {
 		s.infoMu.Lock()
@@ -565,6 +609,15 @@ func (s *Session) Close() error {
 		// finishes (or fails) under displayMu below, so Close still sees the
 		// state it left behind.
 		s.closed.Store(true)
+		// Release the session-wide read-deadline watcher; closing the sockets
+		// below unblocks any in-flight read.
+		s.watchMu.Lock()
+		if s.watchStop != nil {
+			s.watchStop()
+			s.watchStop = nil
+		}
+		s.watchDone = nil
+		s.watchMu.Unlock()
 		// A toggle racing teardown is serialised through displayMu. It can
 		// hold that lock while waiting behind an input write on a wedged
 		// socket, though, so wait one write budget and then close the control

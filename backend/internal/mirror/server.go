@@ -704,11 +704,18 @@ func (st *streamState) handleVideo(payload []byte, ntp, duration uint64) {
 // Connect always precedes the first frame of its generation because both are
 // delivered from this one goroutine; consumers pair the generation with their
 // own reset/ownership checks to order media against resets.
+//
+// The connection's read deadline is not touched here: acceptFrame clears it
+// once when the connection commits, and nothing re-arms it while the stream
+// stays established.
 func (s *Server) deliver(st *streamState, frame *Frame, valid, connected bool) {
 	if st.conn != nil {
 		s.mu.Lock()
 		current := s.conn == st.conn && st.session != 0 && st.session == s.session
 		frame.Session = st.session
+		if current && !connected {
+			s.recordFrameLocked(st, valid)
+		}
 		s.mu.Unlock()
 		if !current {
 			return
@@ -721,27 +728,36 @@ func (s *Server) deliver(st *streamState, frame *Frame, valid, connected bool) {
 			s.handlers.OnConnected(frame.Session, remote)
 		}
 		st.publishIfCurrent()
-	}
-
-	s.mu.Lock()
-	if st.conn != nil && s.conn != st.conn {
+		// The connect callbacks may have stopped or superseded the stream, so
+		// re-check before counting the frame or handing it to OnFrame.
+		s.mu.Lock()
+		if st.conn != nil && s.conn != st.conn {
+			s.mu.Unlock()
+			return
+		}
+		s.recordFrameLocked(st, valid)
 		s.mu.Unlock()
-		return
+	} else if st.conn == nil {
+		s.mu.Lock()
+		s.recordFrameLocked(st, valid)
+		s.mu.Unlock()
 	}
+	if s.handlers.OnFrame != nil {
+		s.handlers.OnFrame(frame)
+	}
+}
+
+// recordFrameLocked accounts a frame that passed the ownership check: a valid
+// access unit refreshes liveness and consumes the pending setup it proved. The
+// caller holds s.mu.
+func (s *Server) recordFrameLocked(st *streamState, valid bool) {
 	if valid {
 		s.lastFrame = time.Now()
 		if s.pending == st.pending {
 			s.pending = nil
 		}
-		if st.conn != nil {
-			_ = st.conn.SetReadDeadline(time.Time{})
-		}
 	}
 	s.frames++
-	s.mu.Unlock()
-	if s.handlers.OnFrame != nil {
-		s.handlers.OnFrame(frame)
-	}
 }
 
 // chooseKey tries each key candidate against the first encrypted packet and
