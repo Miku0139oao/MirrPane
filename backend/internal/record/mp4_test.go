@@ -742,3 +742,44 @@ func TestMP4FFmpegDecodes(t *testing.T) {
 		}
 	}
 }
+
+func TestMP4WriterAddVideoOwned(t *testing.T) {
+	cfg, video, keys := tinyFixture(t)
+	videoSpec := &MP4VideoSpec{Width: cfg.Width, Height: cfg.Height, AvcC: cfg.AvcC}
+
+	write := func(owned bool) []byte {
+		path := filepath.Join(t.TempDir(), "out.mp4")
+		w, err := NewMP4Writer(path, videoSpec, nil)
+		if err != nil {
+			t.Fatalf("NewMP4Writer: %v", err)
+		}
+		for i, s := range video {
+			buf := append([]byte(nil), s...)
+			if owned {
+				err = w.AddVideoOwned(int64(i)*33, keys[i], buf)
+			} else {
+				err = w.AddVideo(int64(i)*33, keys[i], buf)
+			}
+			if err != nil {
+				t.Fatalf("add sample %d: %v", i, err)
+			}
+			last := &w.pending[len(w.pending)-1]
+			same := &last.data[0] == &buf[0]
+			if owned && !same {
+				t.Fatalf("sample %d: AddVideoOwned copied the sample", i)
+			}
+			if !owned && same {
+				t.Fatalf("sample %d: AddVideo did not copy the sample", i)
+			}
+		}
+		if _, err := w.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		return readFile(t, path)
+	}
+	// The pending window holds all four samples (they span 99 ms), so the
+	// ownership check above always inspects the block just queued.
+	if a, b := write(true), write(false); !bytes.Equal(a, b) {
+		t.Fatalf("AddVideoOwned output differs from AddVideo (%d vs %d bytes)", len(a), len(b))
+	}
+}

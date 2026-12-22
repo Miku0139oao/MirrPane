@@ -437,7 +437,7 @@ func mkvFloat(b []byte) (float64, bool) {
 }
 
 // Next returns the next media block in file order, or io.EOF after the last
-// cluster.
+// cluster. The block's Data is a fresh slice the caller owns.
 func (r *MKVReader) Next() (MKVBlock, error) {
 	for {
 		if r.eof {
@@ -521,7 +521,9 @@ type parsedBlock struct {
 }
 
 // parseSimpleBlock decodes a SimpleBlock payload: track number, int16
-// timestamp relative to the cluster, flags and the frame data.
+// timestamp relative to the cluster, flags and the frame data. The frame
+// data aliases buf without copying: Next hands over the freshly read element
+// buffer, so each returned block still owns its bytes.
 func parseSimpleBlock(buf []byte) (parsedBlock, error) {
 	var out parsedBlock
 	if len(buf) < 4 {
@@ -552,6 +554,6 @@ func parseSimpleBlock(buf []byte) (parsedBlock, error) {
 	out.relTicks = int64(int16(binary.BigEndian.Uint16(buf[trackLen : trackLen+2])))
 	out.block.Track = byte(v)
 	out.block.Key = flags&0x80 != 0
-	out.block.Data = append([]byte(nil), buf[trackLen+3:]...)
+	out.block.Data = buf[trackLen+3:]
 	return out, nil
 }

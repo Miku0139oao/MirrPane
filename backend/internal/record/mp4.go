@@ -152,8 +152,20 @@ func NewMP4Writer(path string, video *MP4VideoSpec, audio *MP4AudioSpec) (*MP4Wr
 }
 
 // AddVideo queues one length-prefixed AVC sample at tsMs on the recording
-// timeline (milliseconds, non-decreasing). keyframe marks an IDR sample.
+// timeline (milliseconds, non-decreasing). keyframe marks an IDR sample. The
+// sample is copied, so the caller may reuse it after the call.
 func (w *MP4Writer) AddVideo(tsMs int64, keyframe bool, sample []byte) error {
+	return w.addVideo(tsMs, keyframe, sample, true)
+}
+
+// AddVideoOwned is AddVideo for a caller that hands the sample over: the
+// writer queues the slice as is instead of copying it, so the caller must
+// not modify or reuse sample after the call.
+func (w *MP4Writer) AddVideoOwned(tsMs int64, keyframe bool, sample []byte) error {
+	return w.addVideo(tsMs, keyframe, sample, false)
+}
+
+func (w *MP4Writer) addVideo(tsMs int64, keyframe bool, sample []byte, copySample bool) error {
 	if w.closed {
 		return errors.New("record: writer is closed")
 	}
@@ -172,9 +184,13 @@ func (w *MP4Writer) AddVideo(tsMs int64, keyframe bool, sample []byte) error {
 	if tsMs < 0 {
 		tsMs = 0
 	}
+	data := sample
+	if copySample {
+		data = append([]byte(nil), sample...)
+	}
 	w.pending = append(w.pending, mp4Block{
 		track: 0, tsMs: tsMs, pts: tsMs * (mp4VideoTimescale / 1000), key: keyframe,
-		data: append([]byte(nil), sample...),
+		data: data,
 	})
 	if tsMs > w.maxSeen {
 		w.maxSeen = tsMs

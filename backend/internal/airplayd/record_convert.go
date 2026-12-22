@@ -93,7 +93,9 @@ func convertRecordingToMP4(mkvPath, mp4Path string) (record.Stats, error) {
 			if videoSpec == nil {
 				continue
 			}
-			if err := w.AddVideo(ts, block.Key, block.Data); err != nil {
+			// Next hands over a fresh block buffer; the writer takes it
+			// as is, so the sample is read once and written once.
+			if err := w.AddVideoOwned(ts, block.Key, block.Data); err != nil {
 				return fail(err)
 			}
 		case 2:
