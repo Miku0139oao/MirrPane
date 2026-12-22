@@ -299,16 +299,58 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 
 // writeAndroidInput drains forwarded input onto the receiver's API. A full
 // queue drops events; pointer moves may be dropped, presses never block the
-// UI thread.
+// UI thread. A run of queued pointer moves is collapsed into its newest
+// position, so a burst (a UI stall or a high-rate mouse) reaches the device
+// at once instead of sending every intermediate point over HTTP in order;
+// non-move events keep their place in the sequence.
 func (a *mirrpaneApp) writeAndroidInput() {
 	defer a.workers.Done()
-	for in := range a.inputCh {
-		if err := a.sidecar.AndroidInput(in); err != nil && a.closed.Load() == false {
-			// Input errors are transient (session ended); the polled state is
-			// the source of truth, so they do not become toasts per event.
-			continue
+	var carry AndroidInput
+	hasCarry := false
+	for {
+		var in AndroidInput
+		if hasCarry {
+			in, hasCarry = carry, false
+		} else {
+			var ok bool
+			in, ok = <-a.inputCh
+			if !ok {
+				return
+			}
 		}
+		if isAndroidTouchMove(in) {
+			for {
+				select {
+				case more, ok := <-a.inputCh:
+					if !ok {
+						a.sendAndroidInput(in)
+						return
+					}
+					if isAndroidTouchMove(more) {
+						in = more
+						continue
+					}
+					carry, hasCarry = more, true
+				default:
+				}
+				break
+			}
+		}
+		a.sendAndroidInput(in)
 	}
+}
+
+func (a *mirrpaneApp) sendAndroidInput(in AndroidInput) {
+	if err := a.sidecar.AndroidInput(in); err != nil && !a.closed.Load() {
+		// Input errors are transient (session ended); the polled state is
+		// the source of truth, so they do not become toasts per event.
+	}
+}
+
+// isAndroidTouchMove reports whether in is a touch drag position, the only
+// input kind that can be coalesced with its neighbours.
+func isAndroidTouchMove(in AndroidInput) bool {
+	return in.Kind == "touch" && in.Action == "move"
 }
 
 // forwardInput queues one input message for the Android session.
