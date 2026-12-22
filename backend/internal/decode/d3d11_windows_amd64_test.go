@@ -678,3 +678,58 @@ func TestD3D11PoolCompletionPaths(t *testing.T) {
 	}
 	t.Logf("D3D11.4 fence completion used: %v", fenceUsed)
 }
+
+// ReleaseGPUSlots frees every cached shared texture of both picture rings
+// after a stream ends; ResetStream itself keeps the pool for the consumers
+// that may still read the last handles.
+func TestDecoderReleaseGPUSlots(t *testing.T) {
+	stream, err := os.ReadFile("testdata/sample.h264")
+	if err != nil {
+		t.Skipf("fixture missing: %v", err)
+	}
+	units := accessUnits(stream)
+	if len(units) == 0 {
+		t.Fatal("no access units in sample.h264")
+	}
+	d, err := NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	defer d.Close()
+	rendered := 0
+	for _, u := range units {
+		err := d.ReceiveAccessUnit(u, true)
+		if errors.Is(err, ErrNoFrame) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReceiveAccessUnit: %v", err)
+		}
+		if !d.Hardware() {
+			t.Skipf("D3D11VA unavailable on this adapter (%s)", d.Status())
+		}
+		if _, err := d.RenderFrameGPU(rendered % gpuSlotCount); err != nil {
+			t.Fatalf("RenderFrameGPU(slot %d): %v", rendered%gpuSlotCount, err)
+		}
+		if _, err := d.RenderFrameGPU(GPURingSlots + rendered%GPURingSlots); err != nil {
+			t.Fatalf("RenderFrameGPU(obs slot): %v", err)
+		}
+		rendered++
+		if rendered == 2 {
+			break
+		}
+	}
+	if rendered < 2 || !d.HasGPUPool() {
+		t.Fatalf("rendered %d pictures, pool=%v", rendered, d.HasGPUPool())
+	}
+	if err := d.ResetStream(); err != nil {
+		t.Fatalf("ResetStream: %v", err)
+	}
+	if !d.HasGPUPool() {
+		t.Fatal("ResetStream released the GPU pool before the consumers let go")
+	}
+	d.ReleaseGPUSlots()
+	if d.HasGPUPool() {
+		t.Fatal("ReleaseGPUSlots kept the GPU pool")
+	}
+}

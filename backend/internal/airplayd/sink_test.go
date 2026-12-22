@@ -369,3 +369,90 @@ func TestFrameSinkLazyDecoder(t *testing.T) {
 		t.Fatal("a decoder that opened after Close was kept")
 	}
 }
+
+// A stream that ends frees the decoder's GPU shared textures after a grace
+// period, and a new stream rendering into the pool before then cancels the
+// release.
+func TestFrameSinkReleasesGPUPoolAfterStreamEnds(t *testing.T) {
+	oldGrace := gpuReleaseGrace
+	gpuReleaseGrace = 30 * time.Millisecond
+	t.Cleanup(func() { gpuReleaseGrace = oldGrace })
+
+	stream, err := os.ReadFile(filepath.Join("..", "decode", "testdata", "sample.h264"))
+	if err != nil {
+		t.Fatalf("fixture missing: %v", err)
+	}
+	units := splitTestAccessUnits(stream)
+	dec, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	for _, u := range units {
+		err := dec.ReceiveAccessUnit(u, true)
+		if errors.Is(err, decode.ErrNoFrame) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReceiveAccessUnit: %v", err)
+		}
+		break
+	}
+	if !dec.Hardware() {
+		t.Skipf("D3D11VA unavailable on this adapter (%s)", dec.Status())
+	}
+	if _, err := dec.RenderFrameGPU(decode.GPURingSlots); err != nil {
+		t.Skipf("GPU zero-copy unavailable: %v", err)
+	}
+	if !dec.HasGPUPool() {
+		t.Fatal("RenderFrameGPU did not create the GPU pool")
+	}
+
+	sink := newFrameSink(dec, nil, nil, nil, nil, nil)
+	defer sink.Close()
+
+	// Ending the stream arms the release; the pool is still there right away.
+	sink.ResetStream()
+	hasPool := func() bool {
+		sink.mu.RLock()
+		defer sink.mu.RUnlock()
+		return dec.HasGPUPool()
+	}
+	if !hasPool() {
+		t.Fatal("ResetStream released the GPU pool without the grace period")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for hasPool() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hasPool() {
+		t.Fatal("the GPU pool was not released after the grace period")
+	}
+
+	// A new stream rendering before the grace ends keeps the pool.
+	for _, u := range units {
+		err := dec.ReceiveAccessUnit(u, true)
+		if errors.Is(err, decode.ErrNoFrame) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("ReceiveAccessUnit: %v", err)
+		}
+		if dec.CanRenderGPU() {
+			break
+		}
+	}
+	if !dec.CanRenderGPU() {
+		t.Skip("no GPU-renderable picture after the stream reset")
+	}
+	if _, err := dec.RenderFrameGPU(decode.GPURingSlots); err != nil {
+		t.Skipf("GPU zero-copy unavailable after reset: %v", err)
+	}
+	sink.ResetStream() // arms a release for the ended stream
+	sink.mu.Lock()
+	sink.cancelGPUReleaseLocked() // what Handle does when it renders into the pool
+	sink.mu.Unlock()
+	time.Sleep(150 * time.Millisecond)
+	if !hasPool() {
+		t.Fatal("the GPU pool was released although a new stream rendered into it")
+	}
+}

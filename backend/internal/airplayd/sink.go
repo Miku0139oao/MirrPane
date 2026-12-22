@@ -54,7 +54,19 @@ type frameSink struct {
 	// metrics is the rolling pipeline telemetry exposed by /api/state. It is
 	// updated by Handle and read by Stats, so both take s.mu.
 	metrics frameMetrics
+
+	// gpuReleaseTimer frees the decoder's GPU shared textures (84–190 MiB for
+	// the two picture rings at 1440p–4K) a grace period after a stream ends,
+	// unless a new stream renders into the pool first. Protected by s.mu;
+	// gpuReleaseGen invalidates a callback that raced with a cancel.
+	gpuReleaseTimer *time.Timer
+	gpuReleaseGen   uint64
 }
+
+// gpuReleaseGrace is how long the GPU pool outlives a stream: the OBS plugin
+// may still be finishing a read of the last shared handle when ResetStream
+// clears the mailbox. Tests shorten it.
+var gpuReleaseGrace = 2 * time.Second
 
 // frameMetrics keeps the last frames.StatsWindow samples of the pipeline
 // stages. Durations are milliseconds; fps is derived from the frame interval.
@@ -197,6 +209,44 @@ func (s *frameSink) ResetStream() {
 			log.Printf("decode: reset stream: %v", err)
 		}
 	}
+	// The stream that owned the GPU shared textures has ended: free the pool
+	// after a short grace so the OBS plugin can finish reading its last handle.
+	if s.dec != nil && s.dec.HasGPUPool() {
+		s.scheduleGPUReleaseLocked()
+	}
+}
+
+// scheduleGPUReleaseLocked arms the release of the decoder's GPU shared
+// textures after gpuReleaseGrace. The caller holds s.mu.
+func (s *frameSink) scheduleGPUReleaseLocked() {
+	s.gpuReleaseGen++
+	gen := s.gpuReleaseGen
+	if s.gpuReleaseTimer != nil {
+		s.gpuReleaseTimer.Stop()
+	}
+	s.gpuReleaseTimer = time.AfterFunc(gpuReleaseGrace, func() { s.releaseIdleGPU(gen) })
+}
+
+// releaseIdleGPU frees the GPU pool once the grace period passed without a new
+// stream rendering into it.
+func (s *frameSink) releaseIdleGPU(gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gpuReleaseGen != gen || s.closed || s.dec == nil {
+		return
+	}
+	s.gpuReleaseTimer = nil
+	s.dec.ReleaseGPUSlots()
+}
+
+// cancelGPUReleaseLocked stops a pending GPU pool release: a new stream is
+// rendering into the pool again. The caller holds s.mu.
+func (s *frameSink) cancelGPUReleaseLocked() {
+	s.gpuReleaseGen++
+	if s.gpuReleaseTimer != nil {
+		s.gpuReleaseTimer.Stop()
+		s.gpuReleaseTimer = nil
+	}
 }
 
 // Handle decodes one access unit and, when a consumer is rendering, publishes
@@ -334,6 +384,7 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// cross-adapter incompatibility, fall straight through to the CPU readback
 	// on the same decoded frame.
 	if uiClaim != nil && obsClaim == nil && s.pub.ConsumerAllowsGPUShare() && s.dec.CanRenderGPU() {
+		s.cancelGPUReleaseLocked()
 		surf, gpuErr := s.dec.RenderFrameGPU(uiClaim.Index())
 		if gpuErr == nil {
 			uiClaim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
@@ -355,6 +406,7 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// release a texture this ring still advertises.
 	obsGPURendered := false
 	if obsClaim != nil && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
+		s.cancelGPUReleaseLocked()
 		surf, gpuErr := s.dec.RenderFrameGPU(obsGPUSlot(obsClaim.Index()))
 		if gpuErr == nil {
 			obsClaim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
@@ -602,6 +654,7 @@ func (s *frameSink) Close() {
 		return
 	}
 	s.closed = true
+	s.cancelGPUReleaseLocked()
 	if s.dec != nil {
 		s.dec.Close()
 	}

@@ -323,6 +323,27 @@ func (d *Decoder) ReleaseGPUSlot(index int) {
 	d.gpu = nil
 }
 
+// HasGPUPool reports whether the decoder still holds GPU shared textures (the
+// zero-copy pool, UI and OBS rings) that can be freed with ReleaseGPUSlots.
+func (d *Decoder) HasGPUPool() bool {
+	return d.gpu != nil
+}
+
+// ReleaseGPUSlots releases every cached shared texture of both picture rings
+// and closes the GPU pool. The frame sink calls it a grace period after the
+// stream that used the pool ended, once the consumers have let go of the
+// shared handles; a later stream allocates a fresh pool on demand.
+func (d *Decoder) ReleaseGPUSlots() {
+	if d.gpu == nil {
+		return
+	}
+	for i := 0; i < gpuSlotCount; i++ {
+		d.gpu.releaseSlot(i)
+	}
+	d.gpu.close()
+	d.gpu = nil
+}
+
 func (d *Decoder) receiveAccessUnit(data []byte) error {
 	d.frameReady = false
 	d.downloaded = false
