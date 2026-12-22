@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------- a minimal EBML reader for the tests ----------
@@ -507,6 +508,7 @@ func TestWriterUnclosedFileIsPlayable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	waitWriterOnDisk(t, w, path)
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -726,6 +728,54 @@ func TestWriterFFmpegDecodesSample(t *testing.T) {
 // A source that goes quiet (a resting phone screen, a video-only capture) must
 // still reach disk: Tick flushes queued blocks and a cluster that has spanned
 // its maximum span without waiting for another block.
+// waitWriterOnDisk waits until the writer's background goroutine has handed
+// every logical byte (w.Bytes) to the file.
+func waitWriterOnDisk(t *testing.T, w *Writer, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		info, err := os.Stat(path)
+		if err == nil && info.Size() >= int64(w.Bytes()) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("writer did not reach %d bytes on disk (%v)", w.Bytes(), err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// A failure of the background cluster writer is reported by the next
+// operation and by Close instead of being lost.
+func TestWriterReportsBackgroundWriteError(t *testing.T) {
+	avcc := []byte{1, 0x42, 0xc0, 0x0b, 0xff, 0xe1, 0x00, 0x06, 0x67, 1, 2, 3, 4, 5, 0x01, 0x00, 0x03, 0x68, 9, 8, 7}
+	path := filepath.Join(t.TempDir(), "broken.mkv")
+	w, err := NewWriter(path, &VideoSpec{Width: 160, Height: 90, AvcC: avcc}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idr := []byte{0, 0, 0, 4, 0x65, 1, 2, 3}
+	if err := w.AddVideo(0, true, idr); err != nil {
+		t.Fatalf("AddVideo: %v", err)
+	}
+	if err := w.Tick(maxClusterMs + 10); err != nil {
+		t.Fatalf("Tick before the cluster flushed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for w.Tick(maxClusterMs+20) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("a failed background cluster write was not reported")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := w.Close(); err == nil {
+		t.Fatal("Close did not report the failed write")
+	}
+}
+
 func TestWriterTickFlushesQuietSource(t *testing.T) {
 	avcc := []byte{1, 0x42, 0xc0, 0x0b, 0xff, 0xe1, 0x00, 0x06, 0x67, 1, 2, 3, 4, 5, 0x01, 0x00, 0x03, 0x68, 9, 8, 7}
 	path := filepath.Join(t.TempDir(), "quiet.mkv")
@@ -764,6 +814,7 @@ func TestWriterTickFlushesQuietSource(t *testing.T) {
 	if err := w.Tick(maxClusterMs + 10); err != nil {
 		t.Fatal(err)
 	}
+	waitWriterOnDisk(t, w, path)
 	clusters := clustersOnDisk()
 	if len(clusters) != 1 {
 		t.Fatalf("clusters on disk = %d, want 1", len(clusters))

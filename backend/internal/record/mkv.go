@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"sync/atomic"
 )
 
 // Matroska element IDs, as they appear on disk (including marker bits).
@@ -118,7 +119,18 @@ type cue struct {
 type Writer struct {
 	f   *os.File
 	bw  *bufio.Writer
-	pos int64 // logical file position: bytes handed to bw
+	pos int64 // logical file position: bytes handed to bw or queued for it
+
+	// Completed clusters are written to the file on a dedicated goroutine so
+	// a slow disk write does not stall the caller (the frame receive thread).
+	// writeCh carries cluster buffers in order, ownership transferred; the
+	// goroutine flushes each one to the OS and hands the buffer back through
+	// spareCh for reuse. The first write error is kept in writeErr and
+	// reported by the caller's next operation or Close.
+	writeCh   chan []byte
+	spareCh   chan []byte
+	writeDone chan struct{}
+	writeErr  atomic.Pointer[error]
 
 	hasVideo bool
 	hasAudio bool
@@ -219,7 +231,46 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 		f.Close()
 		return nil, w.err
 	}
+	w.writeCh = make(chan []byte, 4)
+	w.spareCh = make(chan []byte, 2)
+	w.writeDone = make(chan struct{})
+	go w.writeLoop()
 	return w, nil
+}
+
+// writeLoop writes completed clusters to the file in the order they were
+// queued and flushes each to the OS, so a killed process leaves a playable
+// file. It owns bw until Close has drained it.
+func (w *Writer) writeLoop() {
+	defer close(w.writeDone)
+	for buf := range w.writeCh {
+		if w.writeErr.Load() == nil {
+			if _, err := w.bw.Write(buf); err != nil {
+				w.setWriteErr(err)
+			} else if err := w.bw.Flush(); err != nil {
+				w.setWriteErr(err)
+			}
+		}
+		select {
+		case w.spareCh <- buf[:0]:
+		default:
+		}
+	}
+}
+
+func (w *Writer) setWriteErr(err error) {
+	w.writeErr.CompareAndSwap(nil, &err)
+}
+
+// asyncErr folds a write error from the writer goroutine into w.err so the
+// caller's next operation reports it.
+func (w *Writer) asyncErr() error {
+	if w.err == nil {
+		if p := w.writeErr.Load(); p != nil {
+			w.err = *p
+		}
+	}
+	return w.err
 }
 
 // AddVideo queues one length-prefixed AVC sample at tsMs. timestamps must be
@@ -247,7 +298,7 @@ func (w *Writer) addVideo(tsMs int64, keyframe bool, sample []byte, copySample b
 	if len(sample) == 0 {
 		return nil
 	}
-	if w.err != nil {
+	if w.asyncErr() != nil {
 		return w.err
 	}
 	if tsMs < 0 {
@@ -290,7 +341,7 @@ func (w *Writer) AddAudio(tsMs int64, pcm []byte) error {
 	if len(pcm) == 0 {
 		return nil
 	}
-	if w.err != nil {
+	if w.asyncErr() != nil {
 		return w.err
 	}
 	if tsMs < 0 {
@@ -325,7 +376,10 @@ func (w *Writer) MarkEnd(tsMs int64) {
 // hard kill. Tick writes queued blocks older than the interleave window and
 // flushes a cluster that has spanned maxClusterMs.
 func (w *Writer) Tick(nowMs int64) error {
-	if w.closed || w.err != nil {
+	if w.closed {
+		return w.err
+	}
+	if w.asyncErr() != nil {
 		return w.err
 	}
 	w.flushPending(nowMs - interleaveWindowMs)
@@ -447,18 +501,23 @@ func (w *Writer) flushCluster() {
 	// marker 0x01 in the top byte, then the payload size in the low 56 bits.
 	size := uint64(len(w.clusterBuf) - len(idCluster) - 8)
 	binary.BigEndian.PutUint64(w.clusterBuf[len(idCluster):len(idCluster)+8], uint64(1)<<56|size)
-	w.write(w.clusterBuf)
+	buf := w.clusterBuf
+	// Take back a buffer the writer goroutine finished with, or start a
+	// fresh one, so the cluster just completed can be handed over as is.
+	select {
+	case w.clusterBuf = <-w.spareCh:
+	default:
+		w.clusterBuf = nil
+	}
 	if w.clusterHasKey {
 		w.cues = append(w.cues, cue{time: w.clusterKeyTS, pos: w.clusterRelPos})
 	}
 	w.clusterActive = false
-	w.clusterBuf = w.clusterBuf[:0]
-	if w.err == nil {
-		// Hand completed clusters to the OS now so a killed process leaves a
-		// playable file rather than a truncated one.
-		if err := w.bw.Flush(); err != nil {
-			w.err = err
-		}
+	if w.err == nil && w.writeErr.Load() == nil {
+		// Hand the completed cluster to the writer goroutine, which writes it
+		// to the OS at once so a killed process leaves a playable file.
+		w.pos += int64(len(buf))
+		w.writeCh <- buf
 	}
 }
 
@@ -469,8 +528,14 @@ func (w *Writer) Close() (Stats, error) {
 		return Stats{}, w.err
 	}
 	w.closed = true
+	w.asyncErr()
 	w.flushPending(math.MaxInt64)
 	w.flushCluster()
+	// Drain the writer goroutine: every queued cluster must reach the file
+	// before the Cues are appended and the header fields patched in place.
+	close(w.writeCh)
+	<-w.writeDone
+	w.asyncErr()
 
 	duration := int64(0)
 	if w.audioEnd > duration {
