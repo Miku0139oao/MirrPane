@@ -350,6 +350,63 @@ func TestMetadataRetriesAndBackoffCancellation(t *testing.T) {
 	}
 }
 
+// Find must verify a cached runtime once: the current marker already points
+// at a directory that was verified, so the search must not hash it again. The
+// executable directory and its ffmpeg subdirectory keep precedence.
+func TestFindBesideVerifiesEachCandidateOnce(t *testing.T) {
+	root := t.TempDir()
+	name := "runtime-" + assetSHA256[:16]
+	cacheDir := filepath.Join(root, "ffmpeg", name)
+	if err := os.MkdirAll(cacheDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ffmpeg", "current"), []byte(name+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var checked []string
+	verify := func(dir string) bool {
+		checked = append(checked, dir)
+		return dir == cacheDir
+	}
+	if got := findBeside(root, verify); got != cacheDir {
+		t.Fatalf("findBeside = %q, want %q", got, cacheDir)
+	}
+	want := []string{root, filepath.Join(root, "ffmpeg"), cacheDir}
+	if len(checked) != len(want) {
+		t.Fatalf("verified %v, want %v", checked, want)
+	}
+	for i := range want {
+		if checked[i] != want[i] {
+			t.Fatalf("verified %v, want %v", checked, want)
+		}
+	}
+
+	// A complete directory next to the executable wins without reading the
+	// cache marker or hashing the cached runtime.
+	checked = nil
+	verify = func(dir string) bool {
+		checked = append(checked, dir)
+		return dir == root
+	}
+	if got := findBeside(root, verify); got != root {
+		t.Fatalf("findBeside = %q, want %q", got, root)
+	}
+	if len(checked) != 1 || checked[0] != root {
+		t.Fatalf("verified %v, want only the executable directory", checked)
+	}
+
+	// An incomplete cache is rejected and nothing complete is not found.
+	if got := findBeside(root, func(string) bool { return false }); got != "" {
+		t.Fatalf("findBeside found %q without a complete runtime", got)
+	}
+	if got := findBeside("", func(string) bool {
+		t.Fatal("verified a directory without an executable directory")
+		return true
+	}); got != "" {
+		t.Fatalf("findBeside(%q) = %q, want empty", "", got)
+	}
+}
+
 func TestFindIgnoresPATHAndCWD(t *testing.T) {
 	writeDummyDLLs := func(dir string) {
 		t.Helper()

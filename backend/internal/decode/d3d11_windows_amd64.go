@@ -77,6 +77,22 @@ const (
 	hrSFalse uintptr = 1
 )
 
+// errGPUSyncTimeout reports that a submitted conversion did not finish within
+// the completion wait budget. Unlike an HRESULT failure it is usually
+// transient: GPU contention, a fullscreen switch, or the driver building its
+// video processor pipeline for the first frame.
+var errGPUSyncTimeout = errors.New("decode: d3d11 GPU sync query timed out")
+
+const (
+	// gpuSyncTimeout is how long a submitted conversion may take to complete
+	// before it is abandoned and the picture is published as CPU RGBA instead.
+	gpuSyncTimeout = 50 * time.Millisecond
+	// gpuFirstFrameTimeout gives the first completion wait after device
+	// creation more room: drivers can take longer than 50 ms to set up the
+	// video processor pipeline the first time.
+	gpuFirstFrameTimeout = 250 * time.Millisecond
+)
+
 // Verified COM vtable method indices (Windows 10 SDK 10.0.26100.0).
 const (
 	// IUnknown
@@ -391,6 +407,9 @@ type d3d11Pool struct {
 	fence      *comObject
 	fenceEvent uintptr
 	fenceValue uint64
+	// firstFrame is true until the first completion wait after device creation,
+	// which gets gpuFirstFrameTimeout instead of gpuSyncTimeout.
+	firstFrame bool
 
 	vpEnum      *comObject
 	vp          *comObject
@@ -502,6 +521,7 @@ func (p *d3d11Pool) ensureDevice(dev *comObject) (err error) {
 	}
 	p.query = query
 	p.initFence(dev, ctx)
+	p.firstFrame = true
 
 	luid, err := queryAdapterLUID(dev)
 	if err != nil {
@@ -1138,7 +1158,14 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc, 
 }
 
 func (p *d3d11Pool) waitQueryCompletion() error {
-	const timeout = 50 * time.Millisecond
+	timeout := gpuSyncTimeout
+	if p.firstFrame {
+		// The first conversion after device creation can take longer while the
+		// driver builds its video processor pipeline; give it a longer wait
+		// before falling back to CPU RGBA. Only this first wait is extended.
+		timeout = gpuFirstFrameTimeout
+		p.firstFrame = false
+	}
 	if p.fence != nil && p.fenceEvent != 0 && p.fenceValue != 0 {
 		value := p.fenceValue
 		r1, _, _ := syscall.SyscallN(
@@ -1152,7 +1179,7 @@ func (p *d3d11Pool) waitQueryCompletion() error {
 			for {
 				remaining := time.Until(deadline).Milliseconds()
 				if remaining <= 0 {
-					return errors.New("decode: d3d11 GPU sync query timed out")
+					return errGPUSyncTimeout
 				}
 				wait, err := windows.WaitForSingleObject(windows.Handle(p.fenceEvent), uint32(remaining)+1)
 				if err == nil && wait == windows.WAIT_OBJECT_0 {
@@ -1168,7 +1195,7 @@ func (p *d3d11Pool) waitQueryCompletion() error {
 					continue
 				}
 				if err == nil && wait == uint32(windows.WAIT_TIMEOUT) {
-					return errors.New("decode: d3d11 GPU sync query timed out")
+					return errGPUSyncTimeout
 				}
 				return fmt.Errorf("decode: d3d11 GPU fence wait failed (%v, wait result %d)", err, wait)
 			}
@@ -1206,7 +1233,7 @@ func (p *d3d11Pool) waitQueryCompletion() error {
 			return hresultErr("ID3D11DeviceContext::GetData(EVENT)", r1)
 		}
 		if time.Since(start) >= timeout {
-			return errors.New("decode: d3d11 GPU sync query timed out")
+			return errGPUSyncTimeout
 		}
 		if iter < 64 {
 			runtime.Gosched()
@@ -1570,6 +1597,7 @@ func (p *d3d11Pool) closeDevice() {
 	p.outW = 0
 	p.outH = 0
 	p.configured = false
+	p.firstFrame = false
 	if p.fence != nil {
 		p.fence.release()
 		p.fence = nil

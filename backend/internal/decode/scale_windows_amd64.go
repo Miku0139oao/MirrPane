@@ -2,8 +2,9 @@ package decode
 
 import (
 	"runtime"
-	"sync"
 	"unsafe"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 const (
@@ -34,6 +35,7 @@ type bandScalers struct {
 	starts        []int // first source row of each band
 	counts        []int // rows in each band
 	scalers       []uintptr
+	ok            []bool // per-band result of the last conversion, one slot per band
 }
 
 // releaseBandScalers frees the cached band contexts. The caller must ensure no
@@ -117,6 +119,7 @@ func (d *Decoder) scaleBandsPlanes(format int32, data [4]*byte, lines [4]int32, 
 		bs = &bandScalers{width: w, height: h, bands: bands, format: format, flags: flags, matrix: matrix, full: full}
 		bs.starts, bs.counts = bandPlan(h, bands)
 		bs.scalers = make([]uintptr, len(bs.starts))
+		bs.ok = make([]bool, len(bs.starts))
 		for i, rows := range bs.counts {
 			sc := d.ff.scaleContext(0, int32(w), int32(rows), format, int32(w), int32(rows), pixelRGBA, flags, 0, 0, 0)
 			if sc == 0 {
@@ -133,29 +136,24 @@ func (d *Decoder) scaleBandsPlanes(format int32, data [4]*byte, lines [4]int32, 
 		}
 		d.bands = bs
 	}
-	n := len(bs.starts)
-	ok := make([]bool, n)
-	var wg sync.WaitGroup
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			y0, rows := bs.starts[i], bs.counts[i]
-			var sp [4]*byte
-			sp[0] = (*byte)(unsafe.Add(unsafe.Pointer(data[0]), uintptr(y0)*uintptr(lines[0])))
-			sp[1] = (*byte)(unsafe.Add(unsafe.Pointer(data[1]), uintptr(y0/2)*uintptr(lines[1])))
-			if format == pixelYUV420P {
-				sp[2] = (*byte)(unsafe.Add(unsafe.Pointer(data[2]), uintptr(y0/2)*uintptr(lines[2])))
-			}
-			sl := lines
-			dp := [4]*byte{&dst[y0*dstStride]}
-			dl := [4]int32{int32(dstStride)}
-			ok[i] = d.ff.scale(bs.scalers[i], &sp[0], &sl[0], 0, int32(rows), &dp[0], &dl[0]) == int32(rows)
-		}(i)
-	}
-	wg.Wait()
+	// Bands run on yuv's persistent worker pool instead of spawning fresh
+	// goroutines for every frame, and the per-band results reuse the slice
+	// cached with the scalers.
+	yuv.Parallel(len(bs.starts), func(i int) {
+		y0, rows := bs.starts[i], bs.counts[i]
+		var sp [4]*byte
+		sp[0] = (*byte)(unsafe.Add(unsafe.Pointer(data[0]), uintptr(y0)*uintptr(lines[0])))
+		sp[1] = (*byte)(unsafe.Add(unsafe.Pointer(data[1]), uintptr(y0/2)*uintptr(lines[1])))
+		if format == pixelYUV420P {
+			sp[2] = (*byte)(unsafe.Add(unsafe.Pointer(data[2]), uintptr(y0/2)*uintptr(lines[2])))
+		}
+		sl := lines
+		dp := [4]*byte{&dst[y0*dstStride]}
+		dl := [4]int32{int32(dstStride)}
+		bs.ok[i] = d.ff.scale(bs.scalers[i], &sp[0], &sl[0], 0, int32(rows), &dp[0], &dl[0]) == int32(rows)
+	})
 	runtime.KeepAlive(dst)
-	for _, good := range ok {
+	for _, good := range bs.ok {
 		if !good {
 			return false
 		}

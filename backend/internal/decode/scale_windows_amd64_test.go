@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"testing"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 // Parallel band conversion must produce exactly the same pixels as the single
@@ -83,6 +85,34 @@ func TestBandPlan(t *testing.T) {
 		}
 		if len(counts) > tc.want+1 {
 			t.Fatalf("height %d want %d: %d bands", tc.height, tc.want, len(counts))
+		}
+	}
+}
+
+// BenchmarkNV12ToRGBABands4K measures Decoder.NV12ToRGBA's swscale band path on
+// a 4K NV12 picture, the conversion the OBS CPU fallback and the UI's
+// second-consumer path use.
+func BenchmarkNV12ToRGBABands4K(b *testing.B) {
+	d, err := NewDecoderWithOptions(Options{PreferHardware: false, ColorRange: "auto", ScaleFilter: "fast"})
+	if err != nil {
+		b.Fatalf("NewDecoderWithOptions: %v", err)
+	}
+	defer d.Close()
+	const w, h = 3840, 1768
+	y := make([]byte, w*h)
+	for i := range y {
+		y[i] = byte(100 + i%64)
+	}
+	uv := make([]byte, w*h/2)
+	for i := range uv {
+		uv[i] = byte(90 + i%80)
+	}
+	dst := make([]byte, 4*w*h)
+	b.SetBytes(int64(len(dst)))
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := d.NV12ToRGBA(y, uv, w, h, w, w, yuv.BT709, dst, 4*w); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

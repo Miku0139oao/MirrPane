@@ -6,6 +6,7 @@ import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -705,6 +706,34 @@ func TestD3D11PoolCompletionPaths(t *testing.T) {
 		}
 	}
 	t.Logf("D3D11.4 fence completion used: %v", fenceUsed)
+}
+
+// A GPU completion timeout is transient and only pauses zero-copy briefly,
+// while hard errors escalate from one second to one minute; a success (delay
+// zero) starts the escalation over.
+func TestGPUBackoffDelay(t *testing.T) {
+	if gpuTimeoutBackoff < 100*time.Millisecond || gpuTimeoutBackoff > 250*time.Millisecond {
+		t.Fatalf("timeout backoff %v outside the short bounded range", gpuTimeoutBackoff)
+	}
+	for _, prev := range []time.Duration{0, time.Second, 30 * time.Second, time.Minute} {
+		if got := gpuBackoffDelay(prev, true); got != gpuTimeoutBackoff {
+			t.Fatalf("timeout after %v: delay = %v, want %v", prev, got, gpuTimeoutBackoff)
+		}
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second,
+		16 * time.Second, 32 * time.Second, time.Minute, time.Minute}
+	prev := time.Duration(0)
+	for i, w := range want {
+		got := gpuBackoffDelay(prev, false)
+		if got != w {
+			t.Fatalf("hard error %d after %v: delay = %v, want %v", i, prev, got, w)
+		}
+		prev = got
+	}
+	// A successful render clears the delay, so the next hard error waits 1 s.
+	if got := gpuBackoffDelay(0, false); got != time.Second {
+		t.Fatalf("delay after success = %v, want %v", got, time.Second)
+	}
 }
 
 // ReleaseGPUSlots frees every cached shared texture of both picture rings

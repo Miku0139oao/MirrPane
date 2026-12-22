@@ -134,17 +134,38 @@ func installed(dir string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
-func cached(root string) string {
+func cached(root string) string { return cachedWith(root, complete) }
+
+// cachedWith is cached with the directory verifier as a parameter so tests
+// can observe how often a runtime is verified.
+func cachedWith(root string, verify func(string) bool) string {
 	data, err := os.ReadFile(filepath.Join(root, "current"))
 	name := strings.TrimSpace(string(data))
 	if err != nil || name == "." || !strings.HasPrefix(name, "runtime-") || filepath.Base(name) != name {
 		return ""
 	}
 	dir := filepath.Join(root, name)
-	if complete(dir) {
+	if verify(dir) {
 		return dir
 	}
 	return ""
+}
+
+// findBeside returns the runtime next to exeDir: the executable's own
+// directory, its ffmpeg subdirectory, then the cache the current marker points
+// at. verify reports whether a directory holds a complete runtime. Every
+// candidate is verified at most once, and the cache is only consulted when the
+// first two are incomplete, so the cached DLLs are not hashed a second time.
+func findBeside(exeDir string, verify func(string) bool) string {
+	if exeDir == "" {
+		return ""
+	}
+	for _, dir := range []string{exeDir, filepath.Join(exeDir, "ffmpeg")} {
+		if verify(dir) {
+			return dir
+		}
+	}
+	return cachedWith(filepath.Join(exeDir, "ffmpeg"), verify)
 }
 
 // Find prefers an explicit MIRRPANE_FFMPEG_DIR override, then the directory
@@ -159,25 +180,14 @@ func Find() (string, error) {
 		}
 		return dir, nil
 	}
-	var dirs []string
+	dir := ""
 	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		dirs = append(dirs, dir, filepath.Join(dir, "ffmpeg"))
-		if c := cached(filepath.Join(dir, "ffmpeg")); c != "" {
-			dirs = append(dirs, c)
-		}
+		dir = findBeside(filepath.Dir(exe), complete)
 	}
-	seen := make(map[string]bool)
-	for _, dir := range dirs {
-		if dir == "" || seen[dir] {
-			continue
-		}
-		seen[dir] = true
-		if complete(dir) {
-			return filepath.Abs(dir)
-		}
+	if dir == "" {
+		return "", errors.New("FFmpeg: compatible shared runtime not found")
 	}
-	return "", errors.New("FFmpeg: compatible shared runtime not found")
+	return filepath.Abs(dir)
 }
 
 // Ensure reuses an installed runtime, or downloads the pinned upstream shared

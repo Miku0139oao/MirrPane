@@ -251,6 +251,29 @@ func (d *Decoder) CanRenderGPU() bool {
 		(d.gpuRetryAt.IsZero() || !time.Now().Before(d.gpuRetryAt))
 }
 
+const (
+	// gpuMinBackoff and gpuMaxBackoff bound the RenderFrameGPU pause after a
+	// hard error (HRESULT failure, unsupported conversion).
+	gpuMinBackoff = time.Second
+	gpuMaxBackoff = time.Minute
+	// gpuTimeoutBackoff is the short pause after a GPU completion timeout: the
+	// GPU is busy rather than broken, so zero-copy resumes quickly without
+	// paying a failed attempt on every frame.
+	gpuTimeoutBackoff = 200 * time.Millisecond
+)
+
+// gpuBackoffDelay returns how long RenderFrameGPU stays off after a failure.
+// prev is the previous hard-error delay, zero after a success. A completion
+// timeout is transient and returns a short fixed delay; any other error doubles
+// the delay from one second up to one minute so hardware that cannot render GPU
+// frames stops paying a failed attempt every frame.
+func gpuBackoffDelay(prev time.Duration, timeout bool) time.Duration {
+	if timeout {
+		return gpuTimeoutBackoff
+	}
+	return min(gpuMaxBackoff, max(gpuMinBackoff, 2*prev))
+}
+
 // RenderFrameGPU converts the received D3D11VA NV12 picture on the GPU via
 // ID3D11VideoProcessor into slotIndex's DXGI shared B8G8R8A8_TYPELESS texture and
 // waits for GPU completion. slotIndex is a pool slot in 0..gpuSlotCount-1; the
@@ -284,9 +307,16 @@ func (d *Decoder) RenderFrameGPU(slotIndex int) (GPUSurface, error) {
 	}, slotIndex)
 	if err != nil {
 		// A late completion query or device reset can recover. Keep publishing
-		// RGBA in the meantime and bound the cost on unsupported hardware.
-		d.gpuRetryDelay = min(time.Minute, max(time.Second, 2*d.gpuRetryDelay))
-		d.gpuRetryAt = time.Now().Add(d.gpuRetryDelay)
+		// RGBA in the meantime and bound the cost on unsupported hardware. A
+		// completion timeout is transient (GPU contention, fullscreen switch,
+		// driver pipeline setup), so it only pauses zero-copy briefly and does
+		// not escalate the hard-error backoff.
+		timeout := errors.Is(err, errGPUSyncTimeout)
+		delay := gpuBackoffDelay(d.gpuRetryDelay, timeout)
+		if !timeout {
+			d.gpuRetryDelay = delay
+		}
+		d.gpuRetryAt = time.Now().Add(delay)
 		return GPUSurface{}, err
 	}
 	d.gpuRetryAt = time.Time{}

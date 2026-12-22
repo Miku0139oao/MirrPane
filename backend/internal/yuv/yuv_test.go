@@ -251,6 +251,28 @@ func TestParallelRowsCoversEveryRowOnce(t *testing.T) {
 	}
 }
 
+// Parallel must run every indexed task exactly once and keep working when its
+// worker goroutines are reused across calls.
+func TestParallelRunsEveryTaskOnce(t *testing.T) {
+	for _, n := range []int{0, 1, 2, 8, 64} {
+		for round := 0; round < 20; round++ {
+			counts := make([]int, n)
+			Parallel(n, func(i int) {
+				if i < 0 || i >= n {
+					t.Errorf("n=%d: bad task index %d", n, i)
+					return
+				}
+				counts[i]++
+			})
+			for i, c := range counts {
+				if c != 1 {
+					t.Fatalf("n=%d round=%d: task %d ran %d times", n, round, i, c)
+				}
+			}
+		}
+	}
+}
+
 func BenchmarkNV12ToRGBAAdjusted4K(b *testing.B) {
 	const w, h = 3840, 1768
 	y, uv, ys, uvs := solidNV12(w, h, 100, 140, 120)
