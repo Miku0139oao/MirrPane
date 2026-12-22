@@ -125,6 +125,9 @@ type screenRecorder struct {
 
 	mu     sync.Mutex
 	active atomic.Bool
+	// audioPCM is the little-endian PCM scratch buffer WriteAudio fills from
+	// the samples; the writer copies them, so it is reused under mu.
+	audioPCM []byte
 	// wmu serializes access to the record.Writer. Most writer calls already
 	// hold mu; the encoder worker writes video samples under wmu alone, so
 	// stopLocked can wait for the worker while holding mu without deadlocking.
@@ -689,7 +692,11 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 	if !r.active.Load() || !r.withAudio {
 		return
 	}
-	pcm := make([]byte, len(samples)*2)
+	need := len(samples) * 2
+	if cap(r.audioPCM) < need {
+		r.audioPCM = make([]byte, need)
+	}
+	pcm := r.audioPCM[:need]
 	for i, s := range samples {
 		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
 	}

@@ -433,3 +433,49 @@ func TestInvalidInputsAreSkipped(t *testing.T) {
 		t.Fatal("oversized ADTS frame produced packets")
 	}
 }
+
+func BenchmarkMuxerVideo(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		size int
+		key  bool
+	}{
+		{"P60KB", 60 << 10, false},
+		{"IDR1MB", 1 << 20, true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			m := New()
+			avcC := testAVCC([]byte{0x67, 0x42, 0x00, 0x1E}, []byte{0x68, 0xCE})
+			nal := make([]byte, tc.size)
+			nal[0] = 0x41
+			if tc.key {
+				nal[0] = 0x65
+			}
+			sample := avccSample(nal)
+			b.SetBytes(int64(len(sample)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if out := m.WriteAVCC(int64(i*16), sample, avcC, tc.key); len(out) == 0 {
+					b.Fatal("no output")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkMuxerAudio(b *testing.B) {
+	m := New()
+	asc := []byte{0x11, 0x90}
+	raw := make([]byte, 4096)
+	// Prime the video path so the audio packets carry no PCR or tables.
+	m.WriteAVCC(0, avccSample([]byte{0x65, 1}), testAVCC([]byte{0x67, 0x42}, []byte{0x68, 0xCE}), true)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if out := m.WriteAAC(int64(i*21), raw, asc); len(out) == 0 {
+			b.Fatal("no output")
+		}
+	}
+}

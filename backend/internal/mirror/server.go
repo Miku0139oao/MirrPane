@@ -75,7 +75,9 @@ func (c Codec) String() string {
 // Frame is one decodable access unit.
 type Frame struct {
 	// Data is the access unit in Annex-B byte-stream form, including the
-	// parameter sets when they were prepended.
+	// parameter sets when they were prepended. Like the Frame itself it is
+	// reused for the connection's next packet, so a handler that keeps either
+	// beyond its call must copy it.
 	Data []byte
 	// NTP is the sender's timestamp: naive little-endian read of header 8:15,
 	// exactly as UxPlay decodes it, so it compares equal to the value the
@@ -561,6 +563,12 @@ type streamState struct {
 	spsNTP    uint64
 	haveSPS   bool
 	suspended bool
+
+	// videoBuf and frame are reused by every packet of the connection, so a
+	// steady stream allocates nothing per frame; handlers receive them
+	// synchronously and must copy anything they keep.
+	videoBuf []byte
+	frame    Frame
 }
 
 func (st *streamState) read(r io.Reader) {
@@ -648,7 +656,11 @@ func (st *streamState) handleVideo(payload []byte, ntp, duration uint64) {
 	}
 
 	prefixLen := len(st.spsPPS)
-	data := make([]byte, prefixLen+len(payload))
+	need := prefixLen + len(payload)
+	if cap(st.videoBuf) < need {
+		st.videoBuf = make([]byte, need)
+	}
+	data := st.videoBuf[:need]
 	copy(data, st.spsPPS)
 	body := data[prefixLen:]
 
@@ -669,7 +681,8 @@ func (st *streamState) handleVideo(payload []byte, ntp, duration uint64) {
 		valid = st.toAnnexB(body)
 	}
 
-	frame := &Frame{Data: data, NTP: ntp, Duration: duration, Codec: st.codec, Valid: valid}
+	st.frame = Frame{Data: data, NTP: ntp, Duration: duration, Codec: st.codec, Valid: valid}
+	frame := &st.frame
 	if st.haveSPS {
 		st.spsPPS = nil
 		st.haveSPS = false

@@ -27,6 +27,8 @@ type FLVTag struct {
 type FLVReader struct {
 	r      io.Reader
 	header [11]byte
+	prev   [4]byte // PreviousTagSize of the last tag
+	buf    []byte  // reused tag data for NextInto
 }
 
 // NewFLVReader consumes and validates the FLV file header and the initial
@@ -55,11 +57,27 @@ func NewFLVReader(r io.Reader) (*FLVReader, error) {
 	return &FLVReader{r: r}, nil
 }
 
-// Next reads the next tag. io.EOF (or io.ErrUnexpectedEOF when the stream
-// stops mid-tag) ends the stream.
+// Next reads the next tag into a freshly allocated slice that the caller
+// owns. io.EOF (or io.ErrUnexpectedEOF when the stream stops mid-tag) ends
+// the stream.
 func (r *FLVReader) Next() (FLVTag, error) {
-	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
+	var tag FLVTag
+	if err := r.NextInto(&tag); err != nil {
 		return FLVTag{}, err
+	}
+	data := make([]byte, len(tag.Data))
+	copy(data, tag.Data)
+	tag.Data = data
+	return tag, nil
+}
+
+// NextInto reads the next tag into tag, reusing the reader's buffer for the
+// tag data: tag.Data stays valid only until the next call. It is the
+// allocation-free form of Next for consumers that process each tag as they
+// read it. The error behaviour matches Next.
+func (r *FLVReader) NextInto(tag *FLVTag) error {
+	if _, err := io.ReadFull(r.r, r.header[:]); err != nil {
+		return err
 	}
 	h := r.header[:]
 	tagType := h[0]
@@ -68,21 +86,26 @@ func (r *FLVReader) Next() (FLVTag, error) {
 	switch tagType {
 	case FLVTagAudio, FLVTagVideo, FLVTagScript:
 	default:
-		return FLVTag{}, fmt.Errorf("record: unknown FLV tag type %d", tagType)
+		return fmt.Errorf("record: unknown FLV tag type %d", tagType)
 	}
-	data := make([]byte, size)
+	if cap(r.buf) < size {
+		r.buf = make([]byte, size)
+	}
+	data := r.buf[:size]
 	if _, err := io.ReadFull(r.r, data); err != nil {
 		if errors.Is(err, io.EOF) {
-			return FLVTag{}, io.ErrUnexpectedEOF
+			return io.ErrUnexpectedEOF
 		}
-		return FLVTag{}, err
+		return err
 	}
-	var prev [4]byte
-	if _, err := io.ReadFull(r.r, prev[:]); err != nil {
+	// r.prev is a field rather than a local array so it does not escape to the
+	// heap on every call through io.ReadFull's io.Reader interface.
+	if _, err := io.ReadFull(r.r, r.prev[:]); err != nil {
 		if errors.Is(err, io.EOF) {
-			return FLVTag{}, io.ErrUnexpectedEOF
+			return io.ErrUnexpectedEOF
 		}
-		return FLVTag{}, err
+		return err
 	}
-	return FLVTag{Type: tagType, Timestamp: ts, Data: data}, nil
+	*tag = FLVTag{Type: tagType, Timestamp: ts, Data: data}
+	return nil
 }

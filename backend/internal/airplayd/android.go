@@ -343,6 +343,9 @@ type androidAudioReader interface {
 // waveOut player the AirPlay path uses, so mute/volume/anti-jitter apply.
 // The recorder taps the same samples ahead of that processing.
 func (m *androidManager) pumpAudio(ctx context.Context, sess androidAudioReader) {
+	// The conversion buffer is reused across packets: every consumer below
+	// copies the samples before returning.
+	var pcm []int16
 	for {
 		pkt, err := sess.ReadAudio(ctx)
 		if err != nil {
@@ -351,7 +354,11 @@ func (m *androidManager) pumpAudio(ctx context.Context, sess androidAudioReader)
 		if pkt.Config || len(pkt.Data) < 4 {
 			continue
 		}
-		samples := pcm16le(pkt.Data)
+		n := len(pkt.Data) / 2
+		if cap(pcm) < n {
+			pcm = make([]int16, n)
+		}
+		samples := pcm16leInto(pcm[:n], pkt.Data)
 		if m.speaker != nil {
 			m.speaker.Write(samples)
 		}
@@ -463,12 +470,15 @@ func (m *androidManager) PushFiles(ctx context.Context, paths []string) (android
 
 // pcm16le converts little-endian signed 16-bit PCM bytes to samples.
 func pcm16le(data []byte) []int16 {
-	n := len(data) / 2
-	out := make([]int16, n)
-	for i := 0; i < n; i++ {
-		out[i] = int16(binary.LittleEndian.Uint16(data[i*2:]))
+	return pcm16leInto(make([]int16, len(data)/2), data)
+}
+
+// pcm16leInto converts data into dst (len(dst) == len(data)/2) and returns it.
+func pcm16leInto(dst []int16, data []byte) []int16 {
+	for i := range dst {
+		dst[i] = int16(binary.LittleEndian.Uint16(data[i*2:]))
 	}
-	return out
+	return dst
 }
 
 // screenstartError turns the common adb failures into what the user can act on.

@@ -86,3 +86,65 @@ func TestFLVReaderRejectsBadHeadersAndTruncation(t *testing.T) {
 		t.Fatalf("unknown tag type error = %v, want a format error", err)
 	}
 }
+
+// NextInto reuses its data buffer across tags: the second tag overwrites the
+// first one's bytes, so the caller must consume each tag before reading the
+// next.
+func TestFLVReaderNextIntoReusesBuffer(t *testing.T) {
+	var stream []byte
+	stream = append(stream, FLVFileHeader(true, true)...)
+	stream = append(stream, FLVAudioTag(0, []byte{1, 2, 3})...)
+	stream = append(stream, FLVAudioTag(23, []byte{4, 5, 6})...)
+	r, err := NewFLVReader(bytes.NewReader(stream))
+	if err != nil {
+		t.Fatalf("NewFLVReader: %v", err)
+	}
+	var tag FLVTag
+	if err := r.NextInto(&tag); err != nil {
+		t.Fatalf("NextInto 1: %v", err)
+	}
+	if tag.Type != FLVTagAudio || tag.Timestamp != 0 || !bytes.Equal(tag.Data, []byte{0xAF, 0x01, 1, 2, 3}) {
+		t.Fatalf("tag 1 = %+v", tag)
+	}
+	first := tag.Data
+	if err := r.NextInto(&tag); err != nil {
+		t.Fatalf("NextInto 2: %v", err)
+	}
+	if tag.Timestamp != 23 || !bytes.Equal(tag.Data, []byte{0xAF, 0x01, 4, 5, 6}) {
+		t.Fatalf("tag 2 = %+v", tag)
+	}
+	if &first[0] != &tag.Data[0] {
+		t.Fatal("NextInto allocated a new buffer for a same-sized tag")
+	}
+	if err := r.NextInto(&tag); !errors.Is(err, io.EOF) {
+		t.Fatalf("NextInto at end: err = %v, want io.EOF", err)
+	}
+}
+
+func BenchmarkFLVReaderNextInto(b *testing.B) {
+	var stream []byte
+	stream = append(stream, FLVFileHeader(true, true)...)
+	payload := make([]byte, 64<<10)
+	for i := 0; i < 30; i++ {
+		payload[0] = byte(i)
+		stream = append(stream, FLVAudioTag(uint32(i), payload)...)
+	}
+	r, err := NewFLVReader(bytes.NewReader(stream))
+	if err != nil {
+		b.Fatal(err)
+	}
+	var tag FLVTag
+	b.SetBytes(int64(len(stream)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i > 0 {
+			r, _ = NewFLVReader(bytes.NewReader(stream))
+		}
+		for {
+			if err := r.NextInto(&tag); err != nil {
+				break
+			}
+		}
+	}
+}

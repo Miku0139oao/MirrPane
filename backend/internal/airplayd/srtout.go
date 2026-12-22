@@ -279,9 +279,11 @@ func (o *srtOutput) relay(w io.Writer, body io.Reader) error {
 	}
 	mux := mpegts.New()
 	var avcC, asc []byte
+	var tag record.FLVTag
 	for {
-		tag, err := r.Next()
-		if err != nil {
+		// NextInto reuses the reader's tag buffer; the tag is consumed before
+		// the next call (the muxer copies what it needs into its own output).
+		if err := r.NextInto(&tag); err != nil {
 			return err
 		}
 		var ts []byte

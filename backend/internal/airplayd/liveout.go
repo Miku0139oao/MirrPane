@@ -254,6 +254,9 @@ const (
 	// liveWriteTimeout bounds one blocked write to a consumer that stopped
 	// reading, so its HTTP handler cannot hang forever.
 	liveWriteTimeout = 15 * time.Second
+	// liveFlushBatch is how many queued tags one HTTP flush may cover before
+	// the handler flushes what it wrote.
+	liveFlushBatch = 64
 )
 
 // liveSubscriber is one connected HTTP consumer. All fields except ch are
@@ -1593,19 +1596,43 @@ func (o *liveOutput) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx := r.Context()
 	for {
+		var tag []byte
+		var open bool
 		select {
 		case <-ctx.Done():
 			return
-		case tag, open := <-sub.ch:
+		case tag, open = <-sub.ch:
 			if !open {
 				return
 			}
-			_ = rc.SetWriteDeadline(time.Now().Add(liveWriteTimeout))
-			if _, err := w.Write(tag); err != nil {
-				return
-			}
-			flusher.Flush()
 		}
+		_ = rc.SetWriteDeadline(time.Now().Add(liveWriteTimeout))
+		if _, err := w.Write(tag); err != nil {
+			return
+		}
+		// Coalesce the tags already queued behind this one before flushing: a
+		// joining consumer's opening burst and a slow consumer's backlog then
+		// cost one flush instead of one per tag, while a live stream with at
+		// most one tag waiting still flushes every tag at once.
+		for drained := 1; drained < liveFlushBatch; drained++ {
+			if ctx.Err() != nil {
+				break
+			}
+			select {
+			case next, ok := <-sub.ch:
+				if !ok {
+					flusher.Flush()
+					return
+				}
+				if _, err := w.Write(next); err != nil {
+					return
+				}
+				continue
+			default:
+			}
+			break
+		}
+		flusher.Flush()
 	}
 }
 
