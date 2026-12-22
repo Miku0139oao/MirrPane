@@ -45,7 +45,7 @@ const (
 
 // The native reader consumes RGBA pixels or, when the producer has them,
 // NV12 planes that the renderer converts on the GPU while sampling.
-// GPU-capable consumers can request a shared DXGI B8G8R8A8_UNORM texture
+// GPU-capable consumers can request a shared DXGI B8G8R8A8_TYPELESS texture
 // handle instead.
 const (
 	FormatRGBA     uint32 = 1
@@ -811,7 +811,7 @@ func (c *Claim) CommitNV12(color yuv.Color) {
 	c.commit(FormatNV12, 0, 0, color)
 }
 
-// CommitGPU publishes a DXGI shared B8G8R8A8_UNORM texture for this slot
+// CommitGPU publishes a DXGI shared B8G8R8A8_TYPELESS texture for this slot
 // without writing CPU pixels into shared memory. It must be called only after
 // GPU rendering into the slot's shared texture has completed.
 func (c *Claim) CommitGPU(sharedHandle uintptr, adapterLUID uint64) {

@@ -252,7 +252,7 @@ func (d *Decoder) CanRenderGPU() bool {
 }
 
 // RenderFrameGPU converts the received D3D11VA NV12 picture on the GPU via
-// ID3D11VideoProcessor into slotIndex's DXGI shared B8G8R8A8_UNORM texture and
+// ID3D11VideoProcessor into slotIndex's DXGI shared B8G8R8A8_TYPELESS texture and
 // waits for GPU completion. slotIndex is a pool slot in 0..gpuSlotCount-1; the
 // two picture rings use separate ranges of GPURingSlots pool slots each. On
 // failure d.frameReady stays true so the caller can fall back to CopyImageTo

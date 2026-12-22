@@ -27,7 +27,15 @@ const gpuSlotCount = 2 * GPURingSlots
 // DXGI / D3D11 constants from dxgiformat.h, dxgicommon.h, d3d11.h.
 const (
 	dxgiFormatB8G8R8A8Unorm uint32 = 87
-	dxgiFormatNV12          uint32 = 103
+	// The shared OBS surfaces are created TYPELESS so OBS's
+	// gs_texture_open_shared maps them to GS_BGRA rather than GS_BGRA_UNORM:
+	// only GS_BGRA gets a real sRGB shader resource view, which the plugin's
+	// gs_effect_set_texture_srgb needs to linearise the sRGB-encoded picture
+	// before the sRGB framebuffer encodes it again. With the typed UNORM
+	// format OBS falls back to the plain UNORM view and the picture is
+	// encoded twice (washed out).
+	dxgiFormatB8G8R8A8Typeless uint32 = 90
+	dxgiFormatNV12             uint32 = 103
 
 	dxgiColorSpaceRGBFullG22NoneP709      uint32 = 0
 	dxgiColorSpaceRGBFullG22NoneP2020     uint32 = 17
@@ -81,11 +89,12 @@ const (
 	vtblTexture2DGetDesc     = 10
 
 	// ID3D11Device
-	vtblDeviceCreateTexture2D     = 5
-	vtblDeviceCreateQuery         = 24
-	vtblDeviceOpenSharedResource  = 28
-	vtblDeviceGetRemovedReason    = 39
-	vtblDeviceGetImmediateContext = 40
+	vtblDeviceCreateTexture2D          = 5
+	vtblDeviceCreateShaderResourceView = 7
+	vtblDeviceCreateQuery              = 24
+	vtblDeviceOpenSharedResource       = 28
+	vtblDeviceGetRemovedReason         = 39
+	vtblDeviceGetImmediateContext      = 40
 
 	// ID3D11Device5 (inherits ID3D11Device4)
 	vtblDevice5CreateFence = 68
@@ -338,7 +347,9 @@ func hresultErr(op string, hr uintptr) error {
 	return fmt.Errorf("decode: d3d11 %s failed (HRESULT 0x%08x)", op, uint32(hr))
 }
 
-// GPUSurface describes a rendered DXGI shared B8G8R8A8_UNORM slot surface.
+// GPUSurface describes a rendered DXGI shared B8G8R8A8_TYPELESS slot surface.
+// OBS opens it with gs_texture_open_shared, which maps the TYPELESS format to
+// GS_BGRA and samples it through an sRGB view.
 type GPUSurface struct {
 	SharedHandle uintptr
 	AdapterLUID  uint64
@@ -399,6 +410,14 @@ type d3d11Pool struct {
 	staging  *comObject
 	stagingW uint32
 	stagingH uint32
+
+	// vpTarget is the typed B8G8R8A8_UNORM texture the VideoProcessor renders
+	// into before the result is copied into the TYPELESS shared slot texture:
+	// the VideoProcessor rejects TYPELESS outputs, while OBS needs a TYPELESS
+	// shared texture to sample it through an sRGB view.
+	vpTarget  *comObject
+	vpTargetW uint32
+	vpTargetH uint32
 }
 
 func newD3D11Pool() *d3d11Pool {
@@ -671,7 +690,7 @@ func (p *d3d11Pool) newSharedSurface(outW, outH uint32) (d3d11SlotSurface, error
 		Height:      outH,
 		MipLevels:   1,
 		ArraySize:   1,
-		Format:      dxgiFormatB8G8R8A8Unorm,
+		Format:      dxgiFormatB8G8R8A8Typeless,
 		SampleCount: 1,
 		Usage:       d3d11UsageDefault,
 		BindFlags:   d3d11BindRenderTarget | d3d11BindShaderResource,
@@ -705,6 +724,44 @@ func (p *d3d11Pool) newSharedSurface(outW, outH uint32) (d3d11SlotSurface, error
 		return d3d11SlotSurface{}, hresultErr("IDXGIResource::GetSharedHandle", r1)
 	}
 	return d3d11SlotSurface{tex: tex, device: p.device, sharedHandle: handle, width: outW, height: outH}, nil
+}
+
+// vpTargetFor returns the pool's typed render target for the VideoProcessor
+// output, creating it when the size changes. It belongs to the pool's current
+// device and is released by closeDevice.
+func (p *d3d11Pool) vpTargetFor(w, h uint32) (*comObject, error) {
+	if p.vpTarget != nil && p.vpTargetW == w && p.vpTargetH == h {
+		return p.vpTarget, nil
+	}
+	if p.vpTarget != nil {
+		p.vpTarget.release()
+		p.vpTarget = nil
+	}
+	desc := d3d11Texture2DDesc{
+		Width:       w,
+		Height:      h,
+		MipLevels:   1,
+		ArraySize:   1,
+		Format:      dxgiFormatB8G8R8A8Unorm,
+		SampleCount: 1,
+		Usage:       d3d11UsageDefault,
+		BindFlags:   d3d11BindRenderTarget,
+	}
+	var tex *comObject
+	r1, _, _ := syscall.SyscallN(
+		p.device.method(vtblDeviceCreateTexture2D),
+		uintptr(unsafe.Pointer(p.device)),
+		uintptr(unsafe.Pointer(&desc)),
+		0,
+		uintptr(unsafe.Pointer(&tex)),
+	)
+	if hrFailed(r1) || tex == nil {
+		return nil, hresultErr("CreateTexture2D(VideoProcessor target)", r1)
+	}
+	p.vpTarget = tex
+	p.vpTargetW = w
+	p.vpTargetH = h
+	return tex, nil
 }
 
 func (p *d3d11Pool) configureVideoProcessor(pic d3d11Picture) error {
@@ -977,6 +1034,14 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc, 
 	if err := p.configureVideoProcessor(pic); err != nil {
 		return err
 	}
+	// target is the TYPELESS shared slot texture, which the VideoProcessor
+	// cannot render into: convert into the typed target and copy the result
+	// across. Both stay on the pool's device, and the copy is ordered before
+	// the completion marker signalled below.
+	vpTarget, err := p.vpTargetFor(outW, outH)
+	if err != nil {
+		return err
+	}
 
 	ivDesc := d3d11VideoProcessorInputViewDesc{
 		FourCC:        0,
@@ -1003,7 +1068,7 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc, 
 	r1, _, _ = syscall.SyscallN(
 		p.videoDevice.method(vtblVideoDeviceCreateVideoProcessorOutputView),
 		uintptr(unsafe.Pointer(p.videoDevice)),
-		uintptr(unsafe.Pointer(target)),
+		uintptr(unsafe.Pointer(vpTarget)),
 		uintptr(unsafe.Pointer(p.vpEnum)),
 		uintptr(unsafe.Pointer(&ovDesc)),
 		uintptr(unsafe.Pointer(&outView)),
@@ -1030,6 +1095,13 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc, 
 	if hrFailed(r1) {
 		return hresultErr("VideoProcessorBlt", r1)
 	}
+
+	_, _, _ = syscall.SyscallN(
+		p.context.method(vtblContextCopyResource),
+		uintptr(unsafe.Pointer(p.context)),
+		uintptr(unsafe.Pointer(target)),
+		uintptr(unsafe.Pointer(vpTarget)),
+	)
 
 	// Mark completion with the fence when D3D11.4 is available (the wait is a
 	// single event wait), otherwise with the event query GetData polls.
@@ -1478,6 +1550,12 @@ func (p *d3d11Pool) closeDevice() {
 	}
 	p.stagingW = 0
 	p.stagingH = 0
+	if p.vpTarget != nil {
+		p.vpTarget.release()
+		p.vpTarget = nil
+	}
+	p.vpTargetW = 0
+	p.vpTargetH = 0
 	if p.vp != nil {
 		p.vp.release()
 		p.vp = nil

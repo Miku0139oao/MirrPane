@@ -201,11 +201,39 @@ func TestDecoderD3D11ZeroCopyAndCrossDeviceImport(t *testing.T) {
 			uintptr(unsafe.Pointer(importedTex)),
 			uintptr(unsafe.Pointer(&importedDesc)),
 		)
-		if importedDesc.Width != 320 || importedDesc.Height != 240 || importedDesc.Format != dxgiFormatB8G8R8A8Unorm {
+		if importedDesc.Width != 320 || importedDesc.Height != 240 || importedDesc.Format != dxgiFormatB8G8R8A8Typeless {
 			importedTex.release()
 			t.Fatalf("imported desc = %dx%d fmt=%d, want 320x240 fmt=%d",
-				importedDesc.Width, importedDesc.Height, importedDesc.Format, dxgiFormatB8G8R8A8Unorm)
+				importedDesc.Width, importedDesc.Height, importedDesc.Format, dxgiFormatB8G8R8A8Typeless)
 		}
+		// The OBS plugin opens this handle with gs_texture_open_shared and
+		// samples it through gs_effect_set_texture_srgb. OBS only builds the
+		// sRGB shader resource view when the DXGI format maps to GS_BGRA, which
+		// needs the TYPELESS format; a typed UNORM texture gives the plugin a
+		// plain view and the picture is gamma-encoded twice (washed out).
+		const (
+			formatB8G8R8A8UnormSRGB = 91
+			srvDimensionTexture2D   = 4
+		)
+		srgbViewDesc := struct {
+			Format          uint32
+			ViewDimension   uint32
+			MostDetailedMip uint32
+			MipLevels       uint32
+		}{Format: formatB8G8R8A8UnormSRGB, ViewDimension: srvDimensionTexture2D, MipLevels: 0xffffffff}
+		var srgbView *comObject
+		r1, _, _ := syscall.SyscallN(
+			consumerDev.method(vtblDeviceCreateShaderResourceView),
+			uintptr(unsafe.Pointer(consumerDev)),
+			uintptr(unsafe.Pointer(importedTex)),
+			uintptr(unsafe.Pointer(&srgbViewDesc)),
+			uintptr(unsafe.Pointer(&srgbView)),
+		)
+		if hrFailed(r1) || srgbView == nil {
+			importedTex.release()
+			t.Fatalf("consumer CreateShaderResourceView(B8G8R8A8_UNORM_SRGB) on the shared texture failed: 0x%08x", uint32(r1))
+		}
+		srgbView.release()
 
 		// Verify cross-device pixel contents on the first rendered frame and compare
 		// both ReadbackSlotGPU and CPU software sws_scale output.
