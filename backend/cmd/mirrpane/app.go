@@ -2866,7 +2866,10 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		case ui.InputPointerMove:
 			if a.androidPointer {
 				a.androidPointerEvent(ev, c)
-				return true
+				// mygo delivers moves to the press taker regardless of the
+				// return value; returning true would rebuild the whole view
+				// for every move during an Android drag.
+				return false
 			}
 		case ui.InputScroll:
 			a.androidScrollEvent(ev, c)
