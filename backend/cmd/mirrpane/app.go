@@ -32,8 +32,11 @@ type mirrpaneApp struct {
 	frameSrc     FrameSource
 	bitmap       *ui.Bitmap
 	videoPicture image.Image // the frame currently held for display
-	videoSharp   bool
-	theme        *ui.Theme
+	// colorBuf holds the display-adjusted copy of the current picture while
+	// brightness, contrast or saturation is off its default (coloradjust.go).
+	colorBuf   []byte
+	videoSharp bool
+	theme      *ui.Theme
 	// darkMode is the resolved appearance the palette and theme currently
 	// follow (mygo.Theme.IsDark, or the 外觀 setting in demo builds).
 	darkMode bool

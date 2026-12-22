@@ -5,30 +5,7 @@ import (
 	"math"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/shader"
 )
-
-// videoColorEffect mixes saturation using Rec.709 luma weights, adjusts
-// contrast around mid grey, then adds brightness.
-var videoColorEffect = shader.MustCompile(`package main
-
-var Brightness float
-var Contrast float
-var Saturation float
-
-func ColorEffect(pos vec2, color vec4) vec4 {
-	if color.a <= 0 {
-		return color
-	}
-	c := color.rgb / color.a
-	l := c.r*0.2126 + c.g*0.7152 + c.b*0.0722
-	s := vec3(l) + (c-vec3(l))*Saturation
-	s = (s-vec3(0.5))*Contrast + vec3(0.5) + vec3(Brightness)
-	lo := max(s, vec3(0))
-	hi := min(lo, vec3(1))
-	return vec4(hi*color.a, color.a)
-}
-`)
 
 func min32(a, b float32) float32 {
 	if a < b {
@@ -81,9 +58,19 @@ func opaqueBlank() *image.RGBA {
 // on the UI thread. The pump adopts a picture and presents it in the same
 // callback, so the bitmap points at the slot the frame source still holds;
 // nothing can paint in between to read it half-adopted.
+//
+// Brightness, contrast and saturation are applied here, on the CPU, into a
+// scratch buffer that the next frame overwrites just before the next update:
+// only when a slider is off its default, so the default path stays zero-copy.
+// The transform lives in coloradjust.go.
 func (a *mirrpaneApp) presentVideoFrame(img *image.RGBA) {
 	if img == nil || a.bitmap == nil {
 		return
+	}
+	if !a.prefs.IsColorDefault() {
+		img = a.adjustVideoColor(img)
+	} else {
+		a.colorBuf = nil
 	}
 	a.videoPicture = img
 	if a.applySamplingMode() {
@@ -134,6 +121,7 @@ func (a *mirrpaneApp) applySamplingMode() bool {
 // unmapped, and stops a later sampling switch from reviving the last frame.
 func (a *mirrpaneApp) clearVideoPicture() {
 	a.videoPicture = nil
+	a.colorBuf = nil
 	a.bitmap = ui.NewBitmap(opaqueBlank())
 	a.videoSharp = false
 }
@@ -154,13 +142,6 @@ func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) ui.Element {
 		a.applySamplingMode()
 		a.paintVideoBitmap(p, r)
 	})
-	if !a.prefs.IsColorDefault() {
-		surf.Effect(videoColorEffect.Effect(shader.Options{Uniforms: map[string]any{
-			"Brightness": a.prefs.Brightness,
-			"Contrast":   a.prefs.Contrast,
-			"Saturation": a.prefs.Saturation,
-		}}))
-	}
 	return surf
 }
 
