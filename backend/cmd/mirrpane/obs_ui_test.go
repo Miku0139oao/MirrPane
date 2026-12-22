@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -117,7 +118,16 @@ func hasExactText(view *ui.Tester, want string) bool {
 
 func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 	const obsURL = "http://127.0.0.1:47821/live.flv"
-	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。"
+	const (
+		pluginHint      = "推薦新增「鏡屏 MirrPane（低延遲）」來源；安裝或更新前請先關閉 OBS。"
+		cleanDetail     = "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。"
+		cleanSystemHint = "可於「系統」分頁的「OBS 純畫面視窗」開啟。"
+		pluginDetail    = "在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼、與 OBS 同一張顯卡且鏡屏視窗沒有顯示畫面（最小化或隱藏）時走 GPU 零複製，鏡屏視窗同時顯示畫面時改以 CPU 複製同時供應兩邊。"
+		pluginPortable  = "安裝或更新前請先關閉 OBS；免安裝版 OBS 請改把 DLL 放進 obs-plugins\\64bit。"
+		flvSteps        = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。"
+		flvLatency      = "「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。"
+		flvKeyframes    = "AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。"
+	)
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
@@ -161,7 +171,7 @@ func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 		t.Fatalf("nil state still offered 複製網址: %v", view.Texts())
 	}
 
-	// obsUrl present, obsClients = 0: URL, waiting status, copy button, instructions.
+	// obsUrl present, obsClients = 0: URL, waiting status, copy button, plugin tooltip and expandable guide.
 	waiting := guardWaitingState()
 	waiting.ObsURL = obsURL
 	waiting.ObsClients = 0
@@ -170,8 +180,66 @@ func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 	if !view.HasText(obsURL) || !view.HasText("等待 OBS 連線") {
 		t.Fatalf("obsUrl waiting state missing URL or status: %v", view.Texts())
 	}
-	if !view.HasText(instructions) {
-		t.Fatalf("OBS setup instructions missing: %v", view.Texts())
+	if view.HasText(pluginHint) {
+		t.Fatalf("OBS plugin hint should live in tooltip, not clutter the card: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "開啟純畫面視窗"); ok {
+		t.Fatalf("duplicate clean window button should not appear on Recording & OBS tab: %v", view.Texts())
+	}
+	foundPluginTip := false
+	for _, info := range view.AccessAll() {
+		if info.Description == pluginHint {
+			foundPluginTip = true
+			break
+		}
+	}
+	if !foundPluginTip {
+		t.Fatalf("OBS plugin tooltip description missing: %q", pluginHint)
+	}
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "OBS 設定說明"); !ok || disc.Expanded {
+		t.Fatalf("OBS 設定說明 disclosure should start collapsed: ok=%v info=%+v", ok, disc)
+	} else if disc.Bounds.H < 28 {
+		t.Fatalf("OBS 設定說明 disclosure hit target too small: %+v", disc.Bounds)
+	}
+	if view.HasText(flvSteps) || view.HasText(pluginDetail) {
+		t.Fatalf("long OBS instructions should stay collapsed initially: %v", view.Texts())
+	}
+	if err := view.Click("OBS 設定說明"); err != nil {
+		t.Fatalf("expanding OBS 設定說明: %v", err)
+	}
+	view.Advance(250 * time.Millisecond)
+	view.Frame()
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "OBS 設定說明"); !ok || !disc.Expanded {
+		t.Fatalf("OBS 設定說明 disclosure did not expand: ok=%v info=%+v", ok, disc)
+	}
+	for _, want := range []string{pluginDetail, pluginPortable, flvSteps, flvLatency, flvKeyframes, cleanDetail, cleanSystemHint} {
+		if !view.HasText(want) {
+			t.Fatalf("expanded OBS setup instructions missing %q: %v", want, view.Texts())
+		}
+	}
+	// Keyboard toggle (Space / Enter) collapses and re-expands the focused disclosure.
+	view.Key(0, ui.KeySpace)
+	view.Advance(250 * time.Millisecond)
+	view.Frame()
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "OBS 設定說明"); !ok || disc.Expanded {
+		t.Fatalf("OBS 設定說明 disclosure did not collapse via Space: ok=%v info=%+v", ok, disc)
+	}
+	if view.HasText(flvSteps) || view.HasText(pluginDetail) {
+		t.Fatalf("long OBS instructions stayed visible after collapsing: %v", view.Texts())
+	}
+	view.Key(0, ui.KeyEnter)
+	view.Advance(250 * time.Millisecond)
+	view.Frame()
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "OBS 設定說明"); !ok || !disc.Expanded {
+		t.Fatalf("OBS 設定說明 disclosure did not expand via Enter: ok=%v info=%+v", ok, disc)
+	}
+	if err := view.Click("OBS 設定說明"); err != nil {
+		t.Fatalf("collapsing OBS 設定說明: %v", err)
+	}
+	view.Advance(250 * time.Millisecond)
+	view.Frame()
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "OBS 設定說明"); !ok || disc.Expanded {
+		t.Fatalf("OBS 設定說明 disclosure did not collapse: ok=%v info=%+v", ok, disc)
 	}
 	if btn, ok := view.AccessByRole(ui.RoleButton, "複製網址"); !ok || btn.Bounds.H < 28 {
 		t.Fatalf("複製網址 button missing or clipped: ok=%v bounds=%+v", ok, btn.Bounds)

@@ -50,6 +50,20 @@ func TestSRTSettingsTogglesThroughSidecar(t *testing.T) {
 	if !view.HasText("SRT 輸出") || !view.HasText("SRT 輸出未啟用") {
 		t.Fatalf("recording tab lost the SRT card: %v", view.Texts())
 	}
+	if !view.HasText("UDP 47822・未加密，請僅在可信任區網開啟") {
+		t.Fatalf("SRT row lost concise description: %v", view.Texts())
+	}
+	const srtDetail = "以 MPEG-TS 透過 SRT 監聽（UDP 47822），OBS、VLC 等播放器可用 srt:// 網址連線。監聽所有網路介面且未加密，請只在可信任的區域網路開啟。"
+	foundSRTTip := false
+	for _, info := range view.AccessAll() {
+		if info.Description == srtDetail {
+			foundSRTTip = true
+			break
+		}
+	}
+	if !foundSRTTip {
+		t.Fatalf("SRT row lost full warning tooltip: %q", srtDetail)
+	}
 	// The card sits below the recording and OBS cards; scroll it into view.
 	view.Scroll(900, 400, 0, 1000)
 	view.Frame()

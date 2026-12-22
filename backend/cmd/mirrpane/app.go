@@ -155,6 +155,9 @@ type mirrpaneApp struct {
 	// It holds the default template text while the preference is empty and is
 	// committed to the preference as it is edited.
 	recordNameDraft string
+	// Expandable reference panels inside the 錄影與 OBS settings tab.
+	recNameHelpOpen bool
+	obsHelpOpen     bool
 
 	// Popover menus of the live bar and idle chrome.
 	displayMenuOpen bool
@@ -5243,220 +5246,311 @@ func (a *mirrpaneApp) buildSettingsSystem(c *ui.Context) {
 	})
 }
 
+// settingsDisclosure renders a compact, keyboard-accessible disclosure row
+// (built on ui.CollapsibleBase) with a recessed reference panel below it.
+func settingsDisclosure(c *ui.Context, key any, label string, open *bool, build func()) {
+	ui.Column(c).FillWidth().Children(func() {
+		p := ui.CollapsibleBase(c.Key(key), open)
+		tr := p.Trigger.AlignSelf(ui.Start).AlignItems(ui.Center).
+			MinHeight(28).Padding(4, 10, 4, 6).Gap(6).
+			Radius(radiusControl).Label(label)
+		h := progress(tr, "hover", tr.Hovered(), fadeMotion)
+		fg := colMuted.Mix(colInk, h)
+		tr.Background(colInk.Alpha(colHoverA * h)).TextColor(fg)
+		if tr.Pressed() {
+			tr.Background(colSurfacePr)
+		}
+		tr.Children(func() {
+			ui.Icon(c, icons.chevron).Width(13).Height(13).
+				TextColor(colFaint.Mix(colInk, h)).
+				Rotate((p.Progress() - 1) * 90)
+			ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(fg).SingleLine()
+		})
+		if panel := p.Panel(func() {
+			well(c).FillWidth().Padding(14, 16).Gap(10).Children(build)
+		}); panel.Valid() {
+			panel.FillWidth().Padding(6, 0, 0, 0)
+		}
+	})
+}
+
+// settingLabelWithHelp renders a setting title with a subtle ⓘ icon carrying
+// the full explanation as a tooltip.
+func settingLabelWithHelp(c *ui.Context, label, detail string) ui.Element {
+	return ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+		ui.Text(c, label).FontSize(13.5).FontWeight(500).TextColor(colInk).Tooltip(detail)
+		ui.Icon(c, icons.help).Width(13).Height(13).TextColor(colFaint).Tooltip(detail)
+	})
+}
+
 // buildSettingsRecording is the 錄影與 OBS tab: the recording format, quality
 // and folder, then the local FLV stream OBS connects to. Everything here is
 // an instant preference, saved as it changes.
 func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
-	settingsCard(c, func() {
-		sectionLabel(c, "錄影")
-		formatIdx := indexOf(allowedRecordFormats, a.prefs.RecordFormat)
-		if segmentedField(c, "set-rec-format", "格式", "MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM（Windows 內建播放器不支援，請用 VLC／MPV）",
-			&formatIdx, "MP4", "MKV") {
-			next := a.prefs
-			next.RecordFormat = allowedRecordFormats[formatIdx]
-			a.savePrefs(next)
-		}
-		qualityIdx := indexOf(allowedRecordQualities, a.prefs.RecordQuality)
-		if segmentedField(c, "set-rec-quality", "品質",
-			"僅影響重編碼（AirPlay 中途開始）的 H.264 品質；Android 與串流前直通錄影保留原始位元流",
-			&qualityIdx, "高", "標準", "精簡") {
-			next := a.prefs
-			next.RecordQuality = allowedRecordQualities[qualityIdx]
-			a.savePrefs(next)
-		}
-		settingRow(c, "檔名",
-			"可用參數：{date}、{time}、{datetime}、{source}、{format}；可加格式，如 {date:yyyy-MM-dd}、{time:HH.mm.ss}（yyyy、yy、MM、dd、HH、mm、ss）；{{ 與 }} 代表大括號本身。",
-			func(d ui.Element) {
-				ui.Column(c).Width(236).Gap(4).Children(func() {
-					describe(ui.TextInput(c.Key("set-rec-name"), &a.recordNameDraft).
-						Font(fontMono).FontSize(12.5).FillWidth().Label("錄影檔名範本").
-						OnChange(func() {
-							next := a.prefs
-							next.RecordNameTemplate = a.recordNameDraft
-							a.savePrefs(next)
-						}), d)
-					ui.Text(c, "預覽："+a.recordingNamePreview()).FontSize(12).TextColor(colFaint).SingleLine().TruncateMiddle()
+	ui.Column(c).FillWidth().Gap(12).Children(func() {
+		settingsCard(c, func() {
+			sectionLabel(c, "錄影")
+			formatIdx := indexOf(allowedRecordFormats, a.prefs.RecordFormat)
+			const formatDesc = "MP4 通用・MKV 無損音訊"
+			const formatDetail = "MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM（Windows 內建播放器不支援，請用 VLC／MPV）"
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
+				var descEl ui.Element
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					settingLabelWithHelp(c, "格式", formatDetail)
+					descEl = ui.Text(c, formatDesc).FontSize(12.5).TextColor(colMuted).SingleLine().Tooltip(formatDetail)
+				})
+				if describe(segmentedControl(c, "set-rec-format", &formatIdx, "MP4", "MKV").Label("格式"), descEl).Changed() {
+					next := a.prefs
+					next.RecordFormat = allowedRecordFormats[formatIdx]
+					a.savePrefs(next)
+				}
+			})
+			qualityIdx := indexOf(allowedRecordQualities, a.prefs.RecordQuality)
+			const qualityDetail = "僅影響重編碼（AirPlay 中途開始）的 H.264 品質；Android 與串流前直通錄影保留原始位元流"
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
+				settingLabelWithHelp(c, "品質", qualityDetail)
+				ui.Spacer(c)
+				if segmentedControl(c, "set-rec-quality", &qualityIdx, "高", "標準", "精簡").
+					Label("品質").Description(qualityDetail).Changed() {
+					next := a.prefs
+					next.RecordQuality = allowedRecordQualities[qualityIdx]
+					a.savePrefs(next)
+				}
+			})
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				settingRow(c, "檔名",
+					"支援 {date}、{time}、{source} 等參數",
+					func(d ui.Element) {
+						ui.Column(c).Width(236).Gap(4).Children(func() {
+							describe(ui.TextInput(c.Key("set-rec-name"), &a.recordNameDraft).
+								Font(fontMono).FontSize(12.5).FillWidth().Label("錄影檔名範本").
+								OnChange(func() {
+									next := a.prefs
+									next.RecordNameTemplate = a.recordNameDraft
+									a.savePrefs(next)
+								}), d)
+							ui.Text(c, "預覽："+a.recordingNamePreview()).FontSize(12).TextColor(colFaint).SingleLine().TruncateMiddle()
+						})
+					})
+				settingsDisclosure(c, "set-rec-name-help", "檔名參數說明", &a.recNameHelpOpen, func() {
+					paramRow := func(label, desc string) {
+						ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(12).Children(func() {
+							ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(colInk).LineHeight(1.5).Width(60).Shrink(0)
+							ui.Text(c, desc).FontSize(12).TextColor(colMuted).LineHeight(1.5).Grow(1)
+						})
+					}
+					paramRow("可用參數", "{date}、{time}、{datetime}、{source}、{format}")
+					paramRow("自訂格式", "可加格式，如 {date:yyyy-MM-dd}、{time:HH.mm.ss}（yyyy、yy、MM、dd、HH、mm、ss）")
+					paramRow("大括號", "{{ 與 }} 代表大括號本身")
 				})
 			})
-		settingRowPath(c, "儲存位置", a.recordingsDirLabel(), func(ui.Element) {
-			ui.Row(c).Gap(8).Children(func() {
-				if a.prefs.RecordDir != "" {
-					if softButton(c, "set-rec-default", nil, "恢復預設", false, func() {
-						next := a.prefs
-						next.RecordDir = ""
-						a.savePrefs(next)
+			settingRowPath(c, "儲存位置", a.recordingsDirLabel(), func(ui.Element) {
+				ui.Row(c).Gap(8).Children(func() {
+					if a.prefs.RecordDir != "" {
+						if softButton(c, "set-rec-default", nil, "恢復預設", false, func() {
+							next := a.prefs
+							next.RecordDir = ""
+							a.savePrefs(next)
+						}) {
+						}
+					}
+					if softButton(c, "set-rec-open", icons.folder, "開啟", false, a.openRecordings) {
+					}
+					if softButton(c, "set-rec-choose", nil, "變更…", false, a.chooseRecordingsDir) {
+					}
+				})
+			})
+		}).Padding(14, 18).Gap(12)
+
+		settingsCard(c, func() {
+			obsURL, obsClients, obsPlugin := "", 0, false
+			mirroring := a.snap.Phase == PhaseLive
+			if st := a.snap.State; st != nil {
+				obsURL = st.ObsURL
+				obsClients = st.ObsClients
+				obsPlugin = st.ObsPlugin
+				mirroring = mirroring || st.Status == "live"
+			}
+			obsStatus, obsDot, obsTextCol := "OBS 輸出未啟動", colFaint, colMuted
+			obsNote := "本機 FLV 串流監聽未啟動，請查看接收器日誌或重啟接收器。"
+			switch {
+			case a.snap.State == nil && a.snap.Phase == PhaseBooting:
+				obsStatus, obsNote = "接收器啟動中…", ""
+			case a.snap.State == nil:
+				obsStatus, obsNote = "接收器未啟動", "接收器就緒後會顯示 OBS 輸出網址。"
+			case obsPlugin && mirroring:
+				// The plugin path is the low-latency one; report it over the FLV
+				// status when both are connected.
+				obsDot, obsTextCol = colOK, colOK
+				obsStatus = "OBS 外掛已連線"
+			case obsPlugin:
+				obsDot, obsTextCol = colWarn, colMuted
+				obsStatus = "OBS 外掛已連線・等待鏡像"
+			case obsURL == "":
+				// Receiver is running but the listener could not start.
+			case obsClients > 0 && mirroring:
+				obsDot, obsTextCol = colOK, colOK
+				if obsClients == 1 {
+					obsStatus = "OBS 已連線"
+				} else {
+					obsStatus = fmt.Sprintf("OBS 已連線（%d）", obsClients)
+				}
+			case obsClients > 0:
+				// OBS connected while nothing is mirrored: the stream is idle.
+				obsDot, obsTextCol = colWarn, colMuted
+				if obsClients == 1 {
+					obsStatus = "OBS 已連線・等待鏡像"
+				} else {
+					obsStatus = fmt.Sprintf("OBS 已連線（%d）・等待鏡像", obsClients)
+				}
+			default:
+				obsStatus, obsDot, obsTextCol = "等待 OBS 連線", colMuted, colMuted
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				sectionLabel(c, "OBS 輸出")
+				ui.Spacer(c)
+				statusDot(c, obsDot, 6)
+				ui.Text(c, obsStatus).FontSize(12.5).TextColor(obsTextCol).SingleLine()
+			})
+			if obsURL != "" {
+				well(c).Row().FillWidth().MinHeight(40).Padding(4, 6, 4, 10).AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Text(c, obsURL).Font(fontMono).FontSize(13).TextColor(colInk).
+						FontFeatures("tnum").Grow(1).SingleLine().TruncateMiddle().Selectable().Tooltip(obsURL)
+					softButton(c, "obs-copy-url", icons.copy, "複製網址", false, func() {
+						c.WriteClipboard(obsURL)
+						c.Toast("已複製 " + obsURL)
+					})
+				})
+			} else if obsNote != "" {
+				ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
+			}
+			pluginStatus, pluginCol, pluginButton := "未安裝", colMuted, "安裝 OBS 外掛"
+			switch a.obsPluginStatus() {
+			case obsPluginInstalled:
+				pluginStatus, pluginCol, pluginButton = "已安裝", colOK, "重新安裝"
+			case obsPluginOutdated:
+				pluginStatus, pluginCol, pluginButton = "有新版可更新", colWarn, "更新外掛"
+			case obsPluginBundledMissing:
+				pluginStatus, pluginCol, pluginButton = "此建置未隨附外掛檔", colFaint, ""
+			}
+			const pluginHint = "推薦新增「鏡屏 MirrPane（低延遲）」來源；安裝或更新前請先關閉 OBS。"
+			well(c).Row().FillWidth().MinHeight(40).Padding(4, 6, 4, 10).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
+					ui.Text(c, "OBS 外掛（低延遲）").FontSize(13).TextColor(colInk).Tooltip(pluginHint)
+					ui.Icon(c, icons.help).Width(13).Height(13).TextColor(colFaint).Tooltip(pluginHint)
+				})
+				statusDot(c, pluginCol, 6)
+				ui.Text(c, pluginStatus).FontSize(12.5).TextColor(pluginCol).SingleLine()
+				ui.Spacer(c)
+				if pluginButton != "" {
+					if softButton(c, "obs-plugin-install", nil, pluginButton, false, func() {
+						if err := installOBSPlugin(a.obsPluginBundledPath()); err != nil {
+							c.Toast("OBS 外掛安裝失敗：" + err.Error())
+							return
+						}
+						a.invalidateOBSPluginStatus()
+						c.Toast("已安裝 OBS 外掛，重新啟動 OBS 後在來源新增「鏡屏 MirrPane（低延遲）」")
 					}) {
 					}
 				}
-				if softButton(c, "set-rec-open", icons.folder, "開啟", false, a.openRecordings) {
-				}
-				if softButton(c, "set-rec-choose", nil, "變更…", false, a.chooseRecordingsDir) {
-				}
 			})
-		})
-	})
-
-	settingsCard(c, func() {
-		obsURL, obsClients, obsPlugin := "", 0, false
-		mirroring := a.snap.Phase == PhaseLive
-		if st := a.snap.State; st != nil {
-			obsURL = st.ObsURL
-			obsClients = st.ObsClients
-			obsPlugin = st.ObsPlugin
-			mirroring = mirroring || st.Status == "live"
-		}
-		obsStatus, obsDot, obsTextCol := "OBS 輸出未啟動", colFaint, colMuted
-		obsNote := "本機 FLV 串流監聽未啟動，請查看接收器日誌或重啟接收器。"
-		switch {
-		case a.snap.State == nil && a.snap.Phase == PhaseBooting:
-			obsStatus, obsNote = "接收器啟動中…", ""
-		case a.snap.State == nil:
-			obsStatus, obsNote = "接收器未啟動", "接收器就緒後會顯示 OBS 輸出網址。"
-		case obsPlugin && mirroring:
-			// The plugin path is the low-latency one; report it over the FLV
-			// status when both are connected.
-			obsDot, obsTextCol = colOK, colOK
-			obsStatus = "OBS 外掛已連線"
-		case obsPlugin:
-			obsDot, obsTextCol = colWarn, colMuted
-			obsStatus = "OBS 外掛已連線・等待鏡像"
-		case obsURL == "":
-			// Receiver is running but the listener could not start.
-		case obsClients > 0 && mirroring:
-			obsDot, obsTextCol = colOK, colOK
-			if obsClients == 1 {
-				obsStatus = "OBS 已連線"
-			} else {
-				obsStatus = fmt.Sprintf("OBS 已連線（%d）", obsClients)
-			}
-		case obsClients > 0:
-			// OBS connected while nothing is mirrored: the stream is idle.
-			obsDot, obsTextCol = colWarn, colMuted
-			if obsClients == 1 {
-				obsStatus = "OBS 已連線・等待鏡像"
-			} else {
-				obsStatus = fmt.Sprintf("OBS 已連線（%d）・等待鏡像", obsClients)
-			}
-		default:
-			obsStatus, obsDot, obsTextCol = "等待 OBS 連線", colMuted, colMuted
-		}
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			sectionLabel(c, "OBS 輸出")
-			ui.Spacer(c)
-			statusDot(c, obsDot, 6)
-			ui.Text(c, obsStatus).FontSize(12.5).TextColor(obsTextCol).SingleLine()
-		})
-		if obsURL != "" {
-			well(c).Row().FillWidth().Padding(4, 6, 4, 8).AlignItems(ui.Center).Gap(10).Children(func() {
-				ui.Text(c, obsURL).Font(fontMono).FontSize(13).TextColor(colInk).
-					FontFeatures("tnum").Grow(1).SingleLine().TruncateMiddle().Selectable().Tooltip(obsURL)
-				softButton(c, "obs-copy-url", icons.copy, "複製網址", false, func() {
-					c.WriteClipboard(obsURL)
-					c.Toast("已複製 " + obsURL)
-				})
-			})
-		} else if obsNote != "" {
-			ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
-		}
-		pluginStatus, pluginCol, pluginButton := "未安裝", colMuted, "安裝 OBS 外掛"
-		switch a.obsPluginStatus() {
-		case obsPluginInstalled:
-			pluginStatus, pluginCol, pluginButton = "已安裝", colOK, "重新安裝"
-		case obsPluginOutdated:
-			pluginStatus, pluginCol, pluginButton = "有新版可更新", colWarn, "更新外掛"
-		case obsPluginBundledMissing:
-			pluginStatus, pluginCol, pluginButton = "此建置未隨附外掛檔", colFaint, ""
-		}
-		well(c).Row().FillWidth().Padding(4, 6, 4, 8).AlignItems(ui.Center).Gap(10).Children(func() {
-			ui.Text(c, "OBS 外掛（低延遲）").FontSize(13).TextColor(colInk)
-			statusDot(c, pluginCol, 6)
-			ui.Text(c, pluginStatus).FontSize(12.5).TextColor(pluginCol).SingleLine()
-			ui.Spacer(c)
-			if pluginButton != "" {
-				if softButton(c, "obs-plugin-install", nil, pluginButton, false, func() {
-					if err := installOBSPlugin(a.obsPluginBundledPath()); err != nil {
-						c.Toast("OBS 外掛安裝失敗：" + err.Error())
-						return
+			const cleanWindowDetail = "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。"
+			settingsDisclosure(c, "obs-help", "OBS 設定說明", &a.obsHelpOpen, func() {
+				groupIdx := 0
+				helpGroup := func(title string, lines ...string) {
+					if groupIdx > 0 {
+						ui.Box(c).FillWidth().Height(1).Background(colHairline)
 					}
-					a.invalidateOBSPluginStatus()
-					c.Toast("已安裝 OBS 外掛，重新啟動 OBS 後在來源新增「鏡屏 MirrPane（低延遲）」")
-				}) {
+					groupIdx++
+					ui.Column(c).FillWidth().Gap(6).Children(func() {
+						ui.Text(c, title).FontSize(12.5).FontWeight(600).TextColor(colInk).LineHeight(1.4)
+						for _, line := range lines {
+							ui.Text(c, line).FontSize(12).TextColor(colMuted).LineHeight(1.55)
+						}
+					})
 				}
-			}
-		})
-		ui.Text(c, "在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼、與 OBS 同一張顯卡且鏡屏視窗沒有顯示畫面（最小化或隱藏）時走 GPU 零複製，鏡屏視窗同時顯示畫面時改以 CPU 複製同時供應兩邊。安裝或更新前請先關閉 OBS；免安裝版 OBS 請改把 DLL 放進 obs-plugins\\64bit。").
-			FontSize(12).TextColor(colFaint)
-		ui.Text(c, "或使用「媒體來源」（FLV）：OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。").
-			FontSize(12.5).TextColor(colMuted)
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
-			label := "開啟純畫面視窗"
-			if a.cleanWindowOpen() {
-				label = "關閉純畫面視窗"
-			}
-			if softButton(c, "obs-clean", icons.display, label, false, a.toggleCleanWindow) {
-			}
-			ui.Text(c, "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。").
-				FontSize(12).TextColor(colFaint).Grow(1)
-		})
-	})
-
-	settingsCard(c, func() {
-		var srtURL, srtErr string
-		var srtPort, srtClients int
-		mirroring := a.snap.Phase == PhaseLive
-		if st := a.snap.State; st != nil {
-			srtURL, srtPort, srtClients, srtErr = st.SRTURL, st.SRTPort, st.SRTClients, st.SRTError
-			mirroring = mirroring || st.Status == "live"
-		}
-		srtOn := srtPort > 0
-		srtStatus, srtDot, srtCol := "SRT 輸出未啟用", colFaint, colMuted
-		switch {
-		case a.snap.State == nil && a.snap.Phase == PhaseBooting:
-			srtStatus = "接收器啟動中…"
-		case a.snap.State == nil:
-			srtStatus = "接收器未啟動"
-		case srtOn && srtClients > 0 && mirroring:
-			srtDot, srtCol = colOK, colOK
-			if srtClients == 1 {
-				srtStatus = "SRT 已連線"
-			} else {
-				srtStatus = fmt.Sprintf("SRT 已連線（%d）", srtClients)
-			}
-		case srtOn && srtClients > 0:
-			srtDot, srtCol = colWarn, colMuted
-			srtStatus = "SRT 已連線・等待鏡像"
-		case srtOn:
-			srtStatus = "等待 SRT 連線"
-		case srtErr != "":
-			srtDot, srtCol = colWarn, colWarn
-			srtStatus = "SRT 輸出啟動失敗"
-		}
-		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-			sectionLabel(c, "SRT 輸出")
-			ui.Spacer(c)
-			statusDot(c, srtDot, 6)
-			ui.Text(c, srtStatus).FontSize(12.5).TextColor(srtCol).SingleLine()
-		})
-		want := srtOn
-		if switchRow(c, "set-srt", "啟用 SRT 輸出（實驗性）",
-			"以 MPEG-TS 透過 SRT 監聽（UDP 47822），OBS、VLC 等播放器可用 srt:// 網址連線。監聽所有網路介面且未加密，請只在可信任的區域網路開啟。", &want) {
-			a.setSRT(want)
-		}
-		if srtURL != "" {
-			well(c).Row().FillWidth().Padding(4, 6, 4, 8).AlignItems(ui.Center).Gap(10).Children(func() {
-				ui.Text(c, srtURL).Font(fontMono).FontSize(13).TextColor(colInk).
-					FontFeatures("tnum").Grow(1).SingleLine().TruncateMiddle().Selectable().Tooltip(srtURL)
-				softButton(c, "srt-copy-url", icons.copy, "複製網址", false, func() {
-					c.WriteClipboard(srtURL)
-					c.Toast("已複製 " + srtURL)
-				})
+				helpGroup("外掛模式（低延遲）",
+					"在 OBS 新增「鏡屏 MirrPane（低延遲）」來源後，畫面與聲音直接從共享記憶體讀取，不經編碼、網路或 FFmpeg 分析；使用 D3D11VA 解碼、與 OBS 同一張顯卡且鏡屏視窗沒有顯示畫面（最小化或隱藏）時走 GPU 零複製，鏡屏視窗同時顯示畫面時改以 CPU 複製同時供應兩邊。",
+					"安裝或更新前請先關閉 OBS；免安裝版 OBS 請改把 DLL 放進 obs-plugins\\64bit。",
+				)
+				helpGroup("媒體來源（FLV）",
+					"OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。",
+					"「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。",
+					"AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。",
+				)
+				helpGroup("純畫面視窗（視窗擷取）",
+					cleanWindowDetail,
+					"可於「系統」分頁的「OBS 純畫面視窗」開啟。",
+				)
 			})
-		} else if srtErr != "" {
-			ui.Text(c, "SRT 輸出錯誤："+srtErr).FontSize(12.5).TextColor(colWarn)
-		}
-		if a.demo {
-			ui.Text(c, "預覽模式不連接接收器，無法啟用 SRT 輸出。").FontSize(12).TextColor(colFaint)
-		}
+		}).Padding(14, 18).Gap(12)
+
+		settingsCard(c, func() {
+			var srtURL, srtErr string
+			var srtPort, srtClients int
+			mirroring := a.snap.Phase == PhaseLive
+			if st := a.snap.State; st != nil {
+				srtURL, srtPort, srtClients, srtErr = st.SRTURL, st.SRTPort, st.SRTClients, st.SRTError
+				mirroring = mirroring || st.Status == "live"
+			}
+			srtOn := srtPort > 0
+			srtStatus, srtDot, srtCol := "SRT 輸出未啟用", colFaint, colMuted
+			switch {
+			case a.snap.State == nil && a.snap.Phase == PhaseBooting:
+				srtStatus = "接收器啟動中…"
+			case a.snap.State == nil:
+				srtStatus = "接收器未啟動"
+			case srtOn && srtClients > 0 && mirroring:
+				srtDot, srtCol = colOK, colOK
+				if srtClients == 1 {
+					srtStatus = "SRT 已連線"
+				} else {
+					srtStatus = fmt.Sprintf("SRT 已連線（%d）", srtClients)
+				}
+			case srtOn && srtClients > 0:
+				srtDot, srtCol = colWarn, colMuted
+				srtStatus = "SRT 已連線・等待鏡像"
+			case srtOn:
+				srtStatus = "等待 SRT 連線"
+			case srtErr != "":
+				srtDot, srtCol = colWarn, colWarn
+				srtStatus = "SRT 輸出啟動失敗"
+			}
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				sectionLabel(c, "SRT 輸出")
+				ui.Spacer(c)
+				statusDot(c, srtDot, 6)
+				ui.Text(c, srtStatus).FontSize(12.5).TextColor(srtCol).SingleLine()
+			})
+			want := srtOn
+			const srtDesc = "UDP 47822・未加密，請僅在可信任區網開啟"
+			const srtDetail = "以 MPEG-TS 透過 SRT 監聽（UDP 47822），OBS、VLC 等播放器可用 srt:// 網址連線。監聽所有網路介面且未加密，請只在可信任的區域網路開啟。"
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
+				var descEl ui.Element
+				ui.Column(c).Grow(1).Gap(2).Children(func() {
+					settingLabelWithHelp(c, "啟用 SRT 輸出（實驗性）", srtDetail)
+					descEl = ui.Text(c, srtDesc).FontSize(12.5).TextColor(colMuted).SingleLine().Tooltip(srtDetail)
+				})
+				if describe(switchControl(c, "set-srt", "啟用 SRT 輸出（實驗性）", &want), descEl).Changed() {
+					a.setSRT(want)
+				}
+			})
+			if srtURL != "" {
+				well(c).Row().FillWidth().MinHeight(40).Padding(4, 6, 4, 10).AlignItems(ui.Center).Gap(10).Children(func() {
+					ui.Text(c, srtURL).Font(fontMono).FontSize(13).TextColor(colInk).
+						FontFeatures("tnum").Grow(1).SingleLine().TruncateMiddle().Selectable().Tooltip(srtURL)
+					softButton(c, "srt-copy-url", icons.copy, "複製網址", false, func() {
+						c.WriteClipboard(srtURL)
+						c.Toast("已複製 " + srtURL)
+					})
+				})
+			} else if srtErr != "" {
+				ui.Text(c, "SRT 輸出錯誤："+srtErr).FontSize(12.5).TextColor(colWarn)
+			}
+			if a.demo {
+				ui.Text(c, "預覽模式不連接接收器，無法啟用 SRT 輸出。").FontSize(12).TextColor(colFaint)
+			}
+		}).Padding(14, 18).Gap(12)
 	})
 }
 

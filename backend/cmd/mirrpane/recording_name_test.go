@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -83,8 +84,46 @@ func TestSettingsRecordNameTemplateRow(t *testing.T) {
 	if !view.HasText("檔名") {
 		t.Fatalf("settings lost the 檔名 row: %v", view.Texts())
 	}
-	if !view.HasText("可用參數：{date}、{time}、{datetime}、{source}、{format}；可加格式，如 {date:yyyy-MM-dd}、{time:HH.mm.ss}（yyyy、yy、MM、dd、HH、mm、ss）；{{ 與 }} 代表大括號本身。") {
-		t.Fatalf("settings lost the template description: %v", view.Texts())
+	if !view.HasText("支援 {date}、{time}、{source} 等參數") {
+		t.Fatalf("settings lost the concise template description: %v", view.Texts())
+	}
+	disc, ok := view.AccessByRole(ui.RoleDisclosure, "檔名參數說明")
+	if !ok || disc.Expanded {
+		t.Fatalf("檔名參數說明 disclosure should start collapsed: ok=%v info=%+v", ok, disc)
+	}
+	if disc.Bounds.H < 28 {
+		t.Fatalf("檔名參數說明 disclosure hit target too small: %+v", disc.Bounds)
+	}
+	if view.HasText("{{ 與 }} 代表大括號本身") {
+		t.Fatalf("parameter details should stay collapsed initially: %v", view.Texts())
+	}
+	if err := view.Click("檔名參數說明"); err != nil {
+		t.Fatalf("expanding 檔名參數說明: %v", err)
+	}
+	view.Advance(250 * time.Millisecond)
+	view.Frame()
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "檔名參數說明"); !ok || !disc.Expanded {
+		t.Fatalf("檔名參數說明 disclosure did not expand: ok=%v info=%+v", ok, disc)
+	}
+	for _, want := range []string{
+		"{date}、{time}、{datetime}、{source}、{format}",
+		"可加格式，如 {date:yyyy-MM-dd}、{time:HH.mm.ss}（yyyy、yy、MM、dd、HH、mm、ss）",
+		"{{ 與 }} 代表大括號本身",
+	} {
+		if !view.HasText(want) {
+			t.Fatalf("expanded 檔名參數說明 missing %q: %v", want, view.Texts())
+		}
+	}
+	if err := view.Click("檔名參數說明"); err != nil {
+		t.Fatalf("collapsing 檔名參數說明: %v", err)
+	}
+	view.Advance(250 * time.Millisecond)
+	view.Frame()
+	if disc, ok := view.AccessByRole(ui.RoleDisclosure, "檔名參數說明"); !ok || disc.Expanded {
+		t.Fatalf("檔名參數說明 disclosure did not collapse: ok=%v info=%+v", ok, disc)
+	}
+	if view.HasText("{{ 與 }} 代表大括號本身") {
+		t.Fatalf("parameter details stayed visible after collapsing: %v", view.Texts())
 	}
 	preview := func(substr string) string {
 		for _, s := range view.Texts() {

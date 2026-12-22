@@ -82,8 +82,19 @@ func TestSettingsRecordFormatRow(t *testing.T) {
 	if !view.HasText("格式") {
 		t.Fatalf("settings lost the 格式 row: %v", view.Texts())
 	}
-	if !view.HasText("MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM（Windows 內建播放器不支援，請用 VLC／MPV）") {
-		t.Fatalf("settings lost the format description: %v", view.Texts())
+	if !view.HasText("MP4 通用・MKV 無損音訊") {
+		t.Fatalf("settings lost the concise format description: %v", view.Texts())
+	}
+	const formatDetail = "MP4：通用格式，音訊 AAC；MKV：音訊無損 PCM（Windows 內建播放器不支援，請用 VLC／MPV）"
+	foundFormatDetail := false
+	for _, info := range view.AccessAll() {
+		if info.Description == formatDetail {
+			foundFormatDetail = true
+			break
+		}
+	}
+	if !foundFormatDetail {
+		t.Fatalf("settings lost the full format tooltip description: %q", formatDetail)
 	}
 	mp4, ok := view.AccessByRole(ui.RoleRadio, "MP4")
 	if !ok || !mp4.Checked {
@@ -245,8 +256,19 @@ func TestSettingsRecordQualityRow(t *testing.T) {
 	if !view.HasText("品質") {
 		t.Fatalf("settings lost the 品質 row: %v", view.Texts())
 	}
-	if !view.HasText("僅影響重編碼（AirPlay 中途開始）的 H.264 品質；Android 與串流前直通錄影保留原始位元流") {
-		t.Fatalf("settings lost the quality description: %v", view.Texts())
+	const qualityDetail = "僅影響重編碼（AirPlay 中途開始）的 H.264 品質；Android 與串流前直通錄影保留原始位元流"
+	if view.HasText("僅影響重編碼品質；直通錄影保留原始位元流") {
+		t.Fatalf("quality row should keep its description inside the tooltip: %v", view.Texts())
+	}
+	foundDetail := false
+	for _, info := range view.AccessAll() {
+		if info.Description == qualityDetail {
+			foundDetail = true
+			break
+		}
+	}
+	if !foundDetail {
+		t.Fatalf("settings lost the full quality tooltip description: %q", qualityDetail)
 	}
 	high, ok := view.AccessByRole(ui.RoleRadio, "高")
 	if !ok || !high.Checked {
