@@ -41,7 +41,7 @@ Measured with OBS 31.0.3's bundled FFmpeg libavformat reading the FLV directly:
 
 ## Performance work (in development, main branch)
 
-These numbers come from the commit messages of the 2026-12-22 performance series and Go benchmarks; they are not yet in a released version. Items that reuse the environment above say so.
+These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 performance series and Go benchmarks; they are not yet in a released version. Items that reuse the environment above say so.
 
 | Item | Figure | Notes |
 | :--- | :--- | :--- |
@@ -55,6 +55,23 @@ These numbers come from the commit messages of the 2026-12-22 performance series
 | FLV reading (SRT relay) | 0 allocs/op per tag | `FLVReader.NextInto` reuses its read buffer (`BenchmarkFLVReaderNextInto`) |
 | Mirror video packets | 0 allocs/op per frame in steady state | Packet buffer and Frame are reused |
 | Pure-Go NV12→RGBA (colour-adjust fallback only) | 4K ~55 ms single-thread, ~5.7 ms on 24 threads | Same coefficients, range and chroma siting as the mygo shader; the normal display path does not use it |
+| OBS plugin and UI window both live (4K) | ~1.3–2.6 ms/frame less on the receive thread | OBS GPU zero-copy no longer requires the UI to be inactive: after the GPU blit the same picture is downloaded directly as NV12 for the UI, skipping swscale NV12→RGBA and the plugin's RGBA upload |
+| D3D11VA picture downloaded straight into the shared slot (4K) | ~0.7 ms/frame saved | A staging texture and CopySubresourceRegion copy into the UI's NV12 slot instead of FFmpeg's transfer |
+| AVPacket buffer pool (large packets ≥ 1016 KiB) | allocation 407–475 µs → 43–112 µs | Four pooled av_malloc buffers avoid FFmpeg's reallocation cliff above 1 MiB |
+| Idle recording tap | Scans only the NAL headers (~10 µs typical; 0.33–0.95 ms saved on big frames) | No full split or sample copy while nothing records |
+| UI state-poll latency (Android connect) | ~145 ms less on average (up to 345 ms) | 50 ms polling while connecting; an idle UI is woken at once by the shared-memory picture-published event |
+| Android drag | No full view rebuild per pointer step | Pointer moves no longer report handled |
+| MKV recording writes (4K P frame, 60 KB) | 44–50 µs / 190 KB → 16–20 µs / <1 KB | `AddVideoOwned` takes the sample as is and clusters are built in place; the 2 MB cluster file write (0.55–1.1 ms) moved to a background goroutine |
+| Recording started mid-AirPlay | ~0.75 s less missing picture and sound | A hardware H.264 encoder (~20 MB) is pre-opened in the background once the stream is past its opening keyframe, and adopted when recording starts |
+| Audio startup cushion | Steady-state buffered audio 38.6 ms → 29.6 ms | Idle start still waits for two device buffers (20 ms) of data; the time cushion drops from 20 ms to 10 ms |
+| Android connect waiting for the scrcpy server | ~35 ms less on average (70–90 ms worst case) | Backoff cap 100 ms → 25 ms, attempt budget raised to 400 to keep the ~10 s total |
+| OBS plugin status check (settings tab open) | Two 112 KB DLL reads per second → metadata stats only | The DLLs are re-read only when size or modification time changes |
+| Receiver start to API ready / mDNS advertising | ~0.31–0.47 s → ~0.04–0.06 s | The D3D11VA decoder opens in the background; the first access unit waits for it before decoding |
+| GPU zero-copy shared textures (after a stream ends) | 84–190 MiB VRAM freed (1440p–4K) | Both picture rings' textures are released after a 2 s grace period |
+| Android window open / refresh | ~44 ms saved | `adb devices -l` and `adb mdns services` run concurrently |
+| Colour adjustment (NV12, 4K) | ~12 ms/frame → 8.2 ms/frame | The colour matrix is fused into the NV12→RGB conversion (bit-exact), converter tables are cached and row workers reused (`BenchmarkNV12ToRGBAAdjusted4K`) |
+| FLV opening-keyframe burst | ~30 MB allocated → ~15 MB | Single-allocation video tags; the silence fill ticks every fourth copy |
+| Android pointer-move burst (64 moves) | ~15–25 ms → one HTTP request | Consecutive queued moves are collapsed to the newest position; presses and releases keep their order |
 
 ## Encoder and frame pipeline (v0.10.3 change notes)
 
