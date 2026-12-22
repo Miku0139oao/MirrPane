@@ -941,6 +941,7 @@ func TestScreenRecorderAirPlayMidStreamEncodes(t *testing.T) {
 	*clock = clock.Add(20 * time.Millisecond)
 	r.WritePicture(testSystemFrame(decode.PixelNV12, w, h, 18))
 	r.WriteAudio(pcm, 48000, 2)
+	r.waitEncoder() // let the encoder worker finish the two queued pictures
 	if st := r.Status(); !st.Active || st.Bytes == 0 {
 		t.Fatalf("active status = %+v", st)
 	}

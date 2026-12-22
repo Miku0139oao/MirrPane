@@ -126,6 +126,15 @@ func (le *liveEncoder) submit(frame decode.SystemFrame, ts int64, forceKey bool)
 		le.recycleLocked(le.pending)
 		le.pending = nil
 	}
+	fillPicture(p, frame, ts, forceKey)
+	le.pending = p
+	le.cond.Broadcast()
+}
+
+// fillPicture copies frame into p, reusing p's plane buffers, and stamps it
+// with ts and forceKey. The decoder reuses its own buffers for the next access
+// unit, so the copy is what makes a queued picture safe to encode later.
+func fillPicture(p *encPicture, frame decode.SystemFrame, ts int64, forceKey bool) {
 	p.ts = ts
 	p.forceKey = forceKey
 	p.frame.Width, p.frame.Height, p.frame.Format = frame.Width, frame.Height, frame.Format
@@ -142,8 +151,6 @@ func (le *liveEncoder) submit(frame decode.SystemFrame, ts int64, forceKey bool)
 		p.frame.Data[i] = p.frame.Data[i][:len(src)]
 		copy(p.frame.Data[i], src)
 	}
-	le.pending = p
-	le.cond.Broadcast()
 }
 
 // recycleLocked returns p's buffers to the pool, keeping at most two pictures

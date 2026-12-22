@@ -125,6 +125,11 @@ type screenRecorder struct {
 
 	mu     sync.Mutex
 	active atomic.Bool
+	// wmu serializes access to the record.Writer. Most writer calls already
+	// hold mu; the encoder worker writes video samples under wmu alone, so
+	// stopLocked can wait for the worker while holding mu without deadlocking.
+	// Lock order is always mu before wmu.
+	wmu sync.Mutex
 
 	// Stream configuration learned from the live stream. It is kept while no
 	// recording runs because AirPlay sends SPS/PPS only when the stream starts
@@ -149,7 +154,7 @@ type screenRecorder struct {
 	audioOnly bool
 	withAudio bool
 	encode    bool // recording decoded pictures through the H.264 encoder
-	enc       *decode.H264Encoder
+	enc       *recordEncoder
 	quality   int // H.264 quality target (0-100) for the re-encoding path
 	picW      int
 	picH      int
@@ -355,7 +360,9 @@ func (r *screenRecorder) Status() apiRecording {
 		elapsed := r.now().Sub(r.started).Milliseconds()
 		var written uint64
 		if r.writer != nil {
+			r.wmu.Lock()
 			written = r.writer.Bytes()
+			r.wmu.Unlock()
 		}
 		return apiRecording{Active: true, Path: r.path, ElapsedMs: elapsed, Bytes: written, Seq: r.seq}
 	}
@@ -444,7 +451,7 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		r.lastVideoTS = 0
 		r.lastAudioTS = 0
 		r.startTickerLocked()
-		if err := writer.AddVideo(0, true, sample); err != nil {
+		if err := r.writerAddVideo(0, true, sample); err != nil {
 			r.stopLocked("寫入錄影檔失敗：" + err.Error())
 		}
 		return
@@ -455,9 +462,17 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		ts = r.lastVideoTS
 	}
 	r.lastVideoTS = ts
-	if err := r.writer.AddVideo(ts, keyframe, sample); err != nil {
+	if err := r.writerAddVideo(ts, keyframe, sample); err != nil {
 		r.stopLocked("寫入錄影檔失敗：" + err.Error())
 	}
+}
+
+// writerAddVideo appends a video block to the open recording file under the
+// writer lock. The caller holds r.mu.
+func (r *screenRecorder) writerAddVideo(ts int64, keyframe bool, sample []byte) error {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	return r.writer.AddVideo(ts, keyframe, sample)
 }
 
 // rememberParameterSets updates the cached stream configuration from the
@@ -512,8 +527,9 @@ func (r *screenRecorder) WantsPictures() bool {
 // WritePicture feeds one decoded picture to an encoding recording. The first
 // picture starts opening the H.264 encoder and the Matroska file in the
 // background; pictures that arrive while the encoder is still opening are
-// skipped. Every encoder packet then becomes a video block on the recording's
-// wall clock.
+// skipped. Afterwards each picture is copied into the encoder worker's queue,
+// which encodes it and writes the packets as video blocks on the recording's
+// wall clock without blocking the frame sink.
 func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if r == nil || !r.active.Load() {
 		return
@@ -545,14 +561,49 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if ts < r.lastVideoTS {
 		ts = r.lastVideoTS
 	}
-	packets, err := r.enc.Encode(frame, ts)
-	if err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	r.lastVideoTS = ts
+	r.enc.submit(frame, ts)
+}
+
+// newRecordEncoder wraps enc in the worker that encodes this recording's
+// pictures and writes their samples to writer. The worker only takes wmu, so
+// stopLocked can wait for it while holding r.mu.
+func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, writer *record.Writer) *recordEncoder {
+	var lastTS int64
+	write := func(samples []recordSample) error {
+		if len(samples) == 0 {
+			return nil
+		}
+		r.wmu.Lock()
+		defer r.wmu.Unlock()
+		for _, s := range samples {
+			ts := s.ts
+			if ts < lastTS {
+				ts = lastTS
+			}
+			lastTS = ts
+			if err := writer.AddVideo(ts, s.keyframe, s.data); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	var re *recordEncoder
+	re = newRecordEncoder(enc, write, func(err error) {
+		r.stopFromEncoder(re, err)
+	})
+	return re
+}
+
+// stopFromEncoder ends an active recording when the encoder worker failed
+// while the frame path was not calling in.
+func (r *screenRecorder) stopFromEncoder(w *recordEncoder, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.active.Load() || r.enc != w {
 		return
 	}
-	if err := r.appendEncodedLocked(packets); err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
-	}
+	r.stopLocked("寫入錄影檔失敗：" + err.Error())
 }
 
 // startEncoderOpenLocked opens the H.264 encoder and the recording file in
@@ -593,7 +644,7 @@ func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32)
 			r.stopLocked("無法建立錄影檔：" + err.Error())
 			return
 		}
-		r.enc = enc
+		r.enc = r.newRecordEncoder(enc, writer)
 		r.writer = writer
 		r.base = time.Time{}
 		r.lastVideoTS = 0
@@ -602,42 +653,28 @@ func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32)
 	}()
 }
 
-// waitEncoder blocks until a background encoder open started by WritePicture
-// finishes. Tests use it; the frame path never waits.
+// waitEncoder blocks until the background encoder open started by WritePicture
+// finishes and the encoder worker has no picture waiting or in flight. Tests
+// use it; the frame path never waits.
 func (r *screenRecorder) waitEncoder() {
 	for {
 		r.mu.Lock()
-		if !r.encOpening {
-			r.mu.Unlock()
-			return
-		}
+		opening := r.encOpening
 		done := r.encDone
+		enc := r.enc
 		r.mu.Unlock()
-		if done == nil {
-			return
-		}
-		<-done
-	}
-}
-
-// appendEncodedLocked converts encoder packets (Annex-B access units) into
-// Matroska blocks. The caller holds r.mu.
-func (r *screenRecorder) appendEncodedLocked(packets []decode.EncodedPacket) error {
-	for _, p := range packets {
-		sample, key, picture := record.AVCCSample(record.SplitAnnexB(p.Data))
-		if !picture || len(sample) == 0 {
+		if opening {
+			if done == nil {
+				return
+			}
+			<-done
 			continue
 		}
-		ts := p.PTS
-		if ts < r.lastVideoTS {
-			ts = r.lastVideoTS
+		if enc != nil {
+			enc.waitIdle()
 		}
-		r.lastVideoTS = ts
-		if err := r.writer.AddVideo(ts, key || p.Keyframe, sample); err != nil {
-			return err
-		}
+		return
 	}
-	return nil
 }
 
 // WriteAudio feeds decoded 48 kHz stereo PCM (interleaved signed 16-bit).
@@ -681,7 +718,10 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 		ts = r.lastAudioTS
 	}
 	r.lastAudioTS = ts
-	if err := r.writer.AddAudio(ts, pcm); err != nil {
+	r.wmu.Lock()
+	err := r.writer.AddAudio(ts, pcm)
+	r.wmu.Unlock()
+	if err != nil {
 		r.stopLocked("寫入錄影檔失敗：" + err.Error())
 	}
 }
@@ -728,7 +768,10 @@ func (r *screenRecorder) tick() {
 	if !r.active.Load() || r.writer == nil || r.base.IsZero() {
 		return
 	}
-	if err := r.writer.Tick(r.now().Sub(r.base).Milliseconds()); err != nil {
+	r.wmu.Lock()
+	err := r.writer.Tick(r.now().Sub(r.base).Milliseconds())
+	r.wmu.Unlock()
+	if err != nil {
 		r.stopLocked("寫入錄影檔失敗：" + err.Error())
 	}
 }
@@ -814,16 +857,12 @@ func (r *screenRecorder) stopLocked(note string) {
 	r.encOpening = false
 
 	if enc := r.enc; enc != nil {
-		packets, flushErr := enc.Flush()
-		enc.Close()
 		r.enc = nil
-		if flushErr != nil && note == "" {
-			note = "寫入錄影檔失敗：" + flushErr.Error()
-		}
-		if r.writer != nil {
-			if err := r.appendEncodedLocked(packets); err != nil && note == "" {
-				note = "寫入錄影檔失敗：" + err.Error()
-			}
+		// The worker drains its queued pictures, flushes the encoder and
+		// writes the remaining packets before returning; it only needs wmu,
+		// which this function does not hold while waiting.
+		if err := enc.finish(); err != nil && note == "" {
+			note = "寫入錄影檔失敗：" + err.Error()
 		}
 	}
 
@@ -832,10 +871,12 @@ func (r *screenRecorder) stopLocked(note string) {
 	var savedBytes uint64
 
 	if writer := r.writer; writer != nil {
+		r.wmu.Lock()
 		if !r.base.IsZero() {
 			writer.MarkEnd(r.now().Sub(r.base).Milliseconds())
 		}
 		stats, err := writer.Close()
+		r.wmu.Unlock()
 		r.writer = nil
 		if err != nil {
 			if note == "" {

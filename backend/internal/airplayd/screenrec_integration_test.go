@@ -280,6 +280,9 @@ func TestFrameSinkEncodesAirPlayMidStream(t *testing.T) {
 		if !sink.Handle(&mirror.Frame{Data: au, Valid: true}) {
 			t.Fatal("a fixture frame did not decode through the sink")
 		}
+		// The encoder worker runs asynchronously; let it catch up so the
+		// small queue never drops one of the four pictures.
+		rec.waitEncoder()
 	}
 	if err := rec.Stop(); err != nil {
 		t.Fatalf("Stop: %v", err)
