@@ -84,17 +84,28 @@ func FLVVideoConfigTag(tsMs uint32, avcC []byte) []byte {
 // compositionMs is the presentation offset from the decoding timestamp in
 // milliseconds; the low-delay streams MirrPane carries use zero.
 func FLVVideoTag(tsMs uint32, keyframe bool, sample []byte, compositionMs int32) []byte {
+	if len(sample) > flvMaxTagData-5 {
+		return nil
+	}
 	frameType := byte(2)
 	if keyframe {
 		frameType = 1
 	}
-	payload := make([]byte, 5+len(sample))
-	payload[0] = frameType<<4 | flvCodecAVC
-	payload[1] = 0x01 // AVCPacketType: NALU
+	// One allocation holds the tag header, the 5-byte AVC payload header, the
+	// sample and PreviousTagSize; a large opening keyframe is copied once.
+	dataLen := 5 + len(sample)
+	tag := make([]byte, 11+dataLen+4)
+	tag[0] = flvTagVideo
+	tag[1], tag[2], tag[3] = byte(dataLen>>16), byte(dataLen>>8), byte(dataLen)
+	tag[4], tag[5], tag[6], tag[7] = byte(tsMs>>16), byte(tsMs>>8), byte(tsMs), byte(tsMs>>24)
+	// tag[8:11] is the stream id, always zero.
+	tag[11] = frameType<<4 | flvCodecAVC
+	tag[12] = 0x01 // AVCPacketType: NALU
 	c := uint32(compositionMs) & 0xffffff
-	payload[2], payload[3], payload[4] = byte(c>>16), byte(c>>8), byte(c)
-	copy(payload[5:], sample)
-	return flvTag(nil, flvTagVideo, tsMs, payload)
+	tag[13], tag[14], tag[15] = byte(c>>16), byte(c>>8), byte(c)
+	copy(tag[16:], sample)
+	binary.BigEndian.PutUint32(tag[16+len(sample):], uint32(11+dataLen))
+	return tag
 }
 
 // FLVVideoTagNALS returns one AVC access unit tag built directly from the

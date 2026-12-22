@@ -867,8 +867,12 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 			// the copies: the first AAC frame (after the encoder's priming and
 			// one frame, 2048 samples, about 43 ms) is emitted during the
 			// copies, so a probe that waits for the audio parameters as well as
-			// its 40 video frames still finishes on the copies.
-			o.audioTickLocked(ts + int64(i))
+			// its 40 video frames still finishes on the copies. The fill is
+			// fed in batches of four copies (the tick fills up to its target
+			// either way), so a join makes a dozen encoder calls instead of 48.
+			if i%4 == 0 {
+				o.audioTickLocked(ts + int64(i))
+			}
 		}
 		if sub.burstFrames > 0 {
 			if end := ts + int64(sub.burstFrames) - 1; end > last {

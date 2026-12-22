@@ -302,6 +302,18 @@ func TestFLVVideoTagNALSEquivalence(t *testing.T) {
 	}
 }
 
+// FLVVideoTag builds the whole tag in one allocation, so the opening-keyframe
+// burst of the live stream copies each sample once.
+func TestFLVVideoTagSingleAllocation(t *testing.T) {
+	sample := make([]byte, 300*1024)
+	if tag := FLVVideoTag(1234, true, sample, 0); tag == nil || len(tag) != 11+5+len(sample)+4 {
+		t.Fatalf("tag length = %d, want %d", len(tag), 11+5+len(sample)+4)
+	}
+	if allocs := testing.AllocsPerRun(10, func() { _ = FLVVideoTag(1234, true, sample, 0) }); allocs > 1 {
+		t.Fatalf("FLVVideoTag allocates %.1f times, want 1", allocs)
+	}
+}
+
 func BenchmarkFLVVideoTagNALS(b *testing.B) {
 	nals := [][]byte{
 		{0x67, 0x64, 0x00, 0x1f},
