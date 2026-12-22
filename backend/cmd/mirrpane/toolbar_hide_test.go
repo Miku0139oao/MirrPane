@@ -211,3 +211,36 @@ func TestToolbarNoAutoHideSettingRevealsHiddenBar(t *testing.T) {
 		t.Fatalf("choosing 不隱藏 left the bar hidden: barVisible=%v barLocked=%v", a.barVisible, a.barLocked)
 	}
 }
+
+// The auto-hide timer runs on the frame clock, not the wall clock: a first
+// frame that takes longer than the hide delay to build (a loaded CI runner)
+// must not hide a toolbar the user has not seen yet, and the bar still leaves
+// once the frame clock passes the delay.
+func TestToolbarSurvivesSlowFirstFrame(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 64, 36))
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{img}, true)
+	t.Cleanup(a.shutdown)
+	a.prefs.BarHideSeconds = 1
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &ReceiverState{Status: "live"}})
+	builds := 0
+	view := ui.NewTester(func(c *ui.Context) {
+		builds++
+		if builds == 1 {
+			// Wall time passes while the tester's clock stands still.
+			time.Sleep(1200 * time.Millisecond)
+		}
+		a.view(c)
+	}, 900, 540)
+	view.Frame()
+	if !a.barVisible {
+		t.Fatal("the toolbar hid during a slow first frame")
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "靜音 (M)"); !ok {
+		t.Fatalf("toolbar missing after a slow first frame: %v", view.Texts())
+	}
+	view.Advance(1100 * time.Millisecond)
+	view.Frame()
+	if a.barVisible {
+		t.Fatal("the toolbar did not auto-hide after the delay on the frame clock")
+	}
+}

@@ -34,6 +34,7 @@ func main() {
 	demoWaiting := flag.Bool("demo-waiting", false, "with -demo, start on the waiting screen instead of a live one (UI testing)")
 	demoDevices := flag.Bool("demo-devices", false, "with -demo, open the Android device dialog over the waiting screen (UI testing)")
 	demoSettings := flag.Bool("demo-settings", false, "open the settings dialog at startup (UI testing)")
+	autostartFlag := flag.Bool("autostart", false, "launched by the Windows startup entry; starts hidden in the tray when 關閉視窗時縮到系統匣 is on")
 	flag.Parse()
 
 	// One receiver per logon session: a second launch focuses the running
@@ -99,12 +100,16 @@ func main() {
 		app.shutdown()
 	})
 
+	// A startup-entry launch stays in the notification area when the user
+	// chose to keep MirrPane there; the tray icon opens the window.
+	startHidden := *autostartFlag && !*demoFlag && app.prefs.CloseToTray
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
 			Title: "鏡屏 MirrPane",
 			// StateKey remembers the window's position, size and maximized and
 			// full-screen state across launches.
 			StateKey: stateKey,
+			Hidden:   startHidden,
 			Width:    1280,
 			Height:   800,
 			// MinWidth/MinHeight are outer-window DIPs: 656×459 leaves at least

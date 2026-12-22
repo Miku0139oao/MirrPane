@@ -315,6 +315,7 @@ func Main() {
 	state := newRuntimeState()
 
 	speaker := audioout.NewReceiverPlayer(cfg.AudioBuffer)
+	speaker.SetDevice(cfg.AudioDevice)
 	defer speaker.Close()
 
 	android := newAndroidManager(log.Default(), sink, state, speaker, recorder, live)
@@ -383,7 +384,7 @@ func Main() {
 	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, dataFolder),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

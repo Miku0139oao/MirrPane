@@ -47,6 +47,16 @@ type UIPrefs struct {
 	// RecordNameTemplate is the file name template for new recordings (see
 	// package recname); empty uses the default MirrPane-{date}-{time}.
 	RecordNameTemplate string `json:"recordNameTemplate"`
+	// CloseToTray keeps MirrPane running in the notification area when the
+	// main window is closed; the tray icon reopens the window or quits.
+	CloseToTray bool `json:"closeToTray"`
+	// LaunchAtStartup registers MirrPane in the per-user Windows Run key so
+	// it starts when the user signs in.
+	LaunchAtStartup bool `json:"launchAtStartup"`
+	// AutoResizeOnRotate swaps the window's width and height when the
+	// displayed picture's orientation flips (the sender rotates, or the view
+	// is rotated with R); on by default.
+	AutoResizeOnRotate bool `json:"autoResizeOnRotate"`
 }
 
 var (
@@ -61,22 +71,23 @@ var (
 // DefaultUIPrefs returns the canonical default frontend preferences.
 func DefaultUIPrefs() UIPrefs {
 	return UIPrefs{
-		Appearance:       "system",
-		FilterQuality:    "medium",
-		Brightness:       0.0,
-		Contrast:         1.0,
-		Saturation:       1.0,
-		FlipHorizontal:   false,
-		FillViewport:     false,
-		ShowHud:          false,
-		HudCorner:        "bottomLeft",
-		BarHideSeconds:   2,
-		Muted:            false,
-		Volume:           1.0,
-		CheckUpdates:     true,
-		AndroidKeepAwake: true,
-		RecordFormat:     "mp4",
-		RecordQuality:    "high",
+		Appearance:         "system",
+		FilterQuality:      "medium",
+		Brightness:         0.0,
+		Contrast:           1.0,
+		Saturation:         1.0,
+		FlipHorizontal:     false,
+		FillViewport:       false,
+		ShowHud:            false,
+		HudCorner:          "bottomLeft",
+		BarHideSeconds:     2,
+		Muted:              false,
+		Volume:             1.0,
+		CheckUpdates:       true,
+		AndroidKeepAwake:   true,
+		RecordFormat:       "mp4",
+		RecordQuality:      "high",
+		AutoResizeOnRotate: true,
 	}
 }
 
@@ -224,6 +235,15 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["recordNameTemplate"].(string); ok {
 		p.RecordNameTemplate = v
+	}
+	if v, ok := raw["closeToTray"].(bool); ok {
+		p.CloseToTray = v
+	}
+	if v, ok := raw["launchAtStartup"].(bool); ok {
+		p.LaunchAtStartup = v
+	}
+	if v, ok := raw["autoResizeOnRotate"].(bool); ok {
+		p.AutoResizeOnRotate = v
 	}
 	return p.Sanitize()
 }

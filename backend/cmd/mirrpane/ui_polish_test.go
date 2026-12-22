@@ -14,7 +14,7 @@ import (
 func TestTabMovesFocusDuringAirPlayAndInterrupted(t *testing.T) {
 	a, view := liveTestApp(t)
 	a.barVisible = true
-	a.barLastMove = time.Now()
+	a.barLastMove = view.Now()
 	view.Frame()
 
 	view.Key(0, ui.KeyTab)

@@ -289,7 +289,7 @@ func TestToolbarHoverPausesAutoHide(t *testing.T) {
 	a, view := liveTestApp(t)
 	a.prefs.BarHideSeconds = 2
 	a.barVisible = true
-	a.barLastMove = time.Now()
+	a.barLastMove = view.Now()
 
 	shots, ok := view.AccessByRole(ui.RoleButton, "截圖 (Ctrl+S)")
 	if !ok {
@@ -299,7 +299,7 @@ func TestToolbarHoverPausesAutoHide(t *testing.T) {
 	if !a.barHovered {
 		t.Fatal("pointer over the toolbar did not stop the hide timer")
 	}
-	a.barLastMove = time.Now().Add(-3 * time.Second)
+	a.barLastMove = view.Now().Add(-3 * time.Second)
 	view.Frame()
 	if !a.barVisible {
 		t.Fatal("the toolbar disappeared under the pointer")
@@ -309,7 +309,7 @@ func TestToolbarHoverPausesAutoHide(t *testing.T) {
 	if a.barHovered {
 		t.Fatal("pointer away from the toolbar kept the hover flag")
 	}
-	a.barLastMove = time.Now().Add(-3 * time.Second)
+	a.barLastMove = view.Now().Add(-3 * time.Second)
 	view.Frame()
 	if a.barVisible {
 		t.Fatal("the toolbar did not hide after the pointer left")

@@ -75,6 +75,7 @@ type apiState struct {
 	ColorRange      string  `json:"colorRange"`
 	ScaleFilter     string  `json:"scaleFilter"`
 	AudioBuffer     string  `json:"audioBuffer"`
+	AudioDevice     string  `json:"audioDevice,omitempty"`
 	RequireApproval bool    `json:"requireApproval"`
 
 	PendingSender *receiver.PendingSender `json:"pendingSender"`

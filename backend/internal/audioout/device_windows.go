@@ -3,6 +3,7 @@
 package audioout
 
 import (
+	"errors"
 	"fmt"
 	"time"
 	"unsafe"
@@ -35,15 +36,19 @@ func (p *Player) hasDeviceLocked() bool {
 	return p.handle != 0 || (p.submitBuf != nil && !p.supervisor)
 }
 
-// openDeviceLocked opens WAVE_MAPPER and prepares every header. Caller holds
-// devMu and guarantees no pump step is in progress.
+// openDeviceLocked opens the pinned device when it is present, otherwise
+// WAVE_MAPPER, and prepares every header. Caller holds devMu and guarantees no
+// pump step is in progress.
 func (p *Player) openDeviceLocked() error {
 	if p.openDev != nil {
-		if err := p.openDev(); err != nil {
+		id, pinned := p.resolveDeviceLocked()
+		if err := p.openDev(id); err != nil {
 			return err
 		}
-		if p.devSignature == "" && p.probeDev != nil {
-			if sig, err := p.probeDev(); err == nil {
+		p.devID = id
+		p.devPinned = pinned
+		if p.devSignature == "" {
+			if sig, err := p.probeSignatureLocked(); err == nil {
 				p.devSignature = sig
 			}
 		}
@@ -52,6 +57,7 @@ func (p *Player) openDeviceLocked() error {
 	if p.availDev != nil && !p.availDev() {
 		return errNoOutputDevice
 	}
+	id, pinned := p.resolveDeviceLocked()
 
 	format := waveformatex{
 		FormatTag:      waveFormatPCM,
@@ -68,7 +74,7 @@ func (p *Player) openDeviceLocked() error {
 	var handle uintptr
 	ret, _, _ := procWaveOutOpen.Call(
 		uintptr(unsafe.Pointer(&handle)),
-		waveMapper,
+		id,
 		uintptr(unsafe.Pointer(&format)),
 		uintptr(event), 0, callbackEvent)
 	if ret != 0 {
@@ -93,15 +99,140 @@ func (p *Player) openDeviceLocked() error {
 	}
 	p.handle = handle
 	p.devEvent = event
+	p.devID = id
+	p.devPinned = pinned
 	p.devSignature, _ = p.probeSignatureLocked()
 	return nil
 }
 
+// resolveDeviceLocked chooses the waveOut device to open: the pinned device
+// when it is currently present, otherwise WAVE_MAPPER so a missing pin never
+// silences audio. Caller holds devMu.
+func (p *Player) resolveDeviceLocked() (id uintptr, pinned bool) {
+	if devID, ok := p.pinnedDeviceIDLocked(); ok {
+		return uintptr(devID), true
+	}
+	return waveMapper, false
+}
+
+// pinnedDeviceIDLocked looks up the selected device among the devices present
+// right now. Caller holds devMu.
+func (p *Player) pinnedDeviceIDLocked() (uint32, bool) {
+	if p.pinned == "" || p.listDev == nil {
+		return 0, false
+	}
+	devices, err := p.listDev()
+	if err != nil {
+		return 0, false
+	}
+	for _, d := range devices {
+		if d.Name == p.pinned {
+			return d.ID, true
+		}
+	}
+	return 0, false
+}
+
+// probeSignatureLocked queries the endpoint identity of the device that was
+// just opened: the pinned device's own instance ID, or the mapper's preferred
+// endpoint for the system default. Caller holds devMu.
 func (p *Player) probeSignatureLocked() (string, error) {
+	if p.devPinned {
+		if p.probeID == nil {
+			return "", nil
+		}
+		return p.probeID(p.devID)
+	}
 	if p.probeDev == nil {
 		return "", nil
 	}
 	return p.probeDev()
+}
+
+// SetDevice pins output to the named device, or restores the system default
+// when name is empty. It is safe to call from any goroutine: an open device is
+// closed, queued audio is dropped, and the new device opens immediately (the
+// pump reopens a supervised player on its next step).
+func (p *Player) SetDevice(name string) {
+	p.devMu.Lock()
+	defer p.devMu.Unlock()
+	if p.isClosed() {
+		return
+	}
+	p.pinned = name
+	now := p.clockNow()
+	if !p.hasDeviceLocked() && !p.supervisor {
+		return
+	}
+	p.restartLocked(now, true)
+	if p.supervisor {
+		p.wakePump()
+		return
+	}
+	// A one-shot player has no pump to reopen the device.
+	if err := p.openDeviceLocked(); err != nil {
+		p.lastDevErr = err
+		return
+	}
+	p.lastDevErr = nil
+	p.nextProbe = now.Add(endpointProbeInterval)
+	p.openedBefore = true
+}
+
+// probeEndpointLocked compares the open endpoint's identity with the device it
+// is expected to be and restarts it when they diverge. Caller holds devMu.
+func (p *Player) probeEndpointLocked(now time.Time) bool {
+	if p.devPinned {
+		// A device opened by waveOut index can be removed or its index reused:
+		// confirm the pin still resolves to the opened index, then compare the
+		// instance ID of that index with the one captured at open.
+		if p.listDev != nil {
+			id, ok := p.pinnedDeviceIDLocked()
+			if !ok || uintptr(id) != p.devID {
+				p.deviceErrors.Add(1)
+				p.lastDevErr = errors.New("audioout: pinned output endpoint changed")
+				p.restartLocked(now, true)
+				return true
+			}
+		}
+		if p.probeID != nil {
+			sig, err := p.probeID(p.devID)
+			if err == nil && sig != "" && p.devSignature != "" && sig != p.devSignature {
+				p.deviceErrors.Add(1)
+				p.lastDevErr = errors.New("audioout: pinned output endpoint changed")
+				p.restartLocked(now, true)
+				return true
+			}
+			if err == nil && sig != "" {
+				p.devSignature = sig
+			}
+		}
+		return false
+	}
+	// Windows does not migrate an open waveOut handle when the default
+	// endpoint changes; the old device keeps playing. Compare the mapper's
+	// current identity with the one captured at open.
+	if p.probeDev != nil {
+		sig, err := p.probeDev()
+		if errors.Is(err, errNoOutputDevice) || (err == nil && sig != "" && p.devSignature != "" && sig != p.devSignature) {
+			p.deviceErrors.Add(1)
+			p.lastDevErr = errors.New("audioout: default output endpoint changed")
+			p.restartLocked(now, true)
+			return true
+		}
+		if err == nil {
+			p.devSignature = sig
+		}
+	}
+	// The pinned device was absent at open and the system default is playing
+	// instead; switch to the pin as soon as it reappears.
+	if p.pinned != "" && p.listDev != nil {
+		if _, ok := p.pinnedDeviceIDLocked(); ok {
+			p.restartLocked(now, true)
+			return true
+		}
+	}
+	return false
 }
 
 // closeDeviceLocked stops and releases the current device. Caller holds devMu.
@@ -118,6 +249,8 @@ func (p *Player) closeDeviceLocked() {
 		p.handle = 0
 		p.devEvent = 0
 		p.devSignature = ""
+		p.devID = 0
+		p.devPinned = false
 		return
 	}
 	if p.handle != 0 {
@@ -138,6 +271,8 @@ func (p *Player) closeDeviceLocked() {
 		p.devEvent = 0
 	}
 	p.devSignature = ""
+	p.devID = 0
+	p.devPinned = false
 }
 
 // resetDeviceLocked stops playback and reclaims every queued header. Caller

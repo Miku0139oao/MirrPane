@@ -1,0 +1,77 @@
+# MirrPane Benchmarks & Comparison
+
+[繁體中文](benchmarks.md)
+
+> This page collects the measurements MirrPane has published and a feature comparison. The numbers come from the v0.10.5 change notes (PR #54 and the commit message) and the 0.10.x change messages; **no** performance measurements were made for other software.
+
+## Test environment and notes
+
+- **Machine**: the maintainer's PC, Windows 11 x64 with an NVIDIA GPU.
+- **4K landscape receive path**: synthetic stream, 3840×1768 at about 34 fps, 100 consecutive frames.
+- **OBS probing and first picture**: OBS 31.0.3's bundled FFmpeg libavformat (`avformat-61`) reading MirrPane's FLV output directly, standing in for an OBS Media Source connection.
+- **Caveat**: these are single-machine measurements, not a formal benchmark suite; results vary with CPU, GPU, driver, encoder, resolution, content and OBS version. Items without numbers were not measured publicly and do not imply there is no difference.
+
+## Live output and 4K landscape latency (v0.10.5)
+
+v0.10.5 aimed to stop the “receive → window” path and the “receive → OBS live output” path from holding each other back. Changes: live H.264 encoding moved to a worker goroutine (only the newest pending picture is kept; older ones are skipped), large 1:1 NV12/YUV420P→RGBA conversion runs in horizontal bands across goroutines, the encoder is pre-opened and kept warm for 15 seconds, IDRs are forced every 500 ms of wall-clock time, and every FLV stream carries an AAC track.
+
+| Item | Before | After | Notes |
+| :--- | :--- | :--- | :--- |
+| Average receive-path time per frame (4K 3840×1768, ~34 fps, synthetic stream) | ~35.7 ms | ~11.5 ms | Before included 15.8 ms of synchronous encoding and 11.6 ms of RGBA conversion; the frame period at 34 fps is about 29 ms, so the whole pipeline fell behind |
+| └ Decode | — | 0.6 ms | Averages of the after-change breakdown |
+| └ GPU download | — | 7.5 ms | Same |
+| └ Submit picture | — | 0.7 ms | Same |
+| └ RGBA conversion | 11.6 ms | 2.7 ms | Horizontal bands across goroutines; output is byte-identical to a single swscale pass |
+| Backlog after 100 frames (drift) | +485 ms | −55 ms | 100 frames with no backlog after the change |
+| Live output keyframe interval | 30-frame GOP (~0.9 s at 34 fps; 2 s before 0.10.4) | Every 500 ms (wall clock) + immediate IDR on join | A new request is not issued while the previous IDR is still encoding; recordings keep the 2 s GOP |
+| Encoder pre-open | Opened when the stream starts or OBS connects (~0.5 s startup) | Opened in the background once an AirPlay stream passes its opening keyframe; kept 15 s after the last consumer leaves | Saves about 0.5 s of encoder startup |
+
+### OBS first-picture wait (v0.10.5)
+
+Measured with OBS 31.0.3's bundled FFmpeg libavformat reading the FLV directly:
+
+| Scenario | Before | After (`fpsprobesize=0`) | Notes |
+| :--- | :--- | :--- | :--- |
+| Warm re-encoded stream: connect to first keyframe | ~1.04 s (open 50 ms, analysis 711 ms) | ~0.56 s (analysis 129 ms) | About 1.0 s → about 0.5 s |
+| Silent / idle-started stream: analysis completes | ~0.66 s by default (~40 frames) | ~0.05 s | Every FLV carries an AAC track (silence is filled on the picture clock), so FFmpeg can finish probing quickly |
+
+- With OBS **Network Buffering** at 0, frames read during analysis are discarded and OBS starts at the first keyframe after analysis, so analysis time does not become a permanent delay.
+- `fpsprobesize=0` lets FFmpeg skip reading about 40 frames to determine the H.264 frame rate; analysis needs only a few frames.
+- Both settings are shown on MirrPane's OBS output page and in [User Guide 5.5](guide.en.md#55-obs-output-native-quality).
+
+## Encoder and frame pipeline (v0.10.3 change notes)
+
+| Item | Figure | Notes |
+| :--- | :--- | :--- |
+| Software Media Foundation H.264 encoder (no hardware encoder) | Reserves ~580 MB at portrait phone sizes; buffers 16 frames (~270 ms) of lookahead | This is why the first picture arrives later without a hardware encoder (see [Known issues](roadmap.en.md#known-issues)) |
+| Hardware H.264 encoder | ~20 MB, no buffering | Preferred when available |
+| D3D11VA download frame reuse | Avoids reallocating ~3 MB per picture | Removes periodic frame stalls |
+
+## Feature comparison (not a performance benchmark)
+
+The table lists only well-known, relatively stable public facts to help you choose; **no** performance measurements were made for the other tools and no speed ranking is claimed. Features and licences may change between versions; check each project's official documentation.
+
+| Tool | Platform | What it receives | Licence / open source | Mouse & keyboard control | Built-in recording | OBS output |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **MirrPane (鏡屏)** | Windows 10/11 x64 | AirPlay screen mirroring (iPhone/iPad) + Android (ADB / scrcpy) | GPL-3.0, open source | Full control for Android (mouse, wheel, keyboard); AirPlay is display-only | MP4 (H.264 + AAC) / MKV (lossless PCM) | Local HTTP-FLV native quality (OBS Media Source); plus a frameless video-only window for Window Capture and OBS Virtual Camera |
+| **UxPlay** | Linux, macOS, Windows (build it yourself), BSD | AirPlay screen mirroring and audio | GPL-3.0, open source | No (receiver/display only) | None built in | No native output (OBS Window Capture) |
+| **scrcpy** | Windows, macOS, Linux | Android (USB or wireless ADB) | Apache-2.0, open source | Yes (mouse, keyboard, copy-paste, etc.) | Yes (command line `--record`, MP4/MKV) | None built in (OBS Window Capture; on Linux can pair with v4l2loopback and similar virtual cameras) |
+| **QtScrcpy** | Windows, macOS, Linux | Android (GUI built on scrcpy) | Apache-2.0, open source | Yes (custom key mapping, multiple devices) | Yes (built-in recording) | None built in |
+| **AirServer** | Windows, macOS | AirPlay (the Universal edition adds Miracast / Google Cast) | Closed-source commercial software | No (AirPlay itself carries no input) | Depends on the edition (see official docs) | No native stream output (OBS Window Capture) |
+
+Notes:
+
+- MirrPane's columns are confirmed from this project's code and docs; the other tools follow their official documentation.
+- AirPlay itself has no mouse/keyboard return channel, so every AirPlay receiver is display-only for iPhone/iPad.
+- OBS Window Capture receives a window-scaled picture; for original quality MirrPane recommends a Media Source (see [User Guide 5.5](guide.en.md#55-obs-output-native-quality)).
+- This page has no performance numbers for the other tools and makes no latency or quality ranking.
+
+## Observing performance yourself
+
+- Press `I` while mirroring to open the performance HUD: current fps, decode latency (average / p95), audio buffer and dropped frames.
+- The receiver's `/api/state` exposes fps, mean/p95 timings for decode / GPU download / colour conversion / publish, adoption progress and audio buffer metrics; OBS connection status is shown under Settings → Recording & OBS → OBS output.
+
+---
+
+- [Roadmap & Known Issues](roadmap.en.md)
+- [User Guide](guide.en.md) · [Project home](../README.en.md)

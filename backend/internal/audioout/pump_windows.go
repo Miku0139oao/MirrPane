@@ -147,19 +147,12 @@ func (p *Player) pumpStep() {
 			return
 		}
 		// Windows does not migrate an open waveOut handle when the default
-		// endpoint changes; the old device keeps playing. Compare the mapper's
-		// current identity with the one captured at open.
-		if p.probeDev != nil && !now.Before(p.nextProbe) {
+		// endpoint changes; the old device keeps playing. Compare the open
+		// endpoint's current identity with the one captured at open.
+		if (p.probeDev != nil || p.probeID != nil) && !now.Before(p.nextProbe) {
 			p.nextProbe = now.Add(endpointProbeInterval)
-			sig, err := p.probeDev()
-			if errors.Is(err, errNoOutputDevice) || (err == nil && sig != "" && p.devSignature != "" && sig != p.devSignature) {
-				p.deviceErrors.Add(1)
-				p.lastDevErr = errors.New("audioout: default output endpoint changed")
-				p.restartLocked(now, true)
+			if p.probeEndpointLocked(now) {
 				return
-			}
-			if err == nil {
-				p.devSignature = sig
 			}
 		}
 	}
