@@ -101,6 +101,10 @@ type mirrpaneApp struct {
 	// Live-view presentation state.
 	quarterTurns int
 	barVisible   bool
+	// barLastMove is the frame time of the last pointer activity on the live
+	// screen, on the frame clock (Context.Now) the auto-hide timer runs on so
+	// the Tester's virtual clock and a slow first frame agree. Zero means the
+	// clock starts on the next frame that draws the bar.
 	barLastMove  time.Time
 	focusLiveBar bool
 	// barLocked is set when the user hid the toolbar with its hide button or
@@ -328,7 +332,7 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	})
 
 	a.barVisible = true
-	a.barLastMove = time.Now()
+	a.barLastMove = time.Time{}
 
 	if a.demo {
 		// No sidecar: fabricate the screen being reviewed so every state can be
@@ -1752,11 +1756,13 @@ func (a *mirrpaneApp) hideLiveBar() {
 }
 
 // showLiveBar reveals the toolbar, cancelling a manual hide, and restarts the
-// auto-hide clock.
+// auto-hide clock. It is called from snapshot delivery and key handlers, not
+// from a build, so the clock restarts at zero and the next frame that draws
+// the bar starts it on the frame clock (Context.Now).
 func (a *mirrpaneApp) showLiveBar() {
 	a.barVisible = true
 	a.barLocked = false
-	a.barLastMove = time.Now()
+	a.barLastMove = time.Time{}
 }
 
 // toggleLiveBar hides the live toolbar when it is on screen and reveals it
@@ -2716,7 +2722,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 	handleInput := func(ev ui.InputEvent) bool {
 		switch ev.Kind {
 		case ui.InputPointerMove, ui.InputPointerDown:
-			a.barLastMove = time.Now()
+			a.barLastMove = c.Now()
 			if !a.barVisible {
 				reveal := !a.barLocked
 				if a.barLocked {
@@ -2805,7 +2811,12 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		if !interrupted && showBar && a.barVisible && a.prefs.BarHideSeconds > 0 &&
 			!a.barHovered && !a.barFocused && !a.displayMenuOpen && !a.moreMenuOpen {
 			hideDur := time.Duration(a.prefs.BarHideSeconds) * time.Second
-			if rem := hideDur - time.Since(a.barLastMove); rem > 0 {
+			last := a.barLastMove
+			if last.IsZero() {
+				last = c.Now()
+				a.barLastMove = last
+			}
+			if rem := hideDur - c.Now().Sub(last); rem > 0 {
 				c.After(rem + time.Millisecond)
 			} else {
 				a.barVisible = false
@@ -3076,7 +3087,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		hovered, focused := bar.Hovered(), bar.FocusWithin()
 		a.barHovered, a.barFocused = hovered, focused
 		if hovered || focused {
-			a.barLastMove = time.Now()
+			a.barLastMove = c.Now()
 		}
 
 		bar.Children(func() {

@@ -346,8 +346,8 @@ func TestRenderUIPreviews(t *testing.T) {
 func savePreview(t *testing.T, a *mirrpaneApp, name string, w, h int) {
 	t.Helper()
 	// The live toolbar hides itself after a few seconds without pointer
-	// activity; a preview frame is always "now", so it is on screen.
-	a.barLastMove = time.Now()
+	// activity; a preview frame starts the auto-hide clock on its first
+	// frame, so the bar is on screen for the capture.
 	view := ui.NewTester(a.view, w, h)
 	// The first frame flushes one-shot overlays (toasts) into the view; the
 	// clock then moves on so their fade-in finishes before the captured frame.

@@ -119,6 +119,9 @@ func TestAndroidStillScreenShowsStill(t *testing.T) {
 // More menu when the 900-DIP fixture folds the navigation controls.
 func TestAndroidDisplayOffStillLiveAndReversible(t *testing.T) {
 	a, view := androidLiveTestApp(t)
+	// The toast waits below advance the frame clock past the auto-hide delay;
+	// keep the toolbar up so its More fold and wake button stay clickable.
+	a.prefs.BarHideSeconds = 0
 	st := *a.snap.State
 	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Audio: true, DisplayOff: true}
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
