@@ -323,7 +323,7 @@ func TestLiveOutputPassthroughVideoAndAudio(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fixture config: %v", err)
 	}
-	live.SetSource(recordSourceAirPlay, false, true)
+	live.SetSource(recordSourceAndroid, false, true)
 	sub, ok := live.addSub()
 	if !ok {
 		t.Fatal("addSub refused")
@@ -404,9 +404,10 @@ func TestLiveOutputLateSubscriberStartsAtKeyframe(t *testing.T) {
 	expectVideoSample(t, lateKey, fx.aus[0])
 }
 
-// A late subscriber on a passthrough AirPlay tap that is already past its
-// first picture cannot wait for the phone's next keyframe (rotation only):
-// the tap switches to re-encoding so the encoder's IDR starts it at once.
+// An AirPlay stream that started without a consumer passes its opening
+// keyframe through; a subscriber that joins after it cannot wait for the
+// phone's next keyframe (rotation only), so the tap switches to re-encoding
+// and the encoder's IDR starts it at once.
 func TestLiveOutputLateAirPlaySubscriberSwitchesToEncode(t *testing.T) {
 	if !decode.H264EncoderAvailable() {
 		t.Skip("FFmpeg runtime has no h264_mf encoder")
@@ -414,11 +415,7 @@ func TestLiveOutputLateAirPlaySubscriberSwitchesToEncode(t *testing.T) {
 	live, clock := newTestLiveOutput(t)
 	fx := loadRecordFixture(t)
 	live.SetSource(recordSourceAirPlay, false, true)
-	first, _ := live.addSub()
-	live.WriteVideo(fx.aus[0], true) // first picture: still passthrough
-	takeLiveTag(t, first)            // metadata
-	takeLiveTag(t, first)            // config
-	takeLiveTag(t, first)            // keyframe
+	live.WriteVideo(fx.aus[0], true) // opening keyframe: nobody watching
 	if live.encode {
 		t.Fatal("tap started encoding before the first picture passed")
 	}
@@ -444,18 +441,73 @@ func TestLiveOutputLateAirPlaySubscriberSwitchesToEncode(t *testing.T) {
 	if key.typ != 9 || key.data[0] != 0x17 || key.data[1] != 1 {
 		t.Fatalf("late subscriber did not start on the encoder's IDR: % x", key.data[:5])
 	}
-	// The first subscriber is switched to the new configuration too: it gets
-	// the new sequence header before the next keyframe, never the old stream's
-	// frames after the encoder took over.
-	sawConfig := false
-	for len(first.ch) > 0 {
-		tag := decodeLiveTag(t, <-first.ch)
-		if tag.typ == 9 && tag.data[1] == 0 {
-			sawConfig = true
-		}
+}
+
+// A consumer that connected before the AirPlay stream started receives the
+// opening keyframe as passthrough, then the tap switches to re-encoding: the
+// consumer may have probed the stream with that keyframe and discarded it
+// (OBS with network buffering 0 does), so the encoder's IDR is what actually
+// starts playback. The burst runs from the first keyframe the consumer
+// received, even when the stream started long after it connected.
+func TestLiveOutputAirPlayStartWithWaitingSubscriber(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
 	}
-	if !sawConfig {
-		t.Fatal("first subscriber did not get the encoder's sequence header")
+	// The encoder announces its own SPS/PPS, as the Media Foundation encoder
+	// does; they differ from the iPhone stream's.
+	encSPS := mustHexBytes(t, "67640032acd94044012de5f0110000030001000003003c0f183196")
+	encPPS := mustHexBytes(t, "68ebe3cb22c0")
+	encCfg, err := record.ConfigFromSPSPPS([][]byte{encSPS}, [][]byte{encPPS})
+	if err != nil {
+		t.Fatalf("encoder config: %v", err)
+	}
+	fake := newFakeLiveVideo(fx.aus[0], fx.aus[1])
+	live.openEncoder = func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+		return fake, encCfg, nil
+	}
+	live.SetSource(recordSourceAirPlay, false, true)
+	sub, _ := live.addSub()
+	clock.advance(10 * time.Second)  // the user starts mirroring ten seconds later
+	live.WriteVideo(fx.aus[0], true) // opening keyframe: passthrough
+	expectMetadata(t, takeLiveTag(t, sub), true, true)
+	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
+	opening := takeLiveTag(t, sub)
+	expectVideoTag(t, opening, 10000, true)
+	if !live.encode || !live.WantsPictures() {
+		t.Fatalf("AirPlay stream started with a waiting consumer did not switch to encoding: encode=%v wants=%v", live.encode, live.WantsPictures())
+	}
+
+	// The encoder opens on the next decoded picture and its IDR takes over.
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	live.waitEncoder()
+	if _, pts := fake.state(); len(pts) != 0 {
+		t.Fatalf("the picture that opened the encoder was encoded: %v", pts)
+	}
+	for i := 1; i <= 26; i++ {
+		clock.advance(29 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
+		live.waitEncoder()
+	}
+	// The first subscriber gets the encoder's sequence header before its IDR;
+	// every picture for the burst (500 ms from the opening keyframe at
+	// 10000 ms) is a keyframe, then the hardware encoder's 250 ms interval
+	// applies.
+	expectVideoConfig(t, takeLiveTag(t, sub), encCfg.AvcC)
+	keyTimes := drainKeyframes(t, sub)
+	// Encoder pictures at 10029..10754 ms (26 pictures of 29 ms). The burst
+	// ends at 10500 ms, so pictures up to 10493 ms are forced; after that the
+	// next keyframe is 250 ms after 10493 ms, which picture 10754 ms is the
+	// first to reach.
+	var want []uint32
+	for k := 1; k <= 17; k++ {
+		want = append(want, uint32(10000+29*k))
+	}
+	want = append(want, 10754)
+	if !slices.Equal(keyTimes, want) {
+		t.Fatalf("encoder keyframe timestamps = %v, want %v", keyTimes, want)
 	}
 }
 
@@ -485,6 +537,15 @@ func TestLiveOutputAndroidRequestsKeyframe(t *testing.T) {
 	key := takeLiveTag(t, sub)
 	expectVideoTag(t, key, 0, true)
 	expectVideoSample(t, key, fx.aus[0])
+	// The keyframe answered the request; inside the burst the tap asks for the
+	// next one at once, so a consumer that probed the stream with this
+	// keyframe and discarded it (OBS with network buffering 0) starts on the
+	// next keyframe.
+	select {
+	case <-requested:
+	case <-time.After(time.Second):
+		t.Fatal("the first keyframe did not trigger a follow-up request inside the burst")
+	}
 	live.removeSub(sub)
 	live.SourceEnded(recordSourceAndroid)
 	select {
@@ -521,6 +582,100 @@ func TestLiveOutputAndroidRequestsKeyframe(t *testing.T) {
 	live.removeSub(ap)
 }
 
+// A consumer that probed an Android passthrough stream with the first keyframe
+// and discarded it (OBS with network buffering 0) needs the next keyframe
+// after the probe. The phone only makes one every 10 s on its own, so the tap
+// keeps asking for fresh keyframes: at once after each keyframe inside the
+// burst, paced apart while the window is open, and nothing after it.
+func TestLiveOutputAndroidBurstRequestsKeyframes(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	reqs := make(chan struct{}, 64)
+	live.requestKeyframe = func() { reqs <- struct{}{} }
+	expectReq := func(what string) {
+		t.Helper()
+		select {
+		case <-reqs:
+		case <-time.After(time.Second):
+			t.Fatalf("no keyframe request: %s", what)
+		}
+	}
+	expectNoReq := func(what string) {
+		t.Helper()
+		select {
+		case <-reqs:
+			t.Fatalf("unexpected keyframe request: %s", what)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+
+	live.SetSource(recordSourceAndroid, false, true)
+	sub, _ := live.addSub()
+	expectReq("a consumer connecting to an Android stream")
+	live.WriteVideo(fx.aus[0], true) // keyframe at 0 ms answers it
+	expectReq("the first keyframe inside the burst asks for the next at once")
+	clock.advance(16 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true) // P frame while the request is pending
+	expectNoReq("a pending request is not doubled")
+
+	// The phone answers each request with a keyframe; inside the burst the
+	// next request goes out as soon as the answer arrives.
+	for _, ts := range []int{100, 200, 300, 400} {
+		clock.advance(time.Duration(ts-int(clock.now().Sub(live.base).Milliseconds())) * time.Millisecond)
+		live.WriteVideo(fx.aus[0], true)
+		expectReq("burst keyframe asks for the next at once")
+	}
+	// 500 ms: the burst (from the first keyframe at 0 ms) is over.
+	clock.advance(100 * time.Millisecond)
+	live.WriteVideo(fx.aus[0], true)
+	expectNoReq("the window is paced after the burst")
+	clock.advance(100 * time.Millisecond) // 600 ms
+	live.WriteVideo(fx.aus[1], true)
+	expectNoReq("less than the pacing gap since the last request")
+	clock.advance(100 * time.Millisecond) // 700 ms: 300 ms after the 400 ms request
+	live.WriteVideo(fx.aus[1], true)
+	expectReq("the window asks again after the pacing gap")
+	// The keyframe that answers it does not ask again within the gap.
+	clock.advance(300 * time.Millisecond) // 1000 ms
+	live.WriteVideo(fx.aus[0], true)
+	expectReq("the window keyframe at 1000 ms asks after the gap")
+	clock.advance(100 * time.Millisecond) // 1100 ms
+	live.WriteVideo(fx.aus[1], true)
+	expectNoReq("paced inside the window")
+	clock.advance(100 * time.Millisecond) // 1200 ms
+	live.WriteVideo(fx.aus[1], true)
+	expectNoReq("paced inside the window")
+	clock.advance(100 * time.Millisecond) // 1300 ms: 300 ms after the 1000 ms request
+	live.WriteVideo(fx.aus[0], true)
+	expectReq("the window asks again 300 ms after the last request")
+	for _, ts := range []int{1600, 1900} {
+		clock.advance(time.Duration(ts-int(clock.now().Sub(live.base).Milliseconds())) * time.Millisecond)
+		live.WriteVideo(fx.aus[0], true)
+		expectReq("the window keeps asking")
+	}
+	// 2200 ms: the 2000 ms window from the first keyframe is closed.
+	clock.advance(300 * time.Millisecond)
+	live.WriteVideo(fx.aus[0], true)
+	expectNoReq("the window closed; the phone's own keyframe schedule applies")
+
+	// A consumer waiting for its first keyframe asks at once; a request that
+	// produces no keyframe is retried after the timeout.
+	late, _ := live.addSub()
+	expectReq("a waiting consumer")
+	clock.advance(time.Second)
+	live.WriteVideo(fx.aus[1], true)
+	expectNoReq("the request is still considered pending")
+	clock.advance(600 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true)
+	expectReq("a request without a keyframe is retried after the timeout")
+	live.WriteVideo(fx.aus[0], true) // starts the late consumer; burst begins
+	expectReq("the late consumer's first keyframe starts its own burst")
+	live.removeSub(late)
+	live.removeSub(sub)
+	live.SourceEnded(recordSourceAndroid)
+	expectNoReq("after the session ended")
+}
+
 // An audio-only AirPlay session streams AAC without any video tags and starts
 // subscribers on the first audio frame.
 func TestLiveOutputAudioOnlyStream(t *testing.T) {
@@ -551,7 +706,7 @@ func TestLiveOutputAudioOnlyStream(t *testing.T) {
 func TestLiveOutputResetStreamContinuesTimeline(t *testing.T) {
 	live, clock := newTestLiveOutput(t)
 	fx := loadRecordFixture(t)
-	live.SetSource(recordSourceAirPlay, false, true)
+	live.SetSource(recordSourceAndroid, false, true)
 	sub, _ := live.addSub()
 	live.WriteVideo(fx.aus[0], true)
 	takeLiveTag(t, sub) // metadata
@@ -971,7 +1126,7 @@ func TestLiveOutputFLVPlaysWithFFmpeg(t *testing.T) {
 	live.now = clock.now
 	t.Cleanup(live.Close)
 	fx := loadRecordFixture(t)
-	live.SetSource(recordSourceAirPlay, false, true)
+	live.SetSource(recordSourceAndroid, false, true)
 	sub, ok := live.addSub()
 	if !ok {
 		t.Fatal("addSub refused")
@@ -1306,7 +1461,7 @@ func TestLiveOutputFLVDecodesInProcess(t *testing.T) {
 	live.now = clock.now
 	t.Cleanup(live.Close)
 	fx := loadRecordFixture(t)
-	live.SetSource(recordSourceAirPlay, false, true)
+	live.SetSource(recordSourceAndroid, false, true)
 	sub, ok := live.addSub()
 	if !ok {
 		t.Fatal("addSub refused")
@@ -1452,7 +1607,7 @@ func TestLiveOutputSilenceAudioTrackWithoutSourceAudio(t *testing.T) {
 func TestLiveOutputAudioResumesAfterSilenceFill(t *testing.T) {
 	live, clock := newTestLiveOutput(t)
 	fx := loadRecordFixture(t)
-	live.SetSource(recordSourceAirPlay, false, true)
+	live.SetSource(recordSourceAndroid, false, true)
 	sub, _ := live.addSub()
 	live.WriteVideo(fx.aus[0], true) // keyframe at 0 ms, audio track starts
 	takeLiveTag(t, sub)              // metadata
@@ -1496,6 +1651,9 @@ type fakeLiveVideo struct {
 	requests int
 	pts      []int64
 	closed   bool
+	// software makes Hardware report false, as the Media Foundation software
+	// encoder does.
+	software bool
 	// gate, when set, makes the next Encode call signal entered and wait for
 	// the channel to close before returning; tests use it to keep a picture
 	// in flight while they submit another.
@@ -1542,6 +1700,12 @@ func (f *fakeLiveVideo) Close() {
 	f.mu.Lock()
 	f.closed = true
 	f.mu.Unlock()
+}
+
+func (f *fakeLiveVideo) Hardware() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return !f.software
 }
 
 // state reports how many keyframes were requested and the timestamps of the
@@ -1616,11 +1780,11 @@ func drainKeyframes(t *testing.T, sub *liveSubscriber) []uint32 {
 }
 
 // A consumer joining an encoding tap gets an IDR on the next encoded picture,
-// every picture for the burst window after the join is a keyframe (so a
-// player that probes the stream and then starts at the next keyframe starts
-// within a frame of finishing its probe), and after the burst keyframes
-// follow wall-clock time (0.5 s), not a frame count: at 34 fps a 30-frame GOP
-// would last almost a second.
+// every picture for the burst window after the consumer's first keyframe is a
+// keyframe (so a player that probes the stream and then starts at the next
+// keyframe starts within a frame of finishing its probe), and after the burst
+// keyframes follow wall-clock time (0.25 s on the hardware encoder), not a
+// frame count: at 34 fps a 30-frame GOP would last almost a second.
 func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
 	fx := loadRecordFixture(t)
@@ -1637,10 +1801,11 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 		t.Fatalf("the picture that opened the encoder was encoded: %v", pts)
 	}
 
-	// Feed pictures at 29 ms (34 fps). The burst covers pictures 1..17
-	// (29..493 ms), so each is forced as an IDR; after that the next
-	// wall-clock keyframe is 500 ms after the last one (493+500 = 993 ms),
-	// which picture 35 at 1015 ms is the first to reach.
+	// Feed pictures at 29 ms (34 fps). The burst runs from the first keyframe
+	// (29 ms) and covers pictures 1..18 (29..522 ms), so each is forced as an
+	// IDR; after that the hardware encoder's 250 ms interval applies: 522+250
+	// = 772 ms is reached by picture 27 at 783 ms, and 783+250 = 1033 ms by
+	// picture 36 at 1044 ms.
 	for i := 1; i <= 40; i++ {
 		clock.advance(29 * time.Millisecond)
 		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
@@ -1648,12 +1813,12 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	}
 	keyTimes := drainKeyframes(t, first)
 	var want []uint32
-	for k := 1; k <= 17; k++ {
+	for k := 1; k <= 18; k++ {
 		want = append(want, uint32(29*k))
 	}
-	want = append(want, 1015)
+	want = append(want, 783, 1044)
 	if !slices.Equal(keyTimes, want) {
-		t.Fatalf("keyframe timestamps = %v, want %v (join burst, then wall-clock interval at 34 fps)", keyTimes, want)
+		t.Fatalf("keyframe timestamps = %v, want %v (burst, then 250 ms interval at 34 fps)", keyTimes, want)
 	}
 	if requests, _ := fake().state(); requests != len(want) {
 		t.Fatalf("encoder keyframe requests = %d, want %d", requests, len(want))
@@ -1662,7 +1827,7 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	// A late subscriber starts on the very next picture: its own burst forces
 	// the IDR instead of waiting for the periodic keyframe.
 	late, _ := live.addSub()
-	clock.advance(29 * time.Millisecond) // 1189 ms, 174 ms after the last keyframe
+	clock.advance(29 * time.Millisecond) // 1189 ms, 145 ms after the last keyframe
 	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 99))
 	live.waitEncoder()
 	expectMetadata(t, takeLiveTag(t, late), true, true)
@@ -1676,6 +1841,71 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	}
 	if requests, _ := fake().state(); requests != len(want)+1 {
 		t.Fatalf("encoder keyframe requests = %d, want %d (burst, interval, late join)", requests, len(want)+1)
+	}
+}
+
+// The software encoder holds back about 16 pictures, so the steady keyframe
+// interval stays at 500 ms on it while the burst still forces every picture
+// for its window.
+func TestLiveOutputSoftwareEncoderKeyframeInterval(t *testing.T) {
+	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[1], true) // past the opening keyframe
+	sub, _ := live.addSub()
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // opens the encoder
+	live.waitEncoder()
+	fake().software = true
+	for i := 1; i <= 40; i++ {
+		clock.advance(29 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
+		live.waitEncoder()
+	}
+	keyTimes := drainKeyframes(t, sub)
+	var want []uint32
+	for k := 1; k <= 18; k++ {
+		want = append(want, uint32(29*k))
+	}
+	// 522+500 = 1022 ms is reached by picture 36 at 1044 ms.
+	want = append(want, 1044)
+	if !slices.Equal(keyTimes, want) {
+		t.Fatalf("software encoder keyframe timestamps = %v, want %v", keyTimes, want)
+	}
+}
+
+// When the encoder cannot be opened, an AirPlay stream that switched to
+// re-encoding falls back to passthrough without retrying the open for every
+// picture.
+func TestLiveOutputEncoderOpenFailureFallsBackToPassthrough(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	opens := 0
+	live.openEncoder = func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+		opens++
+		return nil, nil, errors.New("no encoder")
+	}
+	live.SetSource(recordSourceAirPlay, false, true)
+	sub, _ := live.addSub()
+	live.WriteVideo(fx.aus[0], true) // opening keyframe: passthrough
+	takeLiveTag(t, sub)              // metadata
+	takeLiveTag(t, sub)              // config
+	takeLiveTag(t, sub)              // keyframe
+	if !live.encode || !live.WantsPictures() {
+		t.Fatalf("AirPlay stream started with a waiting consumer did not switch to encoding: encode=%v wants=%v", live.encode, live.WantsPictures())
+	}
+	clock.advance(16 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0)) // opens (and fails)
+	live.waitEncoder()
+	if live.encode || live.WantsPictures() || opens != 1 {
+		t.Fatalf("failed encoder open: encode=%v wants=%v opens=%d, want fallback after one attempt", live.encode, live.WantsPictures(), opens)
+	}
+	// The stream continues as passthrough: the next picture reaches the
+	// consumer and no further open is attempted.
+	clock.advance(16 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true)
+	expectVideoTag(t, takeVideoTag(t, sub), 32, false)
+	if live.encode || opens != 1 {
+		t.Fatalf("passthrough after the failed open: encode=%v opens=%d, want no retry", live.encode, opens)
 	}
 }
 

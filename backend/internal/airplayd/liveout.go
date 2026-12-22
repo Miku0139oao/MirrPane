@@ -18,12 +18,13 @@ import (
 // other local consumers receive the stream itself instead of capturing the
 // scaled window.
 //
-// It taps the same H.264 access units the screen recorder sees. Android and an
-// AirPlay stream that has not sent its first picture yet pass the source
-// bitstream through unchanged; an AirPlay stream already past its opening
-// keyframe is re-encoded from decoded pictures with the Media Foundation
-// encoder, exactly like a mid-stream recording. Audio is the decoded 48 kHz
-// stereo PCM re-encoded to AAC-LC by the FFmpeg runtime.
+// It taps the same H.264 access units the screen recorder sees. Android and
+// AirPlay without an H.264 encoder pass the source bitstream through unchanged;
+// an AirPlay stream with a consumer connected is re-encoded from decoded
+// pictures with the Media Foundation encoder (the opening keyframe itself is
+// still passed through), because the iPhone sends no keyframe after the first
+// until the device rotates and consumers need one on demand. Audio is the
+// decoded 48 kHz stereo PCM re-encoded to AAC-LC by the FFmpeg runtime.
 //
 // Every stream carries an audio track: while the source sends no audio (an
 // AirPlay stream before its audio starts, or a video-only source) the track is
@@ -42,8 +43,8 @@ type liveOutput struct {
 	log *log.Logger
 	now func() time.Time
 
-	// requestKeyframe asks the Android session for a keyframe when a
-	// subscriber joins a passthrough stream. Nil outside Android sessions.
+	// requestKeyframe asks the Android session for a fresh keyframe (which
+	// restarts the phone's video encoder). Nil outside Android sessions.
 	requestKeyframe func()
 	// encoderAvailable reports whether the FFmpeg runtime carries h264_mf.
 	encoderAvailable func() bool
@@ -104,12 +105,22 @@ type liveOutput struct {
 	// tap; the audio track starts with the first picture.
 	videoStarted bool
 
+	// Android passthrough keyframe requests: keyReqPending is set when a
+	// request was sent and no keyframe has arrived since; lastKeyReqAt is when
+	// the last request was sent.
+	keyReqPending bool
+	lastKeyReqAt  time.Time
+
 	// The H.264 encoder opens in the background — the GPU encoder takes about
 	// half a second to initialize — so pictures are skipped until it is
 	// ready. encGen invalidates an open that a reset, stop or size change
 	// superseded; encDone closes when the in-flight open returns (tests wait
 	// on it).
+	// encOpening is true while the background open runs. encFailed records
+	// that the open failed for this tap, so a passthrough stream does not try
+	// again on every picture; a new tap clears it.
 	encOpening bool
+	encFailed  bool
 	encGen     uint64
 	openW      int
 	openH      int
@@ -155,20 +166,46 @@ const (
 	// liveQuality is the H.264 quality target for the re-encoded AirPlay path.
 	liveQuality = 90
 	// liveKeyframeIntervalMs is the longest time between keyframes of the
-	// re-encoded live stream, in milliseconds of wall-clock time. It is time
-	// based rather than frame based so the interval stays short when the sender
-	// runs at a lower frame rate (4K landscape mirroring runs at about 34 fps).
+	// re-encoded live stream on the software encoder, in milliseconds of
+	// wall-clock time. It is time based rather than frame based so the interval
+	// stays short when the sender runs at a lower frame rate (4K landscape
+	// mirroring runs at about 34 fps). The software Media Foundation encoder
+	// holds back about 16 pictures, so a shorter interval would turn nearly
+	// every picture into an IDR.
 	liveKeyframeIntervalMs = 500
-	// liveKeyframeBurstMs is how long after a consumer connects every picture
-	// is forced to be a keyframe. A consumer that does not buffer the frames
+	// liveKeyframeIntervalHWMs is the steady keyframe interval on the hardware
+	// encoder, which returns one packet per picture with no lookahead: a
+	// quarter of a second keeps the wait for a keyframe short (after a
+	// consumer's probe, or after a decoder lost sync) without turning the
+	// stream into a keyframe burst.
+	liveKeyframeIntervalHWMs = 250
+	// liveKeyframeBurstMs is how long after a consumer receives its first
+	// keyframe every picture is forced to be a keyframe (re-encoded streams)
+	// and the Android session is asked for fresh keyframes as fast as it
+	// delivers them (passthrough). A consumer that does not buffer the frames
 	// FFmpeg reads while probing the stream (OBS's Media Source with network
-	// buffering 0 sets AVFMT_FLAG_NOBUFFER) discards the IDR forced at connect
-	// and starts at the first keyframe after the probe, which can be a few
-	// frames later. Sending an IDR for every picture during the burst means one
-	// arrives within a frame of the probe finishing (near-zero wait to the first
-	// picture) instead of at the next periodic keyframe, while the steady-state
-	// cadence stays at liveKeyframeIntervalMs so bitrate does not grow.
+	// buffering 0 sets AVFMT_FLAG_NOBUFFER) discards the IDR it read while
+	// probing and starts at the first keyframe after the probe. Sending an IDR
+	// for every picture during the burst means one arrives within a frame of
+	// the probe finishing instead of at the next periodic keyframe. The burst
+	// starts when the consumer receives its first keyframe, not when it
+	// connects, so a consumer that connects before the stream starts is
+	// covered as well.
 	liveKeyframeBurstMs = 500
+	// liveKeyframeWindowMs is how long after a consumer's first keyframe an
+	// Android passthrough stream keeps asking the phone for keyframes. OBS
+	// probes about 40 frames (0.7 s at 60 fps, 1.2 s at 34 fps) unless
+	// fpsprobesize=0 is set, and scrcpy's encoder only makes a keyframe every
+	// 10 s on its own; without the window a consumer that probed would wait
+	// for the phone's next natural keyframe.
+	liveKeyframeWindowMs = 2000
+	// liveKeyframeReqGap is the spacing between Android keyframe requests once
+	// the burst is over: each request restarts the phone's video encoder, so
+	// the requests are paced there.
+	liveKeyframeReqGap = 300 * time.Millisecond
+	// liveKeyframeReqTimeout: a keyframe request that has not produced a
+	// keyframe in this long is considered lost and may be sent again.
+	liveKeyframeReqTimeout = 1500 * time.Millisecond
 	// liveGOP is the encoder's own keyframe distance in frames, a backstop for
 	// the wall-clock interval above: two seconds at the encoder's 60 fps.
 	liveGOP = 120
@@ -206,9 +243,11 @@ type liveSubscriber struct {
 	avc      []byte // avcC carried by the subscriber's last sequence header
 	aacSent  bool   // AAC sequence header sent for aac
 	aac      []byte // AudioSpecificConfig carried by the last sequence header
-	// joinTS is the tap's millisecond timeline when the consumer connected;
-	// pictures within liveKeyframeBurstMs of it are forced to be keyframes.
-	joinTS int64
+	// burstTS is the tap's millisecond timeline when the consumer received its
+	// first keyframe; pictures within liveKeyframeBurstMs of it are forced to
+	// be keyframes (or, on Android passthrough, trigger fresh keyframe
+	// requests).
+	burstTS int64
 }
 
 func newLiveOutput(logger *log.Logger) *liveOutput {
@@ -278,7 +317,6 @@ func (o *liveOutput) SetSource(source string, audioOnly, withAudio bool) {
 	o.withAudio = withAudio || audioOnly
 	o.audioTrack = true
 	o.aacFailed = false
-	request := false
 	if len(o.subs) > 0 {
 		if o.base.IsZero() {
 			o.startTapLocked()
@@ -287,14 +325,9 @@ func (o *liveOutput) SetSource(source string, audioOnly, withAudio bool) {
 		// AirPlay stream whose first picture already passed, needs the right
 		// mode now.
 		o.recomputeEncodeLocked()
-		if source == recordSourceAndroid && !o.audioOnly && !o.encode {
-			request = true
-		}
+		o.maybeRequestAndroidKeyframeLocked(o.tapTSLocked())
 	}
 	o.mu.Unlock()
-	if request {
-		o.askKeyframe()
-	}
 }
 
 // SourceEnded announces that source no longer owns the display. A stream that
@@ -338,8 +371,10 @@ func (o *liveOutput) resetStreamLocked() {
 	o.warmSince = time.Time{}
 	o.videoStarted = false
 	o.lastKeyTS = 0
+	o.encFailed = false
 	o.streamSPS, o.streamPPS, o.streamCfg = nil, nil, nil
 	o.streamPictures = 0
+	o.resetKeyframeRequestsLocked()
 	origin := o.timelineSamplesLocked()
 	o.resetAudioLocked(origin)
 	for sub := range o.subs {
@@ -390,6 +425,8 @@ func (o *liveOutput) startTapLocked() {
 	o.videoStarted = false
 	o.audioTrack = true
 	o.aacFailed = false
+	o.encFailed = false
+	o.resetKeyframeRequestsLocked()
 	o.resetAudioLocked(0)
 	if o.warm && o.encode {
 		// The encoder was pre-opened for this very stream and has not encoded
@@ -405,10 +442,13 @@ func (o *liveOutput) startTapLocked() {
 }
 
 // recomputeEncodeLocked decides whether the active tap re-encodes decoded
-// pictures: only an AirPlay video stream already past its opening keyframe
-// needs it. It reports whether the mode changed. The caller holds o.mu.
+// pictures: an AirPlay video stream past its opening keyframe does, because
+// the iPhone sends no further keyframe until the device rotates, so a consumer
+// that joined mid-stream (or that probed the opening keyframe and discarded
+// it) could otherwise not be started. It reports whether the mode changed. The
+// caller holds o.mu.
 func (o *liveOutput) recomputeEncodeLocked() bool {
-	want := o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures > 0 &&
+	want := o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures > 0 && !o.encFailed &&
 		o.encoderAvailable != nil && o.encoderAvailable()
 	if want == o.encode {
 		return false
@@ -440,6 +480,7 @@ func (o *liveOutput) retireEncoderLocked() {
 // reconnects does not wait for the encoder's open again; the tap's clock keeps
 // running with it so timestamps stay monotonic for the encoder.
 func (o *liveOutput) stopTapLocked() {
+	o.resetKeyframeRequestsLocked()
 	if o.encode && o.enc != nil && o.source != "" {
 		o.warm = true
 		o.warmTried = true
@@ -474,6 +515,7 @@ func (o *liveOutput) expireWarmLocked() {
 	o.encode = false
 	o.warm = false
 	o.warmSince = time.Time{}
+	o.resetKeyframeRequestsLocked()
 	o.resetAudioLocked(0)
 	o.base = time.Time{}
 	o.lastVideoTS = 0
@@ -488,6 +530,92 @@ func (o *liveOutput) askKeyframe() {
 		return
 	}
 	go o.requestKeyframe()
+}
+
+// resetKeyframeRequestsLocked clears the Android keyframe request state. The
+// caller holds o.mu.
+func (o *liveOutput) resetKeyframeRequestsLocked() {
+	o.keyReqPending = false
+	o.lastKeyReqAt = time.Time{}
+}
+
+// tapTSLocked is the current position on the tap's millisecond timeline. The
+// caller holds o.mu.
+func (o *liveOutput) tapTSLocked() int64 {
+	if o.base.IsZero() {
+		return 0
+	}
+	ts := o.now().Sub(o.base).Milliseconds()
+	if ts < 0 {
+		return 0
+	}
+	return ts
+}
+
+// subscriberWaitingLocked reports whether a consumer has not received its
+// first keyframe yet. The caller holds o.mu.
+func (o *liveOutput) subscriberWaitingLocked() bool {
+	for sub := range o.subs {
+		if !sub.started {
+			return true
+		}
+	}
+	return false
+}
+
+// subscriberInBurstLocked reports whether a consumer received its first
+// keyframe less than liveKeyframeBurstMs ago on the tap's timeline. The caller
+// holds o.mu.
+func (o *liveOutput) subscriberInBurstLocked(ts int64) bool {
+	for sub := range o.subs {
+		if sub.started && ts-sub.burstTS < liveKeyframeBurstMs {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeRequestAndroidKeyframeLocked asks the Android session for a fresh
+// keyframe when a consumer is waiting for its first picture or is inside its
+// keyframe window, and the pacing allows it. Every request restarts the
+// phone's video encoder (scrcpy's ResetVideo), so inside the burst the next
+// request goes out as soon as the previous keyframe arrived, and after the
+// burst requests are spaced liveKeyframeReqGap apart until the window closes.
+// The caller holds o.mu.
+func (o *liveOutput) maybeRequestAndroidKeyframeLocked(ts int64) {
+	if o.requestKeyframe == nil || o.source != recordSourceAndroid || o.audioOnly || o.encode {
+		return
+	}
+	waiting, inBurst, inWindow := false, false, false
+	for sub := range o.subs {
+		if !sub.started {
+			waiting = true
+			continue
+		}
+		age := ts - sub.burstTS
+		if age < liveKeyframeBurstMs {
+			inBurst = true
+		}
+		if age < liveKeyframeWindowMs {
+			inWindow = true
+		}
+	}
+	if !waiting && !inWindow {
+		return
+	}
+	if !o.lastKeyReqAt.IsZero() {
+		elapsed := o.now().Sub(o.lastKeyReqAt)
+		if o.keyReqPending {
+			if elapsed < liveKeyframeReqTimeout {
+				return
+			}
+		} else if !waiting && !inBurst && elapsed < liveKeyframeReqGap {
+			return
+		}
+	}
+	o.lastKeyReqAt = o.now()
+	o.keyReqPending = true
+	o.askKeyframe()
 }
 
 // accessUnitHasPicture reports whether an access unit contains a coded slice
@@ -558,6 +686,15 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 		return // wait for a complete decoder configuration
 	}
 	o.broadcastVideoLocked(o.videoTSLocked(), keyframe, sample, cfg)
+	// An AirPlay stream that starts while a consumer is already connected
+	// passes its opening keyframe through, then re-encodes: the consumer may
+	// have probed the stream with that keyframe and discarded it (OBS with
+	// network buffering 0 does), and the iPhone sends no further keyframe
+	// until the device rotates. The encoder opens in the background on the
+	// next decoded picture and its IDR starts the consumer.
+	if o.source == recordSourceAirPlay {
+		o.recomputeEncodeLocked()
+	}
 }
 
 // rememberParameterSetsLocked updates the cached stream configuration from
@@ -663,15 +800,8 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	// picture into an IDR.
 	forceKey := false
 	if !o.keyPending {
-		if ts-o.lastKeyTS >= liveKeyframeIntervalMs || o.subscriberInBurstLocked(ts) {
+		if ts-o.lastKeyTS >= o.keyframeIntervalLocked() || o.subscriberInBurstLocked(ts) || o.subscriberWaitingLocked() {
 			forceKey = true
-		} else {
-			for sub := range o.subs {
-				if !sub.started {
-					forceKey = true
-					break
-				}
-			}
 		}
 	}
 	if forceKey {
@@ -680,15 +810,15 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	o.enc.submit(frame, ts, forceKey)
 }
 
-// subscriberInBurstLocked reports whether a consumer connected less than
-// liveKeyframeBurstMs ago on the tap's timeline. The caller holds o.mu.
-func (o *liveOutput) subscriberInBurstLocked(ts int64) bool {
-	for sub := range o.subs {
-		if ts-sub.joinTS < liveKeyframeBurstMs {
-			return true
-		}
+// keyframeIntervalLocked is the steady keyframe interval for the open encoder:
+// the hardware encoder gets the shorter one; the software encoder's lookahead
+// would turn a frequent forced keyframe into an all-IDR stream. The caller
+// holds o.mu.
+func (o *liveOutput) keyframeIntervalLocked() int64 {
+	if o.enc != nil && o.enc.hardware() {
+		return liveKeyframeIntervalHWMs
 	}
-	return false
+	return liveKeyframeIntervalMs
 }
 
 // onEncoded receives the encoder worker's output. Packets from an encoder
@@ -752,6 +882,7 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
 			o.log.Printf("live: %v", err)
 			o.encode = false
 			o.warm = false
+			o.encFailed = true
 			return
 		}
 		o.enc = newLiveEncoder(enc, cfg, o.onEncoded)
@@ -841,6 +972,7 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 			sub.avcSent = true
 			sub.avc = cfg.AvcC
 			sub.started = true
+			sub.burstTS = ts
 		} else if !sub.avcSent || !bytes.Equal(sub.avc, cfg.AvcC) {
 			if !keyframe {
 				continue // wait for the keyframe the new configuration opens
@@ -857,6 +989,14 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 	}
 	if o.videoStarted {
 		o.audioTickLocked(ts)
+	}
+	if o.source == recordSourceAndroid && !o.audioOnly && !o.encode {
+		if keyframe {
+			// The phone answered with a keyframe: another request may go out
+			// (inside the burst, right away).
+			o.keyReqPending = false
+		}
+		o.maybeRequestAndroidKeyframeLocked(ts)
 	}
 }
 
@@ -1143,17 +1283,9 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 	}
 	o.warm = false
 	o.warmSince = time.Time{}
-	if !o.base.IsZero() {
-		if ts := o.now().Sub(o.base).Milliseconds(); ts > 0 {
-			sub.joinTS = ts
-		}
-	}
-	request := o.source == recordSourceAndroid && !o.audioOnly && !o.encode && o.requestKeyframe != nil
+	o.maybeRequestAndroidKeyframeLocked(o.tapTSLocked())
 	n := len(o.subs)
 	o.mu.Unlock()
-	if request {
-		o.askKeyframe()
-	}
 	o.log.Printf("live: consumer connected (%d total)", n)
 	return sub, true
 }

@@ -77,7 +77,7 @@ func hasExactText(view *ui.Tester, want string) bool {
 
 func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 	const obsURL = "http://127.0.0.1:47821/live.flv"
-	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，OBS 連上後 0.5 秒內每張畫面都是關鍵影格（分析完立刻能起播），之後每 0.5 秒一個關鍵影格。"
+	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 為原始 H.264 直通；AirPlay 有人觀看時以高品質重新編碼（第一張畫面直接送出）。播放器收到第一張關鍵影格後 0.5 秒內每張畫面都是關鍵影格，之後每 0.25 秒一個（軟體編碼器 0.5 秒）；Android 在這段期間會持續要求手機補送關鍵影格，分析完下一個畫面就能起播。"
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)

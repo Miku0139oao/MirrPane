@@ -74,6 +74,9 @@ type H264Encoder struct {
 	// forceKey makes the next Encode call emit an IDR picture (see
 	// RequestKeyframe).
 	forceKey bool
+	// hardware reports that the open encoder is the Media Foundation hardware
+	// encoder rather than the software fallback (see Hardware).
+	hardware bool
 	// counted reports that this encoder is included in encoderOpen.live.
 	counted bool
 }
@@ -198,6 +201,7 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 		ctx, err := e.open(codec, a.profile, int32(gop), opts.Quality, a.hardware)
 		if err == nil {
 			e.ctx = ctx
+			e.hardware = a.hardware
 			e.counted = true
 			encoderOpen.known[key] = a
 			encoderOpen.live++
@@ -283,6 +287,14 @@ func (e *H264Encoder) ExtraData() []byte {
 // to even.
 func (e *H264Encoder) Dimensions() (width, height int) {
 	return e.width, e.height
+}
+
+// Hardware reports whether the open encoder is the Media Foundation hardware
+// encoder. The software fallback (used where no hardware encoder exists, or
+// while another encoder is open) holds back about 16 pictures before its
+// first output, so callers keep its keyframe cadence coarser.
+func (e *H264Encoder) Hardware() bool {
+	return e.ctx != nil && e.hardware
 }
 
 // RequestKeyframe makes the next picture encoded an IDR, so a consumer that
