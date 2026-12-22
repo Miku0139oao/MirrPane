@@ -2,7 +2,7 @@
 
 [繁體中文](roadmap.md)
 
-> This page collects the current state of MirrPane, what is new in the next release, near-term plans, large wishlist items that are under evaluation or not planned, and known issues. Items and priorities may change between releases; shipped behaviour is defined by [Releases](https://github.com/Miku0139oao/MirrPane/releases) and the [User Guide](guide.en.md).
+> This page collects the current state of MirrPane, what is new in the latest release, near-term plans, large wishlist items that are under evaluation or not planned, and known issues. Items and priorities may change between releases; shipped behaviour is defined by [Releases](https://github.com/Miku0139oao/MirrPane/releases) and the [User Guide](guide.en.md).
 
 ## Current state: what 0.10.x delivered
 
@@ -16,10 +16,11 @@ The recent 0.10.x releases grew MirrPane from an AirPlay-only receiver into a de
 | 0.10.3 | Hardware H.264 encoder (software fallback), smoother AirPlay frames (reusable D3D11VA download frame), MP4 compatibility fix for Windows Media Player, refreshed UI (graphite palette, card-based settings, dedicated Recording & OBS tab). |
 | 0.10.4 | Shorter keyframe interval for the live OBS stream (0.5 s), MKV cleanup retries, custom recording filename templates. |
 | 0.10.5 | Lower live-output and landscape latency: asynchronous encoding, parallel NV12/YUV420P→RGBA conversion, encoder pre-open, wall-clock keyframes every 500 ms, and an AAC track in every FLV stream; also fixes a crash when encoders were opened concurrently on machines without a hardware encoder. Measured numbers are in [Benchmarks](benchmarks.en.md). |
+| 0.10.6 | Audio output device selection, one-click Android `adb` download, frameless OBS video-only window, snapshots copied to the clipboard, automatic window aspect on rotation, tray residency and launch at sign-in, and the new System settings tab. |
 
-## New in 0.10.6 (next release, in development)
+## New in 0.10.6
 
-These features are being added in the next release (0.10.6); they may still change before release, and the release notes are authoritative once it ships.
+These features were added in 0.10.6; see the [v0.10.6 release notes](https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.6) for the full list.
 
 - **Audio output device selection**: Settings → Audio → Output device picks the playback device for AirPlay and Android audio (system default or any listed playback device); changes apply immediately, and a chosen device that is temporarily absent falls back to the system default until it returns.
 - **One-click Android `adb` download**: when `adb` is missing, the Android devices dialog offers **一鍵下載並安裝 adb**, which downloads Google Platform Tools, verifies it against the checksum (SHA-256 preferred) published in Google's SDK repository manifest, and extracts it into the program folder's `platform-tools` (next to `MirrPane.exe`); manual installation still works.
