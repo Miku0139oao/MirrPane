@@ -7,13 +7,13 @@
 **Turn your Windows PC into a wireless screen for iPhone and iPad — and mirror and control your Android phone in the same window.**
 
 ![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D4?style=flat-square)
-[![Release v0.10.10](https://img.shields.io/badge/Release-v0.10.10-2DA44E?style=flat-square)][release]
+[![Release v0.10.11](https://img.shields.io/badge/Release-v0.10.11-2DA44E?style=flat-square)][release]
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](https://github.com/Miku0139oao/MirrPane/blob/main/LICENSE)
 [![Listed on Awesome MyGo](https://awesomemygo.dev/badge.svg)](https://awesomemygo.dev/apps/mirrpane)
 
 [繁體中文](README.md) | **English**
 
-**[Download Installer v0.10.10 (Recommended)][setup]** · [Portable, Full][win64] · [Portable, Lite][lite] · [User Guide](docs/guide.en.md) · [Roadmap & Known Issues](docs/roadmap.en.md) · [Benchmarks & Comparison](docs/benchmarks.en.md) · [Release Notes][release]
+**[Download Installer v0.10.11 (Recommended)][setup]** · [Portable, Full][win64] · [Portable, Lite][lite] · [User Guide](docs/guide.en.md) · [Roadmap & Known Issues](docs/roadmap.en.md) · [Benchmarks & Comparison](docs/benchmarks.en.md) · [Release Notes][release]
 
 <sub>No admin rights · Portable writes no registry keys by default · Hardware-accelerated · Free &amp; open source</sub>
 
@@ -83,11 +83,11 @@ Mirror in three steps:
 
 | Build | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | [`MirrPane-0.10.10-setup.exe`][setup] | Most users. Per-user install to `%LOCALAPPDATA%\Programs\MirrPane` with no admin rights, a Start Menu shortcut, and an uninstall entry. |
-| **Portable, Full** | [`MirrPane-0.10.10-win64.zip`][win64] | Zero install, writes no registry keys by default. Bundles the FFmpeg runtime so it runs offline straight after extracting. |
-| **Portable, Lite** | [`MirrPane-0.10.10-win64-lite.zip`][lite] | Smallest download (~8 MB). Automatically fetches and SHA-256-verifies the pinned FFmpeg runtime on first launch, then runs offline. |
+| **Windows Installer (Recommended)** | [`MirrPane-0.10.11-setup.exe`][setup] | Most users. Per-user install to `%LOCALAPPDATA%\Programs\MirrPane` with no admin rights, a Start Menu shortcut, and an uninstall entry. |
+| **Portable, Full** | [`MirrPane-0.10.11-win64.zip`][win64] | Zero install, writes no registry keys by default. Bundles the FFmpeg runtime so it runs offline straight after extracting. |
+| **Portable, Lite** | [`MirrPane-0.10.11-win64-lite.zip`][lite] | Smallest download (~8 MB). Automatically fetches and SHA-256-verifies the pinned FFmpeg runtime on first launch, then runs offline. |
 
-<sub>To verify a download, compare `Get-FileHash` output against the `.sha256` file beside it (for example, [`MirrPane-0.10.10-win64.zip.sha256`][checksum]). See [v0.10.10 Release Notes][release] or the [v0.10.10 Tagged Source][source-tag].</sub>
+<sub>To verify a download, compare `Get-FileHash` output against the `.sha256` file beside it (for example, [`MirrPane-0.10.11-win64.zip.sha256`][checksum]). See [v0.10.11 Release Notes][release] or the [v0.10.11 Tagged Source][source-tag].</sub>
 
 ---
 
@@ -330,9 +330,9 @@ MirrPane is licensed under [GPL-3.0](https://github.com/Miku0139oao/MirrPane/blo
 - **Main dependencies**: [`mygo`](https://github.com/egoist/mygo), [`purego`](https://github.com/ebitengine/purego), [`zeroconf`](https://github.com/grandcat/zeroconf), `howett.net/plist`, `golang.org/x/sys`, `github.com/google/uuid`, and the embedded [scrcpy](https://github.com/Genymobile/scrcpy) v5.0.1 server jar (Apache-2.0)
 - **Thanks to**: [UxPlay](https://github.com/FDH2/UxPlay), [FFmpeg](https://ffmpeg.org/), [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), [scrcpy](https://github.com/Genymobile/scrcpy), and [MyGo](https://github.com/egoist/mygo)
 
-[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.10
-[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.10/MirrPane-0.10.10-win64.zip
-[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.10/MirrPane-0.10.10-win64.zip.sha256
-[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.10/MirrPane-0.10.10-setup.exe
-[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.10/MirrPane-0.10.10-win64-lite.zip
-[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.10.10
+[release]: https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.11
+[win64]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.11/MirrPane-0.10.11-win64.zip
+[checksum]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.11/MirrPane-0.10.11-win64.zip.sha256
+[setup]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.11/MirrPane-0.10.11-setup.exe
+[lite]: https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.11/MirrPane-0.10.11-win64-lite.zip
+[source-tag]: https://github.com/Miku0139oao/MirrPane/tree/v0.10.11
