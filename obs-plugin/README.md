@@ -13,16 +13,21 @@ writes decoded frames into a named section and the plugin draws them.
   CPU copy of the picture is made, whether or not the MirrPane window also
   shows the picture (when both are visible the window gets the same decoded
   picture downloaded as NV12). If OBS cannot open the shared texture (for
-  example a laptop with two GPUs) or the decoder falls back to software, the
-  plugin falls back to CPU pictures.
+  example a laptop with two GPUs), the decoder falls back to software, or a
+  DirectShow virtual camera is attached (it reads the CPU RGBA pictures, see
+  `virtual-camera/`), the plugin falls back to CPU pictures.
 - **Audio** — 48 kHz stereo PCM records from a ring buffer in the same section
   are forwarded to `obs_source_output_audio()`, so OBS mixes and records the
   sound like any other audio source.
 
 The source is synchronous: `video_render` stamps the plugin heartbeat, adopts
 the newest published picture and draws it. The receiver publishes only while
-that heartbeat is fresh, so an OBS that is not showing the source costs nothing
-(one probe picture per second for the UI window only).
+that heartbeat is fresh or a DirectShow virtual camera is attached (it keeps
+its own heartbeat in `Reserved1[1..2]`, see Protocol), so an OBS that is not
+showing the source costs nothing when no camera is in use (one probe picture
+per second for the UI window only). While a virtual camera is attached the
+receiver publishes CPU RGBA pictures even if the OBS source is hidden, and the
+plugin receives CPU pictures even when it asked for GPU slots.
 
 ## Installing
 
@@ -87,6 +92,17 @@ control page, a 256 KiB audio ring, and three 64 KiB-aligned picture slots.
   `video_render`, and re-stamps the flags whenever the header word differs
   (another source instance detaching clears it). The receiver publishes only
   while that heartbeat is younger than 2 seconds.
+- The DirectShow virtual camera (`virtual-camera/src/mirrpane_vircam.cpp`)
+  keeps its own words instead of sharing `ConsumerFlags`: `Reserved1[1]` holds
+  the camera process's PID in the low 32 bits and its flags in the high 32 bits
+  (`MIRRPANE_VCAM_ATTACHED`, bit 0), and `Reserved1[2]` holds its heartbeat in
+  QPC nanoseconds. The receiver publishes CPU RGBA pictures while either the
+  plugin heartbeat or the camera heartbeat is fresh, and a fresh attached
+  camera heartbeat also forces CPU slots even when the plugin asked for GPU.
+  Each camera process re-stamps its PID/flags word on every frame when another
+  process replaced it; a process clears the word only when its last camera
+  instance stops, using a compare-and-swap on the exact word so a word another
+  process wrote is left untouched.
 - A restarted receiver reuses the section and bumps `Generation`; the plugin
   resets its read state when it sees the new value. The plugin keeps the
   section alive while OBS runs, and checks the producer process so a closed

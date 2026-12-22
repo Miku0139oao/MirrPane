@@ -17,7 +17,7 @@ system-audio source.
 | `src/mirrpane_vircam.cpp` | COM source filter: `IBaseFilter`, output pin (`IPin`, `IAMStreamConfig`, `IKsPropertySet`), `IMemAllocator` / `IMediaSample2` allocator, `IEnumPins`, `IEnumMediaTypes`, `IClassFactory`, and the COM exports (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer`) |
 | `src/vircam_format.cpp`, `.h` | Pixel conversion and scaling: RGBA/BGRA → NV12 (BT.709 studio range), YUY2 or RGB24, aspect-preserving letterbox |
 | `src/mirrpane_vircam.def` | Export table (the DLL links no DirectShow BaseClasses) |
-| `test/test_vircam.cpp` | Self-test: format math plus a full COM session against a private shared-memory section and a fake downstream pin |
+| `test/test_vircam.cpp` | Self-test: format math, a full COM session against a private shared-memory section and a fake downstream pin (own and peer-owned allocators, Stop with an empty pool, reconnect with a larger format, `Receive` failure, `IMediaSample` media types), filter-graph lifetime, and `DllRegisterServer` / `DllUnregisterServer` against a scratch per-user key |
 | `build.ps1` | Builds `build\MirrPaneVirtualCamera.dll` and `build\test_vircam.exe`, then runs the self-test |
 
 ## Formats
@@ -42,22 +42,31 @@ system-audio source.
 (overridable with the `MIRRPANE_VIRCAM_SECTION` environment variable for
 tests). Every frame the filter:
 
-1. checks the OBS section and the receiver's liveness (`OpenProcess`);
-2. locks the current RGBA/BGRA picture through the shared-memory ring
-   (`mirrpane_lock` / `mirrpane_unlock`);
-3. renders it into the output sample's buffer (`vircam_render`);
-4. on releasing the picture, updates the consumer heartbeat and, when it copied
-   the latest generation, adopts it.
+1. checks the receiver's liveness (`OpenProcess`) and stamps the virtual-camera
+   attach word and heartbeat (`mirrpane_vcam_attach` on the first frame or a
+   new receiver generation, `mirrpane_vcam_heartbeat` afterwards);
+2. locks the newest CPU RGBA picture through the shared-memory slot claim
+   (`mirrpane_lock_picture`); a DXGI shared-texture (BGRA) slot is released
+   without rendering and shown as black;
+3. renders the picture into the filter's internal frame buffer
+   (`vircam_render`) only when the RGBA sequence number or output format
+   changed, then unlocks the picture with `mirrpane_unlock_picture(..., true)`
+   (which updates the adoption counters and releases the slot claim);
+4. copies the internal frame into the output sample in `DeliverFrame`. A
+   missing picture (no mirroring, receiver offline, receiver dead) is shown as
+   black.
 
 While a virtual camera is attached, the filter advertises its pid and flags in
 the header (`Reserved1[1]`: low 32 bits pid, high 32 bits
 `MIRRPANE_VCAM_ATTACHED`) and a heartbeat timestamp in `Reserved1[2]`. Every
-frame's heartbeat re-stamps the pid/flags word when another camera instance
+frame's heartbeat re-stamps the pid/flags word when another camera process
 (or a detach) replaced it, so several apps can open the camera and any one
-stopping never leaves the others detached; detach uses a compare-and-swap and
-leaves a word another instance wrote untouched. The receiver treats the camera
-as attached while the heartbeat is fresh (2 s window) and switches to CPU RGBA
-frames meanwhile, so the OBS plugin's GPU zero-copy path and the camera do not
+stopping never leaves the others detached; detach uses a compare-and-swap on
+the exact word and leaves a word another process wrote untouched. Instances in
+the same process share a process-wide attachment count, so the word is cleared
+only when the last of them stops. The receiver treats the camera as attached
+while the heartbeat is fresh (2 s window) and switches to CPU RGBA frames
+meanwhile, so the OBS plugin's GPU zero-copy path and the camera do not
 compete for the same textures. The filter detaches on Stop and in its
 destructor.
 
@@ -71,7 +80,9 @@ delivered as black.
 ## Registration
 
 `DllRegisterServer` writes under `HKEY_CURRENT_USER\Software\Classes` (no
-administrator rights, no signing):
+administrator rights, no signing; the self-test points
+`MIRRPANE_VIRCAM_CLASSES_ROOT` at a scratch key so it can exercise the
+registration without touching the real one):
 
 - `CLSID\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}` (default value `鏡屏 MirrPane`)
 - `...\InprocServer32` (the DLL path, `ThreadingModel = Both`)
@@ -82,9 +93,17 @@ administrator rights, no signing):
 `DllUnregisterServer` removes the same keys. In the app, **Settings → Recording
 & OBS → Virtual camera** does the same registration through Go
 (`backend/cmd/mirrpane/vircam_windows.go`), pointing at the DLL bundled beside
-`MirrPane.exe` in `virtual-camera\MirrPaneVirtualCamera.dll`, and reports
-installed / not installed / update available (the registered DLL differs from
-the bundled one). No `regsvr32` is needed for normal use.
+`MirrPane.exe` in `virtual-camera\MirrPaneVirtualCamera.dll`. The card reports
+four states: **installed** when every registered value (class name,
+`InprocServer32` path and `ThreadingModel`, and the Instance key's `CLSID`,
+`FriendlyName` and `FilterData`) matches what this build writes and the path
+is the bundled DLL; **update available** when the path differs, one of the two
+keys is missing, or any value is missing or differs (a partial install, or a
+registration from an older build) — pressing the button rewrites every key;
+**component missing** when the bundled DLL is absent (only **移除** is offered
+for a leftover registration); and **not installed**. The status shows
+**使用中** while the receiver reports the camera is pulling frames. No
+`regsvr32` is needed for normal use.
 
 ## Building and testing
 
@@ -108,8 +127,9 @@ ffmpeg -f dshow -i video="鏡屏 MirrPane" -frames:v 5 out%d.png
 
 ## Limits
 
-- 64-bit DirectShow applications only; 32-bit processes will not enumerate the
-  filter.
+- 64-bit DirectShow applications only; 32-bit DirectShow apps may still list
+  "鏡屏 MirrPane" (the registration is shared per-user) but cannot open the
+  64-bit DLL. Media Foundation apps do not see the camera.
 - Video only (no audio pin).
 - One picture source per process; several apps may each open the camera and
   receive the same shared-memory frames.

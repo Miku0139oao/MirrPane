@@ -195,7 +195,7 @@ MirrPane/
 
 <br>
 
-Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=auto`) and Windows x64 PowerShell. Both the UI and receiver compile with `CGO_ENABLED=0` — no Visual Studio C++ or MinGW needed. Packaging a release also builds the OBS plugin and the virtual camera (`obs-plugin\build.ps1`, `virtual-camera\build.ps1`), which use the MSVC x64 toolchain from Visual Studio 2022 Build Tools with the C++ workload.
+Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=auto`) and Windows x64 PowerShell. Both the UI and receiver compile with `CGO_ENABLED=0` — no Visual Studio C++ or MinGW needed. Packaging a release first needs the OBS plugin and the virtual camera built with `obs-plugin\build.ps1` and `virtual-camera\build.ps1` (`package.ps1` stages the prebuilt DLLs and stops with a message when either is missing); both use the MSVC x64 toolchain from Visual Studio 2022 Build Tools with the C++ workload.
 
 1. **Fetch the pinned shared FFmpeg libraries** (SHA-256 verified):
 
