@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"net"
 	"syscall"
 	"testing"
@@ -65,4 +66,43 @@ func TestSelectedLANInterface(t *testing.T) {
 		}
 	}
 	t.Fatal("selected an interface without a usable LAN IPv4 address")
+}
+
+// TestLanCandidatesMatchNetInterfaces checks that the single-pass snapshot
+// describes adapters exactly as the net package does (name, flags, MAC).
+func TestLanCandidatesMatchNetInterfaces(t *testing.T) {
+	cands := lanCandidates()
+	if len(cands) == 0 {
+		t.Skip("no adapters reported")
+	}
+	all, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := make(map[int]net.Interface, len(all))
+	for _, iface := range all {
+		ref[iface.Index] = iface
+	}
+	for _, c := range cands {
+		want, ok := ref[c.iface.Index]
+		if !ok {
+			t.Fatalf("candidate %q (index %d) missing from net.Interfaces", c.iface.Name, c.iface.Index)
+		}
+		if c.iface.Name != want.Name || c.iface.Flags != want.Flags || !bytes.Equal(c.iface.HardwareAddr, want.HardwareAddr) {
+			t.Fatalf("adapter %d differs: got name=%q flags=%v mac=%v, want name=%q flags=%v mac=%v",
+				c.iface.Index, c.iface.Name, c.iface.Flags, c.iface.HardwareAddr, want.Name, want.Flags, want.HardwareAddr)
+		}
+	}
+}
+
+func BenchmarkLANInterface(b *testing.B) {
+	for b.Loop() {
+		_ = LANInterface()
+	}
+}
+
+func BenchmarkLocalIPv4(b *testing.B) {
+	for b.Loop() {
+		_ = LocalIPv4()
+	}
 }

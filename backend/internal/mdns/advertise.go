@@ -41,6 +41,7 @@ type Advertiser struct {
 	// multicast sockets, and can shorten the polling interval.
 	resolveInterface func() (lanInterface, error)
 	register         func(string, string, string, int, []string, []net.Interface) (serviceServer, error)
+	watchInterface   func() (<-chan struct{}, func())
 	watchInterval    time.Duration
 
 	name    string
@@ -61,7 +62,10 @@ func New(name string, port int, device protocol.DeviceInfo) *Advertiser {
 		name: name, port: port, device: device,
 		resolveInterface: resolveLANInterface,
 		register:         registerService,
-		watchInterval:    5 * time.Second,
+		watchInterface:   watchInterfaceChanges,
+		// Adapter changes are pushed by the OS; the ticker is only a slow
+		// fallback for platforms or systems without change notifications.
+		watchInterval: 30 * time.Second,
 	}
 }
 
@@ -70,27 +74,19 @@ func registerService(instance, service, domain string, port int, txt []string, i
 }
 
 func resolveLANInterface() (lanInterface, error) {
-	lan := protocol.LANInterface()
-	if lan == nil {
+	lan, ips4, ok := protocol.LANInterfaceIPv4()
+	if !ok {
 		return lanInterface{}, fmt.Errorf("mdns: no multicast-capable LAN interface with a usable IPv4 address")
 	}
-	addrs, err := lan.Addrs()
-	if err != nil {
-		return lanInterface{}, fmt.Errorf("mdns: addresses for %q: %w", lan.Name, err)
-	}
 	var ips []string
-	for _, addr := range addrs {
-		if ipnet, ok := addr.(*net.IPNet); ok {
-			if ip := ipnet.IP.To4(); ip != nil {
-				ips = append(ips, ip.String())
-			}
-		}
+	for _, ip := range ips4 {
+		ips = append(ips, ip.To4().String())
 	}
 	if len(ips) == 0 {
 		return lanInterface{}, fmt.Errorf("mdns: LAN interface %q lost its IPv4 address", lan.Name)
 	}
 	sort.Strings(ips)
-	return lanInterface{iface: *lan, ipv4: strings.Join(ips, ",")}, nil
+	return lanInterface{iface: lan, ipv4: strings.Join(ips, ",")}, nil
 }
 
 // SetPinEnabled toggles whether the TXT records claim a password is required.
@@ -123,11 +119,18 @@ func (a *Advertiser) watch(stop <-chan struct{}, done chan<- struct{}, interval 
 	defer close(done)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var changed <-chan struct{}
+	if a.watchInterface != nil {
+		var stopWatch func()
+		changed, stopWatch = a.watchInterface()
+		defer stopWatch()
+	}
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
+		case <-changed:
 		}
 		a.mu.Lock()
 		// Stop may have won the mutex after this tick. An old watchdog must

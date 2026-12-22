@@ -97,12 +97,8 @@ func virtualInterfaceName(name string) bool {
 	return false
 }
 
-// interfaceScore ranks a candidate LAN adapter. Higher is better; a score of
+// scoreInterface ranks a candidate LAN adapter. Higher is better; a score of
 // zero or below means "not a candidate".
-func interfaceScore(iface net.Interface) int {
-	return scoreInterface(iface, addresses(&iface))
-}
-
 func scoreInterface(iface net.Interface, ips []net.IP) int {
 	if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagMulticast == 0 ||
 		iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
@@ -130,76 +126,88 @@ func scoreInterface(iface net.Interface, ips []net.IP) int {
 	return score
 }
 
-// LANInterface returns the interface an iPhone on the same network should use
-// to reach this machine, or nil when there is none.
+// lanCandidate is one adapter from a single lanCandidates snapshot.
+type lanCandidate struct {
+	iface   net.Interface
+	ips     []net.IP // IPv4 addresses
+	gateway bool     // physical Ethernet/Wi-Fi adapter with a usable IPv4 gateway
+	metric  uint32   // IPv4 route metric (Windows)
+}
+
+// selectLAN picks the interface an iPhone on the same network should use to
+// reach this machine, from one adapter snapshot.
 //
 // A VPN/TUN can own the internet default route without reaching local multicast.
 // Prefer an Ethernet/Wi-Fi gateway adapter (including external Hyper-V bridges)
 // before consulting that route. Adapter-name heuristics are the final fallback.
-func LANInterface() *net.Interface {
-	if idx, ok := preferredLANIndex(); ok {
-		if iface, err := net.InterfaceByIndex(idx); err == nil && interfaceScore(*iface) > 0 {
-			return iface
+func selectLAN() (net.Interface, []net.IP, bool) {
+	cands := lanCandidates()
+	best := -1
+	for i := range cands {
+		c := &cands[i]
+		if !c.gateway || scoreInterface(c.iface, c.ips) == 0 {
+			continue
 		}
+		if best < 0 || c.metric < cands[best].metric {
+			best = i
+		}
+	}
+	if best >= 0 {
+		return cands[best].iface, cands[best].ips, true
 	}
 	// 1.1.1.1 is used only as a route lookup target; nothing is sent to it.
 	if idx, ok := defaultRouteIndex(net.IPv4(1, 1, 1, 1)); ok {
-		if iface, err := net.InterfaceByIndex(idx); err == nil && interfaceScore(*iface) > 0 {
-			return iface
+		for i := range cands {
+			if cands[i].iface.Index == idx && scoreInterface(cands[i].iface, cands[i].ips) > 0 {
+				return cands[i].iface, cands[i].ips, true
+			}
 		}
 	}
 
 	// Fallback for platforms without GetBestInterface: a UDP "connect" resolves
-	// the route without sending a packet.
-	if iface := udpRouteInterface(); iface != nil && interfaceScore(*iface) > 0 {
-		return iface
-	}
-
-	// Last resort: rank every adapter.
-	best := 0
-	var bestIface *net.Interface
-	all, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	for i := range all {
-		score := interfaceScore(all[i])
-		if score > best {
-			best = score
-			bestIface = &all[i]
-		}
-	}
-	return bestIface
-}
-
-// udpRouteInterface finds the adapter the kernel would use to reach the internet.
-func udpRouteInterface() *net.Interface {
-	conn, err := net.Dial("udp4", "1.1.1.1:53")
-	if err != nil {
-		return nil
-	}
-	defer conn.Close()
-	local, ok := conn.LocalAddr().(*net.UDPAddr)
-	if !ok || local.IP == nil {
-		return nil
-	}
-	return interfaceHolding(local.IP)
-}
-
-// interfaceHolding returns the interface that owns ip.
-func interfaceHolding(ip net.IP) *net.Interface {
-	all, err := net.Interfaces()
-	if err != nil {
-		return nil
-	}
-	for i := range all {
-		for _, a := range addresses(&all[i]) {
-			if a.Equal(ip) {
-				return &all[i]
+	// the route without sending a packet; the local address names the adapter.
+	if conn, err := net.Dial("udp4", "1.1.1.1:53"); err == nil {
+		local, _ := conn.LocalAddr().(*net.UDPAddr)
+		conn.Close()
+		if local != nil && local.IP != nil {
+			for i := range cands {
+				for _, ip := range cands[i].ips {
+					if ip.Equal(local.IP) && scoreInterface(cands[i].iface, cands[i].ips) > 0 {
+						return cands[i].iface, cands[i].ips, true
+					}
+				}
 			}
 		}
 	}
-	return nil
+
+	// Last resort: rank every adapter.
+	best, bestScore := -1, 0
+	for i := range cands {
+		if score := scoreInterface(cands[i].iface, cands[i].ips); score > bestScore {
+			best, bestScore = i, score
+		}
+	}
+	if best >= 0 {
+		return cands[best].iface, cands[best].ips, true
+	}
+	return net.Interface{}, nil, false
+}
+
+// LANInterface returns the interface an iPhone on the same network should use
+// to reach this machine, or nil when there is none.
+func LANInterface() *net.Interface {
+	iface, _, ok := selectLAN()
+	if !ok {
+		return nil
+	}
+	return &iface
+}
+
+// LANInterfaceIPv4 returns the selected LAN interface together with its IPv4
+// addresses from the same snapshot, so callers that need both (mDNS) do not
+// enumerate the adapters a second time.
+func LANInterfaceIPv4() (net.Interface, []net.IP, bool) {
+	return selectLAN()
 }
 
 func addresses(iface *net.Interface) []net.IP {
@@ -250,11 +258,11 @@ func RAOPDeviceID(mac string) string {
 
 // LocalIPv4 returns the machine's primary LAN IPv4 address, or "" when offline.
 func LocalIPv4() string {
-	iface := LANInterface()
-	if iface == nil {
+	_, ips, ok := selectLAN()
+	if !ok {
 		return ""
 	}
-	for _, ip := range addresses(iface) {
+	for _, ip := range ips {
 		if isUsableIPv4(ip) {
 			return ip.To4().String()
 		}

@@ -380,19 +380,9 @@ func Main() {
 	defer srv.Close()
 	note("control: %s", srv.Addr())
 
-	// The advertised name is the stored one, not the flag default: -name only
-	// seeds config.json on first run. Advertising the flag meant a renamed
-	// receiver kept announcing its old name, and a sender kept matching the
-	// device it had already paired with.
-	if err := adv.Start(); err != nil {
-		note("error: %v", err)
-		os.Exit(1)
-	}
-	defer adv.Stop()
-	note("advertising: %s", info.Name)
-	note("ip: %s", ip)
-
-	// The native UI connects over loopback.
+	// The native UI connects over loopback. The API comes up before mDNS
+	// advertising: registering the DNS-SD services takes a few hundred
+	// milliseconds and the UI must not wait for it to show the waiting screen.
 	apiLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *apiPort))
 	if err != nil {
 		note("error: %v", err)
@@ -421,6 +411,18 @@ func Main() {
 		Event string `json:"event"`
 		Port  int    `json:"port"`
 	}{"api_ready", apiLn.Addr().(*net.TCPAddr).Port})
+
+	// The advertised name is the stored one, not the flag default: -name only
+	// seeds config.json on first run. Advertising the flag meant a renamed
+	// receiver kept announcing its old name, and a sender kept matching the
+	// device it had already paired with.
+	if err := adv.Start(); err != nil {
+		note("error: %v", err)
+		os.Exit(1)
+	}
+	defer adv.Stop()
+	note("advertising: %s", info.Name)
+	note("ip: %s", ip)
 
 	// The native-quality live stream for OBS: a dedicated loopback listener
 	// with a stable preferred port, announced in /api/state so the UI can

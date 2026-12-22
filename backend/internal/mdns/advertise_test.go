@@ -173,6 +173,33 @@ func watchdogTick(a *Advertiser) {
 	synctest.Wait()
 }
 
+func TestWatchdogRefreshesOnInterfaceChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, f := newWatchdogTestAdvertiser()
+		changed := make(chan struct{}, 1)
+		released := false
+		a.watchInterface = func() (<-chan struct{}, func()) {
+			return changed, func() { released = true }
+		}
+		if err := a.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer a.Stop()
+		synctest.Wait()
+		f.setInterface(8, "192.168.1.20")
+		changed <- struct{}{}
+		synctest.Wait()
+		state := f.snapshot()
+		if state.resolveCalls != 2 || len(state.services) != 4 {
+			t.Fatalf("change notification: %d lookups, %d services", state.resolveCalls, len(state.services))
+		}
+		a.Stop()
+		if !released {
+			t.Fatal("interface change registration was not released on Stop")
+		}
+	})
+}
+
 func TestWatchdogSameInterfaceDoesNotRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, f := newWatchdogTestAdvertiser()

@@ -41,15 +41,17 @@ func defaultRouteIndex(dst net.IP) (int, bool) {
 	return int(idx), true
 }
 
-// preferredLANIndex chooses a connected Ethernet/Wi-Fi adapter with an IPv4
-// gateway, independently of VPN-owned default routes. Hyper-V external switches
-// present as Ethernet and are deliberately supported. No PowerShell or packets
-// are needed; IP Helper supplies the adapter metadata and interface metrics.
-func preferredLANIndex() (int, bool) {
-	size := uint32(15 << 10)
+// lanCandidates enumerates every adapter in one GetAdaptersAddresses call.
+// net.Interfaces, net.InterfaceByIndex and Interface.Addrs each make their own
+// call, and Go's 15 KiB initial buffer overflows on machines with many adapters
+// (retrying with the grown size), so selecting a LAN adapter used to take tens
+// of milliseconds per lookup. One snapshot with a 64 KiB buffer answers all of
+// it, including the gateway, metric and IPv4 addresses the selection needs.
+func lanCandidates() []lanCandidate {
+	size := uint32(64 << 10)
 	for range 4 {
 		if size == 0 || size > 1<<20 {
-			return 0, false
+			return nil
 		}
 		buffer := make([]byte, size)
 		head := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buffer[0]))
@@ -58,25 +60,60 @@ func preferredLANIndex() (int, bool) {
 			continue
 		}
 		if err != nil {
-			return 0, false
+			return nil
 		}
-		index, metric := 0, ^uint32(0)
+		var out []lanCandidate
 		for adapter := head; adapter != nil; adapter = adapter.Next {
-			if !physicalGatewayAdapter(adapter) {
-				continue
+			c := lanCandidate{
+				iface:   adapterInterface(adapter),
+				gateway: physicalGatewayAdapter(adapter),
+				metric:  adapter.Ipv4Metric,
 			}
-			iface, err := net.InterfaceByIndex(int(adapter.IfIndex))
-			if err != nil || interfaceScore(*iface) == 0 {
-				continue
+			for ua := adapter.FirstUnicastAddress; ua != nil; ua = ua.Next {
+				if ip := ua.Address.IP(); ip != nil && ip.To4() != nil {
+					c.ips = append(c.ips, net.IP(append([]byte(nil), ip.To4()...)))
+				}
 			}
-			if index == 0 || adapter.Ipv4Metric < metric {
-				index, metric = iface.Index, adapter.Ipv4Metric
-			}
+			out = append(out, c)
 		}
 		runtime.KeepAlive(buffer)
-		return index, index != 0
+		return out
 	}
-	return 0, false
+	return nil
+}
+
+// adapterInterface builds the net.Interface Go's net package would report for
+// the same adapter (flags are inferred from the media type the same way).
+func adapterInterface(adapter *windows.IpAdapterAddresses) net.Interface {
+	index := adapter.IfIndex
+	if index == 0 {
+		index = adapter.Ipv6IfIndex
+	}
+	iface := net.Interface{
+		Index: int(index),
+		Name:  windows.UTF16PtrToString(adapter.FriendlyName),
+		MTU:   int(adapter.Mtu),
+	}
+	if adapter.Mtu == 0xffffffff {
+		iface.MTU = -1
+	}
+	if adapter.OperStatus == windows.IfOperStatusUp {
+		iface.Flags |= net.FlagUp | net.FlagRunning
+	}
+	switch adapter.IfType {
+	case windows.IF_TYPE_ETHERNET_CSMACD, windows.IF_TYPE_ISO88025_TOKENRING, windows.IF_TYPE_IEEE80211, windows.IF_TYPE_IEEE1394:
+		iface.Flags |= net.FlagBroadcast | net.FlagMulticast
+	case windows.IF_TYPE_PPP, windows.IF_TYPE_TUNNEL:
+		iface.Flags |= net.FlagPointToPoint | net.FlagMulticast
+	case windows.IF_TYPE_SOFTWARE_LOOPBACK:
+		iface.Flags |= net.FlagLoopback | net.FlagMulticast
+	case windows.IF_TYPE_ATM:
+		iface.Flags |= net.FlagBroadcast | net.FlagPointToPoint | net.FlagMulticast
+	}
+	if n := adapter.PhysicalAddressLength; n > 0 {
+		iface.HardwareAddr = append(net.HardwareAddr(nil), adapter.PhysicalAddress[:n]...)
+	}
+	return iface
 }
 
 func physicalGatewayAdapter(adapter *windows.IpAdapterAddresses) bool {
