@@ -94,6 +94,10 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 	t.Cleanup(a.shutdown)
 	a.settingsTab = 4
 	a.openSettings()
+	// Keep the virtual camera card out of this machine's real per-user
+	// registration so its buttons never leak into the OBS card's assertions.
+	a.vircamClassesPath = newTestVircamClasses(t)
+	a.invalidateVircamStatus()
 
 	// Not installed: the card offers the install button.
 	waiting := guardWaitingState()

@@ -5746,7 +5746,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 			vircamStatus, vircamDot, vircamCol, vircamAction := "未安裝", colMuted, colMuted, "安裝虛擬攝影機"
 			switch vircamStateNow {
 			case vircamInstalled:
-				vircamStatus, vircamDot, vircamCol, vircamAction = "已安裝", colOK, colOK, ""
+				vircamStatus, vircamDot, vircamCol, vircamAction = "已安裝", colOK, colOK, "重新安裝虛擬攝影機"
 			case vircamOutdated:
 				vircamStatus, vircamDot, vircamCol, vircamAction = "有新版可更新", colWarn, colWarn, "更新虛擬攝影機"
 			case vircamBundledMissing:

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,18 +44,24 @@ func vircamInstancePath(classes string) string {
 	return classes + `\CLSID\` + vircamCategoryCLSID + `\Instance\` + vircamCLSID
 }
 
-// vircamRegisteredDLL returns the DLL path in our InprocServer32 key.
-func vircamRegisteredDLL(classes string) (string, bool) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, vircamCLSIDPath(classes)+`\InprocServer32`, registry.QUERY_VALUE)
+// vircamReadString reads a non-empty string value; ok is false when the key
+// or value is missing or empty.
+func vircamReadString(path, value string) (string, bool) {
+	k, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE)
 	if err != nil {
 		return "", false
 	}
 	defer k.Close()
-	value, _, err := k.GetStringValue("")
-	if err != nil || value == "" {
+	v, _, err := k.GetStringValue(value)
+	if err != nil || v == "" {
 		return "", false
 	}
-	return value, true
+	return v, true
+}
+
+// vircamRegisteredDLL returns the DLL path in our InprocServer32 key.
+func vircamRegisteredDLL(classes string) (string, bool) {
+	return vircamReadString(vircamCLSIDPath(classes)+`\InprocServer32`, "")
 }
 
 // vircamInstancePresent reports whether the device's Instance key under the
@@ -69,12 +76,62 @@ func vircamInstancePresent(classes string) bool {
 	return true
 }
 
+// vircamRegistrationComplete reports whether every value the app and the
+// filter's DllRegisterServer write is present and still matches what the
+// current build expects: the class name, InprocServer32 ThreadingModel, and
+// the device Instance key's CLSID, FriendlyName and FilterData. A key left
+// behind by a failed or partial install, or one written by an older build
+// with different values, fails this check and is reported as outdated so the
+// card offers to write every key again.
+func vircamRegistrationComplete(classes string) bool {
+	clsidPath := vircamCLSIDPath(classes)
+	if name, ok := vircamReadString(clsidPath, ""); !ok || name != vircamFriendlyName {
+		return false
+	}
+	if tm, ok := vircamReadString(clsidPath+`\InprocServer32`, "ThreadingModel"); !ok || tm != "Both" {
+		return false
+	}
+	instance := vircamInstancePath(classes)
+	if id, ok := vircamReadString(instance, "CLSID"); !ok || !strings.EqualFold(id, vircamCLSID) {
+		return false
+	}
+	if name, ok := vircamReadString(instance, "FriendlyName"); !ok || name != vircamFriendlyName {
+		return false
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, instance, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	data, _, err := k.GetBinaryValue("FilterData")
+	k.Close()
+	return err == nil && bytes.Equal(data, vircamFilterData)
+}
+
+// vircamRegistrationFingerprint is a compact string of the registered values,
+// part of the status cache signature so a change made outside the app (or a
+// partial write) re-runs detection.
+func vircamRegistrationFingerprint(classes string) string {
+	clsidPath := vircamCLSIDPath(classes)
+	instance := vircamInstancePath(classes)
+	name, _ := vircamReadString(clsidPath, "")
+	tm, _ := vircamReadString(clsidPath+`\InprocServer32`, "ThreadingModel")
+	id, _ := vircamReadString(instance, "CLSID")
+	iname, _ := vircamReadString(instance, "FriendlyName")
+	var data []byte
+	if k, err := registry.OpenKey(registry.CURRENT_USER, instance, registry.QUERY_VALUE); err == nil {
+		data, _, _ = k.GetBinaryValue("FilterData")
+		k.Close()
+	}
+	return fmt.Sprintf("%s|%s|%s|%s|%x", name, tm, id, iname, data)
+}
+
 func vircamSignatureOf(bundled, classes string) vircamStatusSignature {
 	sig := vircamStatusSignature{bundled: stampOf(bundled), hasInstance: vircamInstancePresent(classes)}
 	if dllPath, ok := vircamRegisteredDLL(classes); ok {
 		sig.installed = dllPath
 		sig.instStamp = stampOf(dllPath)
 	}
+	sig.values = vircamRegistrationFingerprint(classes)
 	return sig
 }
 
@@ -103,26 +160,27 @@ func detectVircam(bundled, classes string) (state vircamState, registered bool) 
 	if _, err := os.Stat(bundled); err != nil {
 		return vircamBundledMissing, registered
 	}
-	if !hasDLL {
-		if hasInstance {
-			// Half-registered (device entry without the class key): offer the
-			// update button, which writes every key again.
-			return vircamOutdated, registered
-		}
+	if !hasDLL && !hasInstance {
 		return vircamNotInstalled, registered
 	}
-	if !hasInstance {
-		// Half-registered (the CLSID exists without the device entry): offer
-		// the install/update button, which writes every key again.
+	if !hasDLL || !hasInstance {
+		// Half-registered (one of the two keys is missing): offer the
+		// install/update button, which writes every key again.
 		return vircamOutdated, registered
 	}
-	if vircamSamePath(dllPath, bundled) {
-		return vircamInstalled, registered
+	if !vircamSamePath(dllPath, bundled) {
+		// Another path (for example an older portable folder that may since
+		// have been deleted): offer 更新 even when the DLL bytes happen to
+		// match, so the registration points at this copy.
+		return vircamOutdated, registered
 	}
-	// Another path (for example an older portable folder that may since have
-	// been deleted): offer 更新 even when the DLL bytes happen to match, so
-	// the registration points at this copy.
-	return vircamOutdated, registered
+	if !vircamRegistrationComplete(classes) {
+		// Keys exist at the right path but a value is missing or differs from
+		// what this build writes (a partial install, or a registration from
+		// an older build): offer 更新 to write every key again.
+		return vircamOutdated, registered
+	}
+	return vircamInstalled, registered
 }
 
 func detectVircamState(bundled, classes string) vircamState {
@@ -145,7 +203,21 @@ func installVirtualCamera(bundled, classes string) error {
 	if err != nil {
 		return err
 	}
+	wasInstalled := detectVircamState(bundled, classes) == vircamInstalled
+	if err := writeVirtualCameraKeys(classes, dllPath); err != nil {
+		// Never leave a half-written registration behind: a partial install
+		// would otherwise show up as "update available" rather than as a
+		// failed install. A previously complete registration is kept as-is
+		// (detection reports any incomplete update as outdated again).
+		if !wasInstalled {
+			_ = removeVirtualCamera(classes)
+		}
+		return err
+	}
+	return nil
+}
 
+func writeVirtualCameraKeys(classes, dllPath string) error {
 	clsidPath := vircamCLSIDPath(classes)
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, clsidPath, registry.SET_VALUE|registry.CREATE_SUB_KEY)
 	if err != nil {

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -22,13 +24,15 @@ import (
 func newTestVircamClasses(t *testing.T) string {
 	t.Helper()
 	classes := fmt.Sprintf(`Software\MirrPaneTest-vircam-%d`, os.Getpid())
-	instancePath := classes + `\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance`
+	instanceParent := classes + `\CLSID\` + vircamCategoryCLSID + `\Instance`
+	instancePath := instanceParent + `\` + vircamCLSID
+	clsidPath := classes + `\CLSID\` + vircamCLSID
 	cleanup := func() {
-		_ = registry.DeleteKey(registry.CURRENT_USER, instancePath+`\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}`)
 		_ = registry.DeleteKey(registry.CURRENT_USER, instancePath)
-		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}`)
-		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}\InprocServer32`)
-		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}`)
+		_ = registry.DeleteKey(registry.CURRENT_USER, instanceParent)
+		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID\`+vircamCategoryCLSID)
+		_ = registry.DeleteKey(registry.CURRENT_USER, clsidPath+`\InprocServer32`)
+		_ = registry.DeleteKey(registry.CURRENT_USER, clsidPath)
 		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID`)
 		_ = registry.DeleteKey(registry.CURRENT_USER, classes)
 	}
@@ -121,6 +125,48 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 	}
 	if got := detectVircamState(bundled, classes); got != vircamInstalled {
 		t.Fatalf("after install: state = %v, want installed", got)
+	}
+
+	// A registration whose values are missing or differ from what this build
+	// writes is outdated, so the card offers to write every key again.
+	writeRegString(t, inproc, "ThreadingModel", "Apartment")
+	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+		t.Fatalf("wrong ThreadingModel: state = %v, want outdated", got)
+	}
+	if err := installVirtualCamera(bundled, classes); err != nil {
+		t.Fatalf("repair ThreadingModel: %v", err)
+	}
+	writeRegString(t, instance, "FriendlyName", "Other Camera")
+	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+		t.Fatalf("wrong Instance FriendlyName: state = %v, want outdated", got)
+	}
+	if err := installVirtualCamera(bundled, classes); err != nil {
+		t.Fatalf("repair FriendlyName: %v", err)
+	}
+	ik, err := registry.OpenKey(registry.CURRENT_USER, instance, registry.SET_VALUE)
+	if err != nil {
+		t.Fatalf("open instance for writing: %v", err)
+	}
+	if err := ik.DeleteValue("FilterData"); err != nil {
+		ik.Close()
+		t.Fatalf("delete FilterData: %v", err)
+	}
+	ik.Close()
+	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+		t.Fatalf("missing FilterData: state = %v, want outdated", got)
+	}
+	if err := installVirtualCamera(bundled, classes); err != nil {
+		t.Fatalf("repair FilterData: %v", err)
+	}
+	writeRegString(t, clsidPath, "", "Someone Else")
+	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+		t.Fatalf("wrong CLSID name: state = %v, want outdated", got)
+	}
+	if err := installVirtualCamera(bundled, classes); err != nil {
+		t.Fatalf("repair CLSID name: %v", err)
+	}
+	if got := detectVircamState(bundled, classes); got != vircamInstalled {
+		t.Fatalf("after repairs: state = %v, want installed", got)
 	}
 
 	// Updating the bundled DLL in place keeps the registration current: the
@@ -224,6 +270,9 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 	if !a.vircamRegisteredCache {
 		t.Fatal("installed camera not reported as registered")
 	}
+	// Pin the cache window so the next call is guaranteed to hit the cache
+	// regardless of how long the registry writes below take.
+	a.vircamStatusAt = time.Now().Add(time.Minute)
 
 	// A copy with the same bytes at another path is outdated: DirectShow
 	// would load the other folder's DLL.
@@ -359,6 +408,10 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 	if _, ok := view.AccessByRole(ui.RoleButton, "安裝虛擬攝影機"); ok {
 		t.Fatalf("installed state still offers install: %v", view.Texts())
 	}
+	reinstall, ok := view.AccessByRole(ui.RoleButton, "重新安裝虛擬攝影機")
+	if !ok || reinstall.Bounds.H < 30 {
+		t.Fatalf("installed state does not offer 重新安裝虛擬攝影機: ok=%v bounds=%+v", ok, reinstall.Bounds)
+	}
 	if _, ok := view.AccessByRole(ui.RoleButton, "移除"); !ok {
 		t.Fatalf("installed state does not offer 移除: %v", view.Texts())
 	}
@@ -430,9 +483,91 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 	if !hasExactText(view, "此建置未隨附虛擬攝影機元件") {
 		t.Fatalf("missing bundled DLL status missing: %v", view.Texts())
 	}
-	for _, label := range []string{"安裝虛擬攝影機", "更新虛擬攝影機", "移除"} {
+	for _, label := range []string{"安裝虛擬攝影機", "更新虛擬攝影機", "重新安裝虛擬攝影機", "移除"} {
 		if _, ok := view.AccessByRole(ui.RoleButton, label); ok {
 			t.Fatalf("missing bundled DLL still offered %q: %v", label, view.Texts())
+		}
+	}
+}
+
+// The CLSID, category CLSID, friendly name and FilterData bytes are shared by
+// the Go registration, the filter's DllRegisterServer, its self-test and the
+// installer's uninstall entries. This test reads the C++ source and the
+// installer script so a change to one copy cannot silently drift from the
+// others (the C++ self-test exercises DllRegisterServer against a scratch
+// key; this ties that side to the Go constants).
+func TestVirtualCameraConstantsMatchFilter(t *testing.T) {
+	read := func(parts ...string) string {
+		t.Helper()
+		p := filepath.Join(parts...)
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("read %s: %v", p, err)
+		}
+		return string(data)
+	}
+	cpp := read("..", "..", "..", "virtual-camera", "src", "mirrpane_vircam.cpp")
+	iss := read("..", "..", "..", "installer", "MirrPane.iss")
+
+	if !strings.Contains(cpp, `kFriendlyName[] = L"`+vircamFriendlyName+`"`) {
+		t.Errorf("mirrpane_vircam.cpp friendly name does not match %q", vircamFriendlyName)
+	}
+
+	// The GUID literal in the C++ source must spell out vircamCLSID.
+	parts := strings.Split(strings.Trim(vircamCLSID, "{}"), "-")
+	if len(parts) != 5 || len(parts[3]) != 4 || len(parts[4]) != 12 {
+		t.Fatalf("vircamCLSID %q is not a GUID", vircamCLSID)
+	}
+	data4Hex := parts[3] + parts[4]
+	var data4 []string
+	for i := 0; i < 16; i += 2 {
+		data4 = append(data4, "0x"+strings.ToLower(data4Hex[i:i+2]))
+	}
+	wantLiteral := fmt.Sprintf("{0x%s, 0x%s, 0x%s, {%s}}", strings.ToLower(parts[0]), strings.ToLower(parts[1]),
+		strings.ToLower(parts[2]), strings.Join(data4, ", "))
+	if !strings.Contains(strings.ToLower(cpp), wantLiteral) {
+		t.Errorf("mirrpane_vircam.cpp kVircamCLSID does not match %s (want literal %s)", vircamCLSID, wantLiteral)
+	}
+	if !strings.Contains(cpp, `L"CLSID\\`+vircamCLSID+`"`) {
+		t.Errorf("mirrpane_vircam.cpp kClsidKey does not use %s", vircamCLSID)
+	}
+	if !strings.Contains(cpp, `L"CLSID\\`+vircamCategoryCLSID+`\\Instance\\`+vircamCLSID+`"`) {
+		t.Errorf("mirrpane_vircam.cpp kCategoryKey does not use %s\\Instance\\%s", vircamCategoryCLSID, vircamCLSID)
+	}
+	if !strings.Contains(cpp, `L"`+vircamCLSID+`"`) {
+		t.Errorf("mirrpane_vircam.cpp DllRegisterServer does not write %s as the Instance CLSID", vircamCLSID)
+	}
+
+	// The FilterData blob in the C++ source must equal the Go bytes.
+	idx := strings.Index(cpp, "kFilterData[] = {")
+	if idx < 0 {
+		t.Fatal("mirrpane_vircam.cpp has no kFilterData array")
+	}
+	end := strings.Index(cpp[idx:], "};")
+	if end < 0 {
+		t.Fatal("mirrpane_vircam.cpp kFilterData array is not terminated")
+	}
+	block := cpp[idx : idx+end]
+	hexRe := regexp.MustCompile(`0x([0-9A-Fa-f]{2})`)
+	var got []byte
+	for _, m := range hexRe.FindAllStringSubmatch(block, -1) {
+		v, err := strconv.ParseUint(m[1], 16, 8)
+		if err != nil {
+			t.Fatalf("parse kFilterData byte %q: %v", m[1], err)
+		}
+		got = append(got, byte(v))
+	}
+	if !bytes.Equal(got, vircamFilterData) {
+		t.Errorf("mirrpane_vircam.cpp kFilterData = %d bytes %x, want %d bytes %x", len(got), got, len(vircamFilterData), vircamFilterData)
+	}
+
+	// Inno Setup escapes a literal { as {{.
+	for _, want := range []string{
+		`Software\Classes\CLSID\{` + vircamCLSID,
+		`Software\Classes\CLSID\{` + vircamCategoryCLSID + `\Instance\{` + vircamCLSID,
+	} {
+		if !strings.Contains(iss, want) {
+			t.Errorf("installer/MirrPane.iss does not contain %q", want)
 		}
 	}
 }

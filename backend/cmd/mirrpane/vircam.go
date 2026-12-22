@@ -22,14 +22,16 @@ const (
 // Tests point mirrpaneApp.vircamClassesPath at a scratch key instead.
 const vircamDefaultClasses = `Software\Classes`
 
-// vircamStatusSignature identifies the bundled DLL, the registered DLL path
-// and both files' metadata so the cached verdict is rechecked when either
-// changes.
+// vircamStatusSignature identifies the bundled DLL, the registered DLL path,
+// both files' metadata and the registered values (name, ThreadingModel,
+// Instance CLSID/FriendlyName/FilterData) so the cached verdict is rechecked
+// when any of them changes.
 type vircamStatusSignature struct {
 	bundled     fileStamp
 	installed   string
 	instStamp   fileStamp
 	hasInstance bool
+	values      string
 }
 
 // vircamBundledPath is the filter DLL shipped with this build.
@@ -46,7 +48,8 @@ func (a *mirrpaneApp) vircamClasses() string {
 
 // vircamStatus caches the installed virtual camera check for a second, like
 // obsPluginStatus: the settings view calls it every frame, and the cached
-// verdict is revalidated by file metadata and the registered DLL path only.
+// verdict is revalidated by file metadata, the registered DLL path and the
+// registered values only.
 func (a *mirrpaneApp) vircamStatus() vircamState {
 	now := time.Now()
 	if now.Before(a.vircamStatusAt) {
