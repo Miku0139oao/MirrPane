@@ -39,6 +39,23 @@ v0.10.5 的目標是讓「接收 → 畫面」與「接收 → OBS 即時輸出�
 - `fpsprobesize=0` 讓 FFmpeg 跳過讀約 40 幀判定 H.264 影格率的步驟，分析只需幾個畫面。
 - 以上兩項設定已寫在鏡屏的 OBS 輸出頁面與[使用教學 5.5](guide.md#55-obs-輸出原生畫質)。
 
+## 效能優化（開發中，main 分支）
+
+以下數字取自 2026-12-22 一連串效能 commit 的訊息與 Go 基準測試，尚未包含在已發布版本中；沿用上方量測環境的項目會另外註明。
+
+| 項目 | 數字 | 說明 |
+| :--- | :--- | :--- |
+| UI 顯示 4K 畫面（NV12 路徑） | sidecar 省去 swscale NV12→RGBA 約 2.7 ms／幀；每幀上傳量約 27.2 → 10.2 MB（4 bytes → 1.5 bytes／像素） | UI 改收 NV12 平面，由 GPU 取樣時轉色；視窗小於畫面一半時，也不再每幀重建縮小 mip 層（原本約 8–15 ms／幀）。色彩調整非預設值時才在 CPU 轉回 RGBA |
+| D3D11 共享紋理（OBS 外掛 GPU 零複製，2K） | 3.47–8.96 ms／幀 → 0.19 ms／幀 | 每槽快取兩個共享紋理、以 fence 等待完成，不再每幀新建並釋放 27 MB 紋理、輪詢 GetData（`BenchmarkD3D11SharedTexture2K`） |
+| 解碼器重設（ResetStream） | 約 235 ms → 約 0 ms | 硬體解碼健康時直接重設既有解碼器與 parser；軟體回退時仍整組重開以恢復硬體 |
+| 螢幕錄影重編碼（4K，AirPlay 中途開始錄影） | 接收執行緒省去約 16 ms／幀 | 改由背景 worker 編碼，最多保留 2 張待編碼畫面，滿了丟最舊的 |
+| FLV 視訊標籤組裝（300 KB 關鍵幀） | 127.6 µs、3 次配置 → 31.8 µs、1 次配置 | 直接從 Annex-B NAL 一次配置組出標籤 |
+| 色彩調整（1440p） | 約 2.8 ms／幀 → 約 2.0 ms／幀 | 每個 worker 改連續列區塊，不透明像素走快速路徑 |
+| MPEG-TS 封裝（SRT 輸出） | P 幀 60 KB 5.7 µs／op、IDR 1 MB 104 µs／op、AAC 0.47 µs／op，皆 0 allocs／op | 重用 PES／輸出緩衝、快取 PAT／PMT 與 avcC 解析（`BenchmarkMuxerVideo`、`BenchmarkMuxerAudio`） |
+| FLV 讀取（SRT 輸出中繼） | 每標籤 0 allocs／op | `FLVReader.NextInto` 重用讀取緩衝（`BenchmarkFLVReaderNextInto`） |
+| 鏡像視訊封包 | 穩定串流下每幀 0 allocs／op | 重用封包緩衝與 Frame |
+| 純 Go NV12→RGBA（僅色彩調整備援） | 4K 單執行緒約 55 ms，24 執行緒約 5.7 ms | 與 mygo shader 相同係數、範圍與色度位置；正常顯示路徑不走這裡 |
+
 ## 編碼器與影格管線（v0.10.3 變更說明）
 
 | 項目 | 數字 | 說明 |

@@ -39,6 +39,23 @@ Measured with OBS 31.0.3's bundled FFmpeg libavformat reading the FLV directly:
 - `fpsprobesize=0` lets FFmpeg skip reading about 40 frames to determine the H.264 frame rate; analysis needs only a few frames.
 - Both settings are shown on MirrPane's OBS output page and in [User Guide 5.5](guide.en.md#55-obs-output-native-quality).
 
+## Performance work (in development, main branch)
+
+These numbers come from the commit messages of the 2026-12-22 performance series and Go benchmarks; they are not yet in a released version. Items that reuse the environment above say so.
+
+| Item | Figure | Notes |
+| :--- | :--- | :--- |
+| UI showing a 4K picture (NV12 path) | Sidecar skips swscale NV12→RGBA (~2.7 ms/frame); upload drops from ~27.2 to ~10.2 MB per frame (4 → 1.5 bytes/pixel) | The UI receives NV12 planes and the GPU converts while sampling; when the window is smaller than half the picture, the per-frame downscale mip rebuild (~8–15 ms/frame) is gone too. Non-default colour adjustment still converts back to RGBA on the CPU |
+| D3D11 shared textures (OBS plugin GPU zero-copy, 2K) | 3.47–8.96 ms/frame → 0.19 ms/frame | Two shared textures cached per slot and fence-based completion instead of creating and releasing a 27 MB texture every frame and polling GetData (`BenchmarkD3D11SharedTexture2K`) |
+| Decoder reset (ResetStream) | ~235 ms → ~0 ms | A healthy hardware decoder is reset in place; software fallback still reopens the whole decoder to recover hardware |
+| Screen-recording re-encode (4K, recording started mid-AirPlay) | ~16 ms/frame removed from the receive thread | Encoded by a background worker; up to 2 pictures wait for encoding, the oldest is dropped |
+| FLV video tag assembly (300 KB keyframe) | 127.6 µs, 3 allocations → 31.8 µs, 1 allocation | The tag is built in a single allocation straight from Annex-B NALs |
+| Colour adjustment (1440p) | ~2.8 ms/frame → ~2.0 ms/frame | Each worker takes contiguous row blocks; opaque pixels take a fast path |
+| MPEG-TS muxing (SRT output) | P frame 60 KB 5.7 µs/op, IDR 1 MB 104 µs/op, AAC 0.47 µs/op, all 0 allocs/op | Reused PES/output buffers, cached PAT/PMT and avcC parse (`BenchmarkMuxerVideo`, `BenchmarkMuxerAudio`) |
+| FLV reading (SRT relay) | 0 allocs/op per tag | `FLVReader.NextInto` reuses its read buffer (`BenchmarkFLVReaderNextInto`) |
+| Mirror video packets | 0 allocs/op per frame in steady state | Packet buffer and Frame are reused |
+| Pure-Go NV12→RGBA (colour-adjust fallback only) | 4K ~55 ms single-thread, ~5.7 ms on 24 threads | Same coefficients, range and chroma siting as the mygo shader; the normal display path does not use it |
+
 ## Encoder and frame pipeline (v0.10.3 change notes)
 
 | Item | Figure | Notes |
