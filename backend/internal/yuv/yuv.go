@@ -8,7 +8,6 @@ package yuv
 
 import (
 	"math"
-	"runtime"
 )
 
 // Color packs how a picture's Y′CbCr samples convert to RGB: the matrix in
@@ -166,6 +165,92 @@ func clamp8(v int32) byte {
 	return byte(v)
 }
 
+// clamp8i is clamp8 as an int32, for the fused adjust pass.
+func clamp8i(v int32) int32 {
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return v
+}
+
+// Adjust is a 16.16 fixed-point affine transform of the 0..255 RGB channels,
+// the display colour adjustment (brightness, contrast, saturation):
+//
+//	out_c = clamp((M[c][0]*r + M[c][1]*g + M[c][2]*b + O[c]*255 + 32768) >> 16, 0, 255)
+//
+// It matches the opaque-pixel path of the RGBA color adjust in the UI.
+type Adjust struct {
+	M [3][3]int32
+	O [3]int32
+}
+
+// adjustParams holds the flattened Adjust with the offset folded for opaque
+// pixels.
+type adjustParams struct {
+	m00, m01, m02, m10, m11, m12, m20, m21, m22 int32
+	oo0, oo1, oo2                               int32
+}
+
+func flattenAdjust(adj *Adjust) *adjustParams {
+	return &adjustParams{
+		m00: adj.M[0][0], m01: adj.M[0][1], m02: adj.M[0][2],
+		m10: adj.M[1][0], m11: adj.M[1][1], m12: adj.M[1][2],
+		m20: adj.M[2][0], m21: adj.M[2][1], m22: adj.M[2][2],
+		oo0: adj.O[0] * 255, oo1: adj.O[1] * 255, oo2: adj.O[2] * 255,
+	}
+}
+
+// convertRowsAdjusted converts the luma rows [y0, y1) into dst and applies
+// the colour matrix to each pixel's clamped RGB in the same pass. The bytes
+// are identical to converting with convertRows and then adjusting the RGBA
+// copy: the intermediate RGB is clamped to 0..255 exactly as the RGBA bytes
+// would be.
+func (c *nv12Converter) convertRowsAdjusted(dst, y, uv []byte, y0, y1 int, p *adjustParams) {
+	ch := (c.h + 1) / 2
+	w := c.w
+	rowBytes := 4 * w
+	yBias := int32(0)
+	if !c.full {
+		yBias = 16
+	}
+	for row := y0; row < y1; row++ {
+		fy := (float64(row)+0.5)/2 - 0.5
+		cy0 := int(math.Floor(fy))
+		ty := int32(math.Round((fy - float64(cy0)) * 256))
+		omty := 256 - ty
+		uv0 := uv[clampIndex(cy0, ch)*c.uvStride:]
+		uv1 := uv[clampIndex(cy0+1, ch)*c.uvStride:]
+		ys := y[row*c.yStride:]
+		out := dst[row*rowBytes : row*rowBytes+rowBytes]
+		for x := 0; x < w; x++ {
+			o0, o1 := c.col0[x], c.col1[x]
+			tx, omtx := c.tx[x], c.omtx[x]
+			cbLo := int32(uv0[o0])*omtx + int32(uv0[o1])*tx
+			crLo := int32(uv0[o0+1])*omtx + int32(uv0[o1+1])*tx
+			cbHi := int32(uv1[o0])*omtx + int32(uv1[o1])*tx
+			crHi := int32(uv1[o0+1])*omtx + int32(uv1[o1+1])*tx
+			cb := (cbLo*omty+cbHi*ty+32768)>>16 - 128
+			cr := (crLo*omty+crHi*ty+32768)>>16 - 128
+			yy := int32(ys[x]) - yBias
+			base := c.yScale * yy
+			rr := clamp8i((base + c.crR*cr + 32768) >> 16)
+			gg := clamp8i((base - c.crG*cr - c.cbG*cb + 32768) >> 16)
+			bb := clamp8i((base + c.cbB*cb + 32768) >> 16)
+			nr := (p.m00*rr + p.m01*gg + p.m02*bb + p.oo0 + 32768) >> 16
+			ng := (p.m10*rr + p.m11*gg + p.m12*bb + p.oo1 + 32768) >> 16
+			nb := (p.m20*rr + p.m21*gg + p.m22*bb + p.oo2 + 32768) >> 16
+			o := out[4*x:]
+			o[0] = clamp8(nr)
+			o[1] = clamp8(ng)
+			o[2] = clamp8(nb)
+			o[3] = 255
+		}
+	}
+}
+
 // NV12ToRGBA converts a w×h NV12 picture into opaque RGBA in dst (row stride
 // 4*w), growing it when it lacks room, and returns it. y holds the luma plane
 // (h rows of yStride bytes, w used) and uv the CbCr plane (ceil(h/2) rows of
@@ -177,33 +262,56 @@ func NV12ToRGBA(dst, y, uv []byte, w, h, yStride, uvStride int, color Color) []b
 	if w <= 0 || h <= 0 {
 		return dst[:0]
 	}
+	c := newNV12Converter(w, h, yStride, uvStride, color)
+	return convertNV12(dst, y, uv, c, nil)
+}
+
+// NV12Converter holds the fixed coefficients and per-column chroma weights of
+// one NV12 layout (size, strides and colour). Reuse it for frames of the same
+// layout: building it allocates and computes four per-column tables.
+type NV12Converter struct {
+	c *nv12Converter
+}
+
+// NewNV12Converter builds the converter for w×h NV12 pictures with the given
+// strides and colour metadata.
+func NewNV12Converter(w, h, yStride, uvStride int, color Color) *NV12Converter {
+	return &NV12Converter{c: newNV12Converter(w, h, yStride, uvStride, color)}
+}
+
+// ToRGBA converts the picture into opaque RGBA in dst (row stride 4*w),
+// growing dst when it lacks room, and returns it.
+func (cv *NV12Converter) ToRGBA(dst, y, uv []byte) []byte {
+	return convertNV12(dst, y, uv, cv.c, nil)
+}
+
+// ToRGBAAdjusted converts like ToRGBA and applies adj to each pixel in the
+// same pass, producing the same bytes as converting and then adjusting the
+// RGBA copy.
+func (cv *NV12Converter) ToRGBAAdjusted(dst, y, uv []byte, adj *Adjust) []byte {
+	return convertNV12(dst, y, uv, cv.c, flattenAdjust(adj))
+}
+
+// convertNV12 converts with c, applying p when non-nil. Large pictures are
+// converted in parallel row bands on reused worker goroutines.
+func convertNV12(dst, y, uv []byte, c *nv12Converter, p *adjustParams) []byte {
+	w, h := c.w, c.h
 	need := 4 * w * h
 	if cap(dst) < need {
 		dst = make([]byte, need)
 	}
 	dst = dst[:need]
-	c := newNV12Converter(w, h, yStride, uvStride, color)
-	workers := runtime.GOMAXPROCS(0)
-	if w*h < 128*1024 || workers <= 1 {
-		c.convertRows(dst, y, uv, 0, h)
+	band := func(y0, y1 int) {
+		if p == nil {
+			c.convertRows(dst, y, uv, y0, y1)
+		} else {
+			c.convertRowsAdjusted(dst, y, uv, y0, y1, p)
+		}
+	}
+	if w*h < 128*1024 {
+		band(0, h)
 		return dst
 	}
-	if workers > h {
-		workers = h
-	}
-	per := (h + workers - 1) / workers
-	done := make(chan struct{}, workers)
-	n := 0
-	for y0 := 0; y0 < h; y0 += per {
-		y1 := min(y0+per, h)
-		n++
-		go func(y0, y1 int) {
-			c.convertRows(dst, y, uv, y0, y1)
-			done <- struct{}{}
-		}(y0, y1)
-	}
-	for range n {
-		<-done
-	}
+	ParallelRows(h, band)
 	return dst
 }

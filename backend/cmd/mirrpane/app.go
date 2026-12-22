@@ -24,6 +24,7 @@ import (
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 type mirrpaneApp struct {
@@ -33,11 +34,13 @@ type mirrpaneApp struct {
 	bitmap       *ui.Bitmap
 	videoPicture image.Image // the frame currently held for display
 	// videoYUV is the NV12 picture the surface currently shows through
-	// ui.Bitmap.UpdateYUV (nil while videoPicture is an RGBA frame). nv12Buf
-	// holds the RGBA conversion of an NV12 frame while colour adjustment is
-	// off its default.
+	// ui.Bitmap.UpdateYUV (nil while videoPicture is an RGBA frame).
 	videoYUV *ui.YUVImage
-	nv12Buf  []byte
+	// nv12Conv caches the NV12 converter (coefficients and per-column chroma
+	// weights) of the last presented frame layout, so a steady stream of one
+	// size and colour does not rebuild its tables for every frame.
+	nv12Conv    *yuv.NV12Converter
+	nv12ConvKey nv12ConvLayout
 	// colorBuf holds the display-adjusted copy of the current picture while
 	// brightness, contrast or saturation is off its default (coloradjust.go).
 	colorBuf   []byte

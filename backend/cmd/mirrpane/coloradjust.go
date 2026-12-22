@@ -3,8 +3,8 @@ package main
 import (
 	"image"
 	"math"
-	"runtime"
-	"sync"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 // colorCoeffs is the video display adjustment (brightness, contrast,
@@ -128,27 +128,10 @@ func adjustColorImage(dst []byte, src *image.RGBA, cc colorCoeffs) *image.RGBA {
 		}
 	}
 
-	workers := runtime.GOMAXPROCS(0)
-	if workers > h {
-		workers = h
-	}
-	if workers <= 1 {
-		rows(0, h)
-	} else {
-		// Contiguous row blocks per worker: each worker streams through memory
-		// in order instead of striding across the frame.
-		per := (h + workers - 1) / workers
-		var wg sync.WaitGroup
-		for y0 := 0; y0 < h; y0 += per {
-			y1 := min(y0+per, h)
-			wg.Add(1)
-			go func(y0, y1 int) {
-				defer wg.Done()
-				rows(y0, y1)
-			}(y0, y1)
-		}
-		wg.Wait()
-	}
+	// Contiguous row bands on the reused worker pool: each worker streams
+	// through memory in order instead of striding across the frame, and no
+	// goroutines are spawned per frame.
+	yuv.ParallelRows(h, rows)
 	return &image.RGBA{Pix: out, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}
 }
 

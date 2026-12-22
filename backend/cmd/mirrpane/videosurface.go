@@ -73,6 +73,15 @@ func (a *mirrpaneApp) presentVideoFrame(img *image.RGBA) {
 	} else {
 		a.colorBuf = nil
 	}
+	a.showVideoRGBA(img)
+}
+
+// showVideoRGBA hands the final RGBA picture — colour adjustment already
+// applied, held in a.colorBuf or owned by the frame source — to the bitmap.
+func (a *mirrpaneApp) showVideoRGBA(img *image.RGBA) {
+	if img == nil || a.bitmap == nil {
+		return
+	}
 	a.videoYUV = nil
 	a.videoPicture = img
 	if a.applySamplingMode() {
@@ -83,28 +92,49 @@ func (a *mirrpaneApp) presentVideoFrame(img *image.RGBA) {
 	a.bitmap.Update(img)
 }
 
+// nv12ConvLayout identifies the picture layout a cached NV12 converter was
+// built for.
+type nv12ConvLayout struct {
+	w, h, yStride, uvStride int
+	color                   yuv.Color
+}
+
+// nv12ConverterFor returns the converter for f's layout, rebuilding it only
+// when the size, strides or colour metadata change.
+func (a *mirrpaneApp) nv12ConverterFor(f *NV12Frame) *yuv.NV12Converter {
+	key := nv12ConvLayout{f.Width, f.Height, f.YStride, f.UVStride, f.Color}
+	if a.nv12Conv == nil || a.nv12ConvKey != key {
+		a.nv12Conv = yuv.NewNV12Converter(f.Width, f.Height, f.YStride, f.UVStride, f.Color)
+		a.nv12ConvKey = key
+	}
+	return a.nv12Conv
+}
+
 // presentVideoNV12 shows f, a picture in NV12 planes as the sidecar publishes
 // it, on the video surface. With default color settings the bitmap takes the
 // planes as they are and the GPU converts them while sampling: no CPU colour
 // conversion, a third less uploaded than RGBA, and no mip levels (mygo draws
 // a video surface's base image at every size instead of halving it per
 // frame). When brightness, contrast or saturation is off its default the
-// picture is converted on the CPU, as the RGBA path adjusts every frame.
+// picture is converted on the CPU with the colour matrix fused into the same
+// pass (byte-identical to converting and then adjusting), reusing the
+// converter's tables and scratch buffer.
 func (a *mirrpaneApp) presentVideoNV12(f *NV12Frame) {
 	if f == nil || a.bitmap == nil || f.Width <= 0 || f.Height <= 0 {
 		return
 	}
 	if !a.prefs.IsColorDefault() {
 		need := f.Width * 4 * f.Height
-		if cap(a.nv12Buf) < need {
-			a.nv12Buf = make([]byte, need)
+		if cap(a.colorBuf) < need {
+			a.colorBuf = make([]byte, need)
 		}
-		rgba := &image.RGBA{
-			Pix:    yuv.NV12ToRGBA(a.nv12Buf[:need], f.Y, f.UV, f.Width, f.Height, f.YStride, f.UVStride, f.Color),
+		cc := newColorCoeffs(a.prefs.Brightness, a.prefs.Contrast, a.prefs.Saturation)
+		pix := a.nv12ConverterFor(f).ToRGBAAdjusted(a.colorBuf[:need], f.Y, f.UV, &yuv.Adjust{M: cc.m, O: cc.o})
+		a.showVideoRGBA(&image.RGBA{
+			Pix:    pix,
 			Stride: f.Width * 4,
 			Rect:   image.Rect(0, 0, f.Width, f.Height),
-		}
-		a.presentVideoFrame(rgba)
+		})
 		return
 	}
 	a.colorBuf = nil
@@ -187,7 +217,6 @@ func (a *mirrpaneApp) clearVideoPicture() {
 	a.videoPicture = nil
 	a.videoYUV = nil
 	a.colorBuf = nil
-	a.nv12Buf = nil
 	a.bitmap = ui.NewBitmap(opaqueBlank())
 	a.videoSharp = false
 }

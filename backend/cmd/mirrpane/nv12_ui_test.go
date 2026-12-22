@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"image"
 	"testing"
 
@@ -130,8 +131,13 @@ func TestPresentVideoNV12ColorAdjustFallback(t *testing.T) {
 	if !ok || adjusted == nil {
 		t.Fatal("adjusted NV12 frame did not become an RGBA picture")
 	}
-	if len(a.nv12Buf) == 0 || len(a.colorBuf) == 0 {
-		t.Fatal("scratch buffers were not kept for the adjusted frame")
+	if len(a.colorBuf) == 0 {
+		t.Fatal("scratch buffer was not kept for the adjusted frame")
+	}
+	// The fused conversion must match converting to RGBA and adjusting it.
+	want := adjustColorImage(make([]byte, len(base)), &image.RGBA{Pix: base, Stride: f.Width * 4, Rect: image.Rect(0, 0, f.Width, f.Height)}, newColorCoeffs(0.2, 1, 1))
+	if !bytes.Equal(adjusted.Pix, want.Pix) {
+		t.Fatal("fused NV12 colour adjustment differs from the two-pass result")
 	}
 	if adjusted.Pix[0] <= base[0] || adjusted.Pix[0] > base[0]+52 {
 		t.Fatalf("brightness +0.2: red = %d, base = %d, want about %d", adjusted.Pix[0], base[0], base[0]+51)
@@ -154,7 +160,7 @@ func TestPresentVideoNV12ColorAdjustFallback(t *testing.T) {
 	a.prefs.Brightness = 0.2
 	a.presentVideoNV12(f)
 	a.clearVideoPicture()
-	if a.videoYUV != nil || a.videoPicture != nil || a.nv12Buf != nil || a.colorBuf != nil {
+	if a.videoYUV != nil || a.videoPicture != nil || a.colorBuf != nil {
 		t.Fatal("clearVideoPicture kept picture state")
 	}
 }

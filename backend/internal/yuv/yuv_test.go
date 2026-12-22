@@ -162,3 +162,104 @@ func BenchmarkNV12ToRGBA4K(b *testing.B) {
 		NV12ToRGBA(dst, y, uv, w, h, ys, uvs, BT709)
 	}
 }
+
+// referenceAdjust is the opaque-pixel RGBA color transform (coloradjust.go)
+// used as the oracle for the fused conversion.
+func referenceAdjust(src []byte, adj *Adjust) []byte {
+	out := make([]byte, len(src))
+	for i := 0; i < len(src); i += 4 {
+		r, g, b := int32(src[i]), int32(src[i+1]), int32(src[i+2])
+		for c := 0; c < 3; c++ {
+			v := (adj.M[c][0]*r + adj.M[c][1]*g + adj.M[c][2]*b + adj.O[c]*255 + 32768) >> 16
+			if v < 0 {
+				v = 0
+			} else if v > 255 {
+				v = 255
+			}
+			out[i+c] = byte(v)
+		}
+		out[i+3] = src[i+3]
+	}
+	return out
+}
+
+// The fused convert+adjust pass must be byte-identical to converting to RGBA
+// and then adjusting the copy, on both the serial and the parallel path, and
+// a reused converter must match a fresh conversion.
+func TestNV12ToRGBAAdjustedMatchesTwoPass(t *testing.T) {
+	adjusts := []Adjust{
+		{M: [3][3]int32{{65536, 0, 0}, {0, 65536, 0}, {0, 0, 65536}}, O: [3]int32{13107, 13107, 13107}},
+		{M: [3][3]int32{{-39322, 26214, 13107}, {13107, 45875, 6554}, {6554, 13107, 58982}}, O: [3]int32{-6554, 3277, 0}},
+		{M: [3][3]int32{{0, 0, 0}, {0, 0, 0}, {0, 0, 0}}, O: [3]int32{0, 0, 0}},
+	}
+	for _, size := range [][2]int{{16, 8}, {640, 480}} {
+		w, h := size[0], size[1]
+		ys, uvs := (w+1)&^1, (w+1)&^1
+		ch := (h + 1) / 2
+		y := make([]byte, ys*h)
+		uv := make([]byte, uvs*ch)
+		for i := range y {
+			y[i] = byte((i*7 + i/13) % 256)
+		}
+		for i := range uv {
+			uv[i] = byte((i*29 + i/7) % 256)
+		}
+		for _, color := range []Color{BT601, BT709 | FullRange, BT2020} {
+			conv := NewNV12Converter(w, h, ys, uvs, color)
+			for ai := range adjusts {
+				adj := &adjusts[ai]
+				base := conv.ToRGBA(nil, y, uv)
+				want := referenceAdjust(base, adj)
+				got := conv.ToRGBAAdjusted(nil, y, uv, adj)
+				if !bytes.Equal(got, want) {
+					t.Fatalf("%dx%d color=%d adjust=%d: fused pass differs from two-pass", w, h, color, ai)
+				}
+				reuse := make([]byte, 4*w*h)
+				for i := range reuse {
+					reuse[i] = 0xAB
+				}
+				again := conv.ToRGBAAdjusted(reuse, y, uv, adj)
+				if &again[0] != &reuse[0] || !bytes.Equal(again, want) {
+					t.Fatalf("%dx%d color=%d adjust=%d: reused converter output differs", w, h, color, ai)
+				}
+			}
+		}
+	}
+}
+
+// ParallelRows must cover every row exactly once in contiguous bands and keep
+// working when its worker goroutines are reused across calls.
+func TestParallelRowsCoversEveryRowOnce(t *testing.T) {
+	for _, n := range []int{0, 1, 7, 100, 1000} {
+		for round := 0; round < 20; round++ {
+			counts := make([]int, n)
+			ParallelRows(n, func(y0, y1 int) {
+				if y0 < 0 || y1 > n || y0 >= y1 {
+					t.Errorf("n=%d: bad band [%d,%d)", n, y0, y1)
+					return
+				}
+				for y := y0; y < y1; y++ {
+					counts[y]++
+				}
+			})
+			for y, c := range counts {
+				if c != 1 {
+					t.Fatalf("n=%d round=%d: row %d covered %d times", n, round, y, c)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkNV12ToRGBAAdjusted4K(b *testing.B) {
+	const w, h = 3840, 1768
+	y, uv, ys, uvs := solidNV12(w, h, 100, 140, 120)
+	conv := NewNV12Converter(w, h, ys, uvs, BT709)
+	adj := &Adjust{M: [3][3]int32{{65536, 0, 0}, {0, 65536, 0}, {0, 0, 65536}}, O: [3]int32{13107, 13107, 13107}}
+	dst := make([]byte, 4*w*h)
+	b.SetBytes(int64(len(dst)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		conv.ToRGBAAdjusted(dst, y, uv, adj)
+	}
+}
