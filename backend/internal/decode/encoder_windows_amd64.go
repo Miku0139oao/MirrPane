@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"sync"
 	"unsafe"
 )
 
@@ -73,6 +74,68 @@ type H264Encoder struct {
 	// forceKey makes the next Encode call emit an IDR picture (see
 	// RequestKeyframe).
 	forceKey bool
+	// counted reports that this encoder is included in encoderOpen.live.
+	counted bool
+}
+
+// encoderAttempt is one way of opening the Media Foundation H.264 encoder:
+// hardware or software at a profile.
+type encoderAttempt struct {
+	hardware bool
+	profile  int32
+}
+
+type encoderOpenKey struct {
+	hardware bool
+	format   int32
+}
+
+// encoderOpen remembers which attempt last opened the encoder, per requested
+// hardware preference and picture format, and counts the encoders currently
+// open.
+//
+// FFmpeg's h264_mf tears Media Foundation down twice when an open attempt
+// finds no MFT for the media type: ff_instantiate_mf uninitializes COM and
+// Media Foundation on its error path, and the codec close that follows the
+// failed avcodec_open2 does so again. MFStartup/MFShutdown are process-wide,
+// so on a machine without a hardware H.264 encoder every hardware attempt
+// drops the reference count one too many; once it reaches zero while another
+// encoder is open (a warm live encoder, a recording, or an old encoder
+// closing while a new one opens) that encoder crashes inside the torn-down
+// Media Foundation. Trying the remembered attempt first keeps every open
+// after the first to a single, balanced attempt, and a combination not yet
+// seen is tried software-first while another encoder is open so the failing
+// hardware cascade only runs when nothing else is alive.
+var encoderOpen struct {
+	mu    sync.Mutex
+	known map[encoderOpenKey]encoderAttempt
+	live  int
+}
+
+// encoderAttempts lists the ways to open the encoder for key in the order to
+// try them. The caller holds encoderOpen.mu.
+func encoderAttempts(key encoderOpenKey) (attempts []encoderAttempt, cached bool) {
+	hw := []encoderAttempt{{true, profileHigh}, {true, profileMain}, {true, profileBaseline}}
+	sw := []encoderAttempt{{false, profileHigh}, {false, profileMain}, {false, profileBaseline}}
+	var all []encoderAttempt
+	if key.hardware {
+		all = append(all, hw...)
+	}
+	all = append(all, sw...)
+	if c, ok := encoderOpen.known[key]; ok {
+		out := []encoderAttempt{c}
+		for _, a := range all {
+			if a != c {
+				out = append(out, a)
+			}
+		}
+		return out, true
+	}
+	if key.hardware && encoderOpen.live > 0 {
+		out := append([]encoderAttempt{}, sw...)
+		return append(out, hw...), false
+	}
+	return all, false
 }
 
 // H264EncoderAvailable reports whether the loaded FFmpeg runtime carries the
@@ -122,26 +185,32 @@ func NewH264Encoder(opts H264EncoderOptions) (*H264Encoder, error) {
 	// Prefer the hardware encoder when asked; fall back to the software one
 	// on any open failure. Within each, prefer High profile (CABAC, 8x8
 	// transform) for sharper screen text, then Main, then Baseline for
-	// encoders that refuse it.
-	var attempts []bool
-	if opts.Hardware {
-		attempts = append(attempts, true)
+	// encoders that refuse it. The attempt that worked last time goes first
+	// (see encoderOpen).
+	key := encoderOpenKey{hardware: opts.Hardware, format: opts.Format}
+	encoderOpen.mu.Lock()
+	if encoderOpen.known == nil {
+		encoderOpen.known = make(map[encoderOpenKey]encoderAttempt)
 	}
-	attempts = append(attempts, false)
+	attempts, cached := encoderAttempts(key)
 	var lastErr error
-	for _, hw := range attempts {
-		for _, profile := range []int32{profileHigh, profileMain, profileBaseline} {
-			ctx, err := e.open(codec, profile, int32(gop), opts.Quality, hw)
-			if err == nil {
-				e.ctx = ctx
-				break
-			}
-			lastErr = err
+	for i, a := range attempts {
+		ctx, err := e.open(codec, a.profile, int32(gop), opts.Quality, a.hardware)
+		if err == nil {
+			e.ctx = ctx
+			e.counted = true
+			encoderOpen.known[key] = a
+			encoderOpen.live++
+			break
 		}
-		if e.ctx != nil {
+		lastErr = err
+		if i == 0 && cached && encoderOpen.live > 0 {
+			// The remembered attempt failed; trying the rest could tear Media
+			// Foundation down under an encoder that is already open.
 			break
 		}
 	}
+	encoderOpen.mu.Unlock()
 	if e.ctx == nil {
 		return nil, lastErr
 	}
@@ -368,6 +437,12 @@ func (e *H264Encoder) Close() {
 		return
 	}
 	e.closed = true
+	if e.counted {
+		e.counted = false
+		encoderOpen.mu.Lock()
+		encoderOpen.live--
+		encoderOpen.mu.Unlock()
+	}
 	f := e.ff
 	if f == nil {
 		return

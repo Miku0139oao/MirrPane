@@ -2,6 +2,7 @@ package decode
 
 import (
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
@@ -228,5 +229,87 @@ func TestH264EncoderRoundsOddSize(t *testing.T) {
 	}
 	if _, err := enc.Flush(); err != nil {
 		t.Fatalf("Flush: %v", err)
+	}
+}
+
+// The attempt order puts the combination that last worked first, and a
+// combination not seen before is tried software-first while another encoder
+// is open so a failing hardware cascade cannot shut Media Foundation down
+// under it (see encoderOpen).
+func TestEncoderAttemptsOrder(t *testing.T) {
+	encoderOpen.mu.Lock()
+	defer encoderOpen.mu.Unlock()
+	savedKnown, savedLive := encoderOpen.known, encoderOpen.live
+	defer func() { encoderOpen.known, encoderOpen.live = savedKnown, savedLive }()
+	encoderOpen.known = map[encoderOpenKey]encoderAttempt{}
+	encoderOpen.live = 0
+
+	hwKey := encoderOpenKey{hardware: true, format: pixelNV12}
+	attempts, cached := encoderAttempts(hwKey)
+	if cached || len(attempts) != 6 || !attempts[0].hardware || attempts[0].profile != profileHigh || attempts[5].hardware {
+		t.Fatalf("fresh hardware key attempts = %+v cached=%v, want hardware High first then software", attempts, cached)
+	}
+	swKey := encoderOpenKey{hardware: false, format: pixelNV12}
+	attempts, cached = encoderAttempts(swKey)
+	if cached || len(attempts) != 3 || attempts[0].hardware {
+		t.Fatalf("fresh software key attempts = %+v cached=%v, want software only", attempts, cached)
+	}
+
+	// Another encoder is open: a hardware key not seen before tries software
+	// first.
+	encoderOpen.live = 1
+	otherKey := encoderOpenKey{hardware: true, format: pixelYUV420P}
+	attempts, cached = encoderAttempts(otherKey)
+	if cached || len(attempts) != 6 || attempts[0].hardware || attempts[0].profile != profileHigh || attempts[2].hardware || !attempts[3].hardware {
+		t.Fatalf("unseen key with live encoder attempts = %+v cached=%v, want software first", attempts, cached)
+	}
+
+	// A remembered choice is tried first and not repeated.
+	encoderOpen.known[hwKey] = encoderAttempt{false, profileMain}
+	attempts, cached = encoderAttempts(hwKey)
+	if !cached || len(attempts) != 6 || attempts[0] != (encoderAttempt{false, profileMain}) {
+		t.Fatalf("cached key attempts = %+v cached=%v, want the remembered attempt first", attempts, cached)
+	}
+	seen := map[encoderAttempt]int{}
+	for _, a := range attempts {
+		seen[a]++
+	}
+	if len(seen) != 6 {
+		t.Fatalf("cached key attempts repeat an attempt: %+v", attempts)
+	}
+}
+
+// Concurrent opens and closes must keep working on a machine without a
+// hardware encoder: every hardware attempt that finds no MFT there would
+// otherwise unbalance the process-wide MFStartup/MFShutdown count and crash
+// the encoders already open (see encoderOpen).
+func TestEncoderConcurrentOpenClose(t *testing.T) {
+	if !H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 3; i++ {
+				enc, err := NewH264Encoder(H264EncoderOptions{Width: 160, Height: 90, Format: pixelNV12, FrameRate: 60, Quality: 80, Hardware: true})
+				if err != nil {
+					errs <- err
+					return
+				}
+				if _, err := enc.Encode(syntheticFrame(pixelNV12, 160, 90, i), int64(i*16)); err != nil {
+					errs <- err
+				}
+				enc.Close()
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent encoder: %v", err)
 	}
 }
