@@ -3,13 +3,16 @@
 package airplayd
 
 import (
+	"errors"
 	"fmt"
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
@@ -304,4 +307,65 @@ func assertSinkSnapshot(t *testing.T, sink *frameSink) {
 		}
 	}
 	t.Fatal("snapshot contains no visible variation")
+}
+
+// A lazily opened decoder lets the API and mDNS come up first: Handle waits
+// for the background open instead of dropping the first access unit, a failed
+// open is reported to the caller and leaves Handle returning false, and a
+// decoder that finishes opening after Close is released instead of kept.
+func TestFrameSinkLazyDecoder(t *testing.T) {
+	fx := loadRecordFixture(t)
+	gate := make(chan struct{})
+	sink := newLazyFrameSink(func() (*decode.Decoder, error) {
+		<-gate
+		return decode.NewDecoder()
+	}, nil, nil, nil, nil, nil)
+	defer sink.Close()
+	done := make(chan bool, 1)
+	go func() { done <- sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) }()
+	select {
+	case <-done:
+		t.Fatal("Handle returned before the decoder opened")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(gate)
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("the first access unit was not decoded after the decoder opened")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Handle did not resume after the decoder opened")
+	}
+	if err := sink.WaitDecoder(); err != nil {
+		t.Fatalf("WaitDecoder: %v", err)
+	}
+
+	bad := newLazyFrameSink(func() (*decode.Decoder, error) {
+		return nil, errors.New("no D3D11")
+	}, nil, nil, nil, nil, nil)
+	defer bad.Close()
+	if err := bad.WaitDecoder(); err == nil || !strings.Contains(err.Error(), "no D3D11") {
+		t.Fatalf("WaitDecoder error = %v, want the open error", err)
+	}
+	if bad.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {
+		t.Fatal("Handle decoded a frame without a decoder")
+	}
+
+	lateGate := make(chan struct{})
+	late := newLazyFrameSink(func() (*decode.Decoder, error) {
+		<-lateGate
+		return decode.NewDecoder()
+	}, nil, nil, nil, nil, nil)
+	late.Close()
+	close(lateGate)
+	if err := late.WaitDecoder(); err != nil {
+		t.Fatalf("WaitDecoder after Close: %v", err)
+	}
+	late.mu.RLock()
+	dec := late.dec
+	late.mu.RUnlock()
+	if dec != nil {
+		t.Fatal("a decoder that opened after Close was kept")
+	}
 }

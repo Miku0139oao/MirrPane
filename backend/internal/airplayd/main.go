@@ -310,24 +310,29 @@ func Main() {
 	note("ffmpeg: runtime %s", runtimeDir)
 	startup("正在初始化解碼引擎與 AirPlay 廣播…", true, false)
 
-	// Resolve version/symbol mismatches before advertising the receiver.
-	dec, err := decode.NewDecoderWithOptions(decode.Options{
-		PreferHardware: cfg.DecoderMode != "software",
-		ColorRange:     cfg.ColorRange,
-		ScaleFilter:    cfg.ScaleFilter,
-	})
-	if err != nil {
-		startup("FFmpeg 載入失敗："+err.Error(), true, true)
-		note("error: %v", err)
-		os.Exit(1)
-	}
-
-	note("decode: FFmpeg %s", decode.Version())
+	// The decoder opens in the background: creating the D3D11 device takes
+	// about a third of a second in a fresh process, and the API listener and
+	// mDNS advertising do not need it. The first access unit waits for it in
+	// frameSink.Handle; a failed open is reported once the API is up.
 	recorder := newScreenRecorder(log.Default(), filepath.Join(filepath.Dir(dataFolder), "recordings"))
 	defer recorder.Close()
 	live := newLiveOutput(log.Default())
 	defer live.Close()
-	sink := newFrameSink(dec, pub, rec, recorder, live, obsPub)
+	sink := newLazyFrameSink(func() (*decode.Decoder, error) {
+		return decode.NewDecoderWithOptions(decode.Options{
+			PreferHardware: cfg.DecoderMode != "software",
+			ColorRange:     cfg.ColorRange,
+			ScaleFilter:    cfg.ScaleFilter,
+		})
+	}, pub, rec, recorder, live, obsPub)
+	go func() {
+		if err := sink.WaitDecoder(); err != nil {
+			startup("FFmpeg 載入失敗："+err.Error(), true, true)
+			note("error: %v", err)
+			os.Exit(1)
+		}
+		note("decode: FFmpeg %s", decode.Version())
+	}()
 	state := newRuntimeState()
 
 	speaker := audioout.NewReceiverPlayer(cfg.AudioBuffer)

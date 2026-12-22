@@ -520,7 +520,7 @@ func (s *Sidecar) handleStdoutLine(line string) {
 
 func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 	s.mu.Lock()
-	if s.stopped || s.closed || s.gen != gen || s.everReached {
+	if s.stopped || s.closed || s.gen != gen {
 		s.mu.Unlock()
 		return
 	}
@@ -544,7 +544,15 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 			message = "接收器無法啟動"
 		}
 		s.mu.Lock()
-		if s.stopped || s.closed || s.gen != gen || s.everReached {
+		if s.stopped || s.closed || s.gen != gen {
+			s.mu.Unlock()
+			return
+		}
+		// The decoder opens in the background after the API has answered, so
+		// a failure can still arrive then; it is reported as a runtime failure
+		// with its message. Progress lines after the API answered are ignored.
+		ever := s.everReached
+		if ever && !ev.Failed {
 			s.mu.Unlock()
 			return
 		}
@@ -557,7 +565,7 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 			}
 			s.mu.Unlock()
 			if report {
-				s.emitFor(gen, Snapshot{Phase: PhaseFailed, Error: message})
+				s.emitFor(gen, Snapshot{Phase: PhaseFailed, Error: message, Runtime: ever})
 			}
 			return
 		}

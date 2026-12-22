@@ -182,6 +182,32 @@ func TestStartupLineGenerationAndAPIRecord(t *testing.T) {
 	}
 }
 
+// The decoder opens in the background after the API has answered, so a
+// failure can still arrive then; it is reported once as a runtime failure with
+// its message, while late progress lines stay ignored.
+func TestLateStartupFailureAfterAPIRecord(t *testing.T) {
+	col := &snapshots{}
+	s := NewSidecar(t.TempDir(), col.add)
+	s.mu.Lock()
+	s.gen = 7
+	s.everReached = true
+	s.mu.Unlock()
+
+	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"清理中"}`)
+	if col.count() != 0 {
+		t.Fatalf("progress line after api_ready emitted a snapshot")
+	}
+	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"FFmpeg 載入失敗：缺符號","done":true,"failed":true}`)
+	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"FFmpeg 載入失敗：缺符號","done":true,"failed":true}`)
+	if col.count() != 1 {
+		t.Fatalf("late failure reported %d times, want exactly once", col.count())
+	}
+	last, _ := col.last()
+	if last.Phase != PhaseFailed || !last.Runtime || last.Error != "FFmpeg 載入失敗：缺符號" {
+		t.Fatalf("unexpected late failure snapshot: %+v", last)
+	}
+}
+
 func TestCloseBlocksLateStart(t *testing.T) {
 	dir := newFakeInstallDir(t)
 	f := installFakeSidecar(t, dir)

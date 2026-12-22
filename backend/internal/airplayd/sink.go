@@ -29,13 +29,18 @@ type frameSink struct {
 	mu     sync.RWMutex
 	closed bool
 
-	dec    *decode.Decoder
-	pub    *frames.Publisher
-	obs    *obsfeed.Publisher
-	rec    *streamRecorder
-	screen *screenRecorder
-	live   *liveOutput
-	gate   *frames.ConsumerGate
+	dec *decode.Decoder
+	// A decoder opened in the background at startup (newLazyFrameSink): decErr
+	// holds its open error, and decReady closes once dec or decErr is set.
+	// Handle waits on it before decoding; it is nil for a ready decoder.
+	decErr   error
+	decReady chan struct{}
+	pub      *frames.Publisher
+	obs      *obsfeed.Publisher
+	rec      *streamRecorder
+	screen   *screenRecorder
+	live     *liveOutput
+	gate     *frames.ConsumerGate
 
 	frames      atomic.Uint64
 	width       atomic.Int64
@@ -105,6 +110,45 @@ func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorde
 	return &frameSink{dec: dec, pub: pub, obs: obs, rec: rec, screen: screen, live: live, gate: frames.DefaultConsumerGate()}
 }
 
+// newLazyFrameSink creates a frame sink whose decoder opens in the background
+// while the API listener and mDNS advertising come up: creating the D3D11VA
+// decoder takes about a third of a second in a fresh process and nothing needs
+// it until the first access unit arrives. open runs on its own goroutine;
+// Handle waits for it, and WaitDecoder reports its outcome to the caller.
+func newLazyFrameSink(open func() (*decode.Decoder, error), pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput, obs *obsfeed.Publisher) *frameSink {
+	s := newFrameSink(nil, pub, rec, screen, live, obs)
+	s.decReady = make(chan struct{})
+	go func() {
+		dec, err := open()
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			if dec != nil {
+				dec.Close()
+			}
+			close(s.decReady)
+			return
+		}
+		s.dec, s.decErr = dec, err
+		s.mu.Unlock()
+		close(s.decReady)
+	}()
+	return s
+}
+
+// WaitDecoder blocks until the background decoder open started by
+// newLazyFrameSink finishes and reports its error. A sink built with a ready
+// decoder returns nil at once.
+func (s *frameSink) WaitDecoder() error {
+	if s.decReady == nil {
+		return nil
+	}
+	<-s.decReady
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.decErr
+}
+
 // ObsPluginActive reports whether the MirrPane OBS plugin is attached and
 // rendering the published pictures.
 func (s *frameSink) ObsPluginActive() bool {
@@ -163,9 +207,15 @@ func (s *frameSink) ResetStream() {
 // conversion and the publish are gated on consumer liveness — that is the work
 // that is wasted when the window is minimised or its raster thread has stalled.
 func (s *frameSink) Handle(f *mirror.Frame) bool {
+	if s.decReady != nil {
+		// Wait for the background decoder open outside s.mu, so Close and
+		// ResetStream are not held up by it.
+		<-s.decReady
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || s.dec == nil {
+		// A nil decoder means the startup open failed (reported by the caller).
 		return false
 	}
 	if s.pub != nil {
@@ -463,6 +513,9 @@ func (s *frameSink) snapshotPicture() (*image.RGBA, error) {
 		return nil, errors.New("no picture available yet")
 	}
 	if format == frames.FormatDXGIBGRA {
+		if s.dec == nil {
+			return nil, errors.New("no active decoder")
+		}
 		pic, err := s.dec.ReadbackSlotGPU(slot)
 		if err != nil {
 			return nil, err
