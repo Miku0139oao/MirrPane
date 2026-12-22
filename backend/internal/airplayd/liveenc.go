@@ -14,6 +14,9 @@ type liveVideoEncoder interface {
 	RequestKeyframe()
 	// Encode encodes one picture and returns the access units it produced.
 	Encode(frame decode.SystemFrame, ptsMs int64) ([]decode.EncodedPacket, error)
+	// Hardware reports whether this is the GPU's hardware encoder (one packet
+	// per picture) rather than the software fallback with its lookahead.
+	Hardware() bool
 	// Close releases the encoder.
 	Close()
 }
@@ -59,6 +62,11 @@ func newLiveEncoder(raw liveVideoEncoder, cfg *record.VideoConfig, deliver func(
 	le.cond = sync.NewCond(&le.mu)
 	go le.loop()
 	return le
+}
+
+// hardware reports whether the underlying encoder is the hardware encoder.
+func (le *liveEncoder) hardware() bool {
+	return le.raw.Hardware()
 }
 
 func (le *liveEncoder) loop() {
