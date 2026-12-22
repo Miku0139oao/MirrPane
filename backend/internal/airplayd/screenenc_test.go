@@ -14,13 +14,14 @@ import (
 // tests. started and proceed let a test keep the worker busy while more
 // pictures are submitted.
 type fakeRecordEncoder struct {
-	mu      sync.Mutex
-	encoded []int64
-	flushed int
-	closed  bool
-	err     error
-	started chan int64
-	proceed chan struct{}
+	mu       sync.Mutex
+	encoded  []int64
+	flushed  int
+	closed   bool
+	hardware bool
+	err      error
+	started  chan int64
+	proceed  chan struct{}
 }
 
 func (f *fakeRecordEncoder) Encode(frame decode.SystemFrame, ptsMs int64) ([]decode.EncodedPacket, error) {
@@ -53,6 +54,12 @@ func (f *fakeRecordEncoder) Close() {
 	f.mu.Lock()
 	f.closed = true
 	f.mu.Unlock()
+}
+
+func (f *fakeRecordEncoder) Hardware() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hardware
 }
 
 func TestRecordEncoderDrainsAndFlushes(t *testing.T) {

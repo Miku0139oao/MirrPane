@@ -29,7 +29,7 @@ func TestSRTAPITogglesAndPersists(t *testing.T) {
 	out := newSRTOutput(nil, func() string { return "" })
 	t.Cleanup(out.Close)
 	info := protocol.NewDeviceInfo("鏡屏", "00:00:00:00:00:01")
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, dir)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, dir)
 
 	post := func(body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
@@ -96,7 +96,7 @@ func TestSRTAPIRejectsBadRequests(t *testing.T) {
 	out := newSRTOutput(nil, func() string { return "" })
 	t.Cleanup(out.Close)
 	info := protocol.NewDeviceInfo("鏡屏", "00:00:00:00:00:01")
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, t.TempDir())
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, t.TempDir())
 
 	for _, tc := range []struct {
 		method, body string
@@ -115,7 +115,7 @@ func TestSRTAPIRejectsBadRequests(t *testing.T) {
 	}
 
 	// Without a config directory the toggle cannot persist and says so.
-	noDir := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out)
+	noDir := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil)
 	rec := httptest.NewRecorder()
 	noDirReq := httptest.NewRequest(http.MethodPost, "/api/srt", strings.NewReader(`{"enabled":true}`))
 	noDirReq.Host = "127.0.0.1:7000"

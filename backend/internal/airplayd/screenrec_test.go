@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -306,7 +307,7 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	rec := newScreenRecorder(log.New(io.Discard, "", 0), t.TempDir())
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, rec, nil, nil)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, rec, nil, nil, nil)
 
 	do := func(method, path string) (int, string) {
 		req := httptest.NewRequest(method, path, nil)
@@ -439,6 +440,31 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	}
 	if st := getState(); st.Recording == nil || st.Recording.Active {
 		t.Fatalf("refused quality left a recording armed: %+v", st.Recording)
+	}
+
+	// The settings page reports the quality level it will ask for before any
+	// stream starts; the recorder stores it for the warm encoder. An empty
+	// value means the default high, and an unknown level is a 400.
+	if code, body := doBody("/api/record/quality", `{"quality":"small"}`); code != http.StatusOK || strings.TrimSpace(body) != `{"ok":true}` {
+		t.Fatalf("POST /api/record/quality small = %d %s", code, body)
+	}
+	if rec.warmQualityPref != recordQualitySmall {
+		t.Fatalf("stored quality preference = %q, want small", rec.warmQualityPref)
+	}
+	if code, body := doBody("/api/record/quality", `{}`); code != http.StatusOK {
+		t.Fatalf("POST /api/record/quality {} = %d %s, want 200 (high)", code, body)
+	}
+	if rec.warmQualityPref != "" {
+		t.Fatalf("empty quality stored %q, want the default high", rec.warmQualityPref)
+	}
+	if code, body := doBody("/api/record/quality", `{"quality":"ultra"}`); code != http.StatusBadRequest || !strings.Contains(body, "未知的錄影品質") {
+		t.Fatalf("POST /api/record/quality ultra = %d %s, want 400", code, body)
+	}
+	if code, body := doBody("/api/record/quality", `not json`); code != http.StatusBadRequest {
+		t.Fatalf("POST /api/record/quality bad body = %d %s, want 400", code, body)
+	}
+	if code, _ := do(http.MethodGet, "/api/record/quality"); code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /api/record/quality = %d, want 405", code)
 	}
 
 	// The file name template arrives as "name"; its extension follows the
@@ -1079,6 +1105,118 @@ func TestScreenRecorderPreopensEncoderForMidStreamRecording(t *testing.T) {
 		t.Fatal("StopSource kept the warm encoder")
 	}
 	r.ResetStream()
+}
+
+// The warm encoder is pre-opened at the quality level the UI reported through
+// SetQuality (POST /api/record/quality), so a recording armed mid-stream
+// adopts it instead of discarding it and opening a second encoder at another
+// target. Changing the level closes a warm encoder of the old target and
+// re-arms the pre-open; the preference outlives recordings and stream resets.
+func TestScreenRecorderWarmEncoderUsesConfiguredQuality(t *testing.T) {
+	r, _ := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	r.encoderAvailable = func() bool { return true }
+	r.hardwareUnavailable = func(int32) bool { return false }
+	var mu sync.Mutex
+	var opens []int
+	r.openEncoder = func(width, height int, format int32, quality, gop int) (recordVideoEncoder, *record.VideoConfig, error) {
+		mu.Lock()
+		opens = append(opens, quality)
+		mu.Unlock()
+		return &fakeRecordEncoder{hardware: true}, cfg, nil
+	}
+	opensSnapshot := func() []int {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]int(nil), opens...)
+	}
+
+	if err := r.SetQuality(recordQualitySmall); err != nil {
+		t.Fatalf("SetQuality: %v", err)
+	}
+	r.SetSource(recordSourceAirPlay)
+	r.WriteVideo(fx.aus[0], true) // the stream's opening IDR
+	r.WriteVideo(fx.aus[1], true) // past the opening keyframe: pre-open requested
+	if !r.WantsPictures() {
+		t.Fatal("idle AirPlay stream did not request the warm encoder")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	r.waitWarmEncoder()
+	if r.warmEnc == nil || r.warmQuality != 50 {
+		t.Fatalf("warm encoder = %v, target = %d, want a warm encoder at 50", r.warmEnc != nil, r.warmQuality)
+	}
+	if got := opensSnapshot(); !reflect.DeepEqual(got, []int{50}) {
+		t.Fatalf("encoder opens = %v, want one open at quality 50", got)
+	}
+
+	// A recording armed mid-stream at the configured quality adopts the warm
+	// encoder: no second open.
+	path, err := r.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, quality: recordQualitySmall})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if r.enc == nil || r.warmEnc != nil {
+		t.Fatal("Start did not adopt the pre-opened encoder")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the adopted encoder did not create the file: %v", err)
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	r.waitEncoder()
+	if got := opensSnapshot(); !reflect.DeepEqual(got, []int{50}) {
+		t.Fatalf("adopting the warm encoder opened the encoder again: %v", got)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if got := opensSnapshot(); !reflect.DeepEqual(got, []int{50}) {
+		t.Fatalf("Stop opened the encoder: %v", got)
+	}
+
+	// The preference survives the recording: the still-live stream re-opens
+	// the warm encoder at the same quality.
+	r.WriteVideo(fx.aus[2], true)
+	if !r.WantsPictures() {
+		t.Fatal("stopped recording on a live stream did not request the warm encoder again")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 3))
+	r.waitWarmEncoder()
+	if r.warmEnc == nil || r.warmQuality != 50 {
+		t.Fatalf("warm encoder after Stop = %v, target = %d, want 50", r.warmEnc != nil, r.warmQuality)
+	}
+	if got := opensSnapshot(); !reflect.DeepEqual(got, []int{50, 50}) {
+		t.Fatalf("encoder opens after Stop = %v, want [50 50]", got)
+	}
+
+	// Changing the quality closes the warm encoder of the old target and the
+	// next picture re-opens it at the new one.
+	if err := r.SetQuality(recordQualityHigh); err != nil {
+		t.Fatalf("SetQuality(high): %v", err)
+	}
+	if r.warmEnc != nil {
+		t.Fatal("SetQuality kept the warm encoder at the old quality")
+	}
+	if !r.WantsPictures() {
+		t.Fatal("SetQuality did not re-arm the warm pre-open")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 4))
+	r.waitWarmEncoder()
+	if r.warmEnc == nil || r.warmQuality != 90 {
+		t.Fatalf("warm encoder after SetQuality(high) = %v, target = %d, want 90", r.warmEnc != nil, r.warmQuality)
+	}
+	if got := opensSnapshot(); !reflect.DeepEqual(got, []int{50, 50, 90}) {
+		t.Fatalf("encoder opens after SetQuality(high) = %v, want [50 50 90]", got)
+	}
+
+	// The preference survives a stream reset.
+	r.ResetStream()
+	if r.warmQualityPref != recordQualityHigh {
+		t.Fatalf("quality preference after ResetStream = %q, want high", r.warmQualityPref)
+	}
 }
 
 // A new SPS/PPS with a different picture size drops the warm encoder so the

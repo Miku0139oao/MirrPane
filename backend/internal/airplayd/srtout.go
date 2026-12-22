@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"strconv"
 	"sync"
 	"time"
@@ -248,6 +249,15 @@ func (o *srtOutput) serve(ctx context.Context, cancel context.CancelFunc, conn s
 	if url == "" {
 		o.log.Printf("srt: live output is not available")
 		return
+	}
+	// Tag the request as the SRT relay's own connection to the live stream: it
+	// keeps the tap and encoders running like any subscriber, but the live
+	// output must not report it as an OBS client.
+	if u, err := neturl.Parse(url); err == nil {
+		q := u.Query()
+		q.Set("consumer", "srt")
+		u.RawQuery = q.Encode()
+		url = u.String()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

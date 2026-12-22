@@ -472,6 +472,9 @@ func TestLiveOutputAirPlayStartWithWaitingSubscriber(t *testing.T) {
 	live.openEncoder = func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
 		return fake, encCfg, nil
 	}
+	// The fake stands in for the hardware encoder, so the warm pre-open is not
+	// skipped as it is on a host without one.
+	live.hardwareUnavailable = func(int32) bool { return false }
 	live.SetSource(recordSourceAirPlay, false, true)
 	sub, _ := live.addSub()
 	clock.advance(10 * time.Second)  // the user starts mirroring ten seconds later
@@ -1115,7 +1118,7 @@ func TestLiveOutputReportedInAPIState(t *testing.T) {
 		}
 		return body
 	}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil, nil)
 	if body := query(h); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 0 {
 		t.Fatalf("live fields with no consumer = url %q clients %d, want the URL and 0", body.ObsURL, body.ObsClients)
 	}
@@ -1126,10 +1129,151 @@ func TestLiveOutputReportedInAPIState(t *testing.T) {
 		t.Fatalf("live fields with one consumer = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
 	// Without a live output the fields are omitted.
-	noLive := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil)
+	noLive := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, nil)
 	if body := query(noLive); body.ObsURL != "" || body.ObsClients != 0 {
 		t.Fatalf("live fields without a live output = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
+}
+
+// The SRT relay opens the live stream with ?consumer=srt: it holds the tap
+// and the encoders like any other subscriber, but it is reported as an SRT
+// caller (srtClients), not as an OBS client (obsClients).
+func TestLiveOutputSRTSubscriberNotCountedAsOBSClient(t *testing.T) {
+	live, _ := newTestLiveOutput(t)
+	live.SetURL("http://127.0.0.1:47821/live.flv")
+	srv := httptest.NewServer(liveLoopbackOnly(live))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/live.flv?consumer=srt")
+	if err != nil {
+		t.Fatalf("GET live.flv?consumer=srt: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("SRT-tagged request = %d, want 200", resp.StatusCode)
+	}
+	subs := func() (total int, baseZero bool) {
+		live.mu.Lock()
+		defer live.mu.Unlock()
+		return len(live.subs), live.base.IsZero()
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		total, baseZero := subs()
+		if total == 1 {
+			if baseZero {
+				t.Fatal("the SRT-tagged subscriber did not start the tap")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the SRT-tagged subscriber never registered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if live.Clients() != 0 {
+		t.Fatalf("Clients with only the SRT relay connected = %d, want 0", live.Clients())
+	}
+
+	obs, ok := live.addSub()
+	if !ok {
+		t.Fatal("addSub refused")
+	}
+	if live.Clients() != 1 {
+		t.Fatalf("Clients with the SRT relay and one OBS consumer = %d, want 1", live.Clients())
+	}
+	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
+	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil, nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host, req.RemoteAddr = "127.0.0.1:54321", "127.0.0.1:54321"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var body apiState
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode state: %v (%s)", err, rec.Body.String())
+	}
+	if body.ObsClients != 1 {
+		t.Fatalf("ObsClients = %d, want 1 (the SRT relay is not an OBS client)", body.ObsClients)
+	}
+	live.removeSub(obs)
+	if live.Clients() != 0 {
+		t.Fatalf("Clients after the OBS consumer left = %d, want 0", live.Clients())
+	}
+
+	// Closing the SRT relay's connection releases the tap as well.
+	resp.Body.Close()
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		if total, _ := subs(); total == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the SRT-tagged subscriber was not released after its response closed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// On a host where the hardware encoder already fell back to the software one,
+// the live output does not pre-open an encoder for a stream nobody is
+// watching (the software fallback holds hundreds of megabytes); a consumer
+// that needs the re-encoded stream still opens it.
+func TestLiveOutputSkipsWarmSoftwareEncoder(t *testing.T) {
+	live, clock := newTestLiveOutput(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	opens := 0
+	live.openEncoder = func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+		opens++
+		f := newFakeLiveVideo(fx.aus[0], fx.aus[1])
+		f.software = true
+		return f, cfg, nil
+	}
+	live.encoderAvailable = func() bool { return true }
+	live.hardwareUnavailable = func(int32) bool { return true }
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[0], true) // opening keyframe
+	clock.advance(33 * time.Millisecond)
+	live.WriteVideo(fx.aus[1], true) // past it: the warm pre-open is requested
+	if !live.warm || !live.WantsPictures() {
+		t.Fatalf("mid-stream AirPlay stream did not request the warm encoder: warm=%v wants=%v", live.warm, live.WantsPictures())
+	}
+	clock.advance(16 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	live.waitEncoder()
+	if opens != 0 || live.enc != nil || live.warm || live.WantsPictures() {
+		t.Fatalf("software warm pre-open: opens=%d enc=%v warm=%v wants=%v, want it skipped", opens, live.enc != nil, live.warm, live.WantsPictures())
+	}
+	// Further pictures do not retry the skipped pre-open.
+	clock.advance(16 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 1))
+	if opens != 0 {
+		t.Fatalf("skipped warm pre-open was retried: opens=%d", opens)
+	}
+
+	// A consumer that needs the re-encoded stream still gets the software
+	// encoder.
+	sub, _ := live.addSub()
+	if !live.encode || !sub.encoded {
+		t.Fatalf("late consumer did not switch to the encoder: encode=%v encoded=%v", live.encode, sub.encoded)
+	}
+	clock.advance(16 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 2))
+	live.waitEncoder()
+	if opens != 1 || live.enc == nil {
+		t.Fatalf("consumer-driven open: opens=%d enc=%v, want one software open", opens, live.enc != nil)
+	}
+	clock.advance(16 * time.Millisecond)
+	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 3))
+	live.waitEncoder()
+	expectMetadata(t, takeLiveTag(t, sub), true, true)
+	takeLiveTag(t, sub) // AVC sequence header
+	key := takeLiveTag(t, sub)
+	expectVideoTag(t, key, 32, true)
 }
 
 // listenLive prefers the requested port and falls back to a free loopback
@@ -1951,6 +2095,7 @@ func TestLiveOutputEncoderOpenFailureFallsBackToPassthrough(t *testing.T) {
 		opens++
 		return nil, nil, errors.New("no encoder")
 	}
+	live.hardwareUnavailable = func(int32) bool { return false }
 	live.SetSource(recordSourceAirPlay, false, true)
 	live.WriteVideo(fx.aus[0], true) // opening keyframe: nobody watching
 	clock.advance(16 * time.Millisecond)
@@ -2061,6 +2206,9 @@ func TestLiveOutputEncoderSlowFirstOutput(t *testing.T) {
 func TestLiveOutputPreopensEncoderForMidStreamAirPlay(t *testing.T) {
 	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
 	fx := loadRecordFixture(t)
+	// The fake stands in for the hardware encoder, so the warm pre-open is not
+	// skipped as it is on a host without one.
+	live.hardwareUnavailable = func(int32) bool { return false }
 	live.SetSource(recordSourceAirPlay, false, true)
 	live.WriteVideo(fx.aus[0], true) // opening keyframe
 	clock.advance(33 * time.Millisecond)
@@ -2146,6 +2294,10 @@ func TestLiveOutputRealEncoderStreams(t *testing.T) {
 	}
 	live, clock := newTestLiveOutput(t)
 	fx := loadRecordFixture(t)
+	// Earlier tests in this process may already have seen the hardware encoder
+	// fall back to software, which skips the warm pre-open; this test exercises
+	// the pre-opened real encoder path on every host.
+	live.hardwareUnavailable = func(int32) bool { return false }
 	live.SetSource(recordSourceAirPlay, false, true)
 	live.WriteVideo(fx.aus[0], true)
 	clock.advance(33 * time.Millisecond)

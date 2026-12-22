@@ -18,7 +18,11 @@ func TestUIIdentityResetAlsoClearsSeparateTrustStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys, err := pairing.KeysFromSeed(mustSeed(cfg))
+	seed, err := cfg.Seed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := pairing.KeysFromSeed(seed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +41,11 @@ func TestUIIdentityResetAlsoClearsSeparateTrustStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resetKeys, err := pairing.KeysFromSeed(mustSeed(cfg))
+	resetSeed, err := cfg.Seed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resetKeys, err := pairing.KeysFromSeed(resetSeed)
 	if err != nil {
 		t.Fatal(err)
 	}

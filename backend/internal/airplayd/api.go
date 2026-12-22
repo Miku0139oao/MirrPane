@@ -37,6 +37,11 @@ func decodeAPIJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+// quitFlushDelay is how long POST /api/quit waits after flushing its response
+// before signaling shutdown, so the UI reads the answer before the API
+// listener closes.
+const quitFlushDelay = 50 * time.Millisecond
+
 // localIPCache caches the primary LAN IPv4 address so 350ms /api/state polling
 // does not enumerate OS adapters on every request.
 type localIPCache struct {
@@ -234,9 +239,11 @@ func hasOutputDevice(devices []audioout.OutputDevice, name string) bool {
 }
 
 // apiHandler serves the localhost endpoints the app polls and calls. It is
-// bound to 127.0.0.1 only. cfgDir is the folder config.json lives in, where
-// POST /api/audio/device persists the selected output device; it is variadic
-// so tests that never exercise settings persistence can omit it.
+// bound to 127.0.0.1 only. quit receives the shutdown request from
+// POST /api/quit; nil disables the endpoint (tests that never quit). cfgDir is
+// the folder config.json lives in, where POST /api/audio/device persists the
+// selected output device; it is variadic so tests that never exercise settings
+// persistence can omit it.
 func apiHandler(
 	info protocol.DeviceInfo,
 	port int,
@@ -250,6 +257,7 @@ func apiHandler(
 	rec *screenRecorder,
 	live *liveOutput,
 	srtOut *srtOutput,
+	quit chan<- struct{},
 	cfgDir ...string,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
@@ -291,9 +299,11 @@ func apiHandler(
 		if am != nil {
 			a := am.Status()
 			androidState = &a
-			// An Android session owns the display while AirPlay is idle; the
-			// UI switches on status exactly as it does for a phone.
-			if a.Phase == androidLive && status == receiver.StatusIdle {
+			// An Android session owns the display while AirPlay is not live; the
+			// UI switches on status exactly as it does for a phone. An AirPlay
+			// probe (StatusConnecting) does not take the display from Android:
+			// only a live AirPlay session preempts it.
+			if a.Phase == androidLive && status != receiver.StatusLive {
 				source = "android"
 				status = receiver.StatusLive
 				reason = ""
@@ -409,6 +419,33 @@ func apiHandler(
 		w.Header().Set("Cache-Control", "no-store")
 		if err := json.NewEncoder(w).Encode(body); err != nil {
 			log.Printf("api: encode: %v", err)
+		}
+	})
+
+	// POST /api/quit asks the receiver to shut down gracefully: the UI uses it
+	// instead of killing the child so the mDNS goodbye goes out and any
+	// recording is finalized. It answers first, then signals Main's shutdown
+	// path (the same one a stop signal takes) once the response has left.
+	mux.HandleFunc("/api/quit", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		if quit != nil {
+			go func() {
+				// Give the response a moment to reach the UI before Main's
+				// deferred shutdown closes the API listener.
+				time.Sleep(quitFlushDelay)
+				select {
+				case quit <- struct{}{}:
+				default:
+				}
+			}()
 		}
 	})
 
@@ -795,6 +832,36 @@ func apiHandler(
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"path": outPath})
+	})
+
+	// POST /api/record/quality tells the recorder which quality level the next
+	// recording will ask for, before any stream starts: the warm encoder of an
+	// AirPlay stream is pre-opened at that target, so a recording armed
+	// mid-stream adopts it instead of paying a fresh encoder open. The body is
+	// {"quality": "high"|"standard"|"small"}; empty means high. An unknown
+	// level is refused and leaves the stored preference unchanged.
+	mux.HandleFunc("/api/record/quality", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if rec == nil {
+			http.Error(w, "錄影器不可用", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			Quality string `json:"quality"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := rec.SetQuality(req.Quality); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
 	mux.HandleFunc("/api/record/start", func(w http.ResponseWriter, r *http.Request) {

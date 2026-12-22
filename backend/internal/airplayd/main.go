@@ -112,9 +112,12 @@ func (w *receiverWiring) events() receiver.Events {
 // any Android session, an AirPlay-owned recording ends with the AirPlay
 // stream, and the runtime state follows.
 func (w *receiverWiring) handleState(s receiver.Status, reason string) {
-	// One source owns the display: an incoming AirPlay session ends any
-	// Android session instead of letting two producers interleave.
-	if s == receiver.StatusLive || s == receiver.StatusConnecting {
+	// One source owns the display: a live AirPlay session ends any Android
+	// session instead of letting two producers interleave. Only StatusLive
+	// preempts: StatusConnecting is emitted for any unauthenticated /fp-setup
+	// or pair-setup probe (including abandoned pairing attempts), which must
+	// not kill an Android mirror and its recording.
+	if s == receiver.StatusLive {
 		w.android.Stop()
 	}
 	if s != receiver.StatusLive {
@@ -225,18 +228,19 @@ func Main() {
 
 	cfg, err := config.Load(dataFolder, *name)
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
-	keys, err := pairing.KeysFromSeed(mustSeed(cfg))
+	seed, err := cfg.Seed()
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
+	}
+	keys, err := pairing.KeysFromSeed(seed)
+	if err != nil {
+		fatalStartup(err.Error())
 	}
 	trusted, err := trust.Open(dataFolder, keys.PublicKey())
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
 
 	info := protocol.NewDeviceInfo(cfg.Name, cfg.DeviceID)
@@ -249,8 +253,7 @@ func Main() {
 	if *record != "" {
 		rec, err = newStreamRecorder(*record)
 		if err != nil {
-			note("error: %v", err)
-			os.Exit(1)
+			fatalStartup(err.Error())
 		}
 	}
 
@@ -262,8 +265,7 @@ func Main() {
 	// a name that already exists.
 	pub, err := frames.NewPublisher(*shmName, display.Width, display.Height)
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
 
 	// The MirrPane OBS plugin reads pictures and audio from a fixed-name
@@ -281,8 +283,7 @@ func Main() {
 	// 7000 is the AirPlay convention; any free port works when it is taken.
 	controlPort, err := listenControl(*port)
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
 	defer controlPort.Close()
 	port = &controlPort.port
@@ -359,8 +360,7 @@ func Main() {
 	}
 	recv, err := receiver.New(info, keys, trusted, log.Default(), wiring.events(), cfg.RequireApproval)
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
 	// Deferred last-first: the receiver stops the producers, then the sink waits
 	// for any frame still in flight before freeing what it touches.
@@ -380,8 +380,7 @@ func Main() {
 	adv := mdns.New(cfg.Name, *port, info)
 	srv.TXTRecord = adv.TXTRecord
 	if err := srv.Serve(controlPort.ln); err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
 	defer srv.Close()
 	note("control: %s", srv.Addr())
@@ -391,16 +390,19 @@ func Main() {
 	// milliseconds and the UI must not wait for it to show the waiting screen.
 	apiLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *apiPort))
 	if err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		fatalStartup(err.Error())
 	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
 	// The SRT output pulls the live stream from the loopback FLV listener, so
 	// it reads live.URL() lazily: the URL is set once that listener is up.
 	srtOut := newSRTOutput(log.Default(), live.URL)
 	defer srtOut.Close()
+	// POST /api/quit signals this channel; Main then runs the same shutdown
+	// path as a stop signal (mDNS goodbye, recording finalized, receiver and
+	// sink closed) and exits 0.
+	quit := make(chan struct{}, 1)
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, dataFolder),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, quit, dataFolder),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -422,13 +424,25 @@ func Main() {
 	// seeds config.json on first run. Advertising the flag meant a renamed
 	// receiver kept announcing its old name, and a sender kept matching the
 	// device it had already paired with.
+	//
+	// Start keeps the watchdog armed even when the first registration fails
+	// (for example when no usable LAN interface exists yet), so an offline
+	// start is not fatal: the receiver keeps serving the UI and advertises as
+	// soon as the network comes up.
 	if err := adv.Start(); err != nil {
-		note("error: %v", err)
-		os.Exit(1)
+		note("mdns: %v", err)
 	}
 	defer adv.Stop()
-	note("advertising: %s", info.Name)
-	note("ip: %s", ip)
+	if adv.String() == "not advertising" {
+		note("advertising: waiting for a usable LAN interface (%s)", info.Name)
+	} else {
+		note("advertising: %s", info.Name)
+	}
+	if ip == "" {
+		note("ip: (no usable LAN interface yet)")
+	} else {
+		note("ip: %s", ip)
+	}
 
 	// The native-quality live stream for OBS: a dedicated loopback listener
 	// with a stable preferred port, announced in /api/state so the UI can
@@ -460,8 +474,20 @@ func Main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	select {
+	case <-stop:
+	case <-quit:
+	}
 	note("stopped")
+}
+
+// fatalStartup reports a fatal startup error to the log and to the UI, then
+// exits. Going through startup() lets the UI show the cause instead of a bare
+// exit code (the cause used to sit only in the log file).
+func fatalStartup(message string) {
+	note("error: %s", message)
+	startup(message, true, true)
+	os.Exit(1)
 }
 
 func startup(message string, done, failed bool) {
@@ -554,14 +580,4 @@ func defaultLogPath() string {
 		return ""
 	}
 	return filepath.Join(filepath.Dir(exe), "logs", "airplayd.log")
-}
-
-// mustSeed decodes the persisted pairing identity or stops the process.
-func mustSeed(cfg *config.Config) []byte {
-	seed, err := cfg.Seed()
-	if err != nil {
-		fmt.Printf("error: %v\n", err)
-		os.Exit(1)
-	}
-	return seed
 }

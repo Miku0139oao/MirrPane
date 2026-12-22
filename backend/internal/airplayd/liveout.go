@@ -53,6 +53,12 @@ type liveOutput struct {
 	requestKeyframe func()
 	// encoderAvailable reports whether the FFmpeg runtime carries h264_mf.
 	encoderAvailable func() bool
+	// hardwareUnavailable reports whether a hardware encoder open for the
+	// picture format already fell back to the software encoder in this process
+	// (decode.H264HardwareEncoderUnavailable). The warm pre-open is skipped
+	// then: only a hardware encoder is worth keeping open, the software
+	// fallback reserves hundreds of megabytes. Tests replace it.
+	hardwareUnavailable func(int32) bool
 	// newAAC opens the AAC encoder; tests replace it with a fake.
 	newAAC func() (liveAACEncoder, error)
 	// openEncoder opens the H.264 encoder for the live stream; tests replace it
@@ -278,6 +284,10 @@ type liveSubscriber struct {
 	// from the opening keyframe stay on passthrough even while the encoder
 	// serves a later consumer.
 	encoded bool
+	// srt marks the connection opened by the SRT relay (?consumer=srt): it
+	// holds the tap and the encoders like any other subscriber, but Clients
+	// and /api/state count it as an SRT caller, not as an OBS client.
+	srt bool
 	// burstTS is the tap's millisecond timeline when the consumer received its
 	// first keyframe and burstFrames counts the pictures sent to it since. The
 	// consumer is in its opening burst until it has received
@@ -307,9 +317,10 @@ func newLiveOutput(logger *log.Logger) *liveOutput {
 		logger = log.Default()
 	}
 	return &liveOutput{
-		log:              logger,
-		now:              time.Now,
-		encoderAvailable: decode.H264EncoderAvailable,
+		log:                 logger,
+		now:                 time.Now,
+		encoderAvailable:    decode.H264EncoderAvailable,
+		hardwareUnavailable: decode.H264HardwareEncoderUnavailable,
 		newAAC: func() (liveAACEncoder, error) {
 			return decode.NewAACEncoder(decode.AACEncoderOptions{
 				SampleRate: 48000,
@@ -347,14 +358,22 @@ func (o *liveOutput) URL() string {
 	return o.url
 }
 
-// Clients reports how many consumers are connected.
+// Clients reports how many OBS/FLV consumers are connected. The SRT relay's
+// own connection to the live stream is not an OBS client: it is reported as an
+// SRT caller (srtOutput.Status).
 func (o *liveOutput) Clients() int {
 	if o == nil {
 		return 0
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return len(o.subs)
+	n := 0
+	for sub := range o.subs {
+		if !sub.srt {
+			n++
+		}
+	}
+	return n
 }
 
 // SetSource announces which source owns the display and its stream shape.
@@ -969,7 +988,10 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 			o.retireEncoderLocked()
 		}
 		if !o.encOpening || frame.Width != o.openW || frame.Height != o.openH || frame.Format != o.openFormat {
-			o.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format)
+			// Only a consumer that is waiting justifies a software encoder; a
+			// pre-open for no consumer (warmOnly) is skipped where the hardware
+			// encoder is unavailable.
+			o.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format, !o.encode)
 		}
 		return
 	}
@@ -1066,11 +1088,14 @@ func (o *liveOutput) invalidateEncoderOpenLocked() {
 }
 
 // startEncoderOpenLocked opens the Media Foundation H.264 encoder for the
-// given picture format in the background. When it finishes, the encoder is
-// installed under o.mu unless a reset, stop, close or size change superseded
-// this open (encGen moved on), in which case it is closed. The caller holds
-// o.mu.
-func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
+// given picture format in the background. warmOnly marks a pre-open for no
+// consumer: only a hardware encoder is kept warm then, so the open is skipped
+// where the hardware encoder already fell back to the software one (bail out
+// and mark warm not wanted, as the recorder's warm pre-open does). When it
+// finishes, the encoder is installed under o.mu unless a reset, stop, close or
+// size change superseded this open (encGen moved on), in which case it is
+// closed. The caller holds o.mu.
+func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32, warmOnly bool) {
 	o.encGen++
 	gen := o.encGen
 	o.encOpening = true
@@ -1079,6 +1104,15 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
 	o.encDone = done
 	go func() {
 		defer close(done)
+		if warmOnly && o.hardwareUnavailable != nil && o.hardwareUnavailable(format) {
+			o.mu.Lock()
+			if o.encGen == gen {
+				o.encOpening = false
+				o.warm = false
+			}
+			o.mu.Unlock()
+			return
+		}
 		enc, cfg, err := o.openEncoder(width, height, format, liveQuality, liveGOP)
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -1518,6 +1552,13 @@ func (o *liveOutput) dropSubLocked(sub *liveSubscriber) {
 
 // addSub registers one HTTP consumer, starting the tap for the first one.
 func (o *liveOutput) addSub() (*liveSubscriber, bool) {
+	return o.addSubTagged(false)
+}
+
+// addSubTagged registers one HTTP consumer. srt marks the connection opened
+// by the SRT relay (?consumer=srt): it is a subscriber like any other for the
+// tap, but Clients and /api/state do not count it as an OBS client.
+func (o *liveOutput) addSubTagged(srt bool) (*liveSubscriber, bool) {
 	o.mu.Lock()
 	if o.closed {
 		o.mu.Unlock()
@@ -1527,7 +1568,7 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 	if o.subs == nil {
 		o.subs = make(map[*liveSubscriber]struct{})
 	}
-	sub := &liveSubscriber{ch: make(chan []byte, liveSubscriberBuffer)}
+	sub := &liveSubscriber{ch: make(chan []byte, liveSubscriberBuffer), srt: srt}
 	// An AirPlay stream that cannot be passed through to a waiting consumer
 	// (it is past its opening keyframe, or the tap started after it) serves the
 	// consumer with the re-encoded stream; the encoder is pre-opened for it.
@@ -1586,7 +1627,7 @@ func (o *liveOutput) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
 		return
 	}
-	sub, ok := o.addSub()
+	sub, ok := o.addSubTagged(r.URL.Query().Get("consumer") == "srt")
 	if !ok {
 		http.Error(w, "live output is closed", http.StatusServiceUnavailable)
 		return

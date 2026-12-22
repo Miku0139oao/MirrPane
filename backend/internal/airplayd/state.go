@@ -130,8 +130,9 @@ type apiState struct {
 	Recording *apiRecording `json:"recording,omitempty"`
 
 	// ObsURL is the localhost FLV live stream carrying the native stream
-	// (for OBS's Media Source) and ObsClients how many consumers are
-	// connected. ObsURL is empty when the listener could not be started.
+	// (for OBS's Media Source) and ObsClients how many OBS/FLV consumers are
+	// connected (the SRT relay's own connection is reported as SRTClients
+	// instead). ObsURL is empty when the listener could not be started.
 	ObsURL     string `json:"obsUrl,omitempty"`
 	ObsClients int    `json:"obsClients,omitempty"`
 

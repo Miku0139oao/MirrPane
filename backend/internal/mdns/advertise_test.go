@@ -293,6 +293,37 @@ func TestWatchdogChangedInterfaceRestartsBothServices(t *testing.T) {
 	}
 }
 
+// A first refresh that fails — no usable LAN interface at startup — must not
+// fail Start: the watchdog is armed and advertises once an interface appears.
+func TestStartRetriesAfterInitialLANFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, f := newWatchdogTestAdvertiser()
+		f.setError(errors.New("mdns: no multicast-capable LAN interface with a usable IPv4 address"))
+		if err := a.Start(); err != nil {
+			t.Fatalf("Start failed without a LAN interface: %v", err)
+		}
+		defer a.Stop()
+		if a.String() != "not advertising" {
+			t.Fatalf("advertising without a LAN interface: %s", a.String())
+		}
+		if calls := f.snapshot().resolveCalls; calls != 1 {
+			t.Fatalf("initial lookups = %d, want 1", calls)
+		}
+		synctest.Wait()
+		f.setError(nil)
+		watchdogTick(a)
+		state := f.snapshot()
+		if len(state.services) != 2 || a.String() == "not advertising" {
+			t.Fatalf("LAN appearing after a failed Start: %d services, %q", len(state.services), a.String())
+		}
+		for _, s := range state.services {
+			if s.stops != 0 {
+				t.Fatalf("new service %s was stopped", s.service)
+			}
+		}
+	})
+}
+
 func TestWatchdogRecoversAfterLANLoss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		a, f := newWatchdogTestAdvertiser()

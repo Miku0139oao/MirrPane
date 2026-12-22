@@ -32,7 +32,7 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	req.Host = "127.0.0.1:54321"
@@ -70,6 +70,40 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 	}
 }
 
+// An AirPlay probe (StatusConnecting) does not take the display from a live
+// Android session: the UI keeps showing the phone until AirPlay is actually
+// live, which is also when handleState preempts Android.
+func TestAndroidLiveStateSurvivesAirPlayProbe(t *testing.T) {
+	state := newRuntimeState()
+	state.set(receiver.StatusConnecting, "fairplay setup")
+	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
+	am.phase = androidLive
+	am.device = "Pixel 9"
+	am.serial = "R58M12345"
+	am.width, am.height = 1080, 2400
+
+	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
+	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host = "127.0.0.1:54321"
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("state = %d %s", rec.Code, rec.Body.String())
+	}
+	var body apiState
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Source != "android" || body.Status != "live" || body.Sender != "Pixel 9" ||
+		body.Width != 1080 || body.Height != 2400 {
+		t.Fatalf("an AirPlay probe hid the Android session: %+v", body)
+	}
+}
+
 func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 	state := newRuntimeState()
 	state.set(receiver.StatusLive, "")
@@ -91,7 +125,7 @@ func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	req.Host = "127.0.0.1:54321"
@@ -211,7 +245,7 @@ func TestAndroidDisplayToggleAppliesPolarityAndState(t *testing.T) {
 	am, msgs := pipeAndroidSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
 
 	post := func(body string) *httptest.ResponseRecorder {
 		t.Helper()

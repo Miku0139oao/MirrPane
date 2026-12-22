@@ -61,6 +61,13 @@ type frameSink struct {
 	// gpuReleaseGen invalidates a callback that raced with a cancel.
 	gpuReleaseTimer *time.Timer
 	gpuReleaseGen   uint64
+
+	// obsGPUSurfaces remembers the two shared handles the decoder alternates
+	// between for each OBS section slot. A third distinct handle for a slot
+	// means the decoder replaced that slot's shared textures (for example after
+	// recreating its D3D11 device), so the plugin is told to flush its texture
+	// cache. Protected by s.mu.
+	obsGPUSurfaces [obsfeed.SlotCount][2]uint64
 }
 
 // gpuReleaseGrace is how long the GPU pool outlives a stream: the OBS plugin
@@ -237,6 +244,9 @@ func (s *frameSink) releaseIdleGPU(gen uint64) {
 	}
 	s.gpuReleaseTimer = nil
 	s.dec.ReleaseGPUSlots()
+	// The OBS plugin caches opened shared textures by handle; releasing the
+	// pool frees handles that Windows may recycle for new textures.
+	s.obs.BumpTextureEpoch()
 }
 
 // cancelGPUReleaseLocked stops a pending GPU pool release: a new stream is
@@ -410,6 +420,12 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		surf, gpuErr := s.dec.RenderFrameGPU(obsGPUSlot(obsClaim.Index()))
 		if gpuErr == nil {
 			obsClaim.CommitGPU(surf.SharedHandle, surf.AdapterLUID)
+			if s.noteOBSGPUSurface(obsClaim.Index(), uint64(surf.SharedHandle)) {
+				// The decoder replaced this slot's shared textures (for example
+				// after recreating its D3D11 device): the plugin's cached opens
+				// may refer to released handles.
+				s.obs.BumpTextureEpoch()
+			}
 			obsGPURendered = true
 			s.zeroCopy = true
 			if uiClaim == nil {
@@ -467,9 +483,16 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	if obsClaim != nil && !obsGPURendered {
 		// The CPU picture replaces whatever GPU pool texture this ring's slot
 		// index held (an OBS plugin holding the shared texture keeps its own
-		// reference).
-		s.dec.ReleaseGPUSlot(obsGPUSlot(obsClaim.Index()))
+		// reference). The plugin caches opened shared textures by handle, so
+		// tell it the released handles are gone once the CPU picture is out.
+		releasedGPU := s.dec.HasGPUPool()
+		if releasedGPU {
+			s.dec.ReleaseGPUSlot(obsGPUSlot(obsClaim.Index()))
+		}
 		obsClaim.Commit()
+		if releasedGPU {
+			s.obs.BumpTextureEpoch()
+		}
 	}
 	s.zeroCopy = false
 	if uiLive {
@@ -491,6 +514,25 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 // pool. The UI ring owns the first GPURingSlots pool slots, the OBS ring the
 // next GPURingSlots.
 func obsGPUSlot(index int) int { return index + decode.GPURingSlots }
+
+// noteOBSGPUSurface records the shared handle rendered into an OBS section
+// slot and reports whether the decoder replaced that slot's textures. The
+// decoder alternates between two shared textures per pool slot, so a third
+// distinct handle means the previously published ones were released. The
+// caller holds s.mu.
+func (s *frameSink) noteOBSGPUSurface(slot int, handle uint64) bool {
+	if slot < 0 || slot >= obsfeed.SlotCount || handle == 0 {
+		return false
+	}
+	pair := &s.obsGPUSurfaces[slot]
+	if pair[0] == handle || pair[1] == handle {
+		return false
+	}
+	replaced := pair[0] != 0 && pair[1] != 0
+	pair[1] = pair[0]
+	pair[0] = handle
+	return replaced
+}
 
 // countPicture updates the picture counter and logs the first frame.
 func (s *frameSink) countPicture(width, height int) {
@@ -663,6 +705,8 @@ func (s *frameSink) Close() {
 	}
 	if s.obs != nil {
 		s.obs.ClearPicture()
+		// Close dropped the decoder's GPU pool with it.
+		s.obs.BumpTextureEpoch()
 	}
 	if s.rec != nil {
 		s.rec.Close()

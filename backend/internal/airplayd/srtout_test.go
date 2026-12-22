@@ -134,7 +134,12 @@ func TestSRTRelayRemuxesFLVToMPEGTS(t *testing.T) {
 
 func TestSRTListenerStreamsToCaller(t *testing.T) {
 	flv := cannedLiveFLV()
+	queries := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case queries <- r.URL.RawQuery:
+		default:
+		}
 		w.Header().Set("Content-Type", "video/x-flv")
 		flusher, _ := w.(http.Flusher)
 		_, _ = w.Write(flv[:13])
@@ -210,6 +215,16 @@ func TestSRTListenerStreamsToCaller(t *testing.T) {
 		tsPackets(t, res.data)
 	case <-time.After(20 * time.Second):
 		t.Fatal("timed out waiting for the SRT stream")
+	}
+	// The relay tags its connection to the live stream as the SRT consumer so
+	// the live output does not count it as an OBS client.
+	select {
+	case q := <-queries:
+		if q != "consumer=srt" {
+			t.Fatalf("relay request query = %q, want consumer=srt", q)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the SRT relay never opened the live stream")
 	}
 
 	// The output reports the caller while connected and none after Stop.

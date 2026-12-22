@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -151,6 +152,13 @@ type screenRecorder struct {
 	// encoderAvailable reports whether the FFmpeg runtime carries the H.264
 	// encoder; tests replace it to exercise the passthrough fallback.
 	encoderAvailable func() bool
+	// hardwareUnavailable reports whether a hardware encoder open for the
+	// picture format already fell back to the software encoder in this process
+	// (decode.H264HardwareEncoderUnavailable); tests replace it.
+	hardwareUnavailable func(int32) bool
+	// openEncoder opens the H.264 encoder for re-encoding and the warm
+	// pre-open; tests replace it with a fake. Nil uses openH264Encoder.
+	openEncoder func(width, height int, format int32, quality, gop int) (recordVideoEncoder, *record.VideoConfig, error)
 	// Warm encoder for an AirPlay stream with no recording armed. Opening the
 	// GPU H.264 encoder takes about 0.75 s, so once the stream is past its
 	// opening keyframe one decoded picture pre-opens it in the background and
@@ -158,18 +166,23 @@ type screenRecorder struct {
 	// encoder stays warm: the software fallback reserves hundreds of
 	// megabytes. warmTried stops a failed or software pre-open from repeating
 	// until the stream resets; warmGen invalidates an open that a reset, stop
-	// or size change superseded.
-	streamSource string
-	warmWant     bool
-	warmTried    bool
-	warmOpening  bool
-	warmEnc      recordVideoEncoder
-	warmCfg      *record.VideoConfig
-	warmW, warmH int
-	warmFormat   int32
-	warmQuality  int
-	warmGen      uint64
-	warmDone     chan struct{}
+	// or size change superseded. warmQualityPref is the quality level the UI
+	// will ask for when it arms a recording (empty means high), reported by
+	// SetQuality before a stream starts and by Start; the warm encoder is
+	// pre-opened at its target so a mid-stream recording adopts it. It is the
+	// user's setting rather than stream state, so it survives stream resets.
+	streamSource    string
+	warmWant        bool
+	warmTried       bool
+	warmOpening     bool
+	warmEnc         recordVideoEncoder
+	warmCfg         *record.VideoConfig
+	warmW, warmH    int
+	warmFormat      int32
+	warmQuality     int
+	warmQualityPref string
+	warmGen         uint64
+	warmDone        chan struct{}
 
 	path      string // final recording path reported to the user
 	workPath  string // where the Matroska writer writes (== path for MKV)
@@ -234,7 +247,8 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 		logger = log.Default()
 	}
 	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval,
-		encoderAvailable: decode.H264EncoderAvailable, convertFn: convertRecordingToMP4,
+		encoderAvailable: decode.H264EncoderAvailable, hardwareUnavailable: decode.H264HardwareEncoderUnavailable,
+		convertFn:          convertRecordingToMP4,
 		workFileRetryEvery: recordWorkFileRetryEvery, workFileRetryFor: recordWorkFileRetryFor}
 }
 
@@ -270,6 +284,7 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	if format != recordFormatMP4 && format != recordFormatMKV {
 		return "", errors.New("未知的錄影格式")
 	}
+	opt.quality = strings.ToLower(strings.TrimSpace(opt.quality))
 	quality, ok := recordQualityTarget(opt.quality)
 	if !ok {
 		return "", errors.New("未知的錄影品質")
@@ -313,6 +328,11 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.cfg = r.streamCfg
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
+	// The quality this recording asks for is also the preference for the next
+	// warm encoder: a recording stopped on a still-live stream re-opens it at
+	// the same target. A warm encoder opened at another target is closed here,
+	// so adoptWarmLocked below only adopts a matching one.
+	r.setQualityPrefLocked(opt.quality, quality)
 	if r.encode {
 		if err := r.adoptWarmLocked(); err != nil {
 			r.path, r.workPath, r.format, r.source = "", "", "", ""
@@ -331,6 +351,45 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	}
 	r.log.Printf("record: armed %s (%s, %s, %s)", path, opt.source, mode, format)
 	return path, nil
+}
+
+// SetQuality stores the quality level the next recording will request and
+// re-arms the warm encoder when it was opened at a different target. name is
+// recordQualityHigh, recordQualityStandard or recordQualitySmall; empty means
+// high. The preference outlives recordings and stream resets: it is the user's
+// setting, not stream state.
+func (r *screenRecorder) SetQuality(name string) error {
+	if r == nil {
+		return errors.New("錄影器不可用")
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	target, ok := recordQualityTarget(name)
+	if !ok {
+		return errors.New("未知的錄影品質")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setQualityPrefLocked(name, target)
+	return nil
+}
+
+// setQualityPrefLocked stores the preferred recording quality and, when a warm
+// encoder is open (or opening) at another target, closes it so the next
+// decoded picture pre-opens it at the new one. The caller holds r.mu.
+func (r *screenRecorder) setQualityPrefLocked(name string, target int) {
+	if r.warmQualityPref == name {
+		return
+	}
+	r.warmQualityPref = name
+	if r.warmEnc == nil && !r.warmOpening {
+		return
+	}
+	if r.warmQuality != target {
+		// The warm encoder belongs to the old target; closeWarmEncoderLocked
+		// keeps the pre-open request, so the next picture reopens it at the
+		// new quality.
+		r.closeWarmEncoderLocked()
+	}
 }
 
 // freeRecordingPath picks the first free file name for a recording with the
@@ -678,7 +737,7 @@ func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32)
 	r.encDone = done
 	go func() {
 		defer close(done)
-		enc, cfg, err := openH264Encoder(width, height, format, quality, 0)
+		enc, cfg, err := r.openH264(width, height, format, quality, 0)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.encGen != gen {
@@ -801,18 +860,20 @@ func (r *screenRecorder) warmPictureLocked(frame decode.SystemFrame) {
 }
 
 // startWarmOpenLocked opens a hardware H.264 encoder in the background for a
-// future mid-stream recording. The caller holds r.mu.
+// future mid-stream recording, at the quality level the UI will request. The
+// caller holds r.mu.
 func (r *screenRecorder) startWarmOpenLocked(width, height int, format int32) {
 	r.warmGen++
 	gen := r.warmGen
 	r.warmOpening = true
 	r.warmW, r.warmH, r.warmFormat = width, height, format
-	r.warmQuality, _ = recordQualityTarget("")
+	r.warmQuality, _ = recordQualityTarget(r.warmQualityPref)
+	quality := r.warmQuality
 	done := make(chan struct{})
 	r.warmDone = done
 	go func() {
 		defer close(done)
-		if decode.H264HardwareEncoderUnavailable(format) {
+		if r.hardwareUnavailable != nil && r.hardwareUnavailable(format) {
 			r.mu.Lock()
 			if r.warmGen == gen {
 				r.warmOpening = false
@@ -821,7 +882,7 @@ func (r *screenRecorder) startWarmOpenLocked(width, height int, format int32) {
 			r.mu.Unlock()
 			return
 		}
-		enc, cfg, err := openH264Encoder(width, height, format, r.warmQuality, 0)
+		enc, cfg, err := r.openH264(width, height, format, quality, 0)
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.warmGen != gen {
@@ -843,6 +904,32 @@ func (r *screenRecorder) startWarmOpenLocked(width, height int, format int32) {
 		r.warmEnc = enc
 		r.warmCfg = cfg
 	}()
+}
+
+// openH264 opens the H.264 encoder for re-encoding or the warm pre-open; the
+// openEncoder seam lets tests substitute a fake.
+func (r *screenRecorder) openH264(width, height int, format int32, quality, gop int) (recordVideoEncoder, *record.VideoConfig, error) {
+	if r.openEncoder != nil {
+		enc, cfg, err := r.openEncoder(width, height, format, quality, gop)
+		if err != nil {
+			if enc != nil {
+				enc.Close()
+			}
+			return nil, cfg, err
+		}
+		if enc == nil || cfg == nil {
+			if enc != nil {
+				enc.Close()
+			}
+			return nil, nil, errors.New("無法建立 H.264 編碼器")
+		}
+		return enc, cfg, nil
+	}
+	enc, cfg, err := openH264Encoder(width, height, format, quality, gop)
+	if err != nil || enc == nil {
+		return nil, cfg, err
+	}
+	return enc, cfg, nil
 }
 
 // adoptWarmLocked hands the pre-opened encoder to the recording Start is

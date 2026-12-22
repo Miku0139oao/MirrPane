@@ -14,6 +14,9 @@ type recordVideoEncoder interface {
 	Encode(frame decode.SystemFrame, ptsMs int64) ([]decode.EncodedPacket, error)
 	// Flush returns the access units still buffered inside the encoder.
 	Flush() ([]decode.EncodedPacket, error)
+	// Hardware reports whether this is the GPU's hardware encoder rather than
+	// the software fallback; only a hardware encoder is kept warm.
+	Hardware() bool
 	// Close releases the encoder.
 	Close()
 }

@@ -98,7 +98,9 @@ func (a *Advertiser) SetPinEnabled(enabled bool) {
 
 // Start registers the DNS-SD services and watches for LAN changes until Stop.
 // Repeated calls while the watchdog is running are harmless, even if a failed
-// re-registration is waiting for the next retry.
+// re-registration is waiting for the next retry. A failed first registration
+// (for example when no usable LAN interface exists yet) does not fail Start:
+// the watchdog is still armed and advertises as soon as an interface appears.
 func (a *Advertiser) Start() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -107,7 +109,7 @@ func (a *Advertiser) Start() error {
 		return nil
 	}
 	if err := a.refreshLocked(); err != nil {
-		return err
+		log.Printf("mdns: initial registration failed (will retry): %v", err)
 	}
 	a.stop = make(chan struct{})
 	a.done = make(chan struct{})

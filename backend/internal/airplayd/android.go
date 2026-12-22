@@ -70,6 +70,12 @@ type androidManager struct {
 	// displayOff reports that the phone panel is blanked while the session
 	// stays live ("熄屏操控").
 	displayOff bool
+	// push state of a file push in flight (POST /api/android/push): one push
+	// runs at a time, and the progress is cleared when it returns.
+	pushing     bool
+	pushTotal   int
+	pushDone    int
+	pushCurrent string
 }
 
 // apiAndroid is the Android half of /api/state.
@@ -89,6 +95,13 @@ type apiAndroid struct {
 	// DisplayOff reports that the phone panel is off while mirroring and
 	// input injection continue.
 	DisplayOff bool `json:"displayOff"`
+	// Push progress while files are being copied to the device: how many
+	// files the push will send, how many are done, and what is being sent
+	// now (a file name, or "N 個檔案" while a batch push runs). All three are
+	// cleared when the push finishes.
+	PushTotal   int    `json:"pushTotal,omitempty"`
+	PushDone    int    `json:"pushDone,omitempty"`
+	PushCurrent string `json:"pushCurrent,omitempty"`
 }
 
 func newAndroidManager(logger *log.Logger, sink *frameSink, state *runtimeState, speaker *audioout.Player, rec *screenRecorder, live *liveOutput, obs *obsfeed.Publisher) *androidManager {
@@ -407,8 +420,9 @@ type androidPushFailure struct {
 const androidDownloadDir = "/sdcard/Download/"
 
 const (
-	// maxAndroidPushFiles caps one drop: each file is a separate adb push and
-	// the UI waits for the answer before reporting the result.
+	// maxAndroidPushFiles caps one drop: the files travel in one batched adb
+	// push (falling back to one push per file) and the UI waits for the answer
+	// before reporting the result.
 	maxAndroidPushFiles = 32
 	// maxAndroidPushBody leaves room for a full batch of long Windows paths.
 	maxAndroidPushBody = 64 << 10
@@ -422,24 +436,52 @@ var adbPushFile = func(ctx context.Context, client *adb.Client, serial, local, r
 	return client.Push(ctx, serial, local, remote)
 }
 
+// adbPushMany copies several files into remoteDir in one adb invocation; a
+// variable so tests can record and fail the batch without a real adb.
+var adbPushMany = func(ctx context.Context, client *adb.Client, serial string, locals []string, remoteDir string) error {
+	return client.PushMany(ctx, serial, locals, remoteDir)
+}
+
 // PushFiles copies local files into the device's Download folder and asks the
 // media scanner to index them, so they show up in the gallery and file apps.
-// Every file is attempted; per-file failures are reported in Failed. An error
-// is returned only when there is no live session or adb is unavailable.
+// Several valid files travel in one batched adb push; if the batch fails as a
+// whole, the files are retried one by one so failures stay attributed per
+// file. Every file is attempted; per-file failures are reported in Failed. An
+// error is returned only when another push is already running, there is no
+// live session, or adb is unavailable. While a push runs, its progress is
+// reported in /api/state (apiAndroid.PushTotal/PushDone/PushCurrent).
 func (m *androidManager) PushFiles(ctx context.Context, paths []string) (androidPushResult, error) {
 	res := androidPushResult{Pushed: []string{}, Failed: []androidPushFailure{}}
 	m.mu.Lock()
+	if m.pushing {
+		m.mu.Unlock()
+		return res, errors.New("正在傳送檔案，請稍候")
+	}
 	sess := m.sess
 	live := m.phase == androidLive
 	serial := m.serial
-	m.mu.Unlock()
 	if sess == nil || !live {
+		m.mu.Unlock()
 		return res, errors.New("沒有進行中的 Android 工作階段")
 	}
+	m.pushing = true
+	m.pushTotal, m.pushDone, m.pushCurrent = 0, 0, ""
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.pushing = false
+		m.pushTotal, m.pushDone, m.pushCurrent = 0, 0, ""
+		m.mu.Unlock()
+	}()
+
 	client, err := m.androidClient()
 	if err != nil {
 		return res, err
 	}
+
+	// Validate every path first so the valid ones can travel in one batch.
+	type pushItem struct{ local, name, remote string }
+	var valid []pushItem
 	for _, p := range paths {
 		info, err := os.Stat(p)
 		if err != nil {
@@ -455,18 +497,72 @@ func (m *androidManager) PushFiles(ctx context.Context, paths []string) (android
 			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: "無效的檔案名稱"})
 			continue
 		}
-		remote := androidDownloadDir + name
-		if err := adbPushFile(ctx, client, serial, p, remote); err != nil {
-			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: err.Error()})
-			continue
-		}
+		valid = append(valid, pushItem{local: p, name: name, remote: androidDownloadDir + name})
+	}
+	if len(valid) == 0 {
+		return res, nil
+	}
+
+	setProgress := func(done int, current string) {
+		m.mu.Lock()
+		m.pushDone = done
+		m.pushCurrent = current
+		m.mu.Unlock()
+	}
+	m.mu.Lock()
+	m.pushTotal = len(valid)
+	if len(valid) == 1 {
+		m.pushCurrent = valid[0].name
+	} else {
+		m.pushCurrent = fmt.Sprintf("%d 個檔案", len(valid))
+	}
+	m.mu.Unlock()
+
+	// scan reports one pushed file to the media scanner and records it.
+	scan := func(item pushItem) {
 		if ctrl := sess.Control(); ctrl != nil {
-			if err := ctrl.ScanFile(remote); err != nil {
+			if err := ctrl.ScanFile(item.remote); err != nil {
 				// The file is on the phone; only the media-scanner hint failed.
-				m.log.Printf("android: scan file %s: %v", remote, err)
+				m.log.Printf("android: scan file %s: %v", item.remote, err)
 			}
 		}
-		res.Pushed = append(res.Pushed, name)
+		res.Pushed = append(res.Pushed, item.name)
+	}
+
+	if len(valid) == 1 {
+		item := valid[0]
+		err := adbPushFile(ctx, client, serial, item.local, item.remote)
+		setProgress(1, item.name)
+		if err != nil {
+			res.Failed = append(res.Failed, androidPushFailure{Path: item.local, Error: err.Error()})
+			return res, nil
+		}
+		scan(item)
+		return res, nil
+	}
+
+	locals := make([]string, len(valid))
+	for i, item := range valid {
+		locals[i] = item.local
+	}
+	batchErr := adbPushMany(ctx, client, serial, locals, androidDownloadDir)
+	if batchErr == nil {
+		setProgress(len(valid), "")
+		for _, item := range valid {
+			scan(item)
+		}
+		return res, nil
+	}
+	m.log.Printf("android: batch push failed, retrying per file: %v", batchErr)
+	for i, item := range valid {
+		setProgress(i, item.name)
+		err := adbPushFile(ctx, client, serial, item.local, item.remote)
+		setProgress(i+1, item.name)
+		if err != nil {
+			res.Failed = append(res.Failed, androidPushFailure{Path: item.local, Error: err.Error()})
+			continue
+		}
+		scan(item)
 	}
 	return res, nil
 }
@@ -619,16 +715,19 @@ func (m *androidManager) Status() apiAndroid {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return apiAndroid{
-		Phase:      m.phase,
-		Reason:     m.reason,
-		Error:      m.errMsg,
-		Serial:     m.serial,
-		Model:      m.model,
-		Device:     m.device,
-		Width:      m.width,
-		Height:     m.height,
-		Audio:      m.audio,
-		DisplayOff: m.displayOff,
+		Phase:       m.phase,
+		Reason:      m.reason,
+		Error:       m.errMsg,
+		Serial:      m.serial,
+		Model:       m.model,
+		Device:      m.device,
+		Width:       m.width,
+		Height:      m.height,
+		Audio:       m.audio,
+		DisplayOff:  m.displayOff,
+		PushTotal:   m.pushTotal,
+		PushDone:    m.pushDone,
+		PushCurrent: m.pushCurrent,
 	}
 }
 
