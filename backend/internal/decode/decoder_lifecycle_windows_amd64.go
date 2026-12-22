@@ -178,9 +178,18 @@ func (d *Decoder) Close() {
 	d.frameReady = false
 }
 
-// ResetStream starts a fresh codec and hardware recovery budget for the next
-// sender. The GPU slot pool outlives a session while a reader holds a texture.
+// ResetStream starts a fresh stream state and hardware recovery budget for the
+// next sender. The GPU slot pool outlives a session while a reader holds a
+// texture. A healthy open decoder is reused: reopening it allocates a new
+// D3D11VA device and codec (about 235 ms) at every session boundary and delays
+// the idle state. A decoder that fell back to software is reopened so the next
+// sender gets a fresh hardware attempt.
 func (d *Decoder) ResetStream() error {
+	if d.ctx != nil && !(d.options.PreferHardware && d.hardwareFormat == pixelNone) {
+		if d.resetOpenStream() {
+			return nil
+		}
+	}
 	d.release()
 	d.params = nil
 	d.pending = nil
@@ -193,6 +202,43 @@ func (d *Decoder) ResetStream() error {
 		d.reason = "hardware decoding not requested"
 	}
 	return d.openBest(d.options.PreferHardware)
+}
+
+// resetOpenStream clears the per-stream state of an open codec without
+// reopening it: codec buffers are flushed, a fresh parser is started and the
+// cached parameter sets and last picture are dropped. It reports false when a
+// fresh parser cannot be created, in which case the caller reopens the codec.
+func (d *Decoder) resetOpenStream() bool {
+	if d.ff.findDecoder(codecH264) == 0 {
+		return false
+	}
+	parser := d.ff.parserInit(codecH264)
+	if parser == 0 {
+		return false
+	}
+	d.ff.flushBuffers(d.ctx)
+	if d.parser != 0 {
+		d.ff.parserClose(d.parser)
+	}
+	d.parser = parser
+	d.downloaded = false
+	d.frameReady = false
+	d.decoded = false
+	d.replayParams = false
+	d.params = nil
+	d.pending = nil
+	d.img = Image{}
+	d.ready = false
+	d.gpuRetryAt = time.Time{}
+	d.gpuRetryDelay = 0
+	d.health = newHWFailureTracker()
+	if !d.options.PreferHardware {
+		d.health.forceSoftware()
+		d.reason = "hardware decoding not requested"
+	} else if d.hardwareFormat != pixelNone {
+		d.reason = ""
+	}
+	return true
 }
 
 // release frees every FFmpeg object. The codec context (and its worker

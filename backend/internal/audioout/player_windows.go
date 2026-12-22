@@ -200,6 +200,7 @@ type Player struct {
 
 	doneEvent windows.Handle // manual-reset event signaled by Close
 	wakeEvent windows.Handle // auto-reset event signaled by Write/Flush
+	timerMu   sync.Mutex
 	timer1ms  bool
 	wake      chan struct{}
 	done      chan struct{}
@@ -274,8 +275,8 @@ func (p *Player) effectiveHighWater() int {
 	return highWaterFramesFor(p.ringFramesCap(), p.effectiveTrimTarget())
 }
 
-// newPlayer allocates the ring and device buffers but does not touch winmm
-// beyond starting the 1 ms timer resolution. openDeviceLocked prepares headers.
+// newPlayer allocates the ring and device buffers; the 1 ms timer resolution
+// is raised only while the pump is busy (see updateTimerResolution).
 func newPlayer(profile string, supervisor bool) *Player {
 	count, ring, trim := profileParams(profile)
 	p := &Player{
@@ -299,11 +300,6 @@ func newPlayer(profile string, supervisor bool) *Player {
 	}
 	p.baseInFlight = initialInFlight(profile, count)
 	p.maxInFlight.Store(int32(p.baseInFlight))
-	if procTimeBeginPeriod.Find() == nil {
-		if r, _, _ := procTimeBeginPeriod.Call(1); r == 0 {
-			p.timer1ms = true
-		}
-	}
 	return p
 }
 
@@ -341,7 +337,22 @@ func (p *Player) closeEventHandles() {
 }
 
 func (p *Player) endTimerPeriod() {
-	if p.timer1ms {
+	p.updateTimerResolution(false)
+}
+
+// updateTimerResolution raises the 1 ms timer resolution while the pump is
+// busy and lets it go again when playback is idle, so a receiver sitting
+// silent does not keep the system timer at 1 ms for its whole lifetime.
+func (p *Player) updateTimerResolution(want bool) {
+	p.timerMu.Lock()
+	defer p.timerMu.Unlock()
+	if want && !p.timer1ms {
+		if procTimeBeginPeriod.Find() == nil {
+			if r, _, _ := procTimeBeginPeriod.Call(1); r == 0 {
+				p.timer1ms = true
+			}
+		}
+	} else if !want && p.timer1ms {
 		p.timer1ms = false
 		procTimeEndPeriod.Call(1)
 	}
@@ -540,23 +551,36 @@ func (p *Player) Write(frames []int16) {
 	}
 	muted := p.muted.Load()
 	gain := int32(1000) - p.attenMilli.Load()
-	if muted || gain <= 0 {
-		for range frames {
-			p.ring[p.w] = 0
-			p.w = (p.w + 1) % len(p.ring)
+	total := len(frames)
+	ring := p.ring
+	n := len(ring)
+	switch {
+	case muted || gain <= 0:
+		for len(frames) > 0 {
+			c := min(n-p.w, len(frames))
+			clear(ring[p.w : p.w+c])
+			p.w = (p.w + c) % n
+			frames = frames[c:]
 		}
-	} else if gain < 1000 {
-		for _, s := range frames {
-			p.ring[p.w] = int16((int32(s) * gain) / 1000)
-			p.w = (p.w + 1) % len(p.ring)
+	case gain < 1000:
+		for len(frames) > 0 {
+			c := min(n-p.w, len(frames))
+			dst := ring[p.w : p.w+c]
+			for i, s := range frames[:c] {
+				dst[i] = int16((int32(s) * gain) / 1000)
+			}
+			p.w = (p.w + c) % n
+			frames = frames[c:]
 		}
-	} else {
-		for _, s := range frames {
-			p.ring[p.w] = s
-			p.w = (p.w + 1) % len(p.ring)
+	default:
+		for len(frames) > 0 {
+			c := min(n-p.w, len(frames))
+			copy(ring[p.w:p.w+c], frames[:c])
+			p.w = (p.w + c) % n
+			frames = frames[c:]
 		}
 	}
-	p.queued += len(frames)
+	p.queued += total
 	if p.queued > p.peakQueued {
 		p.peakQueued = p.queued
 	}

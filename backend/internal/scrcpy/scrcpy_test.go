@@ -1378,3 +1378,42 @@ func TestServerArgsClipboardAutosync(t *testing.T) {
 		t.Fatalf("clipboard_autosync not requested: %s", args)
 	}
 }
+
+func TestReadPacketBufReusesBuffer(t *testing.T) {
+	var video bytes.Buffer
+	appendVideoPacket(&video, 1000, false, true, make([]byte, 4096))
+	appendVideoPacket(&video, 2000, false, false, make([]byte, 1024))
+	r := bytes.NewReader(video.Bytes())
+	p1, buf, err := readVideoPacketBuf(r, nil, nil)
+	if err != nil || len(p1.Data) != 4096 {
+		t.Fatalf("first packet = (%d bytes, %v)", len(p1.Data), err)
+	}
+	first := &p1.Data[0]
+	p2, buf, err := readVideoPacketBuf(r, buf, nil)
+	if err != nil || len(p2.Data) != 1024 {
+		t.Fatalf("second packet = (%d bytes, %v)", len(p2.Data), err)
+	}
+	if &p2.Data[0] != first {
+		t.Fatal("second video packet did not reuse the session buffer")
+	}
+	if cap(buf) != 4096 {
+		t.Fatalf("reused buffer capacity = %d, want 4096", cap(buf))
+	}
+
+	var audio bytes.Buffer
+	appendVideoPacket(&audio, 10, false, false, make([]byte, 512))
+	appendVideoPacket(&audio, 20, false, false, make([]byte, 256))
+	ar := bytes.NewReader(audio.Bytes())
+	a1, abuf, err := readAudioPacketBuf(ar, nil)
+	if err != nil || len(a1.Data) != 512 {
+		t.Fatalf("first audio packet = (%d bytes, %v)", len(a1.Data), err)
+	}
+	afirst := &a1.Data[0]
+	a2, abuf, err := readAudioPacketBuf(ar, abuf)
+	if err != nil || len(a2.Data) != 256 {
+		t.Fatalf("second audio packet = (%d bytes, %v)", len(a2.Data), err)
+	}
+	if &a2.Data[0] != afirst {
+		t.Fatal("second audio packet did not reuse the session buffer")
+	}
+}

@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -60,26 +61,37 @@ func setTitleBarColorsOnce(caption, text uint32, dark bool) bool {
 
 // findOwnWindow is this process's main window: the one titled windowTitle that
 // belongs to our PID, so a demo instance never repaints a live receiver's
-// caption.
+// caption. The EnumWindows callback is created once per process: the retry
+// loop runs on every launch and syscall.NewCallback slots are limited.
 func findOwnWindow() uintptr {
-	var found uintptr
-	pid := uint32(os.Getpid())
-	cb := windows.NewCallback(func(hwnd, _ uintptr) uintptr {
-		var wpid uint32
-		procWindowProcessID.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
-		if wpid != pid {
-			return 1
-		}
-		var buf [64]uint16
-		n, _, _ := procWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if n > 0 && windows.UTF16ToString(buf[:n]) == windowTitle {
-			found = hwnd
-			return 0
-		}
+	findOwnWindowMu.Lock()
+	defer findOwnWindowMu.Unlock()
+	findOwnWindowPID = uint32(os.Getpid())
+	findOwnWindowFound = 0
+	procEnumWindows.Call(findOwnWindowCB, 0)
+	return findOwnWindowFound
+}
+
+var (
+	findOwnWindowMu    sync.Mutex
+	findOwnWindowPID   uint32
+	findOwnWindowFound uintptr
+	findOwnWindowCB    = windows.NewCallback(enumOwnWindowProc)
+)
+
+func enumOwnWindowProc(hwnd, _ uintptr) uintptr {
+	var wpid uint32
+	procWindowProcessID.Call(hwnd, uintptr(unsafe.Pointer(&wpid)))
+	if wpid != findOwnWindowPID {
 		return 1
-	})
-	procEnumWindows.Call(cb, 0)
-	return found
+	}
+	var buf [64]uint16
+	n, _, _ := procWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if n > 0 && windows.UTF16ToString(buf[:n]) == windowTitle {
+		findOwnWindowFound = hwnd
+		return 0
+	}
+	return 1
 }
 
 func dwmSetColor(hwnd uintptr, attr uint32, rgb uint32) {

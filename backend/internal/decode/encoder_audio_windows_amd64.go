@@ -39,8 +39,11 @@ type AACEncoder struct {
 	bitRate    int
 	padding    int
 	extra      []byte
-	// pcm holds interleaved samples not yet sent, fewer than one frame.
-	pcm []int16
+	// stage buffers interleaved samples across Encode calls: carry valid
+	// samples sit at the front and the rest of the slice takes the next input.
+	// Reusing one slice keeps the steady-state encode allocation-free.
+	stage []int16
+	carry int
 	// nextPTS is the input sample index of the next frame to send.
 	nextPTS int64
 	closed  bool
@@ -156,20 +159,27 @@ func (e *AACEncoder) Encode(pcm []int16) ([]EncodedPacket, error) {
 	if len(pcm)%e.channels != 0 {
 		return nil, errors.New("encode: PCM length is not a whole number of samples")
 	}
-	e.pcm = append(e.pcm, pcm...)
 	frameSamples := e.frameSize * e.channels
-	var out []EncodedPacket
-	for len(e.pcm) >= frameSamples {
-		packets, err := e.encodeFrame(e.pcm[:frameSamples], e.frameSize)
-		out = append(out, packets...)
-		if err != nil {
-			return out, err
-		}
-		e.pcm = e.pcm[frameSamples:]
+	if e.stage == nil {
+		e.stage = make([]int16, 2*frameSamples)
 	}
-	// Drop the consumed prefix so the buffer does not keep growing.
-	if cap(e.pcm) > 4*frameSamples && len(e.pcm) < frameSamples {
-		e.pcm = append([]int16(nil), e.pcm...)
+	var out []EncodedPacket
+	for len(pcm) > 0 {
+		space := len(e.stage) - e.carry
+		n := min(space, len(pcm))
+		copy(e.stage[e.carry:], pcm[:n])
+		e.carry += n
+		pcm = pcm[n:]
+		for e.carry >= frameSamples {
+			packets, err := e.encodeFrame(e.stage[:frameSamples], e.frameSize)
+			out = append(out, packets...)
+			if err != nil {
+				return out, err
+			}
+			rem := e.carry - frameSamples
+			copy(e.stage[:rem], e.stage[frameSamples:e.carry])
+			e.carry = rem
+		}
 	}
 	return out, nil
 }
@@ -186,11 +196,11 @@ func (e *AACEncoder) Flush() ([]EncodedPacket, error) {
 	}
 	e.flushed = true
 	var out []EncodedPacket
-	if len(e.pcm) > 0 {
-		nb := len(e.pcm) / e.channels
-		packets, err := e.encodeFrame(e.pcm, nb)
+	if e.carry > 0 {
+		nb := e.carry / e.channels
+		packets, err := e.encodeFrame(e.stage[:e.carry], nb)
 		out = append(out, packets...)
-		e.pcm = nil
+		e.carry = 0
 		if err != nil {
 			return out, err
 		}

@@ -12,6 +12,7 @@
 package audio
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
@@ -172,6 +173,7 @@ type Receiver struct {
 	// Frame callbacks run after both locks are released.
 	decMu  sync.Mutex
 	dec    audioDecoder
+	cbc    cbcDecrypter // reusable packet decryptor, touched only under decMu
 	closed bool
 }
 
@@ -407,7 +409,7 @@ func (r *Receiver) handlePacket(pkt []byte) {
 	frame, _ := r.consumePacket(pkt, true, netip.AddrPort{}, nil)
 	r.decMu.Unlock()
 	if frame != nil && r.handlers.OnFrame != nil {
-		r.handlers.OnFrame(frame)
+		r.handlers.OnFrame(cloneAudioFrame(frame))
 	}
 }
 
@@ -527,15 +529,25 @@ func (r *Receiver) decodePacketLocked(seq uint16, rtp uint32, payload []byte, fr
 		}
 		return nil, err
 	}
-	// Decode's PCM buffer is reused. Own the delivered frame before releasing
-	// decMu so another packet, flush or close cannot change a callback's data.
-	owned := *frame
-	owned.Samples = append([]int16(nil), frame.Samples...)
+	// Decode's PCM buffer is reused, so a frame that outlives decMu must be
+	// cloned by the caller (see cloneAudioFrame). The production output handler
+	// runs under decMu and needs no copy.
 	r.mu.Lock()
 	r.decoded++
 	r.lastFrame = time.Now()
 	r.mu.Unlock()
-	return &owned, nil
+	return frame, nil
+}
+
+// cloneAudioFrame returns a frame whose samples do not alias the decoder's
+// reusable PCM buffer, for frames that outlive the decode lock.
+func cloneAudioFrame(f *decode.AudioFrame) *decode.AudioFrame {
+	if f == nil {
+		return nil
+	}
+	owned := *f
+	owned.Samples = append([]int16(nil), f.Samples...)
+	return &owned
 }
 
 var errNoAudioKey = errors.New("no configured key decoded this audio frame")
@@ -566,7 +578,7 @@ func (r *Receiver) decodeWithKey(payload []byte, now time.Time, from netip.AddrP
 	own := !from.IsValid() || from.Addr() == r.peer || from == r.dataSource ||
 		(run != nil && len(run.frameAt) > 0 && now.Sub(run.frameAt[0]) <= maxHeldFrameAge)
 	try := func(i int) (*decode.AudioFrame, error) {
-		plain := cbcDecrypt(r.keys[i].Key, r.iv, payload)
+		plain := r.cbc.decrypt(r.keys[i].Key, r.iv, payload)
 		if !plausibleAAC(plain) {
 			return nil, errNoAudioKey
 		}
@@ -739,6 +751,47 @@ func cbcDecrypt(key, iv, payload []byte) []byte {
 		// A fresh decrypter per packet: the CBC state must not carry across
 		// packets, matching aes_cbc_reset in UxPlay.
 		cipher.NewCBCDecrypter(block, iv).CryptBlocks(out[:encLen], payload[:encLen])
+	}
+	copy(out[encLen:], payload[encLen:])
+	return out
+}
+
+// cbcDecrypter is the receiver's reusable AES-128-CBC packet decryptor: the
+// block cipher is rebuilt only when the key or IV changes, and the output
+// buffer is reused across packets. Each call starts from the same IV, so the
+// CBC state never carries across packets (aes_cbc_reset in UxPlay). The caller
+// holds decMu and must copy the result if it outlives the next call.
+type cbcDecrypter struct {
+	block cipher.Block
+	key   []byte
+	iv    []byte
+	out   []byte
+}
+
+func (d *cbcDecrypter) decrypt(key, iv, payload []byte) []byte {
+	encLen := len(payload) / aes.BlockSize * aes.BlockSize
+	if encLen > 0 && (d.block == nil || !bytes.Equal(d.key, key) || !bytes.Equal(d.iv, iv)) {
+		block, err := aes.NewCipher(key)
+		if err != nil {
+			return nil
+		}
+		d.block = block
+		d.key = append(d.key[:0], key...)
+		d.iv = append(d.iv[:0], iv...)
+	}
+	if cap(d.out) < len(payload) {
+		d.out = make([]byte, len(payload))
+	}
+	out := d.out[:len(payload)]
+	prev := d.iv
+	for i := 0; i < encLen; i += aes.BlockSize {
+		block := payload[i : i+aes.BlockSize]
+		dst := out[i : i+aes.BlockSize]
+		d.block.Decrypt(dst, block)
+		for j := range dst {
+			dst[j] ^= prev[j]
+		}
+		prev = block
 	}
 	copy(out[encLen:], payload[encLen:])
 	return out

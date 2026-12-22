@@ -99,11 +99,13 @@ type Session struct {
 
 	videoConn   net.Conn
 	videoReader *bufio.Reader
+	videoBuf    []byte // grow-only packet buffer reused by ReadVideo
 	controlConn net.Conn
 	controller  *Controller
 
 	audioConn   net.Conn
 	audioReader *bufio.Reader
+	audioBuf    []byte // grow-only packet buffer reused by ReadAudio
 	audioInfo   AudioInfo
 	audioOK     bool
 
@@ -157,16 +159,43 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 		return nil, err
 	}
 
-	if err := pushServerJar(ctx, client, opt.Serial); err != nil {
-		return nil, fmt.Errorf("scrcpy: push server jar: %w", err)
-	}
-
-	removeOldForwards(ctx, client, opt.Serial)
-
+	// The jar push, the stale-forward cleanup and the tunnel request are
+	// independent adb round trips; run them together. The cleanup removes only
+	// forwards from the snapshot taken before the new tunnel and never the new
+	// remote itself.
 	remoteSocket := "localabstract:" + socketPrefix + scidHex
-	port, err := client.Forward(ctx, opt.Serial, "tcp:0", remoteSocket)
-	if err != nil {
-		return nil, fmt.Errorf("scrcpy: forward %s: %w", remoteSocket, err)
+	var (
+		startWG             sync.WaitGroup
+		pushErr, forwardErr error
+		listErr             error
+		entries             []adb.ForwardEntry
+		port                int
+	)
+	startWG.Add(3)
+	go func() { defer startWG.Done(); pushErr = pushServerJar(ctx, client, opt.Serial) }()
+	go func() { defer startWG.Done(); entries, listErr = client.ForwardList(ctx, opt.Serial) }()
+	go func() {
+		defer startWG.Done()
+		port, forwardErr = client.Forward(ctx, opt.Serial, "tcp:0", remoteSocket)
+	}()
+	startWG.Wait()
+	if pushErr != nil {
+		if forwardErr == nil {
+			rmCtx, rmCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = client.ForwardRemove(rmCtx, opt.Serial, fmt.Sprintf("tcp:%d", port))
+			rmCancel()
+		}
+		return nil, fmt.Errorf("scrcpy: push server jar: %w", pushErr)
+	}
+	if listErr == nil {
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Remote, "localabstract:"+socketPrefix) && entry.Remote != remoteSocket {
+				_ = client.ForwardRemove(ctx, opt.Serial, entry.Local)
+			}
+		}
+	}
+	if forwardErr != nil {
+		return nil, fmt.Errorf("scrcpy: forward %s: %w", remoteSocket, forwardErr)
 	}
 
 	var (
@@ -365,7 +394,8 @@ func (s *Session) AudioInfo() (AudioInfo, bool) {
 
 // ReadAudio returns the next audio packet. Raw mode packets are PCM s16le,
 // 48 kHz stereo, length-aligned to whole samples. It returns io.EOF when the
-// session has no audio or the stream ends.
+// session has no audio or the stream ends. The packet's Data aliases a buffer
+// owned by the session and is only valid until the next ReadAudio call.
 func (s *Session) ReadAudio(ctx context.Context) (AudioPacket, error) {
 	if !s.audioOK || s.audioReader == nil || s.closed.Load() {
 		return AudioPacket{}, io.EOF
@@ -376,19 +406,18 @@ func (s *Session) ReadAudio(ctx context.Context) (AudioPacket, error) {
 		}
 	}
 
-	done := make(chan struct{})
-	defer close(done)
+	var stop func() bool
 	if ctx != nil && ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = s.audioConn.SetReadDeadline(time.Now())
-			case <-done:
-			}
-		}()
+		stop = context.AfterFunc(ctx, func() {
+			_ = s.audioConn.SetReadDeadline(time.Now())
+		})
 	}
 
-	pkt, err := readAudioPacket(s.audioReader)
+	pkt, buf, err := readAudioPacketBuf(s.audioReader, s.audioBuf)
+	s.audioBuf = buf
+	if stop != nil {
+		stop()
+	}
 	if err != nil {
 		if s.closed.Load() || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			return AudioPacket{}, io.EOF
@@ -476,7 +505,9 @@ func (s *Session) lockDisplay(timeout time.Duration) bool {
 
 // ReadVideo reads the next H.264 packet (config or frame) from the video stream.
 // Mid-stream session metadata headers update Session.Info() transparently.
-// Returns io.EOF when the stream ends or the session is closed.
+// Returns io.EOF when the stream ends or the session is closed. The packet's
+// Data aliases a buffer owned by the session and is only valid until the next
+// ReadVideo call.
 func (s *Session) ReadVideo(ctx context.Context) (VideoPacket, error) {
 	if s.closed.Load() {
 		return VideoPacket{}, io.EOF
@@ -487,25 +518,23 @@ func (s *Session) ReadVideo(ctx context.Context) (VideoPacket, error) {
 		}
 	}
 
-	done := make(chan struct{})
-	defer close(done)
-
+	var stop func() bool
 	if ctx != nil && ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = s.videoConn.SetReadDeadline(time.Now())
-			case <-done:
-			}
-		}()
+		stop = context.AfterFunc(ctx, func() {
+			_ = s.videoConn.SetReadDeadline(time.Now())
+		})
 	}
 
-	pkt, err := readVideoPacket(s.videoReader, func(w, h int) {
+	pkt, buf, err := readVideoPacketBuf(s.videoReader, s.videoBuf, func(w, h int) {
 		s.infoMu.Lock()
 		s.info.Width = w
 		s.info.Height = h
 		s.infoMu.Unlock()
 	})
+	s.videoBuf = buf
+	if stop != nil {
+		stop()
+	}
 	if err != nil {
 		if s.closed.Load() {
 			return VideoPacket{}, io.EOF
@@ -660,18 +689,6 @@ func pushServerJar(ctx context.Context, client *adb.Client, serial string) error
 	return client.Push(ctx, serial, tmpPath, deviceServerPath)
 }
 
-func removeOldForwards(ctx context.Context, client *adb.Client, serial string) {
-	entries, err := client.ForwardList(ctx, serial)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Remote, "localabstract:"+socketPrefix) {
-			_ = client.ForwardRemove(ctx, serial, entry.Local)
-		}
-	}
-}
-
 func buildServerArgs(opt Options, scidHex, logLevel string) []string {
 	args := []string{
 		"-s", opt.Serial,
@@ -715,14 +732,20 @@ func buildServerArgs(opt Options, scidHex, logLevel string) []string {
 	return args
 }
 
+// connectVideoWithRetry dials the forwarded video socket until the server
+// accepts it. Retries back off exponentially from 10 ms to 100 ms: the server
+// usually starts listening within a few hundred milliseconds of app_process
+// starting, so the first attempts should not each wait a full 100 ms.
 func connectVideoWithRetry(ctx context.Context, addr string, procDone <-chan struct{}, getProcErr func() error) (net.Conn, error) {
 	const (
 		maxAttempts = 100
-		retryDelay  = 100 * time.Millisecond
+		minDelay    = 10 * time.Millisecond
+		maxDelay    = 100 * time.Millisecond
 	)
 
 	dialer := net.Dialer{Timeout: 2 * time.Second}
 	var lastErr error
+	delay := minDelay
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		select {
@@ -754,7 +777,7 @@ func connectVideoWithRetry(ctx context.Context, addr string, procDone <-chan str
 		}
 		lastErr = err
 
-		timer := time.NewTimer(retryDelay)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -764,6 +787,7 @@ func connectVideoWithRetry(ctx context.Context, addr string, procDone <-chan str
 			return nil, fmt.Errorf("server exited before accepting connection (%v)", getProcErr())
 		case <-timer.C:
 		}
+		delay = min(delay*2, maxDelay)
 	}
 
 	return nil, fmt.Errorf("timed out waiting for server dummy byte: %w", lastErr)

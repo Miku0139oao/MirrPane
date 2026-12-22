@@ -497,3 +497,47 @@ func TestInjectedHardwareFailuresFallBackToSoftware(t *testing.T) {
 		t.Fatalf("second sender: %v", err)
 	}
 }
+
+// TestResetStreamReusesHealthyDecoder checks that a session boundary does not
+// pay for a new D3D11VA device and codec when the open decoder is healthy, and
+// that no picture or parameter state leaks into the next sender.
+func TestResetStreamReusesHealthyDecoder(t *testing.T) {
+	stream, err := os.ReadFile("testdata/sample.h264")
+	if err != nil {
+		t.Skipf("fixture missing: %v", err)
+	}
+	units := accessUnits(stream)
+	d, err := NewDecoder()
+	if err != nil {
+		t.Skipf("FFmpeg runtime unavailable: %v", err)
+	}
+	defer d.Close()
+	if _, err := firstPicture(d, units); err != nil {
+		t.Fatalf("first sender: %v", err)
+	}
+	hardware := d.hardwareFormat != pixelNone
+	ctx, device, parser := d.ctx, d.device, d.parser
+	start := time.Now()
+	if err := d.ResetStream(); err != nil {
+		t.Fatal(err)
+	}
+	elapsed := time.Since(start)
+	if d.LastImage() != nil || len(d.params) != 0 || d.replayParams || d.frameReady {
+		t.Fatal("new sender inherited a picture or H.264 parameter sets")
+	}
+	if hardware {
+		if d.ctx != ctx || d.device != device {
+			t.Fatal("ResetStream reopened a healthy hardware decoder")
+		}
+		if d.parser == parser || d.parser == 0 {
+			t.Fatal("ResetStream did not restart the parser")
+		}
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("ResetStream took %v, want a flush without reopening", elapsed)
+		}
+		t.Logf("ResetStream reused the hardware decoder in %v", elapsed)
+	}
+	if img, err := firstPicture(d, units); err != nil || img.Width != 320 || img.Height != 240 {
+		t.Fatalf("second sender: %v", err)
+	}
+}

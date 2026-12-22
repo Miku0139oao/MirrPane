@@ -338,6 +338,9 @@ func (r *Receiver) candidateDatagram(from netip.AddrPort, pkt []byte) []*decode.
 		run.seq = prev
 		return nil
 	}
+	// Held frames outlive the decoder call that produced them, so they own
+	// their samples instead of aliasing the decoder's reusable PCM buffer.
+	f = cloneAudioFrame(f)
 	now := r.clockNow()
 	run.updated = now
 	if prev.have && ahead > maxCandidateStep {
@@ -458,7 +461,9 @@ func (r *Receiver) dropForeign(from netip.AddrPort, pkt []byte) {
 func (r *Receiver) observe(frames []*decode.AudioFrame) {
 	if r.handlers.OnFrame != nil {
 		for _, f := range frames {
-			r.handlers.OnFrame(f)
+			// Called after decMu is released, when the decoder may already be
+			// reusing its PCM buffer: hand the callback owned samples.
+			r.handlers.OnFrame(cloneAudioFrame(f))
 		}
 	}
 }

@@ -21,6 +21,7 @@ func (p *Player) pump() {
 			p.closeDeviceLocked()
 		}
 		p.devMu.Unlock()
+		p.endTimerPeriod()
 		close(p.pumpDone)
 	}()
 	restoreThread := elevatePumpThread()
@@ -47,12 +48,26 @@ func (p *Player) pump() {
 			if wakeEvent != 0 {
 				handles = append(handles, wakeEvent)
 			}
+			// Busy while audio is playing, priming or waiting in the ring, or
+			// the open device cannot signal completions: the short tick drives
+			// the queue and the 1 ms timer resolution stays raised. When idle
+			// the pump sleeps until a write, a device event or the idle tick.
 			p.devMu.Lock()
+			busy := p.playing || !p.primingUntil.IsZero() ||
+				(p.hasDeviceLocked() && (p.devEvent == 0 || p.inFlightBuffersLocked() > 0))
 			if p.devEvent != 0 {
 				handles = append(handles, p.devEvent)
 			}
 			p.devMu.Unlock()
-			ev, _ := windows.WaitForMultipleObjects(handles, false, uint32(pumpTick/time.Millisecond))
+			if !busy {
+				busy = p.hasAtLeast(1)
+			}
+			p.updateTimerResolution(busy)
+			timeout := uint32(pumpTick / time.Millisecond)
+			if !busy {
+				timeout = uint32(idlePumpTick / time.Millisecond)
+			}
+			ev, _ := windows.WaitForMultipleObjects(handles, false, timeout)
 			if ev == windows.WAIT_OBJECT_0 {
 				return
 			}
@@ -60,6 +75,7 @@ func (p *Player) pump() {
 				time.Sleep(pumpTick)
 			}
 		} else {
+			p.updateTimerResolution(true)
 			select {
 			case <-p.done:
 				return
@@ -69,6 +85,22 @@ func (p *Player) pump() {
 		}
 		p.pumpStep()
 	}
+}
+
+// idlePumpTick is the pump's wait timeout when nothing is playing or queued;
+// wakeEvent and the device event still wake it immediately.
+const idlePumpTick = 100 * time.Millisecond
+
+// inFlightBuffersLocked counts the device buffers still playing. The caller
+// holds devMu.
+func (p *Player) inFlightBuffersLocked() int {
+	n := 0
+	for i := range p.bufs {
+		if p.bufs[i].inFlight {
+			n++
+		}
+	}
+	return n
 }
 
 // pumpStep reclaims finished device buffers, supervises the endpoint, and
@@ -294,10 +326,13 @@ func (p *Player) take(dst []byte) int {
 	}
 	if !interpolate {
 		samples := want * Channels
-		for i := 0; i < samples; i++ {
-			out[i] = p.ring[p.r]
-			p.r = (p.r + 1) % len(p.ring)
+		ringLen := len(p.ring)
+		first := min(samples, ringLen-p.r)
+		copy(out[:first], p.ring[p.r:p.r+first])
+		if first < samples {
+			copy(out[first:], p.ring[:samples-first])
 		}
+		p.r = (p.r + samples) % ringLen
 		p.queued -= samples
 		p.driftPhase = 0
 	} else {

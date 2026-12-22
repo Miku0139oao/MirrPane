@@ -104,16 +104,24 @@ func readInitialSessionMeta(r io.Reader) (width, height int, err error) {
 }
 
 func readVideoPacket(r io.Reader, onSession func(width, height int)) (VideoPacket, error) {
+	pkt, _, err := readVideoPacketBuf(r, nil, onSession)
+	return pkt, err
+}
+
+// readVideoPacketBuf reads the next video packet, reusing buf when it is large
+// enough. The packet's Data aliases the returned buffer, which the caller
+// passes back on the next call.
+func readVideoPacketBuf(r io.Reader, buf []byte, onSession func(width, height int)) (VideoPacket, []byte, error) {
 	for {
 		hdr, err := readPacketHeader(r)
 		if err != nil {
-			return VideoPacket{}, err
+			return VideoPacket{}, buf, err
 		}
 
 		if isSessionHeader(hdr) {
 			w, h, _, err := parseSessionHeader(hdr)
 			if err != nil {
-				return VideoPacket{}, err
+				return VideoPacket{}, buf, err
 			}
 			if onSession != nil {
 				onSession(w, h)
@@ -124,15 +132,19 @@ func readVideoPacket(r io.Reader, onSession func(width, height int)) (VideoPacke
 		ptsFlags := binary.BigEndian.Uint64(hdr[0:8])
 		pktLen := binary.BigEndian.Uint32(hdr[8:12])
 		if pktLen == 0 || pktLen > maxVideoPacketSize {
-			return VideoPacket{}, fmt.Errorf("scrcpy: invalid video packet size %d", pktLen)
+			return VideoPacket{}, buf, fmt.Errorf("scrcpy: invalid video packet size %d", pktLen)
 		}
 
-		data := make([]byte, pktLen)
-		if _, err := io.ReadFull(r, data); err != nil {
+		if cap(buf) < int(pktLen) {
+			buf = make([]byte, pktLen)
+		} else {
+			buf = buf[:pktLen]
+		}
+		if _, err := io.ReadFull(r, buf); err != nil {
 			if errors.Is(err, io.EOF) {
-				return VideoPacket{}, io.ErrUnexpectedEOF
+				return VideoPacket{}, buf, io.ErrUnexpectedEOF
 			}
-			return VideoPacket{}, err
+			return VideoPacket{}, buf, err
 		}
 
 		isConfig := (ptsFlags & packetFlagConfig) != 0
@@ -143,11 +155,11 @@ func readVideoPacket(r io.Reader, onSession func(width, height int)) (VideoPacke
 		}
 
 		return VideoPacket{
-			Data:     data,
+			Data:     buf,
 			PTS:      pts,
 			Config:   isConfig,
 			Keyframe: isKeyframe,
-		}, nil
+		}, buf, nil
 	}
 }
 
@@ -249,10 +261,18 @@ func readAudioHeader(r io.Reader) (string, error) {
 // readAudioPacket reads one audio packet with the same 12-byte frame header
 // the video stream uses. Session headers belong to video and are skipped.
 func readAudioPacket(r io.Reader) (AudioPacket, error) {
+	pkt, _, err := readAudioPacketBuf(r, nil)
+	return pkt, err
+}
+
+// readAudioPacketBuf reads one audio packet, reusing buf when it is large
+// enough. The packet's Data aliases the returned buffer, which the caller
+// passes back on the next call.
+func readAudioPacketBuf(r io.Reader, buf []byte) (AudioPacket, []byte, error) {
 	for {
 		hdr, err := readPacketHeader(r)
 		if err != nil {
-			return AudioPacket{}, err
+			return AudioPacket{}, buf, err
 		}
 		if isSessionHeader(hdr) {
 			continue
@@ -260,19 +280,23 @@ func readAudioPacket(r io.Reader) (AudioPacket, error) {
 		ptsFlags := binary.BigEndian.Uint64(hdr[0:8])
 		pktLen := binary.BigEndian.Uint32(hdr[8:12])
 		if pktLen == 0 || pktLen > maxAudioPacketSize {
-			return AudioPacket{}, fmt.Errorf("scrcpy: invalid audio packet size %d", pktLen)
+			return AudioPacket{}, buf, fmt.Errorf("scrcpy: invalid audio packet size %d", pktLen)
 		}
-		data := make([]byte, pktLen)
-		if _, err := io.ReadFull(r, data); err != nil {
+		if cap(buf) < int(pktLen) {
+			buf = make([]byte, pktLen)
+		} else {
+			buf = buf[:pktLen]
+		}
+		if _, err := io.ReadFull(r, buf); err != nil {
 			if errors.Is(err, io.EOF) {
-				return AudioPacket{}, io.ErrUnexpectedEOF
+				return AudioPacket{}, buf, io.ErrUnexpectedEOF
 			}
-			return AudioPacket{}, err
+			return AudioPacket{}, buf, err
 		}
 		return AudioPacket{
-			Data:   data,
+			Data:   buf,
 			PTS:    ptsFlags & packetPTSMask,
 			Config: (ptsFlags & packetFlagConfig) != 0,
-		}, nil
+		}, buf, nil
 	}
 }
