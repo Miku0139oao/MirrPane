@@ -177,15 +177,21 @@ func TestReadMKVUnclosedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Closing is idempotent; this only releases the handle when a check below
+	// fails early, so TempDir cleanup can remove the file.
+	t.Cleanup(func() { w.Close() })
 	for i, sample := range samples {
 		if err := w.AddVideo(int64(i*33), keys[i], sample); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// Tick flushes the queued blocks and the open cluster to the file.
+	// Tick flushes the queued blocks and the open cluster to the file. The
+	// cluster itself is written by the background writer goroutine, so wait
+	// until it has reached the disk before reading.
 	if err := w.Tick(1 << 30); err != nil {
 		t.Fatal(err)
 	}
+	waitWriterOnDisk(t, w, path)
 	// Read a copy taken while the writer is still open.
 	raw, err := os.ReadFile(path)
 	if err != nil {

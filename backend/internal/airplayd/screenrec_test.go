@@ -704,14 +704,31 @@ func TestScreenRecorderTickFlushesQuietSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	t.Cleanup(func() { r.StopAuto("") })
 	r.WriteVideo(fx.aus[0], true) // IDR at t=0; nothing else ever arrives
 	if rec := parseRecordingFile(t, path); len(rec.blocks) != 0 {
 		t.Fatalf("blocks reached the file before the interleave window: %+v", rec.blocks)
+	}
+	headerOnly, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("recording file: %v", err)
 	}
 	*clock = clock.Add(3 * time.Second)
 	r.tick()
 	if !r.Status().Active {
 		t.Fatalf("tick ended the recording: %+v", r.Status())
+	}
+	// The completed cluster is written by the writer goroutine; wait for it to
+	// reach the file while the recording stays open.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if info, err := os.Stat(path); err == nil && info.Size() > headerOnly.Size() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("tick did not write the quiet source's IDR to the file")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	rec := parseRecordingFile(t, path)
 	if len(rec.blocks) != 1 || !rec.blocks[0].key || rec.blocks[0].track != 1 {
