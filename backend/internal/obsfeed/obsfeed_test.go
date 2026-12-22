@@ -497,9 +497,11 @@ func TestVCamActiveWindow(t *testing.T) {
 		t.Fatal("vcam active after DetachVirtualCamera")
 	}
 
-	// Several camera instances share the word: another one's attach overrides
-	// it and its detach clears it, and this camera's next heartbeat stamps
-	// itself back instead of staying detached forever.
+	// Several camera instances share the word: another process's detach (or a
+	// clear) drops it, and this camera's next heartbeat stamps itself back
+	// instead of staying detached forever.
+	c.AttachVirtualCamera(VCamFlagAttached)
+	atomic.StoreUint64(&p.hdr.Reserved1[1], 0)
 	c.VirtualCameraHeartbeat()
 	if got, want := atomic.LoadUint64(&p.hdr.Reserved1[1]), uint64(VCamFlagAttached)<<32|uint64(os.Getpid()); got != want {
 		t.Fatalf("heartbeat did not restore cleared vcam word: got %#x, want %#x", got, want)
@@ -517,6 +519,69 @@ func TestVCamActiveWindow(t *testing.T) {
 	c.DetachVirtualCamera()
 	if atomic.LoadUint64(&p.hdr.Reserved1[1]) != 0 {
 		t.Fatal("detach did not clear this process's vcam word")
+	}
+
+	// The heartbeat re-stamps the flags the instance attached with: an
+	// instance attached without the attached bit must not turn into an active
+	// camera after reclaiming a cleared word.
+	c.AttachVirtualCamera(0)
+	atomic.StoreUint64(&p.hdr.Reserved1[1], 0)
+	c.VirtualCameraHeartbeat()
+	if got, want := atomic.LoadUint64(&p.hdr.Reserved1[1]), uint64(os.Getpid()); got != want {
+		t.Fatalf("heartbeat with flags 0: got %#x, want %#x", got, want)
+	}
+	if p.VCamActive() {
+		t.Fatal("vcam active after flags-0 heartbeat")
+	}
+	// A heartbeat from a consumer that never attached stamps nothing.
+	c.DetachVirtualCamera()
+	atomic.StoreUint64(&p.hdr.Reserved1[2], 0)
+	c.VirtualCameraHeartbeat()
+	if atomic.LoadUint64(&p.hdr.Reserved1[1]) != 0 || atomic.LoadUint64(&p.hdr.Reserved1[2]) != 0 {
+		t.Fatal("detached consumer heartbeat stamped the vcam words")
+	}
+}
+
+// Several camera instances in one process share the attach word: stopping one
+// leaves it attached for the others, the last one to detach clears it, and
+// Close detaches an attached consumer.
+func TestVCamSameProcessInstances(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	a := openTestConsumer(t, p, clock)
+	b := openTestConsumer(t, p, clock)
+	a.Detach()
+	b.Detach()
+	want := uint64(VCamFlagAttached)<<32 | uint64(os.Getpid())
+
+	a.AttachVirtualCamera(VCamFlagAttached)
+	b.AttachVirtualCamera(VCamFlagAttached)
+	if !p.VCamActive() {
+		t.Fatal("vcam not active with two instances attached")
+	}
+	a.DetachVirtualCamera()
+	if got := atomic.LoadUint64(&p.hdr.Reserved1[1]); got != want || !p.VCamActive() {
+		t.Fatalf("one instance's detach changed the word while another is attached: got %#x", got)
+	}
+	b.VirtualCameraHeartbeat()
+	if !p.VCamActive() {
+		t.Fatal("vcam inactive after the remaining instance's heartbeat")
+	}
+	b.DetachVirtualCamera()
+	if atomic.LoadUint64(&p.hdr.Reserved1[1]) != 0 || p.VCamActive() {
+		t.Fatal("last instance's detach left the vcam word attached")
+	}
+
+	// Closing an attached consumer detaches it (and only clears the word when
+	// it is the last instance).
+	a.AttachVirtualCamera(VCamFlagAttached)
+	b.AttachVirtualCamera(VCamFlagAttached)
+	a.Close()
+	if got := atomic.LoadUint64(&p.hdr.Reserved1[1]); got != want {
+		t.Fatalf("Close of one instance cleared the word: got %#x", got)
+	}
+	b.Close()
+	if atomic.LoadUint64(&p.hdr.Reserved1[1]) != 0 || p.VCamActive() {
+		t.Fatal("Close of the last attached consumer left the vcam word attached")
 	}
 }
 

@@ -274,8 +274,11 @@ void mirrpane_vcam_heartbeat(struct mirrpane_reader *r, uint32_t flags, uint64_t
 
 /*
  * Clears the virtual camera word when it still holds this process's attach,
- * using a compare-and-swap so a word another instance wrote in between is
- * never cleared.
+ * using a compare-and-swap on the exact word so a word another process wrote
+ * in between is never cleared. Ownership is identified by PID: several camera
+ * instances inside one process share the word, so the DirectShow filter
+ * (and the Go reference consumer) keep a process-wide attachment count and
+ * call this only when the last instance in the process stops.
  */
 void mirrpane_vcam_detach(struct mirrpane_reader *r);
 

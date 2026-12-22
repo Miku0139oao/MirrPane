@@ -884,6 +884,23 @@ type Consumer struct {
 	audioEpoch     uint32
 	audioReadTotal uint64
 	audioReadPos   uint64
+
+	// Virtual camera reference state: the flags last passed to
+	// AttachVirtualCamera and whether this consumer currently counts as an
+	// attached camera instance.
+	vcamFlags    uint32
+	vcamAttached bool
+	name         string
+}
+
+// vcamAttachments counts the attached camera instances per section, mirroring
+// the process-wide attachment count in the DirectShow filter: the shared word
+// is cleared only when the last camera in this process detaches, so one
+// instance stopping never detaches another instance in the same process.
+// Separate mappings of the same section share one count.
+var vcamAttachments struct {
+	mu     sync.Mutex
+	counts map[string]int
 }
 
 // OpenConsumer maps an existing section and attaches as a consumer.
@@ -906,6 +923,7 @@ func OpenConsumer(name string) (*Consumer, error) {
 		base:   base,
 		pid:    uint32(windows.GetCurrentProcessId()),
 		now:    nowNS,
+		name:   name,
 	}
 	c.hdr = (*header)(unsafe.Add(unsafe.Pointer(nil), base))
 	if c.hdr.Magic != Magic || c.hdr.Version != Version || c.hdr.HeaderBytes != HeaderBytes ||
@@ -968,33 +986,63 @@ func (c *Consumer) Detach() {
 // AttachVirtualCamera stamps the DirectShow virtual camera words
 // (Reserved1[1..2]) as this process, leaving the OBS plugin's Consumer* words
 // untouched. The C filter mirrors this and the two other virtual camera calls.
+// The flags are remembered so VirtualCameraHeartbeat re-stamps the same word.
 func (c *Consumer) AttachVirtualCamera(flags uint32) {
 	if c == nil || c.hdr == nil {
 		return
 	}
+	c.vcamFlags = flags
 	atomic.StoreUint64(&c.hdr.Reserved1[2], uint64(c.now()))
 	atomic.StoreUint64(&c.hdr.Reserved1[1], uint64(flags)<<32|uint64(c.pid))
+	if !c.vcamAttached {
+		c.vcamAttached = true
+		vcamAttachments.mu.Lock()
+		if vcamAttachments.counts == nil {
+			vcamAttachments.counts = make(map[string]int)
+		}
+		vcamAttachments.counts[c.name]++
+		vcamAttachments.mu.Unlock()
+	}
 }
 
 // VirtualCameraHeartbeat stamps the virtual camera's liveness; the producer
-// publishes while it stays fresh. When another camera instance or a detach
-// replaced the PID/flags word, it stamps this process's attach again, so one
-// camera stopping never leaves the others detached.
+// publishes while it stays fresh. When another camera process or a detach
+// replaced the PID/flags word, it stamps this instance's attach word (with the
+// flags passed to AttachVirtualCamera) again, so one camera stopping never
+// leaves the others detached.
 func (c *Consumer) VirtualCameraHeartbeat() {
-	if c == nil || c.hdr == nil {
+	if c == nil || c.hdr == nil || !c.vcamAttached {
 		return
 	}
 	atomic.StoreUint64(&c.hdr.Reserved1[2], uint64(c.now()))
-	if uint32(atomic.LoadUint64(&c.hdr.Reserved1[1])) != c.pid {
-		atomic.StoreUint64(&c.hdr.Reserved1[1], uint64(VCamFlagAttached)<<32|uint64(c.pid))
+	want := uint64(c.vcamFlags)<<32 | uint64(c.pid)
+	if atomic.LoadUint64(&c.hdr.Reserved1[1]) != want {
+		atomic.StoreUint64(&c.hdr.Reserved1[1], want)
 	}
 }
 
-// DetachVirtualCamera clears the virtual camera words when this process is the
-// recorded virtual camera. The compare-and-swap leaves a word another instance
-// wrote concurrently untouched.
+// DetachVirtualCamera drops this instance's attachment. The shared word is
+// cleared only when it was the last attached camera instance in this process,
+// and only when it still holds this process's PID: the compare-and-swap leaves
+// a word another process wrote concurrently untouched.
 func (c *Consumer) DetachVirtualCamera() {
-	if c == nil || c.hdr == nil {
+	if c == nil || c.hdr == nil || !c.vcamAttached {
+		return
+	}
+	c.vcamAttached = false
+	left := 0
+	vcamAttachments.mu.Lock()
+	if vcamAttachments.counts != nil {
+		if vcamAttachments.counts[c.name] > 0 {
+			vcamAttachments.counts[c.name]--
+		}
+		left = vcamAttachments.counts[c.name]
+		if left <= 0 {
+			delete(vcamAttachments.counts, c.name)
+		}
+	}
+	vcamAttachments.mu.Unlock()
+	if left > 0 {
 		return
 	}
 	for {
@@ -1013,6 +1061,7 @@ func (c *Consumer) Close() {
 	if c == nil {
 		return
 	}
+	c.DetachVirtualCamera()
 	c.Detach()
 	if c.base != 0 {
 		_ = windows.UnmapViewOfFile(c.base)
