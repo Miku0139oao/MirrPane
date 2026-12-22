@@ -64,6 +64,46 @@ func TestSnapshotUIChangedTracksObs(t *testing.T) {
 	}
 }
 
+// The SRT card follows the polled state: enabling the output, a caller
+// connecting and a start error must each redraw the settings window, even
+// when no other polled field changed (otherwise the switch stays off until
+// some unrelated change, such as a phone connecting, rebuilds the window).
+func TestSnapshotUIChangedTracksSRT(t *testing.T) {
+	baseState := guardWaitingState()
+	base := Snapshot{Phase: PhaseWaiting, State: &baseState}
+
+	sameState := baseState
+	if snapshotUIChanged(base, Snapshot{Phase: PhaseWaiting, State: &sameState}, false) {
+		t.Fatal("unchanged SRT fields rebuilt the window")
+	}
+
+	enabledState := baseState
+	enabledState.SRTURL = "srt://192.168.1.170:47822"
+	enabledState.SRTPort = 47822
+	if !snapshotUIChanged(base, Snapshot{Phase: PhaseWaiting, State: &enabledState}, false) {
+		t.Fatal("SRT output turning on did not count as a UI change")
+	}
+
+	connectedState := enabledState
+	connectedState.SRTClients = 1
+	if !snapshotUIChanged(Snapshot{Phase: PhaseWaiting, State: &enabledState}, Snapshot{Phase: PhaseWaiting, State: &connectedState}, false) {
+		t.Fatal("SRT caller connecting did not count as a UI change")
+	}
+
+	errorState := baseState
+	errorState.SRTError = "bind: address already in use"
+	if !snapshotUIChanged(base, Snapshot{Phase: PhaseWaiting, State: &errorState}, false) {
+		t.Fatal("SRT start error did not count as a UI change")
+	}
+
+	portState := enabledState
+	portState.SRTURL = "srt://192.168.1.170:47823"
+	portState.SRTPort = 47823
+	if !snapshotUIChanged(Snapshot{Phase: PhaseWaiting, State: &enabledState}, Snapshot{Phase: PhaseWaiting, State: &portState}, false) {
+		t.Fatal("SRT port change did not count as a UI change")
+	}
+}
+
 // hasExactText reports whether one label's text equals want (HasText is a
 // substring match, and the OBS statuses share prefixes).
 func hasExactText(view *ui.Tester, want string) bool {
@@ -77,7 +117,7 @@ func hasExactText(view *ui.Tester, want string) bool {
 
 func TestSettingsObsOutputStatesAndCopy(t *testing.T) {
 	const obsURL = "http://127.0.0.1:47821/live.flv"
-	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 為原始 H.264 直通；AirPlay 有人觀看時以高品質重新編碼（第一張畫面直接送出）。播放器收到第一張關鍵影格後 0.5 秒內每張畫面都是關鍵影格，之後每 0.25 秒一個（軟體編碼器 0.5 秒）；Android 在這段期間會持續要求手機補送關鍵影格，分析完下一個畫面就能起播。"
+	const instructions = "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲）；「FFmpeg 選項」可填 fpsprobesize=0，把開始播放前的分析從約 40 個畫面縮到幾個。AirPlay 在 OBS 先連上時直接重送開頭關鍵影格，第一張畫面約 0.05 秒就出現，不用等編碼器；OBS 較晚才連上時改由已在背景預先開啟的高品質編碼器補送關鍵影格。播放器收到第一張關鍵影格後的前 48 張畫面都是關鍵影格（涵蓋 OBS 預設 40 個畫面的分析），之後每 0.25 秒一個（軟體編碼器 0.5 秒），只影響中途加入或中斷後的恢復，不會加在已播放的畫面上。Android 為原始 H.264 直通，在這段期間會持續要求手機補送關鍵影格。"
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
