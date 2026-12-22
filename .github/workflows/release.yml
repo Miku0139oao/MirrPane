@@ -137,6 +137,10 @@ jobs:
         shell: pwsh
         run: .\obs-plugin\build.ps1
 
+      - name: Build and test the virtual camera filter
+        shell: pwsh
+        run: .\virtual-camera\build.ps1
+
       - name: Build and package release
         shell: pwsh
         run: |
@@ -176,8 +180,10 @@ jobs:
           foreach ($zipName in @("MirrPane-$ver-win64.zip", "MirrPane-$ver-win64-lite.zip")) {
             $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path 'dist' $zipName))
             try {
-              $entry = @($zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq 'obs-plugin/MirrPaneOBS.dll' })
-              if ($entry.Count -ne 1 -or $entry[0].Length -le 0) { throw "$zipName is missing obs-plugin/MirrPaneOBS.dll" }
+              foreach ($requiredEntry in @('obs-plugin/MirrPaneOBS.dll', 'virtual-camera/MirrPaneVirtualCamera.dll')) {
+                $entry = @($zip.Entries | Where-Object { ($_.FullName -replace '\\', '/') -eq $requiredEntry })
+                if ($entry.Count -ne 1 -or $entry[0].Length -le 0) { throw "$zipName is missing $requiredEntry" }
+              }
             } finally { $zip.Dispose() }
           }
 

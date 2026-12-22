@@ -104,6 +104,41 @@ void mirrpane_detach(struct mirrpane_reader *r)
 		mirrpane_store32(&r->hdr->consumer_flags, 0);
 }
 
+void mirrpane_vcam_attach(struct mirrpane_reader *r, uint32_t flags, uint64_t now_ns)
+{
+	if (!r || !r->hdr)
+		return;
+	/* Heartbeat first: the attached bit is only ever seen with a fresh time. */
+	mirrpane_store64(&r->hdr->reserved1[2], now_ns);
+	mirrpane_store64(&r->hdr->reserved1[1], ((uint64_t)flags << 32) | (uint64_t)r->pid);
+}
+
+void mirrpane_vcam_heartbeat(struct mirrpane_reader *r, uint32_t flags, uint64_t now_ns)
+{
+	if (!r || !r->hdr)
+		return;
+	mirrpane_store64(&r->hdr->reserved1[2], now_ns);
+	uint64_t want = ((uint64_t)flags << 32) | (uint64_t)r->pid;
+	if (mirrpane_load64(&r->hdr->reserved1[1]) != want)
+		mirrpane_store64(&r->hdr->reserved1[1], want);
+}
+
+void mirrpane_vcam_detach(struct mirrpane_reader *r)
+{
+	if (!r || !r->hdr)
+		return;
+	/* Clear only the exact word observed, so a concurrent attach from
+	   another instance is left for its own heartbeat to keep. */
+	for (;;) {
+		uint64_t cur = mirrpane_load64(&r->hdr->reserved1[1]);
+		if ((uint32_t)cur != r->pid)
+			return;
+		if ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&r->hdr->reserved1[1], 0,
+		                                            (LONG64)cur) == cur)
+			return;
+	}
+}
+
 uint32_t mirrpane_producer_pid(const struct mirrpane_reader *r)
 {
 	return (r && r->hdr) ? mirrpane_load32(&r->hdr->producer_pid) : 0;

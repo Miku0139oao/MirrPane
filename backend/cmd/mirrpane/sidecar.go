@@ -127,6 +127,10 @@ type ReceiverState struct {
 	// the receiver's shared-memory pictures directly.
 	ObsPlugin bool `json:"obsPlugin"`
 
+	// VirtualCamera reports that the MirrPane DirectShow virtual camera is
+	// attached and pulling the receiver's shared-memory pictures.
+	VirtualCamera bool `json:"virtualCamera"`
+
 	// SRTURL is the srt:// URL of the LAN SRT output, SRTPort its bound UDP
 	// port (0 while the output is off), SRTClients how many callers are
 	// connected and SRTError why it failed to start.

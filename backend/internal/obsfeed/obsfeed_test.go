@@ -87,6 +87,7 @@ func TestLayoutOffsets(t *testing.T) {
 		{"ConsumerAdopted", unsafe.Offsetof(h.ConsumerAdopted), 0x0B0},
 		{"ConsumerWidth", unsafe.Offsetof(h.ConsumerWidth), 0x0B8},
 		{"ConsumerHeight", unsafe.Offsetof(h.ConsumerHeight), 0x0BC},
+		{"Reserved1", unsafe.Offsetof(h.Reserved1), 0x0C0},
 		{"Slots", unsafe.Offsetof(h.Slots), 0x100},
 	}
 	for _, c := range checks {
@@ -444,6 +445,78 @@ func TestConsumerActiveWindow(t *testing.T) {
 	c.Detach()
 	if p.ConsumerActive() {
 		t.Fatal("active after Detach")
+	}
+}
+
+func TestVCamActiveWindow(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	c := openTestConsumer(t, p, clock)
+	c.Detach()
+	if p.ConsumerActive() {
+		t.Fatal("OBS plugin consumer active after Detach")
+	}
+
+	c.AttachVirtualCamera(VCamFlagAttached)
+	if !p.VCamActive() {
+		t.Fatal("vcam not active after attach")
+	}
+	if p.ConsumerActive() || p.ConsumerStats().Flags != 0 {
+		t.Fatal("vcam attach claimed the OBS plugin consumer words")
+	}
+	clock.ns += int64(ConsumerActiveWindow) - 1
+	if !p.VCamActive() {
+		t.Fatal("vcam inactive inside the window")
+	}
+	clock.ns += 2
+	if p.VCamActive() {
+		t.Fatal("vcam still active after the window lapsed")
+	}
+	c.VirtualCameraHeartbeat()
+	if !p.VCamActive() {
+		t.Fatal("vcam not active after heartbeat")
+	}
+	// The attached bit is required: a fresh heartbeat alone is not enough.
+	c.AttachVirtualCamera(0)
+	c.VirtualCameraHeartbeat()
+	if p.VCamActive() {
+		t.Fatal("vcam active without the attached bit")
+	}
+	// A different process's detach leaves this camera's words alone.
+	atomic.StoreUint64(&p.hdr.Reserved1[1], uint64(VCamFlagAttached)<<32|1)
+	c.DetachVirtualCamera()
+	if atomic.LoadUint64(&p.hdr.Reserved1[1]) != uint64(VCamFlagAttached)<<32|1 {
+		t.Fatal("detach cleared another process's vcam words")
+	}
+	// This process's detach clears the attached bit.
+	c.AttachVirtualCamera(VCamFlagAttached)
+	if !p.VCamActive() {
+		t.Fatal("vcam not active after re-attach")
+	}
+	c.DetachVirtualCamera()
+	if p.VCamActive() || atomic.LoadUint64(&p.hdr.Reserved1[1]) != 0 {
+		t.Fatal("vcam active after DetachVirtualCamera")
+	}
+
+	// Several camera instances share the word: another one's attach overrides
+	// it and its detach clears it, and this camera's next heartbeat stamps
+	// itself back instead of staying detached forever.
+	c.VirtualCameraHeartbeat()
+	if got, want := atomic.LoadUint64(&p.hdr.Reserved1[1]), uint64(VCamFlagAttached)<<32|uint64(os.Getpid()); got != want {
+		t.Fatalf("heartbeat did not restore cleared vcam word: got %#x, want %#x", got, want)
+	}
+	atomic.StoreUint64(&p.hdr.Reserved1[1], uint64(VCamFlagAttached)<<32|424242)
+	c.VirtualCameraHeartbeat()
+	if got, want := atomic.LoadUint64(&p.hdr.Reserved1[1]), uint64(VCamFlagAttached)<<32|uint64(os.Getpid()); got != want {
+		t.Fatalf("heartbeat did not reclaim vcam word from another instance: got %#x, want %#x", got, want)
+	}
+	if !p.VCamActive() {
+		t.Fatal("vcam inactive after heartbeat reclaimed the word")
+	}
+	// Detach leaves a foreign instance's word alone (already checked above),
+	// and clears this process's own word.
+	c.DetachVirtualCamera()
+	if atomic.LoadUint64(&p.hdr.Reserved1[1]) != 0 {
+		t.Fatal("detach did not clear this process's vcam word")
 	}
 }
 

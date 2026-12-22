@@ -61,6 +61,12 @@ Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags
 ; Launch at sign-in writes this value while the app runs; uninstalling removes
 ; it if present without creating it at install time.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MirrPane"; Flags: uninsdeletevalue dontcreatekey
+; DirectShow virtual camera registration written by the app's install button
+; (HKCU\Software\Classes\CLSID\{7C4E2B1A-...}). dontcreatekey keeps install
+; from registering the camera; uninstalling removes whatever is there. The
+; shared Instance parent is left alone because other cameras live under it.
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}"; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}"; Flags: uninsdeletekey dontcreatekey
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\config"
