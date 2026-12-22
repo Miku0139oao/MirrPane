@@ -189,10 +189,11 @@ func (p *Player) pumpStep() {
 		}
 	}
 
-	// When playback is idle (at startup or after a pause), wait for a
-	// 20 ms of data AND a 20 ms time cushion before submitting the first
-	// buffers. A whole burst may arrive at once: starting it immediately would
-	// exhaust the last full device buffer before the next burst arrives.
+	// When playback is idle (at startup or after a pause), wait for two device
+	// buffers of data (20 ms) AND the startupCushion time cushion before
+	// submitting the first buffers. A whole burst may arrive at once: starting
+	// it immediately would exhaust the last full device buffer before the next
+	// burst arrives.
 	if inFlight == 0 && !p.hasAtLeast(bufFrames*2) {
 		p.primingUntil = time.Time{}
 		if p.playing {

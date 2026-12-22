@@ -49,8 +49,12 @@ const (
 	crossfadeFrames = SampleRate * 2 / 1000
 	// Burst peaks alone do not prove clock drift. The queue must remain above
 	// high-water for a full jitter window before correction can start.
-	backlogWindow  = 100 * time.Millisecond
-	startupCushion = 20 * time.Millisecond
+	backlogWindow = 100 * time.Millisecond
+	// startupCushion is the time cushion added to the two-buffer data minimum
+	// before the first buffers are submitted after idle. 10 ms still rides out
+	// the usual burst jitter while keeping steady-state latency about 10 ms
+	// lower than the earlier 20 ms cushion.
+	startupCushion = 10 * time.Millisecond
 
 	// stallTimeout is how long an in-flight header may go without completing
 	// before the endpoint is considered gone. A healthy waveOut header returns
