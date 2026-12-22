@@ -25,8 +25,19 @@ import (
 // encoder, exactly like a mid-stream recording. Audio is the decoded 48 kHz
 // stereo PCM re-encoded to AAC-LC by the FFmpeg runtime.
 //
-// Nothing runs while no subscriber is connected: the H.264 encoder, the AAC
-// encoder and the FLV tags are only produced for connected consumers.
+// Every stream carries an audio track: while the source sends no audio (an
+// AirPlay stream before its audio starts, or a video-only source) the track is
+// filled with silence on the picture clock. FFmpeg's demuxer only finishes
+// probing a headerless FLV once all streams it expects are known, so a
+// video-only stream would otherwise keep OBS waiting for seconds.
+//
+// The encoder runs on its own goroutine (see liveEncoder) so the frame sink —
+// decode, UI publish — never waits for an encode, and it is opened ahead of
+// time: kept warm for a short grace after the last consumer leaves, and
+// pre-opened when an AirPlay stream is already past its opening keyframe.
+//
+// Nothing is encoded while no subscriber is connected, apart from opening the
+// encoder for the stream's first picture.
 type liveOutput struct {
 	log *log.Logger
 	now func() time.Time
@@ -38,6 +49,11 @@ type liveOutput struct {
 	encoderAvailable func() bool
 	// newAAC opens the AAC encoder; tests replace it with a fake.
 	newAAC func() (liveAACEncoder, error)
+	// openEncoder opens the H.264 encoder for the live stream; tests replace it
+	// with a fake. The software Media Foundation encoder (used where no
+	// hardware encoder exists) holds back about 16 pictures before its first
+	// output; the hardware encoder returns one packet per picture.
+	openEncoder func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error)
 
 	mu sync.Mutex
 
@@ -47,7 +63,18 @@ type liveOutput struct {
 	// Stream ownership, set by SetSource at media boundaries.
 	source    string
 	audioOnly bool
+	// withAudio reports whether the source sends real audio; WriteAudio only
+	// accepts blocks while it is set.
 	withAudio bool
+	// audioTrack reports whether the stream carries an AAC audio track. It is
+	// on for every stream until the AAC encoder fails to open, in which case
+	// the stream falls back to video only.
+	audioTrack bool
+	aacFailed  bool
+	// lastAudioAt is the wall-clock time of the last real audio block; once
+	// the source has been silent for liveAudioHold the picture clock fills
+	// the track with silence.
+	lastAudioAt time.Time
 
 	// Cached stream configuration, refreshed while a subscriber is connected
 	// so a passthrough stream keeps its SPS/PPS across rotation.
@@ -61,10 +88,22 @@ type liveOutput struct {
 	subs        map[*liveSubscriber]struct{}
 	base        time.Time // wall-clock origin of the tap's timestamps
 	encode      bool      // re-encode decoded pictures (AirPlay mid-stream)
-	enc         *decode.H264Encoder
+	enc         *liveEncoder
 	picW, picH  int
-	cfg         *record.VideoConfig // configuration of the encoder-driven stream
 	lastVideoTS int64
+	// lastKeyTS is the timestamp of the last keyframe of the encoder-driven
+	// stream, for the wall-clock keyframe interval.
+	lastKeyTS int64
+	// keyPending reports that a picture forced to be a keyframe was submitted
+	// and its output has not come back yet. While it is set no further keyframe
+	// is requested: the IDR in flight will start every waiting subscriber, and
+	// a slow (software) encoder would otherwise turn every picture into an IDR
+	// until its first output arrives.
+	keyPending bool
+	// videoStarted is set once a video tag has reached a subscriber on this
+	// tap; the audio track starts with the first picture.
+	videoStarted bool
+
 	// The H.264 encoder opens in the background — the GPU encoder takes about
 	// half a second to initialize — so pictures are skipped until it is
 	// ready. encGen invalidates an open that a reset, stop or size change
@@ -76,6 +115,16 @@ type liveOutput struct {
 	openH      int
 	openFormat int32
 	encDone    chan struct{}
+
+	// warm keeps an open encoder (and the tap's clock) after the last
+	// subscriber leaves, and pre-opens it for an AirPlay stream that is
+	// already past its opening keyframe, so a consumer that connects later
+	// gets its first picture without the encoder's half-second open. warmTried
+	// stops a failed or expired warm-up from repeating until the stream
+	// resets.
+	warm      bool
+	warmTried bool
+	warmSince time.Time
 
 	// Audio timeline in 48 kHz stereo samples, counted from the tap's base.
 	aac              liveAACEncoder
@@ -105,14 +154,29 @@ const (
 	defaultLivePort = 47821
 	// liveQuality is the H.264 quality target for the re-encoded AirPlay path.
 	liveQuality = 90
-	// liveGOP is the longest distance between keyframes of the re-encoded
-	// live stream, in frames: half a second at the encoder's 60 fps. A
-	// consumer that does not buffer the frames FFmpeg reads while probing
-	// the stream (OBS's Media Source with network buffering 0 sets
-	// AVFMT_FLAG_NOBUFFER) starts at the next keyframe, so a short GOP bounds
-	// the wait for the first picture; it also shortens recovery after a
-	// dropped connection.
-	liveGOP = 30
+	// liveKeyframeIntervalMs is the longest time between keyframes of the
+	// re-encoded live stream, in milliseconds of wall-clock time. It is time
+	// based rather than frame based so the interval stays half a second when
+	// the sender runs at a lower frame rate (4K landscape mirroring runs at
+	// about 34 fps, where a 30-frame GOP lasted almost a second). A consumer
+	// that does not buffer the frames FFmpeg reads while probing the stream
+	// (OBS's Media Source with network buffering 0 sets AVFMT_FLAG_NOBUFFER)
+	// starts at the first keyframe after the probe, so a short interval bounds
+	// the wait for the first picture; a consumer that joins also gets an
+	// immediate IDR.
+	liveKeyframeIntervalMs = 500
+	// liveGOP is the encoder's own keyframe distance in frames, a backstop for
+	// the wall-clock interval above: two seconds at the encoder's 60 fps.
+	liveGOP = 120
+	// liveWarmGrace is how long an open encoder is kept after the last
+	// subscriber leaves, so a consumer that reconnects (a scene switch, an OBS
+	// restart) does not pay the encoder's half-second open again.
+	liveWarmGrace = 15 * time.Second
+	// liveAudioHold is how long after the last real audio block the audio
+	// timeline is left to the source. Once the source has been silent this
+	// long (or never sent audio), the picture clock fills the track with
+	// silence.
+	liveAudioHold = 200 * time.Millisecond
 	// liveAudioBitRate is the AAC-LC bit rate of the live audio track.
 	liveAudioBitRate = 192000
 	// liveSubscriberBuffer is how many FLV tags a slow consumer may fall
@@ -154,6 +218,13 @@ func newLiveOutput(logger *log.Logger) *liveOutput {
 				Channels:   2,
 				BitRate:    liveAudioBitRate,
 			})
+		},
+		openEncoder: func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+			enc, cfg, err := openH264Encoder(width, height, format, quality, gop)
+			if err != nil {
+				return nil, nil, err
+			}
+			return enc, cfg, nil
 		},
 	}
 }
@@ -198,6 +269,8 @@ func (o *liveOutput) SetSource(source string, audioOnly, withAudio bool) {
 	o.source = source
 	o.audioOnly = audioOnly
 	o.withAudio = withAudio || audioOnly
+	o.audioTrack = true
+	o.aacFailed = false
 	request := false
 	if len(o.subs) > 0 {
 		if o.base.IsZero() {
@@ -251,13 +324,13 @@ func (o *liveOutput) ResetStream() {
 // resetStreamLocked drops the per-stream state. The caller holds o.mu.
 func (o *liveOutput) resetStreamLocked() {
 	o.invalidateEncoderOpenLocked()
-	if o.enc != nil {
-		o.enc.Close()
-		o.enc = nil
-	}
+	o.retireEncoderLocked()
 	o.encode = false
-	o.picW, o.picH = 0, 0
-	o.cfg = nil
+	o.warm = false
+	o.warmTried = false
+	o.warmSince = time.Time{}
+	o.videoStarted = false
+	o.lastKeyTS = 0
 	o.streamSPS, o.streamPPS, o.streamCfg = nil, nil, nil
 	o.streamPictures = 0
 	origin := o.timelineSamplesLocked()
@@ -297,6 +370,7 @@ func (o *liveOutput) resetAudioLocked(origin int64) {
 	o.audioBaseSamples = 0
 	o.audioPadding = 0
 	o.lastAudioTS = 0
+	o.lastAudioAt = time.Time{}
 }
 
 // startTapLocked begins tapping the stream for the first subscriber. The
@@ -304,15 +378,22 @@ func (o *liveOutput) resetAudioLocked(origin int64) {
 func (o *liveOutput) startTapLocked() {
 	o.base = o.now()
 	o.lastVideoTS = 0
+	o.lastKeyTS = 0
 	o.lastAudioTS = 0
-	o.invalidateEncoderOpenLocked()
-	if o.enc != nil {
-		o.enc.Close()
-	}
-	o.enc = nil
-	o.picW, o.picH = 0, 0
-	o.cfg = nil
+	o.videoStarted = false
+	o.audioTrack = true
+	o.aacFailed = false
 	o.resetAudioLocked(0)
+	if o.warm && o.encode {
+		// The encoder was pre-opened for this very stream and has not encoded
+		// a picture yet, so the subscriber's first picture is its opening IDR.
+		o.warm = false
+		o.warmSince = time.Time{}
+		o.recomputeEncodeLocked()
+		return
+	}
+	o.invalidateEncoderOpenLocked()
+	o.retireEncoderLocked()
 	o.recomputeEncodeLocked()
 }
 
@@ -326,28 +407,71 @@ func (o *liveOutput) recomputeEncodeLocked() bool {
 		return false
 	}
 	o.invalidateEncoderOpenLocked()
-	if o.enc != nil {
-		o.enc.Close()
-		o.enc = nil
-	}
+	o.retireEncoderLocked()
 	o.encode = want
+	if !want {
+		o.warm = false
+		o.warmSince = time.Time{}
+	}
 	return true
 }
 
-// stopTapLocked ends tapping after the last subscriber left. The caller holds
+// retireEncoderLocked detaches the encoder worker; the worker finishes the
+// picture in flight, closes the native encoder and exits. The caller holds
 // o.mu.
-func (o *liveOutput) stopTapLocked() {
-	o.invalidateEncoderOpenLocked()
+func (o *liveOutput) retireEncoderLocked() {
 	if o.enc != nil {
-		o.enc.Close()
+		o.enc.stop()
 		o.enc = nil
 	}
-	o.encode = false
 	o.picW, o.picH = 0, 0
-	o.cfg = nil
+	o.keyPending = false
+}
+
+// stopTapLocked ends tapping after the last subscriber left. The caller holds
+// o.mu. An open encoder stays warm for liveWarmGrace so a consumer that
+// reconnects does not wait for the encoder's open again; the tap's clock keeps
+// running with it so timestamps stay monotonic for the encoder.
+func (o *liveOutput) stopTapLocked() {
+	if o.encode && o.enc != nil && o.source != "" {
+		o.warm = true
+		o.warmTried = true
+		o.warmSince = o.now()
+		o.videoStarted = false
+		o.resetAudioLocked(o.timelineSamplesLocked())
+		return
+	}
+	o.invalidateEncoderOpenLocked()
+	o.retireEncoderLocked()
+	o.encode = false
+	o.warm = false
+	o.warmSince = time.Time{}
 	o.resetAudioLocked(0)
 	o.base = time.Time{}
 	o.lastVideoTS = 0
+	o.lastKeyTS = 0
+	o.videoStarted = false
+}
+
+// expireWarmLocked closes an encoder kept warm after the last subscriber left
+// once liveWarmGrace has passed. The caller holds o.mu.
+func (o *liveOutput) expireWarmLocked() {
+	if !o.warm || o.enc == nil || len(o.subs) > 0 {
+		return
+	}
+	if o.now().Sub(o.warmSince) <= liveWarmGrace {
+		return
+	}
+	o.invalidateEncoderOpenLocked()
+	o.retireEncoderLocked()
+	o.encode = false
+	o.warm = false
+	o.warmSince = time.Time{}
+	o.resetAudioLocked(0)
+	o.base = time.Time{}
+	o.lastVideoTS = 0
+	o.lastKeyTS = 0
+	o.videoStarted = false
 }
 
 // askKeyframe requests a fresh keyframe from the Android session outside the
@@ -387,6 +511,7 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	if o.closed {
 		return
 	}
+	o.expireWarmLocked()
 	nals := record.SplitAnnexB(data)
 	picture := accessUnitHasPicture(nals)
 	if picture && o.streamPictures < 1<<30 {
@@ -398,6 +523,18 @@ func (o *liveOutput) WriteVideo(data []byte, valid bool) {
 	sps, pps := record.ExtractParameterSets(nals)
 	if len(sps) > 0 || len(pps) > 0 {
 		o.rememberParameterSetsLocked(sps, pps)
+	}
+	// An AirPlay stream already past its opening keyframe cannot be passed
+	// through to a consumer that connects later; pre-open the encoder now so
+	// that consumer's first picture does not wait for the encoder's half-
+	// second open. One picture is requested from the sink to learn the
+	// decoder's picture layout.
+	if len(o.subs) == 0 && o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures > 1 &&
+		!o.encode && !o.warmTried && o.encoderAvailable != nil && o.encoderAvailable() {
+		o.warmTried = true
+		o.warm = true
+		o.warmSince = o.now()
+		o.recomputeEncodeLocked()
 	}
 	if len(o.subs) == 0 || o.audioOnly || o.source == "" {
 		return
@@ -453,38 +590,56 @@ func (o *liveOutput) videoTSLocked() int64 {
 	return ts
 }
 
-// WantsPictures reports whether an encoding tap needs the decoded pictures:
-// the frame sink then hands every decoded frame to WritePicture.
+// WantsPictures reports whether the frame sink should hand the current
+// decoded picture to WritePicture: while an encoding tap has subscribers, and
+// for one picture to start the encoder's warm-up when nobody is watching.
 func (o *liveOutput) WantsPictures() bool {
 	if o == nil {
 		return false
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return !o.closed && o.encode && len(o.subs) > 0
+	if o.closed || !o.encode {
+		return false
+	}
+	if o.encOpening {
+		return false // the encoder opens in the background; no picture needed yet
+	}
+	if len(o.subs) > 0 {
+		return true
+	}
+	return o.warm && o.enc == nil
 }
 
-// WritePicture feeds one decoded picture to an encoding tap. The first
-// picture (and the first after a size change) starts opening a fresh H.264
-// encoder in the background; its IDR opens the stream for subscribers.
-// Pictures that arrive while the encoder is still opening are skipped.
+// WritePicture feeds one decoded picture to an encoding tap. It never waits
+// for the encoder: the picture is copied and handed to the encoder worker,
+// which encodes the newest picture and skips any it could not keep up with.
+// The first picture (and the first after a size change) starts opening a fresh
+// H.264 encoder in the background; its IDR opens the stream for subscribers.
+// A picture is marked for an IDR when a subscriber is waiting for a keyframe
+// or the wall-clock keyframe interval has passed.
 func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	if o == nil {
 		return
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closed || !o.encode || len(o.subs) == 0 || frame.Width <= 0 || frame.Height <= 0 {
+	if o.closed || !o.encode || frame.Width <= 0 || frame.Height <= 0 {
 		return
+	}
+	if len(o.subs) == 0 && o.enc != nil {
+		return // warm encoder already open: nothing to encode without consumers
 	}
 	if o.enc == nil || frame.Width != o.picW || frame.Height != o.picH {
 		if o.enc != nil {
-			o.enc.Close()
-			o.enc = nil
+			o.retireEncoderLocked()
 		}
 		if !o.encOpening || frame.Width != o.openW || frame.Height != o.openH || frame.Format != o.openFormat {
 			o.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format)
 		}
+		return
+	}
+	if len(o.subs) == 0 {
 		return
 	}
 	ts := o.now().Sub(o.base).Milliseconds()
@@ -494,12 +649,52 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	if ts < o.lastVideoTS {
 		ts = o.lastVideoTS
 	}
-	packets, err := o.enc.Encode(frame, ts)
-	if err != nil {
-		o.log.Printf("live: encode picture: %v", err)
+	// One keyframe request at a time: a picture submitted while a forced
+	// picture is still inside the encoder needs no request of its own (the IDR
+	// in flight opens the stream and starts waiting subscribers), and asking
+	// again would double the keyframe or, with a slow encoder, turn every
+	// picture into an IDR.
+	forceKey := false
+	if !o.keyPending {
+		if ts-o.lastKeyTS >= liveKeyframeIntervalMs {
+			forceKey = true
+		} else {
+			for sub := range o.subs {
+				if !sub.started {
+					forceKey = true
+					break
+				}
+			}
+		}
+	}
+	if forceKey {
+		o.keyPending = true
+	}
+	o.enc.submit(frame, ts, forceKey)
+}
+
+// onEncoded receives the encoder worker's output. Packets from an encoder
+// that was retired or replaced in the meantime are dropped.
+func (o *liveOutput) onEncoded(le *liveEncoder, ts int64, forced bool, packets []decode.EncodedPacket, err error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed || o.enc != le {
 		return
 	}
-	o.broadcastEncodedLocked(packets)
+	if err != nil {
+		o.log.Printf("live: encode picture: %v", err)
+		if forced {
+			o.keyPending = false
+		}
+		return
+	}
+	if forced {
+		// The forced picture came back. If it carried a keyframe,
+		// broadcastEncodedLocked records it; if the encoder ignored the request
+		// the flag is cleared here so the next picture asks again.
+		o.keyPending = false
+	}
+	o.broadcastEncodedLocked(le.cfg, packets)
 }
 
 // invalidateEncoderOpenLocked makes any in-flight encoder open discard its
@@ -525,7 +720,7 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
 	o.encDone = done
 	go func() {
 		defer close(done)
-		enc, cfg, err := openH264Encoder(width, height, format, liveQuality, liveGOP)
+		enc, cfg, err := o.openEncoder(width, height, format, liveQuality, liveGOP)
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		if o.encGen != gen {
@@ -538,35 +733,41 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32) {
 		if err != nil {
 			o.log.Printf("live: %v", err)
 			o.encode = false
+			o.warm = false
 			return
 		}
-		o.enc = enc
+		o.enc = newLiveEncoder(enc, cfg, o.onEncoded)
 		o.picW, o.picH = width, height
-		o.cfg = cfg
 	}()
 }
 
-// waitEncoder blocks until the background encoder open (if any) returns.
-// Tests use it; the frame path never waits.
+// waitEncoder blocks until the background encoder open (if any) returns and
+// the encoder worker (if any) has no picture in flight. Tests use it; the
+// frame path never waits.
 func (o *liveOutput) waitEncoder() {
 	for {
 		o.mu.Lock()
-		if !o.encOpening {
-			o.mu.Unlock()
-			return
-		}
+		opening := o.encOpening
+		le := o.enc
 		done := o.encDone
 		o.mu.Unlock()
-		if done == nil {
-			return
+		if opening {
+			if done == nil {
+				return
+			}
+			<-done
+			continue
 		}
-		<-done
+		if le != nil {
+			le.waitIdle()
+		}
+		return
 	}
 }
 
 // broadcastEncodedLocked turns encoder packets (Annex-B) into FLV video tags.
 // The caller holds o.mu.
-func (o *liveOutput) broadcastEncodedLocked(packets []decode.EncodedPacket) {
+func (o *liveOutput) broadcastEncodedLocked(cfg *record.VideoConfig, packets []decode.EncodedPacket) {
 	for _, p := range packets {
 		sample, key, picture := record.AVCCSample(record.SplitAnnexB(p.Data))
 		if !picture || len(sample) == 0 {
@@ -577,7 +778,11 @@ func (o *liveOutput) broadcastEncodedLocked(packets []decode.EncodedPacket) {
 			ts = o.lastVideoTS
 		}
 		o.lastVideoTS = ts
-		o.broadcastVideoLocked(ts, key || p.Keyframe, sample, o.cfg)
+		if key || p.Keyframe {
+			o.lastKeyTS = ts
+			o.keyPending = false
+		}
+		o.broadcastVideoLocked(ts, key || p.Keyframe, sample, cfg)
 	}
 }
 
@@ -589,6 +794,11 @@ func (o *liveOutput) broadcastEncodedLocked(packets []decode.EncodedPacket) {
 func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte, cfg *record.VideoConfig) {
 	if cfg == nil || len(cfg.AvcC) == 0 {
 		return
+	}
+	if keyframe {
+		// Open the audio track (or turn it off, if its encoder cannot be
+		// opened) before the metadata that announces it is written.
+		o.prepareAudioLocked(ts)
 	}
 	ut := uint32(ts)
 	cfgTag := record.FLVVideoConfigTag(ut, cfg.AvcC)
@@ -623,7 +833,12 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 			sub.avcSent = true
 			sub.avc = cfg.AvcC
 		}
-		o.sendToLocked(sub, videoTag)
+		if o.sendToLocked(sub, videoTag) {
+			o.videoStarted = true
+		}
+	}
+	if o.videoStarted {
+		o.audioTickLocked(ts)
 	}
 }
 
@@ -631,7 +846,7 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, sample []byte
 func (o *liveOutput) metadataLocked(cfg *record.VideoConfig) record.FLVMetadata {
 	meta := record.FLVMetadata{
 		HasVideo:        !o.audioOnly,
-		HasAudio:        o.withAudio,
+		HasAudio:        o.audioTrack,
 		AudioSampleRate: 48000,
 		AudioChannels:   2,
 	}
@@ -639,6 +854,84 @@ func (o *liveOutput) metadataLocked(cfg *record.VideoConfig) record.FLVMetadata 
 		meta.Width, meta.Height = cfg.Width, cfg.Height
 	}
 	return meta
+}
+
+// prepareAudioLocked makes sure the stream's audio track starts at the given
+// picture timestamp: the AAC encoder is opened at that point of the timeline
+// (or the track is turned off when it cannot be opened). The caller holds
+// o.mu.
+func (o *liveOutput) prepareAudioLocked(ts int64) {
+	if o.audioOnly || !o.audioTrack || o.source == "" {
+		return
+	}
+	if o.aac != nil {
+		return
+	}
+	target := ts * (48000 / 1000)
+	if target > o.audioNext {
+		o.audioNext = target
+	}
+	if !o.ensureAACLocked() {
+		return
+	}
+	o.audioStarted = true
+}
+
+// ensureAACLocked opens the AAC encoder when the stream carries an audio track
+// and none is open. A failure turns the audio track off for the rest of the
+// tap instead of retrying on every block. The caller holds o.mu.
+func (o *liveOutput) ensureAACLocked() bool {
+	if !o.audioTrack || o.aacFailed {
+		return false
+	}
+	if o.aac != nil {
+		return true
+	}
+	enc, err := o.newAAC()
+	if err != nil {
+		o.log.Printf("live: AAC encoder: %v", err)
+		o.withAudio = false
+		o.audioTrack = false
+		o.aacFailed = true
+		return false
+	}
+	o.aac = enc
+	o.audioPadding = int64(enc.InitialPadding())
+	o.audioBaseSamples = o.audioNext
+	return true
+}
+
+// audioTickLocked keeps the stream's audio track moving with the picture
+// clock while the source sends no audio (before AirPlay's audio stream
+// starts, or for a video-only source): silence is encoded up to the picture's
+// timestamp. While real audio is arriving (within liveAudioHold) WriteAudio
+// owns the timeline and nothing is injected here, so real samples are never
+// replaced by silence. The caller holds o.mu.
+func (o *liveOutput) audioTickLocked(ts int64) {
+	if o.audioOnly || !o.audioTrack || !o.videoStarted || o.source == "" || len(o.subs) == 0 {
+		return
+	}
+	if !o.lastAudioAt.IsZero() && o.now().Sub(o.lastAudioAt) < liveAudioHold {
+		return
+	}
+	o.prepareAudioLocked(ts)
+	if o.aac == nil {
+		return
+	}
+	target := ts * (48000 / 1000)
+	if target <= o.audioNext {
+		return
+	}
+	if target-o.audioNext > liveAudioMaxGapSamples {
+		// The picture clock jumped far ahead (a stalled source that resumed):
+		// restart the timeline at the picture instead of encoding a burst.
+		o.resetAudioLocked(target)
+		o.prepareAudioLocked(ts)
+		return
+	}
+	if err := o.silenceLocked(target - o.audioNext); err != nil {
+		o.log.Printf("live: AAC encode: %v", err)
+	}
 }
 
 // WriteAudio feeds decoded 48 kHz stereo PCM (interleaved signed 16-bit) to
@@ -652,7 +945,11 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closed || len(o.subs) == 0 || !o.withAudio || o.source == "" {
+	if o.closed {
+		return
+	}
+	o.expireWarmLocked()
+	if len(o.subs) == 0 || !o.withAudio || o.source == "" {
 		return
 	}
 	ts := o.now().Sub(o.base).Milliseconds()
@@ -663,6 +960,7 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 		ts = o.lastAudioTS
 	}
 	o.lastAudioTS = ts
+	o.lastAudioAt = o.now()
 	target := ts * (48000 / 1000)
 	// A pause longer than liveAudioMaxGapSamples restarts the audio timeline
 	// at the current wall clock instead of encoding seconds of silence in one
@@ -671,16 +969,8 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 	if target > o.audioNext+liveAudioMaxGapSamples {
 		o.resetAudioLocked(target)
 	}
-	if o.aac == nil {
-		enc, err := o.newAAC()
-		if err != nil {
-			o.log.Printf("live: AAC encoder: %v", err)
-			o.withAudio = false
-			return
-		}
-		o.aac = enc
-		o.audioPadding = int64(enc.InitialPadding())
-		o.audioBaseSamples = o.audioNext
+	if !o.ensureAACLocked() {
+		return
 	}
 	if !o.audioStarted {
 		o.audioStarted = true
@@ -813,13 +1103,19 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 		o.mu.Unlock()
 		return nil, false
 	}
+	o.expireWarmLocked()
 	if o.subs == nil {
 		o.subs = make(map[*liveSubscriber]struct{})
 	}
 	sub := &liveSubscriber{ch: make(chan []byte, liveSubscriberBuffer)}
 	o.subs[sub] = struct{}{}
 	if len(o.subs) == 1 {
-		o.startTapLocked()
+		if o.base.IsZero() {
+			o.startTapLocked()
+		} else {
+			// Resuming a tap kept warm for its encoder.
+			o.recomputeEncodeLocked()
+		}
 	} else {
 		// A late subscriber on a passthrough AirPlay tap that is already past
 		// its first picture would otherwise wait for the device's next
@@ -827,6 +1123,8 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 		// encoder's IDR starts it at once.
 		o.recomputeEncodeLocked()
 	}
+	o.warm = false
+	o.warmSince = time.Time{}
 	request := o.source == recordSourceAndroid && !o.audioOnly && !o.encode && o.requestKeyframe != nil
 	n := len(o.subs)
 	o.mu.Unlock()
@@ -914,7 +1212,7 @@ func (o *liveOutput) headerFlags() (hasAudio, hasVideo bool) {
 	if o.source == "" {
 		return true, true
 	}
-	return o.withAudio, !o.audioOnly
+	return o.audioTrack, !o.audioOnly
 }
 
 // Close ends every consumer's stream and releases the encoders.
@@ -933,15 +1231,13 @@ func (o *liveOutput) Close() {
 		delete(o.subs, sub)
 		close(sub.ch)
 	}
-	if o.enc != nil {
-		o.enc.Close()
-		o.enc = nil
-	}
+	o.retireEncoderLocked()
 	if o.aac != nil {
 		o.aac.Close()
 		o.aac = nil
 	}
 	o.encode = false
+	o.warm = false
 }
 
 // listenLive binds the live stream's loopback listener. It prefers the

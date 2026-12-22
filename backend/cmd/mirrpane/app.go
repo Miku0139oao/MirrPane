@@ -4853,7 +4853,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 		} else if obsNote != "" {
 			ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
 		}
-		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，每 0.5 秒一個關鍵影格。「網路緩衝」保持預設即可：設為 0 會停用緩衝，反而要等關鍵影格。OBS 開始播放前需先讀取約 40 個畫面（約 0.7 秒）分析串流，屬正常現象。").
+		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，每 0.5 秒一個關鍵影格。").
 			FontSize(12.5).TextColor(colMuted)
 	})
 }

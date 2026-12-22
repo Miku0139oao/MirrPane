@@ -144,7 +144,8 @@ type avFrame struct {
 	Height        int32
 	Samples       int32
 	Format        int32
-	_             [16]byte
+	PictType      int32
+	_             [12]byte
 	PTS           int64
 	_             [36]byte
 	SampleRate    int32
@@ -174,6 +175,8 @@ var _ [112 - unsafe.Offsetof(avFrame{}.Samples)]byte
 var _ [unsafe.Offsetof(avFrame{}.Samples) - 112]byte
 var _ [116 - unsafe.Offsetof(avFrame{}.Format)]byte
 var _ [unsafe.Offsetof(avFrame{}.Format) - 116]byte
+var _ [120 - unsafe.Offsetof(avFrame{}.PictType)]byte
+var _ [unsafe.Offsetof(avFrame{}.PictType) - 120]byte
 var _ [136 - unsafe.Offsetof(avFrame{}.PTS)]byte
 var _ [unsafe.Offsetof(avFrame{}.PTS) - 136]byte
 var _ [180 - unsafe.Offsetof(avFrame{}.SampleRate)]byte
@@ -256,6 +259,7 @@ const pixelFlagHardware = 8
 const pixelNV12 = 23
 const pixelYUV420P = 0
 const packetFlagKey = 1
+const pictureTypeI = 1
 const profileBaseline = 66
 const profileMain = 77
 const profileHigh = 100

@@ -68,6 +68,8 @@ type Decoder struct {
 	pending                []byte
 	encScaler              uintptr // sws context for EncoderFrame's fallback conversion
 	encBuf                 []byte
+	bands                  *bandScalers // per-band contexts for parallel RGBA conversion
+	forceBands             int          // test hook: band count; 0 picks it from the picture size
 
 	health       hwFailureTracker
 	reason       string // why the decoder is in software mode; "" while D3D11VA is configured
@@ -397,12 +399,18 @@ func (d *Decoder) copyImageTo(dst []byte, dstStride int) (DecodeTimings, error) 
 	case "bicubic":
 		flags = scaleBicubic
 	}
+	matrix, full := d.colorConversion()
+	coeff := d.ff.scaleCoefficients(matrix)
+	// Large 1:1 pictures are converted in horizontal bands across goroutines;
+	// a single swscale context is single-threaded and costs about 12 ms at 4K.
+	if d.scaleBands(src, dst, dstStride, flags, matrix, full, coeff) {
+		timings.ConvertNanos = qpcElapsedNanos(convertStart)
+		return timings, nil
+	}
 	d.scaler = d.ff.scaleContext(d.scaler, src.Width, src.Height, src.Format, src.Width, src.Height, pixelRGBA, flags, 0, 0, 0)
 	if d.scaler == 0 {
 		return timings, errors.New("decode: allocate color converter")
 	}
-	matrix, full := d.colorConversion()
-	coeff := d.ff.scaleCoefficients(matrix)
 	if ret := d.ff.scaleColorspace(d.scaler, coeff, full, coeff, 1, 0, 1<<16, 1<<16); ret < 0 {
 		return timings, d.ff.error("set color range", ret)
 	}

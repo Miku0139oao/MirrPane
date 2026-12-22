@@ -149,6 +149,66 @@ func TestH264EncoderRoundTrip(t *testing.T) {
 	}
 }
 
+// TestH264EncoderRequestKeyframe verifies that RequestKeyframe turns the next
+// picture into an IDR without disturbing the following pictures, so a consumer
+// that joins mid-stream can start at once.
+func TestH264EncoderRequestKeyframe(t *testing.T) {
+	if !H264EncoderAvailable() {
+		t.Skip("FFmpeg runtime has no h264_mf encoder")
+	}
+	const width, height = 320, 240
+	// A GOP far beyond the test length leaves only the requested keyframes.
+	enc, err := NewH264Encoder(H264EncoderOptions{Width: width, Height: height, Format: pixelNV12, FrameRate: 60, Quality: 80, GOP: 600})
+	if err != nil {
+		t.Fatalf("NewH264Encoder: %v", err)
+	}
+	defer enc.Close()
+	keyAt := map[int64]bool{}
+	for i := 0; i < 30; i++ {
+		if i == 10 || i == 21 {
+			enc.RequestKeyframe()
+		}
+		pts := int64(i * 16)
+		out, err := enc.Encode(syntheticFrame(pixelNV12, width, height, i*7), pts)
+		if err != nil {
+			t.Fatalf("Encode frame %d: %v", i, err)
+		}
+		for _, p := range out {
+			_, key, picture := record.AVCCSample(record.SplitAnnexB(p.Data))
+			if !picture {
+				t.Fatalf("frame %d: packet has no picture NAL", i)
+			}
+			if key != p.Keyframe {
+				t.Fatalf("frame %d: keyframe flag %v, AVCCSample says %v", i, p.Keyframe, key)
+			}
+			if p.Keyframe {
+				keyAt[p.PTS] = true
+			}
+		}
+	}
+	tail, err := enc.Flush()
+	if err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	for _, p := range tail {
+		if p.Keyframe {
+			keyAt[p.PTS] = true
+		}
+	}
+	if !keyAt[0] {
+		t.Fatal("first picture is not a keyframe")
+	}
+	if !keyAt[160] {
+		t.Fatalf("picture after the first RequestKeyframe is not a keyframe (keyframes at %v)", keyAt)
+	}
+	if !keyAt[21*16] {
+		t.Fatalf("picture after the second RequestKeyframe is not a keyframe (keyframes at %v)", keyAt)
+	}
+	if len(keyAt) != 3 {
+		t.Fatalf("keyframes at %v, want only the first picture and the two requests", keyAt)
+	}
+}
+
 // TestH264EncoderRoundsOddSize verifies that odd source sizes are rounded down
 // to the even size 4:2:0 requires, and that the odd picture still encodes.
 func TestH264EncoderRoundsOddSize(t *testing.T) {
