@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -248,6 +249,7 @@ func apiHandler(
 	am *androidManager,
 	rec *screenRecorder,
 	live *liveOutput,
+	srtOut *srtOutput,
 	cfgDir ...string,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
@@ -256,6 +258,7 @@ func apiHandler(
 		dir = cfgDir[0]
 	}
 	audioDevices := newAudioDeviceAPI(cfg, dir, speaker)
+	srtAPI := newSRTAPI(cfg, dir, srtOut, ipCache.get)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -391,6 +394,13 @@ func apiHandler(
 		if live != nil {
 			body.ObsURL = live.URL()
 			body.ObsClients = live.Clients()
+		}
+		if srtOut != nil {
+			s := srtAPI.snapshot()
+			body.SRTURL = s.URL
+			body.SRTPort = s.Port
+			body.SRTClients = s.Clients
+			body.SRTError = s.Error
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -552,17 +562,25 @@ func apiHandler(
 				MaxFPS     int    `json:"maxFps"`
 				BitRate    int    `json:"bitRate"`
 				KeepActive bool   `json:"keepActive"`
+				// ClipboardSync syncs text between the PC and the device's
+				// clipboard; omitted (older clients) means on.
+				ClipboardSync *bool `json:"clipboardSync"`
 			}
 			if !decodeAPIJSON(w, r, &req) {
 				return
 			}
+			clipboardSync := true
+			if req.ClipboardSync != nil {
+				clipboardSync = *req.ClipboardSync
+			}
 			opt := scrcpy.Options{
-				MaxSize:    req.MaxSize,
-				Audio:      true,
-				MaxFPS:     req.MaxFPS,
-				BitRate:    req.BitRate,
-				KeepActive: req.KeepActive,
-				Logf:       func(format string, args ...any) { log.Printf("android: "+format, args...) },
+				MaxSize:       req.MaxSize,
+				Audio:         true,
+				MaxFPS:        req.MaxFPS,
+				BitRate:       req.BitRate,
+				KeepActive:    req.KeepActive,
+				ClipboardSync: clipboardSync,
+				Logf:          func(format string, args ...any) { log.Printf("android: "+format, args...) },
 			}
 			if err := am.Connect(req.Serial, opt); err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)
@@ -623,6 +641,45 @@ func apiHandler(
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
+		})
+
+		// Files dropped on the Android window: copy each into the phone's
+		// Download folder over adb and ask the media scanner to index it. The
+		// answer lists what succeeded and what failed per file.
+		mux.HandleFunc("/api/android/push", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			var req struct {
+				Paths []string `json:"paths"`
+			}
+			dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAndroidPushBody))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&req); err != nil {
+				http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if len(req.Paths) == 0 {
+				http.Error(w, "missing 'paths'", http.StatusBadRequest)
+				return
+			}
+			if len(req.Paths) > maxAndroidPushFiles {
+				http.Error(w, fmt.Sprintf("一次最多傳送 %d 個檔案", maxAndroidPushFiles), http.StatusBadRequest)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), androidPushTimeout)
+			defer cancel()
+			res, err := am.PushFiles(ctx, req.Paths)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(struct {
+				OK bool `json:"ok"`
+				androidPushResult
+			}{OK: true, androidPushResult: res})
 		})
 	}
 
@@ -717,6 +774,7 @@ func apiHandler(
 
 	mux.HandleFunc("/api/audio/devices", audioDevices.handleList)
 	mux.HandleFunc("/api/audio/device", audioDevices.handleSet)
+	mux.HandleFunc("/api/srt", srtAPI.handleSet)
 
 	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

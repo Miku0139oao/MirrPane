@@ -156,15 +156,19 @@ const (
 	liveQuality = 90
 	// liveKeyframeIntervalMs is the longest time between keyframes of the
 	// re-encoded live stream, in milliseconds of wall-clock time. It is time
-	// based rather than frame based so the interval stays half a second when
-	// the sender runs at a lower frame rate (4K landscape mirroring runs at
-	// about 34 fps, where a 30-frame GOP lasted almost a second). A consumer
-	// that does not buffer the frames FFmpeg reads while probing the stream
-	// (OBS's Media Source with network buffering 0 sets AVFMT_FLAG_NOBUFFER)
-	// starts at the first keyframe after the probe, so a short interval bounds
-	// the wait for the first picture; a consumer that joins also gets an
-	// immediate IDR.
+	// based rather than frame based so the interval stays short when the sender
+	// runs at a lower frame rate (4K landscape mirroring runs at about 34 fps).
 	liveKeyframeIntervalMs = 500
+	// liveKeyframeBurstMs is how long after a consumer connects every picture
+	// is forced to be a keyframe. A consumer that does not buffer the frames
+	// FFmpeg reads while probing the stream (OBS's Media Source with network
+	// buffering 0 sets AVFMT_FLAG_NOBUFFER) discards the IDR forced at connect
+	// and starts at the first keyframe after the probe, which can be a few
+	// frames later. Sending an IDR for every picture during the burst means one
+	// arrives within a frame of the probe finishing (near-zero wait to the first
+	// picture) instead of at the next periodic keyframe, while the steady-state
+	// cadence stays at liveKeyframeIntervalMs so bitrate does not grow.
+	liveKeyframeBurstMs = 500
 	// liveGOP is the encoder's own keyframe distance in frames, a backstop for
 	// the wall-clock interval above: two seconds at the encoder's 60 fps.
 	liveGOP = 120
@@ -202,6 +206,9 @@ type liveSubscriber struct {
 	avc      []byte // avcC carried by the subscriber's last sequence header
 	aacSent  bool   // AAC sequence header sent for aac
 	aac      []byte // AudioSpecificConfig carried by the last sequence header
+	// joinTS is the tap's millisecond timeline when the consumer connected;
+	// pictures within liveKeyframeBurstMs of it are forced to be keyframes.
+	joinTS int64
 }
 
 func newLiveOutput(logger *log.Logger) *liveOutput {
@@ -656,7 +663,7 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	// picture into an IDR.
 	forceKey := false
 	if !o.keyPending {
-		if ts-o.lastKeyTS >= liveKeyframeIntervalMs {
+		if ts-o.lastKeyTS >= liveKeyframeIntervalMs || o.subscriberInBurstLocked(ts) {
 			forceKey = true
 		} else {
 			for sub := range o.subs {
@@ -671,6 +678,17 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 		o.keyPending = true
 	}
 	o.enc.submit(frame, ts, forceKey)
+}
+
+// subscriberInBurstLocked reports whether a consumer connected less than
+// liveKeyframeBurstMs ago on the tap's timeline. The caller holds o.mu.
+func (o *liveOutput) subscriberInBurstLocked(ts int64) bool {
+	for sub := range o.subs {
+		if ts-sub.joinTS < liveKeyframeBurstMs {
+			return true
+		}
+	}
+	return false
 }
 
 // onEncoded receives the encoder worker's output. Packets from an encoder
@@ -1125,6 +1143,11 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 	}
 	o.warm = false
 	o.warmSince = time.Time{}
+	if !o.base.IsZero() {
+		if ts := o.now().Sub(o.base).Milliseconds(); ts > 0 {
+			sub.joinTS = ts
+		}
+	}
 	request := o.source == recordSourceAndroid && !o.audioOnly && !o.encode && o.requestKeyframe != nil
 	n := len(o.subs)
 	o.mu.Unlock()

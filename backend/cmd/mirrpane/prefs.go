@@ -34,6 +34,9 @@ type UIPrefs struct {
 	// AndroidKeepAwake asks the scrcpy server to keep the phone awake while
 	// an Android session runs (keep_active); on by default.
 	AndroidKeepAwake bool `json:"androidKeepAwake"`
+	// AndroidClipboardSync syncs text between the PC clipboard and the
+	// Android device's clipboard while mirroring; on by default.
+	AndroidClipboardSync bool `json:"androidClipboardSync"`
 	// RecordDir is the folder chosen for recordings; empty uses the default
 	// recordings folder beside the program.
 	RecordDir string `json:"recordDir"`
@@ -71,23 +74,24 @@ var (
 // DefaultUIPrefs returns the canonical default frontend preferences.
 func DefaultUIPrefs() UIPrefs {
 	return UIPrefs{
-		Appearance:         "system",
-		FilterQuality:      "medium",
-		Brightness:         0.0,
-		Contrast:           1.0,
-		Saturation:         1.0,
-		FlipHorizontal:     false,
-		FillViewport:       false,
-		ShowHud:            false,
-		HudCorner:          "bottomLeft",
-		BarHideSeconds:     2,
-		Muted:              false,
-		Volume:             1.0,
-		CheckUpdates:       true,
-		AndroidKeepAwake:   true,
-		RecordFormat:       "mp4",
-		RecordQuality:      "high",
-		AutoResizeOnRotate: true,
+		Appearance:           "system",
+		FilterQuality:        "medium",
+		Brightness:           0.0,
+		Contrast:             1.0,
+		Saturation:           1.0,
+		FlipHorizontal:       false,
+		FillViewport:         false,
+		ShowHud:              false,
+		HudCorner:            "bottomLeft",
+		BarHideSeconds:       2,
+		Muted:                false,
+		Volume:               1.0,
+		CheckUpdates:         true,
+		AndroidKeepAwake:     true,
+		AndroidClipboardSync: true,
+		RecordFormat:         "mp4",
+		RecordQuality:        "high",
+		AutoResizeOnRotate:   true,
 	}
 }
 
@@ -223,6 +227,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["androidKeepAwake"].(bool); ok {
 		p.AndroidKeepAwake = v
+	}
+	if v, ok := raw["androidClipboardSync"].(bool); ok {
+		p.AndroidClipboardSync = v
 	}
 	if v, ok := raw["recordDir"].(string); ok {
 		p.RecordDir = v

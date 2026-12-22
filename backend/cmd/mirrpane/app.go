@@ -1366,11 +1366,57 @@ func (a *mirrpaneApp) connectAndroid(serial string) {
 	}
 	a.androidErr = ""
 	keepActive := a.prefs.AndroidKeepAwake
+	clipboardSync := a.prefs.AndroidClipboardSync
 	go func() {
-		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0, keepActive); err != nil {
+		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0, keepActive, clipboardSync); err != nil {
 			a.toastAsync("連接 Android 失敗：" + err.Error())
 		}
 	}()
+}
+
+// handleAndroidDroppedFiles sends files dropped on the live Android window to
+// the phone's Download folder through the receiver.
+func (a *mirrpaneApp) handleAndroidDroppedFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	if a.demo {
+		a.pendingToast = "預覽模式無法傳送檔案到手機"
+		return
+	}
+	go func() {
+		res, err := a.sidecar.AndroidPushFiles(paths)
+		if err != nil {
+			a.toastAsync("傳送檔案失敗：" + err.Error())
+			return
+		}
+		a.toastAsync(androidPushToast(res))
+	}()
+}
+
+// androidPushToast summarizes a file drop transfer for the toast.
+func androidPushToast(res AndroidPushResult) string {
+	n := len(res.Pushed)
+	switch {
+	case n == 0 && len(res.Failed) == 0:
+		return "沒有可傳送的檔案"
+	case len(res.Failed) == 0:
+		return "已傳送到手機的 Download 資料夾：" + androidFileList(res.Pushed)
+	case n == 0:
+		f := res.Failed[0]
+		return fmt.Sprintf("傳送檔案失敗：%s（%s）", filepath.Base(f.Path), f.Error)
+	default:
+		f := res.Failed[0]
+		return fmt.Sprintf("已傳送 %d 個檔案到手機；%d 個失敗（%s：%s）", n, len(res.Failed), filepath.Base(f.Path), f.Error)
+	}
+}
+
+// androidFileList names up to three files, then counts the rest.
+func androidFileList(names []string) string {
+	if len(names) <= 3 {
+		return strings.Join(names, "、")
+	}
+	return strings.Join(names[:3], "、") + fmt.Sprintf(" 等 %d 個檔案", len(names))
 }
 
 func (a *mirrpaneApp) disconnectAndroid() {
@@ -2719,6 +2765,17 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 	// to the innermost handler before any child control, so a handler here
 	// would take the presses meant for the toolbar drawn over the picture.
 	android := a.androidLive()
+	// Files dropped on the live Android picture go to the phone's Download
+	// folder. Only the unobstructed Android screen takes drops; AirPlay
+	// screens and open panels leave them alone.
+	dropReady := android && !interrupted && !a.showSettings && !a.showLogs && !a.showAndroid && !a.displayMenuOpen && !a.moreMenuOpen
+	dropOver := false
+	if dropReady {
+		if paths := box.DroppedFiles(); len(paths) > 0 {
+			a.handleAndroidDroppedFiles(paths)
+		}
+		dropOver = box.FileDragOver()
+	}
 	handleInput := func(ev ui.InputEvent) bool {
 		switch ev.Kind {
 		case ui.InputPointerMove, ui.InputPointerDown:
@@ -2868,6 +2925,21 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 									FontSize(12.5).TextColor(colMuted)
 							}
 						})
+				})
+		}
+
+		// Drop hint: while files dragged from Explorer hover over the Android
+		// picture, say where they will go.
+		if dropOver {
+			ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().IgnoreInput(true).ZIndex(65).
+				Children(func() {
+					ui.Column(c).Width(360).Padding(22, 24).Gap(10).Radius(radiusCard).
+						Background(colOverlayBg).Border(1, colModalBorder).
+						Shadow(0, 18, 44, 0, colShadow).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, icons.folder).Width(26).Height(26).TextColor(colAccentText)
+						ui.Text(c, "放開即可傳送到手機").Font(fontDisplay).FontSize(17).Bold().TextColor(colInk)
+						ui.Text(c, "檔案會存到手機的 Download 資料夾").FontSize(12.5).TextColor(colMuted)
+					})
 				})
 		}
 
@@ -4551,6 +4623,13 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 			next.AndroidKeepAwake = keepAwake
 			a.savePrefs(next)
 		}
+		clipSync := a.prefs.AndroidClipboardSync
+		if switchRow(c, "set-clip-sync", "同步剪貼簿（電腦 ↔ 手機）",
+			"鏡像期間自動同步兩邊的文字剪貼簿；變更於下一次 Android 連線生效", &clipSync) {
+			next := a.prefs
+			next.AndroidClipboardSync = clipSync
+			a.savePrefs(next)
+		}
 	})
 
 	settingsCard(c, func() {
@@ -4814,6 +4893,7 @@ func (a *mirrpaneApp) resetPicturePrefs() {
 	next.Muted, next.Volume = a.prefs.Muted, a.prefs.Volume
 	next.CheckUpdates, next.SkippedUpdate = a.prefs.CheckUpdates, a.prefs.SkippedUpdate
 	next.AndroidKeepAwake = a.prefs.AndroidKeepAwake
+	next.AndroidClipboardSync = a.prefs.AndroidClipboardSync
 	a.savePrefs(next)
 	a.setAppearanceSource(next.Appearance)
 	a.pendingToast = "已重設畫面偏好"
@@ -4908,6 +4988,37 @@ func (a *mirrpaneApp) selectAudioDevice(name string) {
 				a.pendingToast = "音訊輸出：" + list.Selected
 			}
 		})
+	}()
+}
+
+// setSRT turns the receiver's LAN SRT output on or off and reports the
+// result on the toast; the settings card follows the polled state.
+func (a *mirrpaneApp) setSRT(enabled bool) {
+	if a.demo {
+		a.toastAsync("預覽模式無法啟用 SRT 輸出")
+		return
+	}
+	if a.closed.Load() {
+		return
+	}
+	go func() {
+		st, err := a.sidecar.SetSRT(enabled)
+		if err != nil {
+			a.toastAsync("SRT 輸出設定失敗：" + err.Error())
+			return
+		}
+		switch {
+		case st.Error != "":
+			a.toastAsync("SRT 輸出啟動失敗：" + st.Error)
+		case st.Enabled:
+			url := st.URL
+			if url == "" {
+				url = fmt.Sprintf("srt://<本機 IP>:%d", st.Port)
+			}
+			a.toastAsync("SRT 輸出已啟用：" + url)
+		default:
+			a.toastAsync("SRT 輸出已停用")
+		}
 	}()
 }
 
@@ -5137,7 +5248,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 		} else if obsNote != "" {
 			ui.Text(c, obsNote).FontSize(12.5).TextColor(colMuted)
 		}
-		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，每 0.5 秒一個關鍵影格。").
+		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，OBS 連上後 0.5 秒內每張畫面都是關鍵影格（分析完立刻能起播），之後每 0.5 秒一個關鍵影格。").
 			FontSize(12.5).TextColor(colMuted)
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 			label := "開啟純畫面視窗"
@@ -5149,6 +5260,65 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 			ui.Text(c, "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。").
 				FontSize(12).TextColor(colFaint).Grow(1)
 		})
+	})
+
+	settingsCard(c, func() {
+		var srtURL, srtErr string
+		var srtPort, srtClients int
+		mirroring := a.snap.Phase == PhaseLive
+		if st := a.snap.State; st != nil {
+			srtURL, srtPort, srtClients, srtErr = st.SRTURL, st.SRTPort, st.SRTClients, st.SRTError
+			mirroring = mirroring || st.Status == "live"
+		}
+		srtOn := srtPort > 0
+		srtStatus, srtDot, srtCol := "SRT 輸出未啟用", colFaint, colMuted
+		switch {
+		case a.snap.State == nil && a.snap.Phase == PhaseBooting:
+			srtStatus = "接收器啟動中…"
+		case a.snap.State == nil:
+			srtStatus = "接收器未啟動"
+		case srtOn && srtClients > 0 && mirroring:
+			srtDot, srtCol = colOK, colOK
+			if srtClients == 1 {
+				srtStatus = "SRT 已連線"
+			} else {
+				srtStatus = fmt.Sprintf("SRT 已連線（%d）", srtClients)
+			}
+		case srtOn && srtClients > 0:
+			srtDot, srtCol = colWarn, colMuted
+			srtStatus = "SRT 已連線・等待鏡像"
+		case srtOn:
+			srtStatus = "等待 SRT 連線"
+		case srtErr != "":
+			srtDot, srtCol = colWarn, colWarn
+			srtStatus = "SRT 輸出啟動失敗"
+		}
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			sectionLabel(c, "SRT 輸出")
+			ui.Spacer(c)
+			statusDot(c, srtDot, 6)
+			ui.Text(c, srtStatus).FontSize(12.5).TextColor(srtCol).SingleLine()
+		})
+		want := srtOn
+		if switchRow(c, "set-srt", "啟用 SRT 輸出（實驗性）",
+			"以 MPEG-TS 透過 SRT 監聽（UDP 47822），OBS、VLC 等播放器可用 srt:// 網址連線。監聽所有網路介面且未加密，請只在可信任的區域網路開啟。", &want) {
+			a.setSRT(want)
+		}
+		if srtURL != "" {
+			well(c).Row().FillWidth().Padding(4, 6, 4, 8).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Text(c, srtURL).Font(fontMono).FontSize(13).TextColor(colInk).
+					FontFeatures("tnum").Grow(1).SingleLine().TruncateMiddle().Selectable().Tooltip(srtURL)
+				softButton(c, "srt-copy-url", icons.copy, "複製網址", false, func() {
+					c.WriteClipboard(srtURL)
+					c.Toast("已複製 " + srtURL)
+				})
+			})
+		} else if srtErr != "" {
+			ui.Text(c, "SRT 輸出錯誤："+srtErr).FontSize(12.5).TextColor(colWarn)
+		}
+		if a.demo {
+			ui.Text(c, "預覽模式不連接接收器，無法啟用 SRT 輸出。").FontSize(12).TextColor(colFaint)
+		}
 	})
 }
 

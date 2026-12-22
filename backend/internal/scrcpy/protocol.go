@@ -151,7 +151,11 @@ func readVideoPacket(r io.Reader, onSession func(width, height int)) (VideoPacke
 	}
 }
 
-func drainDeviceMessages(r io.Reader) error {
+// drainDeviceMessages reads the device→client control channel until it
+// closes. Clipboard messages carry the device's new clipboard text and are
+// passed to onClipboard when it is set; a zero-length clipboard message (a
+// non-text clip, or the clipboard cleared) is consumed without a callback.
+func drainDeviceMessages(r io.Reader, onClipboard func(string)) error {
 	var typeBuf [1]byte
 	for {
 		if _, err := io.ReadFull(r, typeBuf[:]); err != nil {
@@ -171,10 +175,15 @@ func drainDeviceMessages(r io.Reader) error {
 			if n > deviceMsgClipboardMaxLen {
 				return fmt.Errorf("scrcpy: clipboard message too large (%d bytes)", n)
 			}
-			if n > 0 {
-				if _, err := io.CopyN(io.Discard, r, int64(n)); err != nil {
-					return err
-				}
+			if n == 0 {
+				continue
+			}
+			text := make([]byte, n)
+			if _, err := io.ReadFull(r, text); err != nil {
+				return err
+			}
+			if onClipboard != nil {
+				onClipboard(string(text))
 			}
 
 		case deviceMsgTypeAckClipboard:

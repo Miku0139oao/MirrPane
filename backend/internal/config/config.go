@@ -59,6 +59,10 @@ type Config struct {
 	// Off by default: a sender that completes pair-verify is trusted on first
 	// use, so a phone can connect without a trip to the PC.
 	RequireApproval bool `json:"requireApproval,omitempty"`
+
+	// SRTPort is the UDP port the SRT output listens on; 0 keeps the SRT
+	// output off.
+	SRTPort int `json:"srtPort,omitempty"`
 }
 
 // Load reads the config from dir, creating it on first run. The defaults are
@@ -182,6 +186,9 @@ func (c *Config) fill(defaultName string) error {
 	c.AudioDevice = strings.TrimSpace(c.AudioDevice)
 	if len(c.AudioDevice) > maxAudioDeviceBytes || !utf8.ValidString(c.AudioDevice) || strings.ContainsRune(c.AudioDevice, 0) {
 		c.AudioDevice = ""
+	}
+	if c.SRTPort < 0 || c.SRTPort > 65535 {
+		c.SRTPort = 0
 	}
 	return nil
 }

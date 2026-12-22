@@ -122,6 +122,14 @@ type ReceiverState struct {
 	ObsURL     string `json:"obsUrl"`
 	ObsClients int    `json:"obsClients"`
 
+	// SRTURL is the srt:// URL of the LAN SRT output, SRTPort its bound UDP
+	// port (0 while the output is off), SRTClients how many callers are
+	// connected and SRTError why it failed to start.
+	SRTURL     string `json:"srtUrl"`
+	SRTPort    int    `json:"srtPort"`
+	SRTClients int    `json:"srtClients"`
+	SRTError   string `json:"srtError"`
+
 	// NowPlaying is the track an audio sender announced. The picture itself is
 	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
 	NowPlaying *NowPlayingState `json:"nowPlaying,omitempty"`
@@ -931,14 +939,38 @@ func (s *Sidecar) AndroidDevices() ([]AndroidDevice, error) {
 
 // AndroidConnect starts a scrcpy session; the UI follows its phase through
 // the polled receiver state. keepActive asks the server to keep the device
-// awake for the session (the user's 連線期間保持手機清醒 setting).
-func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int, keepActive bool) error {
+// awake for the session (the user's 連線期間保持手機清醒 setting);
+// clipboardSync turns on two-way clipboard sync for the session.
+func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int, keepActive, clipboardSync bool) error {
 	err := s.requestJSON(http.MethodPost, "/api/android/connect", map[string]any{
 		"serial": serial, "maxSize": maxSize, "maxFps": maxFPS, "bitRate": bitRate,
-		"keepActive": keepActive,
+		"keepActive": keepActive, "clipboardSync": clipboardSync,
 	}, nil, 6*time.Second)
 	s.triggerPoll()
 	return err
+}
+
+// AndroidPushResult reports what a drag-and-drop transfer sent to the phone:
+// the file names copied into its Download folder and the files that failed.
+type AndroidPushResult struct {
+	Pushed []string             `json:"pushed"`
+	Failed []AndroidPushFailure `json:"failed"`
+}
+
+// AndroidPushFailure is one file a transfer could not deliver.
+type AndroidPushFailure struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+// AndroidPushFiles copies files dropped on the Android window to the phone's
+// Download folder. The receiver answers once every file has been tried, which
+// can take a while for large files, so the timeout is generous.
+func (s *Sidecar) AndroidPushFiles(paths []string) (AndroidPushResult, error) {
+	var res AndroidPushResult
+	err := s.requestJSON(http.MethodPost, "/api/android/push", map[string]any{"paths": paths}, &res, 10*time.Minute)
+	s.triggerPoll()
+	return res, err
 }
 
 // AndroidPair performs wireless-debugging pairing with the device's code and
@@ -1046,6 +1078,27 @@ func (s *Sidecar) AudioDevices() (AudioDeviceList, error) {
 func (s *Sidecar) SetAudioDevice(name string) (AudioDeviceList, error) {
 	var resp AudioDeviceList
 	if err := s.postJSON("/api/audio/device", map[string]string{"name": name}, &resp); err != nil {
+		return resp, err
+	}
+	s.triggerPoll()
+	return resp, nil
+}
+
+// SRTState is the receiver's SRT output state as POST /api/srt reports it.
+type SRTState struct {
+	Enabled bool   `json:"enabled"`
+	Port    int    `json:"port"`
+	URL     string `json:"url"`
+	Clients int    `json:"clients"`
+	Error   string `json:"error"`
+}
+
+// SetSRT turns the LAN SRT output on or off. The receiver starts or stops
+// the listener, saves the choice to config.json and answers with the bound
+// port and URL.
+func (s *Sidecar) SetSRT(enabled bool) (SRTState, error) {
+	var resp SRTState
+	if err := s.requestJSON(http.MethodPost, "/api/srt", map[string]any{"enabled": enabled}, &resp, 10*time.Second); err != nil {
 		return resp, err
 	}
 	s.triggerPoll()

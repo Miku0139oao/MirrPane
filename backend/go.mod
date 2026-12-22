@@ -4,6 +4,7 @@ module github.com/Miku0139oao/MirrPane/backend
 go 1.27.3
 
 require (
+	github.com/datarhei/gosrt v0.13.0
 	github.com/ebitengine/purego v0.11.3
 	github.com/egoist/mygo v0.11.1
 	github.com/google/uuid v1.6.0
@@ -13,6 +14,7 @@ require (
 )
 
 require (
+	github.com/benburkert/openpgp v0.0.0-20160410205803-c2471f86866c // indirect
 	github.com/cenkalti/backoff v2.2.1+incompatible // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
 	github.com/miekg/dns v1.1.41 // indirect

@@ -192,7 +192,7 @@ func TestAudioDeviceSwitchKeptWhenSaveFails(t *testing.T) {
 func TestAPIStateReportsAudioDevice(t *testing.T) {
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60, AudioDevice: "Headphones"}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, t.TempDir())
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, t.TempDir())
 	query := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 		req.Host = "127.0.0.1:54321"
@@ -231,7 +231,7 @@ func TestAudioDeviceEndpointsThroughAPIHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, dir)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, dir)
 
 	request := func(method, path, body, remote string) *httptest.ResponseRecorder {
 		var r *http.Request

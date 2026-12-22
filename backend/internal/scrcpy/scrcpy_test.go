@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/adb"
 )
@@ -1182,5 +1183,120 @@ func TestSessionDisplayPowerTimeoutPoisonsControl(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("ReadVideo stayed blocked after the control channel broke")
+	}
+}
+
+func TestSetClipboardWireFormat(t *testing.T) {
+	var buf bytes.Buffer
+	ctrl := newController(&buf)
+	if err := ctrl.SetClipboard("hello", true); err != nil {
+		t.Fatalf("SetClipboard: %v", err)
+	}
+	want := []byte{
+		9,
+		0, 0, 0, 0, 0, 0, 0, 1, // sequence 1, big-endian
+		1,          // paste
+		0, 0, 0, 5, // length
+		'h', 'e', 'l', 'l', 'o',
+	}
+	if got := buf.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("SetClipboard bytes = %v, want %v", got, want)
+	}
+
+	buf.Reset()
+	if err := ctrl.SetClipboard("hi", false); err != nil {
+		t.Fatalf("SetClipboard: %v", err)
+	}
+	want = []byte{9, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 'h', 'i'}
+	if got := buf.Bytes(); !bytes.Equal(got, want) {
+		t.Fatalf("second SetClipboard bytes = %v, want %v", got, want)
+	}
+
+	// Empty text sends nothing and does not consume a sequence number.
+	buf.Reset()
+	if err := ctrl.SetClipboard("", false); err != nil {
+		t.Fatalf("empty SetClipboard: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("empty clipboard wrote %d bytes, want none", buf.Len())
+	}
+
+	// Oversized text is truncated at a UTF-8 boundary to the protocol limit.
+	buf.Reset()
+	long := strings.Repeat("a", clipboardTextMaxLength-1) + "é" + "tail"
+	if err := ctrl.SetClipboard(long, false); err != nil {
+		t.Fatalf("long SetClipboard: %v", err)
+	}
+	got := buf.Bytes()
+	if len(got) != 14+clipboardTextMaxLength-1 {
+		t.Fatalf("long SetClipboard length = %d, want %d", len(got), 14+clipboardTextMaxLength-1)
+	}
+	n := int(binary.BigEndian.Uint32(got[10:14]))
+	if n != clipboardTextMaxLength-1 {
+		t.Fatalf("declared length = %d, want %d", n, clipboardTextMaxLength-1)
+	}
+	text := got[14:]
+	if !utf8.Valid(text) || strings.HasSuffix(string(text), "\xc3") {
+		t.Fatal("truncated clipboard text is not valid UTF-8")
+	}
+}
+
+func TestScanFileWireFormat(t *testing.T) {
+	msg := encodeScanFile("/sdcard/Download/a.jpg")
+	want := append([]byte{22, 0, 0, 0, 22}, []byte("/sdcard/Download/a.jpg")...)
+	if !bytes.Equal(msg, want) {
+		t.Fatalf("encodeScanFile = %v, want %v", msg, want)
+	}
+	if encodeScanFile("") != nil {
+		t.Fatal("empty path must not produce a message")
+	}
+	long := strings.Repeat("p", scanFilePathMaxLength+50)
+	msg = encodeScanFile(long)
+	if len(msg) != 1+4+scanFilePathMaxLength {
+		t.Fatalf("long path message length = %d, want %d", len(msg), 1+4+scanFilePathMaxLength)
+	}
+	if n := binary.BigEndian.Uint32(msg[1:5]); n != scanFilePathMaxLength {
+		t.Fatalf("long path declared length = %d, want %d", n, scanFilePathMaxLength)
+	}
+}
+
+func TestDrainDeviceMessagesDeliversClipboard(t *testing.T) {
+	var wire bytes.Buffer
+	writeClip := func(text string) {
+		wire.WriteByte(0)
+		_ = binary.Write(&wire, binary.BigEndian, uint32(len(text)))
+		wire.WriteString(text)
+	}
+	writeClip("hello")
+	// A zero-length clipboard message (non-text clip) is consumed silently.
+	wire.Write([]byte{0, 0, 0, 0, 0})
+	writeClip("世界")
+	// Ack and uhid output still drain.
+	wire.Write([]byte{1, 0, 0, 0, 0, 0, 0, 0, 7})
+	wire.Write([]byte{2, 0, 1, 0, 2, 9, 9})
+
+	var got []string
+	if err := drainDeviceMessages(bytes.NewReader(wire.Bytes()), func(text string) {
+		got = append(got, text)
+	}); err != nil {
+		t.Fatalf("drainDeviceMessages: %v", err)
+	}
+	if len(got) != 2 || got[0] != "hello" || got[1] != "世界" {
+		t.Fatalf("clipboard callbacks = %q, want [hello 世界]", got)
+	}
+	// A nil callback still drains without panicking.
+	if err := drainDeviceMessages(bytes.NewReader(wire.Bytes()), nil); err != nil {
+		t.Fatalf("drainDeviceMessages(nil): %v", err)
+	}
+}
+
+func TestServerArgsClipboardAutosync(t *testing.T) {
+	args := strings.Join(buildServerArgs(Options{}, "ab12cd34", "info"), " ")
+	if !strings.Contains(args, "clipboard_autosync=false") {
+		t.Fatalf("clipboard_autosync not explicitly off: %s", args)
+	}
+	args = strings.Join(buildServerArgs(Options{ClipboardSync: true}, "ab12cd34", "info"), " ")
+	if !strings.Contains(args, "clipboard_autosync=true") {
+		t.Fatalf("clipboard_autosync not requested: %s", args)
 	}
 }

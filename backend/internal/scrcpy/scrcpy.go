@@ -48,8 +48,16 @@ type Options struct {
 	// KeepActive asks the server to signal user activity periodically so the
 	// device does not fall asleep from its screen timeout while mirroring.
 	KeepActive bool
-	LogLevel   string // "" = info
-	Logf       func(string, ...any)
+	// ClipboardSync enables the device→PC clipboard stream: the server runs
+	// its clipboard listener (clipboard_autosync) and reports every new device
+	// clipboard text to OnClipboard. PC→device text is sent with
+	// Controller.SetClipboard.
+	ClipboardSync bool
+	// OnClipboard receives the device's clipboard text from the control
+	// reader goroutine. Nil drops the text; empty texts are never reported.
+	OnClipboard func(text string)
+	LogLevel    string // "" = info
+	Logf        func(string, ...any)
 }
 
 // VideoPacket represents one H.264 Annex-B packet emitted by the scrcpy server.
@@ -107,6 +115,8 @@ type Session struct {
 	procErr    error
 
 	drainDone chan struct{}
+	// onClipboard receives device clipboard texts from the control reader.
+	onClipboard func(string)
 
 	// displayMu serialises panel-power changes with Close, so a toggle that
 	// races the teardown cannot leave the phone dark after the session ends.
@@ -290,6 +300,7 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 		procCancel:  procCancel,
 		procDone:    procDone,
 		drainDone:   make(chan struct{}),
+		onClipboard: opt.OnClipboard,
 	}
 	sess.controller.onBroken = sess.abort
 
@@ -321,7 +332,7 @@ func NewSessionWithConns(videoConn, controlConn net.Conn, info Info) *Session {
 
 func (s *Session) drainControl(logf func(string, ...any)) {
 	defer close(s.drainDone)
-	if err := drainDeviceMessages(s.controlConn); err != nil && !s.closed.Load() {
+	if err := drainDeviceMessages(s.controlConn, s.onClipboard); err != nil && !s.closed.Load() {
 		if logf != nil {
 			logf("scrcpy: control reader stopped: %v", err)
 		}
@@ -666,6 +677,9 @@ func buildServerArgs(opt Options, scidHex, logLevel string) []string {
 		"audio=" + strconv.FormatBool(opt.Audio),
 		"control=true",
 		"tunnel_forward=true",
+		// Always explicit: the server defaults to no clipboard listener, and
+		// an old default must not leak device clipboard text to the PC.
+		"clipboard_autosync=" + strconv.FormatBool(opt.ClipboardSync),
 	}
 	if opt.KeepActive {
 		// Signal user activity every few seconds so the phone does not fall

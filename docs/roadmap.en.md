@@ -38,7 +38,7 @@ These features were added in 0.10.6; see the [v0.10.6 release notes](https://git
 
 ## Under evaluation / not planned
 
-Large wishlist items that are **not supported** today, with the concrete reason and any workaround:
+These are the large wishlist items and where each stands (what is supported, the concrete reason for the rest, and any workaround):
 
 | Request | Status | Why, and what you can do instead |
 | :--- | :--- | :--- |
@@ -47,8 +47,8 @@ Large wishlist items that are **not supported** today, with the concrete reason 
 | Miracast / Google Cast | Not planned | Different protocol stacks (Wi-Fi Direct, the Cast protocols) that share almost nothing with the AirPlay implementation; only AirPlay and Android ADB are supported. |
 | HEVC / HDR / high refresh rates (e.g. 120 Hz) | Under evaluation, not implemented | The whole chain (capability advertisement, decoding, colour conversion, recording and OBS muxing) is built around H.264 8-bit SDR at an advertised maximum of 60 fps; supporting more needs end-to-end negotiation and packaging work, not a local change. |
 | Two-way audio / microphone | Not planned | AirPlay microphone input is not implemented, and there is no Windows microphone capture or return path; Android microphone forwarding is not implemented either. |
-| Cross-device clipboard and drag-and-drop | Partly feasible, not planned | Android could be extended through scrcpy's existing mechanisms (technically feasible); iOS has no system-level path without a companion app on the phone, which conflicts with the “no app on your phone” product direction. |
-| OBS SRT / NDI output | Not planned | Only local HTTP-FLV (loopback `127.0.0.1`) is provided; SRT needs extra libraries and NDI needs a licensed SDK. You can relay the local stream through OBS or another tool in the meantime. |
+| Cross-device clipboard and drag-and-drop | Android supported; iOS not planned | During Android mirroring, text is synced both ways between the PC and phone clipboards, and files dropped on the mirroring window are copied straight into the phone's `Download` folder (see [User Guide 4.5](guide.en.md#45-operating-android-with-mouse-and-keyboard)). iOS has no system-level path without a companion app on the phone, which conflicts with the “no app on your phone” product direction. |
+| OBS SRT / NDI output | SRT output supported (experimental); NDI not planned | Settings → Recording & OBS → SRT output starts an SRT listener (UDP 47822) that remuxes the live output to MPEG-TS (H.264 + AAC) for VLC, ffmpeg or mpv to connect to as `srt://<IP>:47822`; it listens on all interfaces without encryption, so enable it only on a trusted LAN (see [User Guide 5.5](guide.en.md#55-obs-output-native-quality)). NDI needs a licensed SDK and runtime and is not planned. |
 | Built-in virtual camera | Not planned | A Windows virtual camera requires registering a Media Foundation Virtual Camera and implementing its COM interfaces, with high install and signing cost; see the workaround below. |
 
 **OBS Virtual Camera workaround**: add a Media Source in OBS pointing at the MirrPane live output (Network Buffering 0, FFmpeg Options `fpsprobesize=0`), then press **Start Virtual Camera** in OBS so other apps can use the MirrPane picture as a camera. Step-by-step instructions are in [User Guide 5.5](guide.en.md#55-obs-output-native-quality).
