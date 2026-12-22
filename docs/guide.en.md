@@ -276,8 +276,9 @@ Six sections in the sidebar (General, Graphics & decoding, Picture, Audio, Recor
 
 ### 5.5 OBS output (native quality)
 
-Capturing MirrPane with OBS's Window Capture or Display Capture gives OBS a scaled, re-encoded picture (possibly with the toolbar in it), which looks worse than the original stream. While mirroring, MirrPane therefore serves a **local HTTP-FLV live stream** that OBS reads through a Media Source and receives the same original H.264 bitstream and AAC audio as the mirror itself.
+Capturing MirrPane with OBS's Window Capture or Display Capture gives OBS a scaled, re-encoded picture (possibly with the toolbar in it), which looks worse than the original stream. MirrPane ships a native **OBS plugin** that reads the decoded pictures and sound straight from shared memory (lowest latency), and while mirroring also serves a **local HTTP-FLV live stream** that OBS reads through a Media Source and receives the same original H.264 bitstream and AAC audio as the mirror itself.
 
+- **OBS plugin (lowest latency, recommended)**: MirrPane ships a native OBS plugin, `obs-plugin\MirrPaneOBS.dll`. In **Settings → Recording & OBS → OBS output** press **安裝 OBS 外掛** (close OBS first), restart OBS, then add the source **鏡屏 MirrPane（低延遲）** via Sources → + (leave **輸出音訊** ticked in its properties; it is on by default). The plugin reads MirrPane's decoded pictures and 48 kHz stereo PCM audio straight from shared memory — no encoding, FLV stream or FFmpeg probing — so the wait for the first picture and the latency are the lowest available. With D3D11VA decoding and OBS on the same display adapter as the decoder, pictures reach OBS as DXGI shared textures with zero copies (while the MirrPane window shows the picture too, the receiver publishes CPU copies so one decode feeds both; zero-copy resumes once the window is minimized or hidden; on another adapter or with software decoding it falls back to a CPU copy path automatically). The plugin makes MirrPane produce pictures only while OBS is showing the source, so a hidden source costs nothing; the status in Settings reads **OBS 外掛已連線**. Portable OBS installs do not load the per-user plugins folder: copy the DLL into `<OBS folder>\obs-plugins\64bit\` there. The Media Source (FLV) and video-only window options below still work.
 - **URL**: Settings → Recording & OBS → OBS output shows the current URL (default `http://127.0.0.1:47821/live.flv`; **複製網址** copies it) and the connection status (waiting for OBS / OBS connected). Pass `--live-port` to the receiver to change the listening port; if the default port is taken, a free one is picked automatically, and Settings always shows the actual address.
 - **OBS setup**: start mirroring first (AirPlay or Android; OBS can also be open before mirroring starts), then in OBS choose Sources → + → Media Source, untick **Local file**, paste the URL into **Input**, set **Network Buffering** to 0, and put `fpsprobesize=0` in **FFmpeg Options**; leave the other options at their defaults. OBS decodes it as a normal live stream and does not re-encode the picture again.
 - **Video-only window (for OBS Window Capture)**: to use Window Capture instead of a Media Source, or to treat the picture as an ordinary window source, open the **video-only window** while mirroring: press **開啟純畫面視窗** under Settings → Recording & OBS (or the System tab), use **純畫面視窗（OBS）** in the toolbar's **More (⋯)** menu on narrow windows, or pick **純畫面視窗** from the tray menu when minimize-to-tray is on. It is a separate frameless window that shows only the mirrored picture, with the fixed title “鏡屏 MirrPane 純畫面”; it can be resized freely, dragged anywhere to move, and closes with `Esc`. Pick it in OBS under Window Capture and neither the toolbar, the HUD nor the UI gets captured. It shows the same picture as the main window (rotation, flip and scaling preferences apply too), but the picture still goes through window scaling; use the Media Source for original quality.
@@ -334,7 +335,8 @@ Single-letter shortcuts do not fire while a text field has focus.
 | Screenshots | `screenshots\` | same |
 | Recordings | `recordings\` (configurable in Settings) | same |
 | FFmpeg | `ffmpeg\` in the program folder (lite downloads on first launch) | same |
-| MyGo shader cache | `%LOCALAPPDATA%\MyGo\ShaderCache` (the only file outside the app folder) | same |
+| MyGo shader cache | `%LOCALAPPDATA%\MyGo\ShaderCache` | same |
+| OBS plugin (written when you press 安裝 OBS 外掛) | `%ProgramData%\obs-studio\plugins\MirrPaneOBS\bin\64bit\MirrPaneOBS.dll` | same |
 
 ---
 
@@ -460,6 +462,7 @@ The check reads only GitHub's public release metadata and uploads nothing local;
 
 - **Uninstall (installer)**: Settings → Apps → Installed apps → MirrPane → Uninstall; you can remove settings and logs with it.
 - **Portable**: delete the folder; back up `config\` first if you want to keep settings.
+- **OBS plugin**: if you pressed 安裝 OBS 外掛, the DLL lives in `%ProgramData%\obs-studio\plugins\MirrPaneOBS\`; neither uninstalling nor deleting the app folder removes it. Delete the whole `MirrPaneOBS` folder when you no longer need it.
 
 ---
 

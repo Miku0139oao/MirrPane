@@ -34,7 +34,7 @@ No companion app on your phone, no ads, no clunky setup. Open MirrPane and your 
 | **iPhone / iPad Wireless Mirroring** | On the same Wi-Fi, open Control Center → Screen Mirroring and pick the receiver. AAC-ELD audio plays through native Windows `winmm waveOut` with live volume, mute, three jitter profiles (low latency / balanced / stable), and an output-device selector under Settings → Audio. |
 | **Android Mirroring & Control** | Connect over USB debugging or Android 11+ wireless debugging, then tap, drag, scroll, and navigate right from your PC. Android 11+ audio plays in sync. **Screen-off control** (`Ctrl+O`) blanks the phone panel while mirroring and input keep working, and keeps the phone awake by default. Embeds scrcpy server 5.0.1; when `adb` is missing, the Android devices dialog downloads Google Platform Tools in one click (verified against the checksum in Google's repository manifest). Text clipboards sync both ways while mirroring, and files dropped on the window are copied to the phone's `Download` folder. |
 | **Screen Recording (MP4 / MKV)** | Record from the toolbar or `Ctrl+R`. While recording, the button expands into a stop pill with a timer, and a `REC mm:ss` pill over the bottom of the picture shows live size and filename (visible even when the toolbar is hidden). Saves **MP4** (H.264 + AAC-LC 256 kbps) by default or **MKV** (lossless PCM; play it in VLC or MPV), with quality presets (高 / 標準 / 精簡), a custom filename template (e.g. `{date:yyyy-MM-dd}-{source}`) and a custom save folder. |
-| **Native-Quality OBS Output** | Serves a local HTTP-FLV stream on `127.0.0.1` while mirroring (default `http://127.0.0.1:47821/live.flv`). Point an OBS Media Source at it to receive original H.264 + AAC-LC (192 kbps) instead of re-capturing a scaled window. A frameless video-only window is also available for OBS Window Capture (and can feed OBS Virtual Camera too). Zero encoding when no client is connected, and strictly loopback-only. Settings → Recording & OBS can also enable an SRT output (experimental; MPEG-TS on UDP 47822, unencrypted — trusted LANs only). |
+| **Native-Quality OBS Output** | Ships a native OBS plugin, `obs-plugin\MirrPaneOBS.dll`: install it with one click in Settings → Recording & OBS, then add the source **鏡屏 MirrPane（低延遲）** in OBS to receive the picture and sound straight from shared memory (GPU zero-copy when D3D11VA and OBS share the display adapter and the MirrPane window is not showing the picture), with no encoding, network stream or FFmpeg probing — the lowest latency available. While mirroring it also serves a local HTTP-FLV stream on `127.0.0.1` (default `http://127.0.0.1:47821/live.flv`). Point an OBS Media Source at it to receive original H.264 + AAC-LC (192 kbps) instead of re-capturing a scaled window. A frameless video-only window is also available for OBS Window Capture (and can feed OBS Virtual Camera too). Zero encoding when no client is connected, and strictly loopback-only. Settings → Recording & OBS can also enable an SRT output (experimental; MPEG-TS on UDP 47822, unencrypted — trusted LANs only). |
 | **Fast, Clean Native UI** | D3D11VA hardware decoding (with software fallback), native MyGo UI, and a single CGO-free `MirrPane.exe`. Hide the toolbar in one click (`B`; hover within 40 DIP of the top edge or press `F10` to bring it back), with a six-tab Settings window (General, Graphics &amp; decoding, Picture, Audio, Recording &amp; OBS, and System), remembered window placement and size, automatic window aspect adjustment on rotation (can be turned off), snapshots (`Ctrl+S`) copied to the clipboard, and full keyboard shortcuts. |
 | **Simple Install & Peace of Mind** | Choose a per-user installer or portable archives (settings stay in the app folder; no registry keys by default, only the HKCU Run entry when Launch at sign-in is enabled), with optional minimize-to-tray on close and launch at sign-in. Pinned FFmpeg runtime management auto-downloads and SHA-256-verifies on first launch for the lite build. Includes update checks, single-instance locking, optional manual approval, and a trusted-device list. |
 
@@ -75,7 +75,7 @@ Mirror in three steps:
 3. **Select “鏡屏”** — On your iPhone or iPad, open **Control Center → Screen Mirroring** and pick **鏡屏**. Paired devices are trusted on first use automatically, so no PC confirmation is needed by default.
 
 - **For Android**: enable USB or wireless debugging on the phone and pick it under **Android 裝置** on the waiting screen; if `adb` is missing, the dialog offers a one-click download (or install it with `winget install --id Google.PlatformTools -e`).
-- **For OBS**: start mirroring first, then add a **Media Source** in OBS, uncheck **Local file**, and paste the URL from **Settings → Recording & OBS → OBS output** (default `http://127.0.0.1:47821/live.flv`, one-click copy; set Network Buffering to 0 and put `fpsprobesize=0` in FFmpeg Options). For a virtual camera, feed the same Media Source into OBS and start **OBS Virtual Camera**; for Window Capture, open the frameless video-only window. See [User Guide: OBS Output](docs/guide.en.md#55-obs-output-native-quality) for setup and the latency notes.
+- **For OBS**: the native OBS plugin is the lowest-latency route — in **Settings → Recording & OBS → OBS output** press **安裝 OBS 外掛** (close OBS first), restart OBS, and add the source **鏡屏 MirrPane（低延遲）**; the picture and sound come straight from shared memory. Alternatively start mirroring first, then add a **Media Source** in OBS, uncheck **Local file**, and paste the URL from **Settings → Recording & OBS → OBS output** (default `http://127.0.0.1:47821/live.flv`, one-click copy; set Network Buffering to 0 and put `fpsprobesize=0` in FFmpeg Options). For a virtual camera, feed the same Media Source into OBS and start **OBS Virtual Camera**; for Window Capture, open the frameless video-only window. See [User Guide: OBS Output](docs/guide.en.md#55-obs-output-native-quality) for setup and the latency notes.
 
 ---
 
@@ -191,7 +191,7 @@ MirrPane/
 
 <br>
 
-Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=auto`) and Windows x64 PowerShell. Both the UI and receiver compile with `CGO_ENABLED=0` — no Visual Studio C++ or MinGW needed.
+Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=auto`) and Windows x64 PowerShell. Both the UI and receiver compile with `CGO_ENABLED=0` — no Visual Studio C++ or MinGW needed. Packaging a release also builds the OBS plugin (`obs-plugin\build.ps1`), which uses the MSVC x64 toolchain from Visual Studio 2022 Build Tools with the C++ workload.
 
 1. **Fetch the pinned shared FFmpeg libraries** (SHA-256 verified):
 
@@ -219,7 +219,15 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
    go run ./cmd/mirrpane -install-dir "..\dist\鏡屏-$version"
    ```
 
-3. **Package the release**:
+3. **Build the OBS plugin** (needed before packaging):
+
+   ```powershell
+   .\obs-plugin\build.ps1   # builds obs-plugin\build\MirrPaneOBS.dll and runs its C self-test
+   ```
+
+   Needs Visual Studio 2022 Build Tools (C++ workload). `package.ps1` stages the DLL into the release archives under `obs-plugin\`; Settings → Recording & OBS installs it into OBS with one click.
+
+4. **Package the release**:
 
    ```powershell
    .\package.ps1          # Full portable: dist\鏡屏-<version>\ and dist\MirrPane-<version>-win64.zip
@@ -230,7 +238,7 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 
    Packaging builds in a unique `dist\.staging` directory and never overwrites a running folder; re-packaging preserves `config\`, `logs\`, `screenshots\`, and unknown user files, backing up the previous install to `dist\.staging\previous-*`. `-SkipBuild` is accepted for backwards compatibility and still runs cached builds.
 
-4. **Refresh documentation screenshots (optional)**:
+5. **Refresh documentation screenshots (optional)**:
 
    ```powershell
    cd backend
@@ -242,7 +250,7 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 
    Demo mode skips starting the receiver so it can run alongside a live MirrPane window.
 
-5. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0`. Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary.
+6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0`, building and self-testing the OBS plugin (`obs-plugin\build.ps1`) first. Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary.
 
 </details>
 
@@ -309,7 +317,7 @@ A static `ffmpeg.exe` alone does not supply the required DLLs. Supported DLL ver
 - **Key protection**: Windows DPAPI protects the receiver's pairing key seed, and file permissions restrict access to config and trust files.
 - **Loopback isolation**: The management API listens on loopback and checks `Host` and `Origin`; OBS HTTP-FLV output binds `127.0.0.1` and rejects non-local requests.
 - **Android & updates**: Android sessions talk only to the selected device via local `adb`, validating serials and wireless addresses. Update checks read only public GitHub release metadata, upload nothing local, and can be disabled.
-- **Portable footprint**: Portable builds keep settings, preferences, and keys inside the app folder. The sole exception is MyGo's shader cache under `%LOCALAPPDATA%\MyGo\ShaderCache`. Enabling Launch at sign-in writes a single HKCU Run entry for the current user.
+- **Portable footprint**: Portable builds keep settings, preferences, and keys inside the app folder. The two exceptions are MyGo's shader cache under `%LOCALAPPDATA%\MyGo\ShaderCache` and the OBS plugin DLL written to `%ProgramData%\obs-studio\plugins\MirrPaneOBS\` when you press 安裝 OBS 外掛. Enabling Launch at sign-in writes a single HKCU Run entry for the current user.
 
 </details>
 

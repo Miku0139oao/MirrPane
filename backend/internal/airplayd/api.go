@@ -270,11 +270,13 @@ func apiHandler(
 		var pictures uint64
 		var stats SinkStats
 		decoderMode := ""
+		obsPlugin := false
 		if sink != nil {
 			width, height = sink.Size()
 			pictures = sink.Frames()
 			stats = sink.Stats()
 			decoderMode = sink.Mode()
+			obsPlugin = sink.ObsPluginActive()
 		}
 		muted := false
 		volume := 1.0
@@ -340,6 +342,7 @@ func apiHandler(
 			AudioDevice:     audioDevices.selected(),
 			RequireApproval: cfg.RequireApproval,
 			Android:         androidState,
+			ObsPlugin:       obsPlugin,
 
 			FPS:                stats.FPS,
 			DecodeAvgMs:        stats.DecodeAvgMs,

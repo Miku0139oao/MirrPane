@@ -705,6 +705,84 @@ func TestStartFailureSurfacesServerLogsAndCleansUp(t *testing.T) {
 	}
 }
 
+// A Start canceled while the server never sends the audio header returns
+// promptly instead of waiting out the 10 s header deadline: the receiver's
+// Stop joins the session goroutine, so a stuck header must not hold it.
+func TestStartAudioHeaderReadHonorsContextCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	dir := t.TempDir()
+	fakeADB := buildMockScrcpyADB(t, dir, port, filepath.Join(dir, "args.txt"), filepath.Join(dir, "removed.txt"))
+	client, err := adb.New(fakeADB)
+	if err != nil {
+		t.Fatalf("adb.New: %v", err)
+	}
+
+	release := make(chan struct{})
+	defer close(release)
+	handshakeSent := make(chan struct{})
+	go func() {
+		vConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer vConn.Close()
+		if _, err := vConn.Write([]byte{0x00}); err != nil {
+			return
+		}
+		aConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer aConn.Close()
+		cConn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer cConn.Close()
+
+		var hs bytes.Buffer
+		var name [64]byte
+		copy(name[:], "Mock Android Phone")
+		hs.Write(name[:])
+		var cid [4]byte
+		binary.BigEndian.PutUint32(cid[:], codecIDH264)
+		hs.Write(cid[:])
+		appendSessionPacket(&hs, 1080, 2340, false)
+		if _, err := vConn.Write(hs.Bytes()); err != nil {
+			return
+		}
+		close(handshakeSent)
+		<-release // the audio header is never sent
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-handshakeSent
+		// Let Start finish the video handshake and block on the audio header.
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err = Start(ctx, client, Options{Serial: "MOCK123", Audio: true})
+	if err == nil {
+		t.Fatal("Start succeeded without an audio header")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("Start took %v to honor cancellation, want well under the 10 s header deadline", elapsed)
+	}
+	if !strings.Contains(err.Error(), "audio header") {
+		t.Fatalf("Start error = %v, want an audio header error", err)
+	}
+}
+
 func buildMockScrcpyADB(t *testing.T, dir string, port int, argsFile, removedFile string) string {
 	t.Helper()
 	src := filepath.Join(dir, "mock_adb.go")

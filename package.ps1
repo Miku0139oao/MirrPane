@@ -57,6 +57,8 @@ $stage = Join-Path $stagingParent ("{0}-{1}{2}-{3}" -f $appName, $Version, $edit
 $uiExe = Join-Path $stage 'MirrPane.exe'
 $stageFfmpeg = Join-Path $stage 'ffmpeg'
 $stageCopying = Join-Path $stage 'COPYING'
+$stageObsPlugin = Join-Path $stage 'obs-plugin\MirrPaneOBS.dll'
+$obsPluginBuild = Join-Path $root 'obs-plugin\build\MirrPaneOBS.dll'
 $ffmpegDlls = 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll', 'avcodec-63.dll'
 
 if (-not (Test-Path -LiteralPath $distRoot)) { New-Item -ItemType Directory -Path $distRoot -Force | Out-Null }
@@ -102,7 +104,7 @@ function Copy-UserContent([string]$Source, [string]$Destination) {
     # Carries every user-owned item from an existing install into the freshly
     # staged tree. Release files are replaced; everything else is preserved.
     $preserved = $false
-    $knownTop = @('MirrPane.exe', 'ffmpeg', 'backend', 'config', 'logs', 'screenshots', 'LICENSE', 'COPYING', 'README.txt', 'SOURCE.txt', 'THIRD_PARTY_LICENSES.txt')
+    $knownTop = @('MirrPane.exe', 'ffmpeg', 'obs-plugin', 'backend', 'config', 'logs', 'screenshots', 'LICENSE', 'COPYING', 'README.txt', 'SOURCE.txt', 'THIRD_PARTY_LICENSES.txt')
     $knownBackend = @('airplayd.exe', 'COPYING', 'SHA256SUMS') + $ffmpegDlls
 
     foreach ($name in @('config', 'logs', 'screenshots')) {
@@ -216,7 +218,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $ffmpegBin 'COPYING') -Destination (Join-Path $stageFfmpeg 'COPYING') -Force
     }
 
-    $required = @($uiExe, $stageCopying)
+    # The MirrPane OBS plugin (shared-memory source). The settings' OBS card
+    # installs it into %ProgramData%\obs-studio\plugins with one click. Build it
+    # first with obs-plugin\build.ps1.
+    if (-not (Test-Path -LiteralPath $obsPluginBuild -PathType Leaf)) {
+        throw "missing OBS plugin build output $obsPluginBuild; run .\obs-plugin\build.ps1 first"
+    }
+    New-Item -ItemType Directory -Path (Split-Path -Parent $stageObsPlugin) -Force | Out-Null
+    Copy-Item -LiteralPath $obsPluginBuild -Destination $stageObsPlugin -Force
+
+    $required = @($uiExe, $stageCopying, $stageObsPlugin)
     if (-not $Lite) {
         $required += (Join-Path $stageFfmpeg 'SHA256SUMS')
         foreach ($dll in $ffmpegDlls) { $required += Join-Path $stageFfmpeg $dll }
@@ -279,6 +290,8 @@ try {
 MirrPane ${Version}: GNU GPL version 3; see LICENSE.
 Application source: https://github.com/Miku0139oao/MirrPane
 Go modules compiled into MirrPane.exe: see THIRD_PARTY_LICENSES.txt.
+OBS plugin obs-plugin\MirrPaneOBS.dll: built from obs-plugin\src against the OBS Studio 31.0.3
+libobs headers (GPL-2.0-or-later, see obs-plugin\include\obs and THIRD_PARTY_LICENSES.txt).
 FFmpeg shared runtime: $ffmpegBuildID; GNU LGPL version 2.1 or later; see COPYING.
 Pinned binary asset: $ffmpegAsset
 Pinned runtime release: https://github.com/Miku0139oao/MirrPane/releases/tag/$ffmpegTag
@@ -305,6 +318,8 @@ $ffmpegNote
   2. 將 Windows 電腦與 iPhone 或 iPad 連到同一個區域網路。
   3. 在 iPhone 或 iPad 開啟「控制中心」→「螢幕鏡像輸出」，選擇「鏡屏」。
   4. 首次連線時，在電腦上確認裝置名稱並按「允許連線」，再從手機或平板選取一次「鏡屏」。
+  5. 使用 OBS：設定 → 錄影與 OBS → OBS 輸出按「安裝 OBS 外掛」（先關閉 OBS），重新啟動 OBS 後在來源新增
+     「鏡屏 MirrPane（低延遲）」，畫面與聲音直接從共享記憶體讀取，延遲最低。
 
 若 Windows 防火牆詢問權限，請允許接收器在私人網路通訊。
 
@@ -312,6 +327,7 @@ $ffmpegNote
   config\        裝置設定、配對金鑰與信任名單
   logs\          接收器日誌 airplayd.log
   screenshots\   儲存的截圖
+  obs-plugin\    OBS 外掛 MirrPaneOBS.dll（免安裝版 OBS 請改放進 obs-plugins\64bit）
 MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
 
 授權
@@ -398,7 +414,7 @@ MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
         if ($actual -cne $hash -or $recorded -cne $hash) {
             throw 'published archive and checksum disagree'
         }
-        $requiredPublished = @((Join-Path $finalDir 'MirrPane.exe'))
+        $requiredPublished = @((Join-Path $finalDir 'MirrPane.exe'), (Join-Path $finalDir 'obs-plugin\MirrPaneOBS.dll'))
         if (-not $Lite) { $requiredPublished += (Join-Path $finalDir 'ffmpeg\avcodec-63.dll') }
         foreach ($required in $requiredPublished) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "published folder is incomplete: $required missing" }

@@ -267,11 +267,22 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 
 	if audioReader != nil {
 		_ = audioConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		// A canceled Start aborts the header read at once; the 10 s deadline
+		// only bounds a device that never sends the header. Without this the
+		// receiver's Stop would wait out the whole deadline for the session
+		// goroutine to return.
+		stopWatch := context.AfterFunc(ctx, func() { _ = audioConn.SetReadDeadline(time.Now()) })
 		codec, err := readAudioHeader(audioReader)
-		_ = audioConn.SetReadDeadline(time.Time{})
+		stopWatch()
+		if err == nil && ctx.Err() != nil {
+			// Cancellation raced the last byte: fail rather than hand back a
+			// connection whose read deadline the watcher just expired.
+			err = ctx.Err()
+		}
 		if err != nil {
 			return nil, fail(fmt.Errorf("scrcpy: audio header: %w", err))
 		}
+		_ = audioConn.SetReadDeadline(time.Time{})
 		if codec == "" {
 			// The device could not capture audio (Android 10 and older). Video
 			// continues; the receiver just has no sound.

@@ -454,6 +454,53 @@ func TestD3D11PoolMacroblockCropAndRotation(t *testing.T) {
 	}
 }
 
+// TestD3D11PoolRingSlotsAreIndependent checks the pool layout the frame sink
+// relies on: the UI ring (pool slots 0..GPURingSlots-1) and the OBS ring
+// (GPURingSlots..2*GPURingSlots-1) hold separate shared textures, so a CPU
+// picture that releases one of the UI ring's pool slots leaves the OBS ring's
+// still-advertised texture alive.
+func TestD3D11PoolRingSlotsAreIndependent(t *testing.T) {
+	dev, ctx := createTestD3D11Device(t)
+	defer ctx.release()
+	defer dev.release()
+	pool := newD3D11Pool()
+	defer pool.close()
+	tex := makeTestNV12Array(t, dev, ctx, 320, 256)
+	defer tex.release()
+	pic := d3d11Picture{texture: tex, arraySlice: 1, width: 320, height: 240, matrix: matrixBT709}
+
+	uiSurf, err := pool.renderFrame(pic, 0)
+	if err != nil {
+		t.Fatalf("renderFrame(UI slot 0): %v", err)
+	}
+	obsSurf, err := pool.renderFrame(pic, GPURingSlots)
+	if err != nil {
+		t.Fatalf("renderFrame(OBS slot 0): %v", err)
+	}
+	if uiSurf.SharedHandle == obsSurf.SharedHandle {
+		t.Fatal("UI and OBS rings share one pool texture")
+	}
+	obsImg, err := pool.readbackSlotRGBA(GPURingSlots)
+	if err != nil {
+		t.Fatalf("readback OBS pool slot: %v", err)
+	}
+
+	// The UI ring falls back to CPU and releases its pool slot.
+	pool.slots[0].tex.release()
+	pool.slots[0] = d3d11SlotSurface{}
+
+	// A reader that has not opened the OBS texture yet can still open it, and
+	// the OBS pool slot reads back unchanged.
+	openSharedTestTexture(t, dev, obsSurf.SharedHandle).release()
+	after, err := pool.readbackSlotRGBA(GPURingSlots)
+	if err != nil || !bytes.Equal(after.Pixels, obsImg.Pixels) {
+		t.Fatalf("OBS pool slot changed after the UI slot was released: %v", err)
+	}
+	if _, err := pool.renderFrame(pic, 2*GPURingSlots-1); err != nil {
+		t.Fatalf("renderFrame(last pool slot): %v", err)
+	}
+}
+
 func makeTestNV12Array(t testing.TB, dev, ctx *comObject, width, height uint32) *comObject {
 	t.Helper()
 	const (
