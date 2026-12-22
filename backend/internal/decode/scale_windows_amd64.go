@@ -75,14 +75,22 @@ func bandPlan(height, want int) (starts, counts []int) {
 // bands across goroutines. It reports whether it handled the picture; false
 // leaves it to the single-context path.
 func (d *Decoder) scaleBands(src *avFrame, dst []byte, dstStride int, flags, matrix, full int32, coeff *int32) bool {
+	return d.scaleBandsPlanes(src.Format,
+		[4]*byte{src.Data[0], src.Data[1], src.Data[2], src.Data[3]},
+		[4]int32{src.LineSize[0], src.LineSize[1], src.LineSize[2], src.LineSize[3]},
+		int(src.Width), int(src.Height), dst, dstStride, flags, matrix, full, coeff)
+}
+
+// scaleBandsPlanes is scaleBands over planes given directly as pointers and
+// row strides, for pictures in memory that are not in an avFrame (an NV12
+// slot converted for a second consumer).
+func (d *Decoder) scaleBandsPlanes(format int32, data [4]*byte, lines [4]int32, w, h int, dst []byte, dstStride int, flags, matrix, full int32, coeff *int32) bool {
 	if flags != scalePoint {
 		return false // bilinear/bicubic scaling keeps the single-context path
 	}
-	format := src.Format
 	if format != pixelNV12 && format != pixelYUV420P {
 		return false
 	}
-	w, h := int(src.Width), int(src.Height)
 	if w < 16 || h < 4 || w%2 != 0 || h%2 != 0 {
 		return false
 	}
@@ -134,12 +142,12 @@ func (d *Decoder) scaleBands(src *avFrame, dst []byte, dstStride int, flags, mat
 			defer wg.Done()
 			y0, rows := bs.starts[i], bs.counts[i]
 			var sp [4]*byte
-			sp[0] = (*byte)(unsafe.Add(unsafe.Pointer(src.Data[0]), uintptr(y0)*uintptr(src.LineSize[0])))
-			sp[1] = (*byte)(unsafe.Add(unsafe.Pointer(src.Data[1]), uintptr(y0/2)*uintptr(src.LineSize[1])))
+			sp[0] = (*byte)(unsafe.Add(unsafe.Pointer(data[0]), uintptr(y0)*uintptr(lines[0])))
+			sp[1] = (*byte)(unsafe.Add(unsafe.Pointer(data[1]), uintptr(y0/2)*uintptr(lines[1])))
 			if format == pixelYUV420P {
-				sp[2] = (*byte)(unsafe.Add(unsafe.Pointer(src.Data[2]), uintptr(y0/2)*uintptr(src.LineSize[2])))
+				sp[2] = (*byte)(unsafe.Add(unsafe.Pointer(data[2]), uintptr(y0/2)*uintptr(lines[2])))
 			}
-			sl := [4]int32{src.LineSize[0], src.LineSize[1], src.LineSize[2]}
+			sl := lines
 			dp := [4]*byte{&dst[y0*dstStride]}
 			dl := [4]int32{int32(dstStride)}
 			ok[i] = d.ff.scale(bs.scalers[i], &sp[0], &sl[0], 0, int32(rows), &dp[0], &dl[0]) == int32(rows)
@@ -147,7 +155,6 @@ func (d *Decoder) scaleBands(src *avFrame, dst []byte, dstStride int, flags, mat
 	}
 	wg.Wait()
 	runtime.KeepAlive(dst)
-	runtime.KeepAlive(src)
 	for _, good := range ok {
 		if !good {
 			return false

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/frames"
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows"
 )
@@ -206,5 +207,138 @@ func TestFeedFrameSourceKeepsPictureAcrossRestart(t *testing.T) {
 	}
 	if got := p2.ConsumerStats().Adopted; got != adopted+1 {
 		t.Fatalf("adoption count after restart publish = %d, want %d", got, adopted+1)
+	}
+}
+
+// TestFeedFrameSourceNV12DataPath drives the sidecar's normal format through
+// the frame source: NV12 planes come out zero-copy with their colour
+// metadata, Latest never hands an NV12 slot out as RGBA (and vice versa),
+// unchanged pictures are not re-presented, and steady state allocates nothing.
+func TestFeedFrameSourceNV12DataPath(t *testing.T) {
+	name := feedTestMapping(t, "nv12")
+	pub, err := frames.NewPublisher(name, 640, 360)
+	if err != nil {
+		t.Fatalf("NewPublisher: %v", err)
+	}
+	defer pub.Close()
+
+	src := newPlatformFrameSource(name).(*feedFrameSource)
+	defer src.Close()
+
+	if _, ok := src.LatestNV12(); ok {
+		t.Fatal("LatestNV12 returned a picture before any publish")
+	}
+
+	const w, h = 320, 180
+	c, err := pub.AcquireNV12(w, h)
+	if err != nil {
+		t.Fatalf("AcquireNV12: %v", err)
+	}
+	for i := range c.Pixels() {
+		c.Pixels()[i] = 126
+	}
+	for i := 0; i < len(c.UV()); i += 2 {
+		c.UV()[i], c.UV()[i+1] = 128, 240
+	}
+	c.CommitNV12(yuv.BT709)
+
+	if _, ok := src.Latest(); ok {
+		t.Fatal("Latest handed out an NV12 slot as RGBA")
+	}
+	frame, ok := src.LatestNV12()
+	if !ok {
+		t.Fatal("LatestNV12 returned false after the first NV12 publish")
+	}
+	if frame.Width != w || frame.Height != h || frame.YStride != w || frame.UVStride != w || frame.Color != yuv.BT709 {
+		t.Fatalf("frame = %dx%d strides %d/%d color %#x", frame.Width, frame.Height, frame.YStride, frame.UVStride, frame.Color)
+	}
+	if len(frame.Y) != w*h || len(frame.UV) != w*(h/2) {
+		t.Fatalf("planes = %d/%d bytes", len(frame.Y), len(frame.UV))
+	}
+	if frame.Y[0] != 126 || frame.UV[0] != 128 || frame.UV[1] != 240 {
+		t.Fatalf("planes = Y %d UV %d,%d, want 126 / 128,240", frame.Y[0], frame.UV[0], frame.UV[1])
+	}
+
+	// No new picture: not re-presented by either method.
+	if _, ok := src.LatestNV12(); ok {
+		t.Fatal("LatestNV12 re-presented an unchanged picture")
+	}
+	if _, ok := src.Latest(); ok {
+		t.Fatal("Latest re-presented an unchanged NV12 picture")
+	}
+	if allocs := testing.AllocsPerRun(50, func() { _, _ = src.LatestNV12() }); allocs != 0 {
+		t.Fatalf("LatestNV12 allocated %v times with no new picture, want 0", allocs)
+	}
+
+	// An RGBA picture is still delivered through Latest.
+	if err := pub.Publish(w, h, w*4, fillRGBA(w, h, 0x30)); err != nil {
+		t.Fatalf("Publish RGBA: %v", err)
+	}
+	if _, ok := src.LatestNV12(); ok {
+		t.Fatal("LatestNV12 handed out an RGBA slot")
+	}
+	rgba, ok := src.Latest()
+	if !ok || rgba.Pix[0] != 0x30 {
+		t.Fatalf("Latest after RGBA publish ok=%v", ok)
+	}
+}
+
+// TestFeedFrameSourceDrawsNV12Window is the whole local path for the
+// sidecar's NV12 output: a publisher writes NV12 planes, the app adopts them
+// through UpdateYUV and mygo's renderer rasterises the live window with the
+// right colour, then a newer picture replaces it.
+func TestFeedFrameSourceDrawsNV12Window(t *testing.T) {
+	name := feedTestMapping(t, "nv12window")
+	const w, h = 2560, 1440
+
+	pub, err := frames.NewPublisher(name, w, h)
+	if err != nil {
+		t.Fatalf("NewPublisher: %v", err)
+	}
+	defer pub.Close()
+	src := newPlatformFrameSource(name)
+	app := newMirrPaneApp(t.TempDir(), src, true)
+	defer app.shutdown()
+
+	publish := func(yv, cb, cr byte, color yuv.Color) *NV12Frame {
+		t.Helper()
+		c, err := pub.AcquireNV12(w, h)
+		if err != nil {
+			t.Fatalf("AcquireNV12: %v", err)
+		}
+		for i := range c.Pixels() {
+			c.Pixels()[i] = yv
+		}
+		for i := 0; i < len(c.UV()); i += 2 {
+			c.UV()[i], c.UV()[i+1] = cb, cr
+		}
+		c.CommitNV12(color)
+		return &NV12Frame{Width: w, Height: h, Y: c.Pixels(), UV: c.UV(), YStride: c.Stride(), UVStride: c.Stride(), Color: color}
+	}
+	first := publish(126, 128, 240, yuv.BT601)
+	app.applySnapshot(Snapshot{Phase: PhaseLive, State: &ReceiverState{Sender: "NV12"}})
+	view := ui.NewTester(app.view, 900, 540)
+	if app.videoYUV == nil {
+		t.Fatal("NV12 picture was not presented through UpdateYUV")
+	}
+	if bw, bh := app.bitmap.Size(); bw != w || bh != h {
+		t.Fatalf("presented %dx%d, want %dx%d", bw, bh, w, h)
+	}
+	check := func(stage string, f *NV12Frame) {
+		t.Helper()
+		want := yuv.NV12ToRGBA(nil, f.Y, f.UV, w, h, f.YStride, f.UVStride, f.Color)
+		off := (340*w + 450) * 4
+		got := view.Image().RGBAAt(450, 340)
+		if !nearByte(got.R, want[off], 2) || !nearByte(got.G, want[off+1], 2) || !nearByte(got.B, want[off+2], 2) {
+			t.Fatalf("%s: window center = %v, want RGBA(%d,%d,%d)", stage, got, want[off], want[off+1], want[off+2])
+		}
+	}
+	check("first", first)
+
+	second := publish(235, 128, 128, yuv.BT601)
+	view.Frame()
+	check("second", second)
+	if app.videoYUV == nil || app.videoYUV.Planes[0][0] != 235 {
+		t.Fatal("second NV12 picture was not adopted")
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"golang.org/x/sys/windows"
 )
 
@@ -627,5 +628,64 @@ func TestRestartRetiresGPUPublication(t *testing.T) {
 	}
 	if pic, ok := restarted.Latest(); !ok || pic.Seq <= prevSeq {
 		t.Fatalf("first publication after restart returned seq=%d ok=%v, previous seq=%d", pic.Seq, ok, prevSeq)
+	}
+}
+
+func TestAcquireNV12CommitAndLatest(t *testing.T) {
+	p, err := NewPublisher(`Local\MirrPaneFramesTestNV12`, 64, 64)
+	if err != nil {
+		t.Skipf("shared memory unavailable: %v", err)
+	}
+	defer p.Close()
+
+	// An odd width rounds the stride up to an even number of bytes so the
+	// interleaved chroma pairs stay aligned.
+	const w, h = 17, 9
+	c, err := p.AcquireNV12(w, h)
+	if err != nil {
+		t.Fatalf("AcquireNV12: %v", err)
+	}
+	if c.Stride() != 18 {
+		t.Fatalf("NV12 stride = %d, want 18", c.Stride())
+	}
+	if len(c.Pixels()) != 18*h {
+		t.Fatalf("luma plane = %d bytes, want %d", len(c.Pixels()), 18*h)
+	}
+	if len(c.UV()) != 18*((h+1)/2) {
+		t.Fatalf("chroma plane = %d bytes, want %d", len(c.UV()), 18*((h+1)/2))
+	}
+	for i := range c.Pixels() {
+		c.Pixels()[i] = byte(0x40 + i)
+	}
+	for i := range c.UV() {
+		c.UV()[i] = byte(0x80 + i)
+	}
+	c.CommitNV12(yuv.BT709 | yuv.FullRange)
+
+	i, format, ok := p.LatestSlot()
+	if !ok || i != c.Index() || format != FormatNV12 {
+		t.Fatalf("LatestSlot = (%d, %d, %v), want (%d, %d, true)", i, format, ok, c.Index(), FormatNV12)
+	}
+	slot := &p.ctrl.Slots[i]
+	if slot.Width != w || slot.Height != h || slot.Stride != 18 || slot.Color != uint32(yuv.BT709|yuv.FullRange) {
+		t.Fatalf("slot metadata = %dx%d stride=%d color=%#x", slot.Width, slot.Height, slot.Stride, slot.Color)
+	}
+	pic, ok := p.Latest()
+	if !ok {
+		t.Fatal("Latest() = false for an NV12 slot")
+	}
+	if pic.Format != FormatNV12 || pic.Color != yuv.BT709|yuv.FullRange || pic.Width != w || pic.Height != h || pic.Stride != 18 {
+		t.Fatalf("picture = %+v", pic)
+	}
+	if len(pic.Pixels) != 18*h || len(pic.UV) != 18*((h+1)/2) {
+		t.Fatalf("picture planes = %d/%d bytes", len(pic.Pixels), len(pic.UV))
+	}
+	if pic.Pixels[0] != 0x40 || pic.Pixels[len(pic.Pixels)-1] != byte(0x40+18*h-1) || pic.UV[0] != 0x80 || pic.UV[len(pic.UV)-1] != byte(0x80+18*((h+1)/2)-1) {
+		t.Fatal("picture planes do not hold what was written into the claim")
+	}
+
+	// A too-large NV12 picture is refused by the slot capacity.
+	if _, err := p.AcquireNV12(SlotCapacityWidth, SlotCapacityHeight); err != nil {
+		t.Fatalf("NV12 at slot capacity refused: %v", err)
 	}
 }

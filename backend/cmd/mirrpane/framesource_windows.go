@@ -15,11 +15,16 @@ import (
 // The section only exists once airplayd runs, so opening it is retried until
 // it appears.
 //
-// Lifetime: the picture Latest returns stays backed by its claimed slot until a
-// later call adopts a different picture, which releases that slot in the same
-// call that returns the replacement, or until Close. A sidecar restart that
-// reuses the section does not release the slot (framefeed keeps it), so the
-// picture on screen is never invalidated or re-uploaded for the same frame.
+// The sidecar publishes NV12 planes, which the video surface shows through
+// ui.Bitmap.UpdateYUV (the GPU converts them while sampling); RGBA pictures
+// are still accepted from a producer that has only those.
+//
+// Lifetime: the picture Latest or LatestNV12 returns stays backed by its
+// claimed slot until a later call adopts a different picture, which releases
+// that slot in the same call that returns the replacement, or until Close. A
+// sidecar restart that reuses the section does not release the slot
+// (framefeed keeps it), so the picture on screen is never invalidated or
+// re-uploaded for the same frame.
 type feedFrameSource struct {
 	mapping string
 
@@ -34,9 +39,10 @@ type feedFrameSource struct {
 	// closed is set by Close, so a build that still runs after shutdown cannot
 	// map the section again and start handing out pictures nobody will close.
 	closed bool
-	// img describes the slot held by reader. It is reused so presenting a
-	// frame allocates nothing; the pixels stay the slot's.
+	// img and nv describe the slot held by reader. They are reused so
+	// presenting a frame allocates nothing; the pixels stay the slot's.
 	img image.RGBA
+	nv  NV12Frame
 }
 
 // newPlatformFrameSource returns the real shared-memory frame source.
@@ -47,23 +53,23 @@ func newPlatformFrameSource(mapping string) FrameSource {
 	return &feedFrameSource{mapping: mapping}
 }
 
-// Latest returns only newly published pictures. When the producer has not
-// published a newer picture it reports false, so the UI skips the GPU upload
-// entirely instead of re-uploading an unchanged frame.
-func (s *feedFrameSource) Latest() (*image.RGBA, bool) {
+// nextFrame returns the newest published picture when its format is the one
+// asked for, and marks it adopted. A picture in another format is left
+// unadopted so the matching call can take it.
+func (s *feedFrameSource) nextFrame(format uint32) (framefeed.Frame, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed || s.dead {
-		return nil, false
+		return framefeed.Frame{}, false
 	}
 	if s.reader == nil {
 		if time.Since(s.lastAttempt) < 500*time.Millisecond {
-			return nil, false
+			return framefeed.Frame{}, false
 		}
 		s.lastAttempt = time.Now()
 		r, err := framefeed.Open(s.mapping)
 		if err != nil {
-			return nil, false
+			return framefeed.Frame{}, false
 		}
 		s.reader = r
 		s.haveSeq = false
@@ -73,18 +79,52 @@ func (s *feedFrameSource) Latest() (*image.RGBA, bool) {
 		if s.reader.Stale() {
 			s.dead = true
 		}
-		return nil, false
+		return framefeed.Frame{}, false
 	}
 	if s.haveSeq && f.Seq == s.lastSeq {
-		return nil, false
+		return framefeed.Frame{}, false
+	}
+	if f.Format != format {
+		return framefeed.Frame{}, false
 	}
 	s.lastSeq, s.haveSeq = f.Seq, true
+	return f, true
+}
+
+// Latest returns only newly published RGBA pictures. When the producer has
+// not published a newer picture it reports false, so the UI skips the GPU
+// upload entirely instead of re-uploading an unchanged frame.
+func (s *feedFrameSource) Latest() (*image.RGBA, bool) {
+	f, ok := s.nextFrame(framefeed.FormatRGBA)
+	if !ok {
+		return nil, false
+	}
 	s.img = image.RGBA{
 		Pix:    f.Pixels,
 		Stride: f.Stride,
 		Rect:   image.Rect(0, 0, f.Width, f.Height),
 	}
 	return &s.img, true
+}
+
+// LatestNV12 returns only newly published NV12 pictures, the sidecar's
+// normal format.
+func (s *feedFrameSource) LatestNV12() (*NV12Frame, bool) {
+	f, ok := s.nextFrame(framefeed.FormatNV12)
+	if !ok {
+		return nil, false
+	}
+	s.nv = NV12Frame{
+		Width:    f.Width,
+		Height:   f.Height,
+		Y:        f.Pixels,
+		UV:       f.UV,
+		YStride:  f.Stride,
+		UVStride: f.Stride,
+		Color:    f.Color,
+		Seq:      f.Seq,
+	}
+	return &s.nv, true
 }
 
 // Close releases the mapped section and any held slot.

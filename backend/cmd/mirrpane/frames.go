@@ -5,9 +5,11 @@ import (
 	"math"
 	"sync"
 	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
-// FrameSource supplies decoded RGBA frames for the video surface. Latest is
+// FrameSource supplies decoded frames for the video surface. Latest is
 // called on the UI thread at display refresh, so implementations must be
 // cheap: the real source only adopts a picture the sidecar already decoded,
 // and never renders inside Latest.
@@ -19,6 +21,30 @@ import (
 type FrameSource interface {
 	Latest() (img *image.RGBA, ok bool)
 	Close() error
+}
+
+// NV12Frame is one decoded picture in NV12 planes: Y holds Height rows of
+// YStride bytes (Width used) and UV ceil(Height/2) rows of UVStride bytes (Cb
+// and Cr interleaved). Color is how the samples convert to RGB. It has the
+// same lifetime as an RGBA picture from FrameSource.Latest: the planes stay
+// readable until a later Latest or LatestNV12 adopts a different picture, or
+// until Close.
+type NV12Frame struct {
+	Width, Height     int
+	Y, UV             []byte
+	YStride, UVStride int
+	Color             yuv.Color
+	Seq               uint64
+}
+
+// NV12FrameSource is implemented by frame sources that deliver pictures as
+// NV12 planes, the way a video decoder produces them. The video surface shows
+// them with ui.Bitmap.UpdateYUV, so the GPU converts them while sampling
+// instead of the CPU converting the whole picture to RGBA. A source that also
+// delivers RGBA pictures keeps implementing FrameSource; the surface asks for
+// NV12 first and falls back to Latest.
+type NV12FrameSource interface {
+	LatestNV12() (*NV12Frame, bool)
 }
 
 // SyntheticFrameSource generates a smooth moving gradient at up to 60 Hz. It

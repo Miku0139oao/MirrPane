@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/frames"
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"golang.org/x/sys/windows"
 )
 
@@ -97,7 +98,7 @@ func TestLayoutContract(t *testing.T) {
 		{"Format", unsafe.Offsetof(s.Format), 0x24},
 		{"WriteQPC", unsafe.Offsetof(s.WriteQPC), 0x28},
 		{"WriterPID", unsafe.Offsetof(s.WriterPID), 0x30},
-		{"Reserved0", unsafe.Offsetof(s.Reserved0), 0x34},
+		{"Color", unsafe.Offsetof(s.Color), 0x34},
 		{"SharedHandle", unsafe.Offsetof(s.SharedHandle), 0x38},
 	}
 	for _, f := range slotFields {
@@ -665,5 +666,65 @@ func TestWaitWakeEventAndCloseUnblock(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Close did not unblock Wait")
+	}
+}
+
+func TestAdoptsNV12Frame(t *testing.T) {
+	name := testSectionName(t, "nv12")
+	p, err := frames.NewPublisher(name, 64, 64)
+	if err != nil {
+		t.Fatalf("NewPublisher: %v", err)
+	}
+	defer p.Close()
+
+	r, err := Open(name)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer r.Close()
+
+	// Odd height exercises the rounded-up chroma row count.
+	const w, h = 24, 9
+	c, err := p.AcquireNV12(w, h)
+	if err != nil {
+		t.Fatalf("AcquireNV12: %v", err)
+	}
+	yStride := c.Stride()
+	chromaRows := (h + 1) / 2
+	for i := range c.Pixels() {
+		c.Pixels()[i] = byte(0x10 + i%7)
+	}
+	for i := range c.UV() {
+		c.UV()[i] = byte(0xA0 + i%5)
+	}
+	c.CommitNV12(yuv.BT709)
+
+	f, ok := r.Latest()
+	if !ok {
+		t.Fatal("Latest() returned false after NV12 publish")
+	}
+	if f.Format != formatNV12 || f.Color != yuv.BT709 || f.Width != w || f.Height != h || f.Stride != yStride || f.Seq != 1 {
+		t.Fatalf("frame = %+v", f)
+	}
+	if len(f.Pixels) != yStride*h || len(f.UV) != yStride*chromaRows {
+		t.Fatalf("planes = %d/%d bytes, want %d/%d", len(f.Pixels), len(f.UV), yStride*h, yStride*chromaRows)
+	}
+	if f.Pixels[0] != 0x10 || f.Pixels[len(f.Pixels)-1] != byte(0x10+(yStride*h-1)%7) {
+		t.Fatal("luma plane does not alias the published slot")
+	}
+	if f.UV[0] != 0xA0 || f.UV[len(f.UV)-1] != byte(0xA0+(yStride*chromaRows-1)%5) {
+		t.Fatal("chroma plane does not alias the published slot")
+	}
+	if got := p.ConsumerStats().Adopted; got != 1 {
+		t.Fatalf("Adopted = %d, want 1", got)
+	}
+
+	// An RGBA picture replaces it and clears the NV12-only fields.
+	if err := p.Publish(16, 8, 16*4, makeSolidRGBA(16, 8, 0x33)); err != nil {
+		t.Fatalf("Publish RGBA: %v", err)
+	}
+	next, ok := r.Latest()
+	if !ok || next.Format != formatRGBA || next.UV != nil || next.Pixels[0] != 0x33 {
+		t.Fatalf("RGBA frame after NV12 = ok %v format %d uv %d", ok, next.Format, len(next.UV))
 	}
 }

@@ -21,6 +21,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"golang.org/x/sys/windows"
 )
 
@@ -42,12 +43,19 @@ const (
 	SlotAlign      = 0x10000
 )
 
-// The native reader consumes RGBA pixels. GPU-capable consumers can request
-// a shared DXGI B8G8R8A8_UNORM texture handle.
+// The native reader consumes RGBA pixels or, when the producer has them,
+// NV12 planes that the renderer converts on the GPU while sampling.
+// GPU-capable consumers can request a shared DXGI B8G8R8A8_UNORM texture
+// handle instead.
 const (
 	FormatRGBA     uint32 = 1
 	FormatBGRA     uint32 = 2
 	FormatDXGIBGRA uint32 = 3
+	// FormatNV12 is a CPU picture in NV12: Height rows of luma (Stride bytes
+	// each, at least Width, and even) followed by ceil(Height/2) rows of
+	// interleaved Cb and Cr pairs (Stride bytes each, at least
+	// 2*ceil(Width/2)). Color says how the samples convert to RGB.
+	FormatNV12 uint32 = 4
 )
 
 // Consumer capability flags stamped into control.ConsumerFlags by the UI.
@@ -77,7 +85,7 @@ type slotEntry struct {
 	Format       uint32 // 0x24
 	WriteQPC     uint64 // 0x28
 	WriterPID    uint32 // 0x30
-	Reserved0    uint32 // 0x34
+	Color        uint32 // 0x34 (yuv.Color of a FormatNV12 picture)
 	SharedHandle uint64 // 0x38 (DXGI shared HANDLE when Format == FormatDXGIBGRA)
 }
 
@@ -678,6 +686,9 @@ type Claim struct {
 	height    int
 	rowStride int
 	pixels    []byte
+	uv        []byte // chroma plane of a FormatNV12 claim
+	format    uint32
+	color     yuv.Color
 	done      bool
 }
 
@@ -716,6 +727,46 @@ func (p *Publisher) Acquire(width, height int) (*Claim, error) {
 		height:    height,
 		rowStride: rowStride,
 		pixels:    dst[:need],
+		format:    FormatRGBA,
+	}, nil
+}
+
+// AcquireNV12 reserves a free slot for an NV12 picture of width x height.
+// Pixels reports the luma plane (height rows of Stride bytes, Stride even
+// and at least width) and UV the chroma plane (ceil(height/2) rows of the
+// same stride, Cb and Cr interleaved). It returns ErrNoSlot when every slot
+// is held, like Acquire.
+func (p *Publisher) AcquireNV12(width, height int) (*Claim, error) {
+	if p.ctrl == nil {
+		return nil, errors.New("frames: publisher is closed")
+	}
+	if width <= 0 || height <= 0 {
+		return nil, errors.New("frames: empty image")
+	}
+	yStride := (width + 1) &^ 1
+	chromaRows := (height + 1) / 2
+	ySize := yStride * height
+	uvSize := yStride * chromaRows
+	need := uint64(ySize) + uint64(uvSize)
+	if need > uint64(p.stride) {
+		return nil, fmt.Errorf("frames: NV12 frame of %dx%d needs %d bytes, slot holds %d", width, height, need, p.stride)
+	}
+
+	i := p.claimSlot()
+	if i < 0 {
+		atomic.AddUint64(&p.ctrl.Dropped, 1)
+		return nil, ErrNoSlot
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Add(p.slots, uintptr(i)*uintptr(p.stride))), int(p.stride))
+	return &Claim{
+		pub:       p,
+		index:     i,
+		width:     width,
+		height:    height,
+		rowStride: yStride,
+		pixels:    dst[:ySize],
+		uv:        dst[ySize:need],
+		format:    FormatNV12,
 	}, nil
 }
 
@@ -728,12 +779,17 @@ func (c *Claim) Index() int {
 }
 
 // Pixels is the mapped buffer to render the picture into: height rows of
-// rowStride bytes. Only the first width*4 bytes of each row are visible to the
-// reader.
+// rowStride bytes for an RGBA claim, or the luma plane of an NV12 claim. Only
+// the first width*4 bytes of each RGBA row are visible to the reader.
 func (c *Claim) Pixels() []byte { return c.pixels }
 
-// Stride is the row stride, in bytes, to render each row at. It is always
-// width*4, which is the contract the C++ reader expects.
+// UV is the chroma plane of an NV12 claim: ceil(height/2) rows of Stride
+// bytes, Cb and Cr interleaved. It is nil for an RGBA claim.
+func (c *Claim) UV() []byte { return c.uv }
+
+// Stride is the row stride, in bytes, to render each row at: width*4 for an
+// RGBA claim, which is the contract the C++ reader expects, or the even luma
+// and chroma stride of an NV12 claim.
 func (c *Claim) Stride() int { return c.rowStride }
 
 // Commit fills the slot metadata for a CPU RGBA picture, stores the publish
@@ -745,17 +801,24 @@ func (c *Claim) Stride() int { return c.rowStride }
 // that sees the new word can always claim it and a reader still holding the
 // old word can never claim this slot early.
 func (c *Claim) Commit() {
-	c.commit(FormatRGBA, 0, 0)
+	c.commit(c.format, 0, 0, c.color)
+}
+
+// CommitNV12 publishes an NV12 claim with the color conversion its samples
+// need (a yuv.Color: the matrix and whether the samples are full range).
+func (c *Claim) CommitNV12(color yuv.Color) {
+	c.color = color
+	c.commit(FormatNV12, 0, 0, color)
 }
 
 // CommitGPU publishes a DXGI shared B8G8R8A8_UNORM texture for this slot
 // without writing CPU pixels into shared memory. It must be called only after
 // GPU rendering into the slot's shared texture has completed.
 func (c *Claim) CommitGPU(sharedHandle uintptr, adapterLUID uint64) {
-	c.commit(FormatDXGIBGRA, uint64(sharedHandle), adapterLUID)
+	c.commit(FormatDXGIBGRA, uint64(sharedHandle), adapterLUID, 0)
 }
 
-func (c *Claim) commit(format uint32, sharedHandle uint64, adapterLUID uint64) {
+func (c *Claim) commit(format uint32, sharedHandle uint64, adapterLUID uint64, color yuv.Color) {
 	if c == nil || c.done {
 		return
 	}
@@ -774,6 +837,7 @@ func (c *Claim) commit(format uint32, sharedHandle uint64, adapterLUID uint64) {
 	slot.Height = uint32(c.height)
 	slot.Stride = uint32(c.rowStride)
 	slot.Format = format
+	slot.Color = uint32(color)
 	slot.SharedHandle = sharedHandle
 	slot.WriterPID = p.ctrl.ProducerPID
 	slot.WriteQPC = uint64(nowQPC())
@@ -809,11 +873,16 @@ func (c *Claim) Cancel() {
 	atomic.StoreUint32(&c.pub.ctrl.Slots[c.index].Claim, claimFree)
 }
 
-// Picture is a detached copy of one published frame.
+// Picture is a detached copy of one published frame. For FormatNV12, Pixels
+// is the luma plane, UV the chroma plane (rows of Stride bytes) and Color how
+// the samples convert to RGB; for FormatRGBA, Pixels is the whole picture.
 type Picture struct {
+	Format        uint32
+	Color         yuv.Color
 	Width, Height int
 	Stride        int
 	Pixels        []byte
+	UV            []byte
 	Seq           uint64
 }
 
@@ -835,29 +904,52 @@ func (p *Publisher) LatestSlot() (slotIndex int, format uint32, ok bool) {
 	return i, p.ctrl.Slots[i].Format, true
 }
 
-// Latest copies the newest published CPU RGBA picture out of its slot. ok is
-// false before the first picture or when the newest picture is a GPU-resident
-// shared texture (FormatDXGIBGRA). The caller must serialise this with Publish,
-// Acquire, Commit and Cancel (the frame sink's mutex does that), so the copy
-// cannot race a claim.
+// Latest copies the newest published CPU picture (RGBA or NV12) out of its
+// slot. ok is false before the first picture or when the newest picture is a
+// GPU-resident shared texture (FormatDXGIBGRA). The caller must serialise this
+// with Publish, Acquire, Commit and Cancel (the frame sink's mutex does that),
+// so the copy cannot race a claim.
 func (p *Publisher) Latest() (Picture, bool) {
 	i, format, ok := p.LatestSlot()
-	if !ok || format != FormatRGBA {
+	if !ok || (format != FormatRGBA && format != FormatNV12) {
 		return Picture{}, false
 	}
 	slot := &p.ctrl.Slots[i]
 	width, height, stride := int(slot.Width), int(slot.Height), int(slot.Stride)
-	if width <= 0 || height <= 0 || stride < width*4 {
+	if width <= 0 || height <= 0 || stride <= 0 {
+		return Picture{}, false
+	}
+	base := unsafe.Add(p.slots, uintptr(i)*uintptr(p.stride))
+	if format == FormatNV12 {
+		if stride < width || stride%2 != 0 {
+			return Picture{}, false
+		}
+		chromaRows := (height + 1) / 2
+		ySize := stride * height
+		uvSize := stride * chromaRows
+		if ySize+uvSize > int(p.stride) {
+			return Picture{}, false
+		}
+		src := unsafe.Slice((*byte)(base), ySize+uvSize)
+		out := make([]byte, ySize+uvSize)
+		copy(out, src)
+		return Picture{
+			Format: FormatNV12, Color: yuv.Color(slot.Color),
+			Width: width, Height: height, Stride: stride,
+			Pixels: out[:ySize], UV: out[ySize:], Seq: slot.FrameSeq,
+		}, true
+	}
+	if stride < width*4 {
 		return Picture{}, false
 	}
 	need := stride * height
 	if need > int(p.stride) {
 		return Picture{}, false
 	}
-	src := unsafe.Slice((*byte)(unsafe.Add(p.slots, uintptr(i)*uintptr(p.stride))), need)
+	src := unsafe.Slice((*byte)(base), need)
 	out := make([]byte, need)
 	copy(out, src)
-	return Picture{Width: width, Height: height, Stride: stride, Pixels: out, Seq: slot.FrameSeq}, true
+	return Picture{Format: FormatRGBA, Width: width, Height: height, Stride: stride, Pixels: out, Seq: slot.FrameSeq}, true
 }
 
 // claimSlot leaves the published picture intact while the next one is prepared.

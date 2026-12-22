@@ -1,7 +1,7 @@
 //go:build windows
 
-// Package framefeed reads decoded RGBA pictures published into a Windows named
-// shared-memory section by internal/frames.
+// Package framefeed reads decoded pictures (RGBA or NV12) published into a
+// Windows named shared-memory section by internal/frames.
 //
 // The reader and internal/frames share the section layout and slot claim protocol.
 package framefeed
@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"golang.org/x/sys/windows"
 )
 
@@ -31,6 +32,7 @@ const (
 	formatRGBA     uint32 = 1
 	formatBGRA     uint32 = 2
 	formatDXGIBGRA uint32 = 3
+	formatNV12     uint32 = 4
 
 	consumerFlagAttached   uint32 = 1 << 0
 	consumerFlagNoGPUShare uint32 = 1 << 1
@@ -39,6 +41,14 @@ const (
 	claimFree   uint32 = 0
 	claimWriter uint32 = 1
 	claimReader uint32 = 2
+)
+
+// Frame formats reported in Frame.Format, matching internal/frames.
+const (
+	// FormatRGBA is a CPU picture of RGBA pixels.
+	FormatRGBA uint32 = formatRGBA
+	// FormatNV12 is a CPU picture in NV12 planes (Pixels is luma, UV chroma).
+	FormatNV12 uint32 = formatNV12
 )
 
 // slotEntry mirrors internal/frames.slotEntry, exactly 64 bytes.
@@ -50,10 +60,10 @@ type slotEntry struct {
 	Width        uint32 // 0x18: frame width in pixels
 	Height       uint32 // 0x1C: frame height in pixels
 	Stride       uint32 // 0x20: row stride in bytes
-	Format       uint32 // 0x24: pixel format (1=RGBA, 2=BGRA, 3=DXGI BGRA)
+	Format       uint32 // 0x24: pixel format (1=RGBA, 2=BGRA, 3=DXGI BGRA, 4=NV12)
 	WriteQPC     uint64 // 0x28: producer QPC timestamp when written
 	WriterPID    uint32 // 0x30: producer process ID
-	Reserved0    uint32 // 0x34: reserved / alignment padding
+	Color        uint32 // 0x34: yuv.Color when Format == formatNV12
 	SharedHandle uint64 // 0x38: DXGI shared HANDLE when Format == formatDXGIBGRA
 }
 
@@ -119,9 +129,12 @@ func releaseSlot(slot *slotEntry) {
 	atomic.StoreUint32(&slot.Claim, claimFree)
 }
 
-// Frame represents one adopted RGBA picture backed directly by mapped slot
-// memory. Pixels contains Height rows of Stride bytes, with Width*4 bytes used
-// per row.
+// Frame represents one adopted picture backed directly by mapped slot memory.
+// For formatRGBA, Pixels contains Height rows of Stride bytes, with Width*4
+// bytes used per row. For formatNV12, Pixels is the luma plane (Height rows of
+// Stride bytes, Width used) and UV the chroma plane (ceil(Height/2) rows of
+// Stride bytes, Cb and Cr interleaved), with Color telling how the samples
+// convert to RGB.
 //
 // While the slot is held, no producer writes it, so the pixels stay exactly as
 // published. The reader holds the slot until it adopts a different picture (a
@@ -129,7 +142,10 @@ func releaseSlot(slot *slotEntry) {
 // restart that only bumps the section's generation keeps the same slot, so the
 // picture the UI already shows never flickers or turns invalid underneath it.
 type Frame struct {
+	Format uint32
+	Color  yuv.Color
 	Pixels []byte
+	UV     []byte
 	Width  int
 	Height int
 	Stride int
@@ -269,14 +285,14 @@ func Open(name string) (*Reader, error) {
 	}, nil
 }
 
-// Latest returns the newest CPU RGBA frame using the shared-memory claim
-// protocol. When a newer RGBA frame has been published, it claims the new slot,
-// releases any previously held slot, updates consumer adoption bookkeeping, and
-// returns a zero-copy Frame slice into the mapped slot memory.
+// Latest returns the newest CPU frame (RGBA or NV12) using the shared-memory
+// claim protocol. When a newer frame has been published, it claims the new
+// slot, releases any previously held slot, updates consumer adoption
+// bookkeeping, and returns a zero-copy Frame slice into the mapped slot memory.
 //
-// Non-RGBA slots (such as DXGI shared surfaces) are skipped without advancing
-// adoption state. If no new RGBA frame is available, any previously held RGBA
-// frame continues to be returned so redraws do not blank.
+// Slots in formats the reader cannot read (DXGI shared surfaces) are skipped
+// without advancing adoption state. If no new frame is available, any
+// previously held frame continues to be returned so redraws do not blank.
 //
 // The returned Pixels slice and its slot stay valid across later calls as long
 // as Latest keeps returning the same Seq: the slot is only released when a
@@ -319,7 +335,7 @@ func (r *Reader) Latest() (Frame, bool) {
 	publish := atomic.LoadUint64(&r.ctrl.Publish)
 	if publish != 0 && publish != r.lastPublish && publish != r.lastSkipped {
 		if idx, slot, ok := r.claimLatest(publish); ok {
-			if r.isValidRGBA(slot) {
+			if r.isValidFrame(slot) {
 				r.adoptFrameLocked(publish, idx, slot)
 			} else {
 				releaseSlot(slot)
@@ -370,18 +386,29 @@ func (r *Reader) claimLatest(publish uint64) (int, *slotEntry, bool) {
 	return index, slot, true
 }
 
-func (r *Reader) isValidRGBA(slot *slotEntry) bool {
-	if atomic.LoadUint32(&slot.Format) != formatRGBA {
-		return false
-	}
+func (r *Reader) isValidFrame(slot *slotEntry) bool {
+	format := atomic.LoadUint32(&slot.Format)
 	w := int(atomic.LoadUint32(&slot.Width))
 	h := int(atomic.LoadUint32(&slot.Height))
 	stride := int(atomic.LoadUint32(&slot.Stride))
-	if w <= 0 || h <= 0 || stride < w*4 {
+	if w <= 0 || h <= 0 {
 		return false
 	}
-	need := uint64(stride) * uint64(h)
-	return need <= uint64(r.slotStride)
+	switch format {
+	case formatRGBA:
+		if stride < w*4 {
+			return false
+		}
+		return uint64(stride)*uint64(h) <= uint64(r.slotStride)
+	case formatNV12:
+		if stride < w || stride%2 != 0 {
+			return false
+		}
+		need := uint64(stride) * uint64(h+(h+1)/2)
+		return need <= uint64(r.slotStride)
+	default:
+		return false
+	}
 }
 
 func (r *Reader) adoptFrameLocked(publish uint64, index int, slot *slotEntry) {
@@ -389,22 +416,32 @@ func (r *Reader) adoptFrameLocked(publish uint64, index int, slot *slotEntry) {
 	// bounds reader-held slots to at most two (transiently during this handoff).
 	r.releaseHeldLocked()
 
+	format := atomic.LoadUint32(&slot.Format)
 	w := int(atomic.LoadUint32(&slot.Width))
 	h := int(atomic.LoadUint32(&slot.Height))
 	stride := int(atomic.LoadUint32(&slot.Stride))
 	seq := atomic.LoadUint64(&slot.FrameSeq)
-	need := stride * h
 	ptr := unsafe.Add(r.slots, uintptr(index)*uintptr(r.slotStride))
-	pixels := unsafe.Slice((*byte)(ptr), need)
-
-	r.heldSlot = index
-	r.heldFrame = Frame{
-		Pixels: pixels,
+	frame := Frame{
+		Format: format,
+		Color:  yuv.Color(atomic.LoadUint32(&slot.Color)),
 		Width:  w,
 		Height: h,
 		Stride: stride,
 		Seq:    seq,
 	}
+	if format == formatNV12 {
+		ySize := stride * h
+		uvSize := stride * ((h + 1) / 2)
+		planes := unsafe.Slice((*byte)(ptr), ySize+uvSize)
+		frame.Pixels = planes[:ySize]
+		frame.UV = planes[ySize:]
+	} else {
+		frame.Pixels = unsafe.Slice((*byte)(ptr), stride*h)
+	}
+
+	r.heldSlot = index
+	r.heldFrame = frame
 	r.lastPublish = publish
 
 	atomic.StoreUint32(&r.ctrl.ConsumerSlot, uint32(index))

@@ -4,6 +4,7 @@ import (
 	"image"
 	"math"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -72,6 +73,7 @@ func (a *mirrpaneApp) presentVideoFrame(img *image.RGBA) {
 	} else {
 		a.colorBuf = nil
 	}
+	a.videoYUV = nil
 	a.videoPicture = img
 	if a.applySamplingMode() {
 		// The bitmap was rebuilt from this very picture: showing it again
@@ -79,6 +81,62 @@ func (a *mirrpaneApp) presentVideoFrame(img *image.RGBA) {
 		return
 	}
 	a.bitmap.Update(img)
+}
+
+// presentVideoNV12 shows f, a picture in NV12 planes as the sidecar publishes
+// it, on the video surface. With default color settings the bitmap takes the
+// planes as they are and the GPU converts them while sampling: no CPU colour
+// conversion, a third less uploaded than RGBA, and no mip levels (mygo draws
+// a video surface's base image at every size instead of halving it per
+// frame). When brightness, contrast or saturation is off its default the
+// picture is converted on the CPU, as the RGBA path adjusts every frame.
+func (a *mirrpaneApp) presentVideoNV12(f *NV12Frame) {
+	if f == nil || a.bitmap == nil || f.Width <= 0 || f.Height <= 0 {
+		return
+	}
+	if !a.prefs.IsColorDefault() {
+		need := f.Width * 4 * f.Height
+		if cap(a.nv12Buf) < need {
+			a.nv12Buf = make([]byte, need)
+		}
+		rgba := &image.RGBA{
+			Pix:    yuv.NV12ToRGBA(a.nv12Buf[:need], f.Y, f.UV, f.Width, f.Height, f.YStride, f.UVStride, f.Color),
+			Stride: f.Width * 4,
+			Rect:   image.Rect(0, 0, f.Width, f.Height),
+		}
+		a.presentVideoFrame(rgba)
+		return
+	}
+	a.colorBuf = nil
+	matrix, fullRange := yuvMatrixOf(f.Color)
+	img := &ui.YUVImage{
+		Format:    ui.NV12,
+		Width:     f.Width,
+		Height:    f.Height,
+		Planes:    [3][]byte{f.Y, f.UV, nil},
+		Strides:   [3]int{f.YStride, f.UVStride, 0},
+		Matrix:    matrix,
+		FullRange: fullRange,
+	}
+	a.videoPicture = nil
+	a.videoYUV = img
+	if a.applySamplingMode() {
+		return
+	}
+	a.bitmap.UpdateYUV(img)
+}
+
+// yuvMatrixOf maps the shared-memory slot's colour metadata to the matrix
+// and range ui.YUVImage takes.
+func yuvMatrixOf(c yuv.Color) (ui.YUVMatrix, bool) {
+	matrix := ui.BT709
+	switch c & yuv.MatrixMask {
+	case yuv.BT601:
+		matrix = ui.BT601
+	case yuv.BT2020:
+		matrix = ui.BT2020
+	}
+	return matrix, c&yuv.FullRange != 0
 }
 
 // applySamplingMode makes the video surface's bitmap sample the way the
@@ -94,7 +152,7 @@ func (a *mirrpaneApp) applySamplingMode() bool {
 	if sharp == a.videoSharp || a.bitmap == nil {
 		return false
 	}
-	if a.videoPicture == nil {
+	if a.videoPicture == nil && a.videoYUV == nil {
 		// Before the first picture the surface shows a blank. Entering sharp
 		// mode can mark that bitmap; leaving it needs a fresh one, since a
 		// pixelated bitmap cannot go back to smoothing.
@@ -106,7 +164,13 @@ func (a *mirrpaneApp) applySamplingMode() bool {
 		a.bitmap = ui.NewBitmap(opaqueBlank())
 		return true
 	}
-	next := ui.NewBitmap(a.videoPicture)
+	var next *ui.Bitmap
+	if a.videoYUV != nil {
+		next = ui.NewBitmap(opaqueBlank())
+		next.UpdateYUV(a.videoYUV)
+	} else {
+		next = ui.NewBitmap(a.videoPicture)
+	}
 	if sharp {
 		next.Pixelated()
 	}
@@ -121,7 +185,9 @@ func (a *mirrpaneApp) applySamplingMode() bool {
 // unmapped, and stops a later sampling switch from reviving the last frame.
 func (a *mirrpaneApp) clearVideoPicture() {
 	a.videoPicture = nil
+	a.videoYUV = nil
 	a.colorBuf = nil
+	a.nv12Buf = nil
 	a.bitmap = ui.NewBitmap(opaqueBlank())
 	a.videoSharp = false
 }

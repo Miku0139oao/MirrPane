@@ -86,9 +86,17 @@ func TestFrameSinkPublishesToOBSPluginWithoutUI(t *testing.T) {
 		t.Fatalf("OBS picture = %dx%d stride %d seq %d, want 320x240", first.Width, first.Height, first.Stride, first.Seq)
 	}
 	// The UI gate allows an immediate probe before any reader attaches, so the
-	// same first picture must also be in the UI section, pixel for pixel.
+	// same first picture must also be in the UI section: as NV12 planes that
+	// convert to exactly the OBS RGBA picture.
 	uiPic, ok := uiPub.Latest()
-	if !ok || !bytes.Equal(uiPic.Pixels, first.Pixels) {
+	if !ok || uiPic.Format != frames.FormatNV12 {
+		t.Fatalf("UI probe picture missing or not NV12 (ok=%v format=%d)", ok, uiPic.Format)
+	}
+	uiRGBA := make([]byte, first.Width*4*first.Height)
+	if _, err := dec.NV12ToRGBA(uiPic.Pixels, uiPic.UV, uiPic.Width, uiPic.Height, uiPic.Stride, uiPic.Stride, uiPic.Color, uiRGBA, uiPic.Width*4); err != nil {
+		t.Fatalf("NV12ToRGBA: %v", err)
+	}
+	if !bytes.Equal(uiRGBA, first.Pixels) {
 		t.Fatalf("OBS picture differs from the UI probe picture (ok=%v)", ok)
 	}
 

@@ -32,6 +32,12 @@ type mirrpaneApp struct {
 	frameSrc     FrameSource
 	bitmap       *ui.Bitmap
 	videoPicture image.Image // the frame currently held for display
+	// videoYUV is the NV12 picture the surface currently shows through
+	// ui.Bitmap.UpdateYUV (nil while videoPicture is an RGBA frame). nv12Buf
+	// holds the RGBA conversion of an NV12 frame while colour adjustment is
+	// off its default.
+	videoYUV *ui.YUVImage
+	nv12Buf  []byte
 	// colorBuf holds the display-adjusted copy of the current picture while
 	// brightness, contrast or saturation is off its default (coloradjust.go).
 	colorBuf   []byte
@@ -1041,12 +1047,8 @@ func (a *mirrpaneApp) presentFrame(now time.Time) {
 		a.fpsStart = now
 	}
 	prevW, prevH := a.bitmap.Size()
-	if a.frameSrc != nil {
-		if img, ok := a.frameSrc.Latest(); ok && img != nil {
-			a.presentVideoFrame(img)
-			a.fpsFrames++
-			a.notePictureOrientation(img.Rect.Dx(), img.Rect.Dy())
-		}
+	if a.frameSrc != nil && a.adoptFrame() {
+		a.fpsFrames++
 	}
 	if elapsed := now.Sub(a.fpsStart); elapsed >= time.Second {
 		a.uiFPS = float64(a.fpsFrames) / elapsed.Seconds()
@@ -1057,6 +1059,26 @@ func (a *mirrpaneApp) presentFrame(now time.Time) {
 			a.win.Invalidate()
 		}
 	}
+}
+
+// adoptFrame takes the newest picture from the frame source and presents it.
+// NV12 pictures are preferred: the sidecar's normal output is NV12 planes,
+// which the GPU converts while sampling. RGBA pictures (demo, synthetic and
+// test sources, or an older producer) go through presentVideoFrame.
+func (a *mirrpaneApp) adoptFrame() bool {
+	if nv, ok := a.frameSrc.(NV12FrameSource); ok {
+		if f, ok := nv.LatestNV12(); ok && f != nil {
+			a.presentVideoNV12(f)
+			a.notePictureOrientation(f.Width, f.Height)
+			return true
+		}
+	}
+	if img, ok := a.frameSrc.Latest(); ok && img != nil {
+		a.presentVideoFrame(img)
+		a.notePictureOrientation(img.Rect.Dx(), img.Rect.Dy())
+		return true
+	}
+	return false
 }
 
 // Only the UI thread enqueues changes. Coalesce slider events while keeping

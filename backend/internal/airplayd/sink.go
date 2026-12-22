@@ -15,6 +15,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/frames"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
 	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 // frameSink owns everything a decoded picture touches: the H.264 decoder, the
@@ -249,10 +250,11 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	}
 
 	// Render straight into the published slot: no heap frame and no second copy
-	// of the whole picture.
+	// of the whole picture. The UI section takes NV12 planes, so the GPU
+	// renderer converts them while sampling.
 	var uiClaim *frames.Claim
 	if uiLive {
-		c, err := s.pub.Acquire(width, height)
+		c, err := s.pub.AcquireNV12(width, height)
 		if err == nil {
 			uiClaim = c
 		} else if !errors.Is(err, frames.ErrNoSlot) {
@@ -279,8 +281,8 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// is active and the UI consumer accepts DXGI shared handles. The OBS
 	// section carries CPU pixels, so a live OBS plugin takes the readback
 	// path instead. If the GPU video processor fails or the UI reports
-	// cross-adapter incompatibility, fall straight through to CopyImageTo on
-	// the same decoded frame.
+	// cross-adapter incompatibility, fall straight through to the CPU readback
+	// on the same decoded frame.
 	if uiClaim != nil && obsClaim == nil && s.pub.ConsumerAllowsGPUShare() && s.dec.CanRenderGPU() {
 		surf, gpuErr := s.dec.RenderFrameGPU(uiClaim.Index())
 		if gpuErr == nil {
@@ -313,16 +315,18 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		}
 		s.errRate.printf("video: obs gpu zero-copy unavailable (%v); falling back to CPU readback", gpuErr)
 	}
-	// Convert once and copy the pixels into the other slot when both
-	// consumers are live.
-	var dst []byte
-	var dstStride int
-	if obsClaim != nil {
-		dst, dstStride = obsClaim.Pixels(), obsClaim.Stride()
+	// CPU readback. The UI slot carries NV12 planes, which the UI's GPU
+	// renderer converts to RGB while sampling: the download copies the
+	// decoder's planes with no colour conversion and a third less data than
+	// RGBA. The OBS section carries RGBA for the plugin's CPU path, converted
+	// from the same NV12 planes when both consumers are live.
+	var timings decode.DecodeTimings
+	var color yuv.Color
+	if uiClaim != nil {
+		timings, color, err = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
 	} else {
-		dst, dstStride = uiClaim.Pixels(), uiClaim.Stride()
+		timings, err = s.dec.CopyImageTo(obsClaim.Pixels(), obsClaim.Stride())
 	}
-	timings, err := s.dec.CopyImageTo(dst, dstStride)
 	if err != nil {
 		uiClaim.Cancel()
 		obsClaim.Cancel()
@@ -333,12 +337,20 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		s.refreshMode(true)
 		return false
 	}
-	if uiClaim != nil {
-		if obsClaim != nil {
-			copy(uiClaim.Pixels(), obsClaim.Pixels())
+	if uiClaim != nil && obsClaim != nil {
+		if _, convErr := s.dec.NV12ToRGBA(uiClaim.Pixels(), uiClaim.UV(), width, height,
+			uiClaim.Stride(), uiClaim.Stride(), color, obsClaim.Pixels(), obsClaim.Stride()); convErr != nil {
+			uiClaim.Cancel()
+			obsClaim.Cancel()
+			s.gate.Published(false)
+			s.errRate.printf("video: convert for OBS: %v", convErr)
+			s.refreshMode(true)
+			return false
 		}
+	}
+	if uiClaim != nil {
 		s.dec.ReleaseGPUSlot(uiClaim.Index())
-		uiClaim.Commit()
+		uiClaim.CommitNV12(color)
 	}
 	if obsClaim != nil {
 		// The CPU picture replaces whatever GPU pool texture this ring's slot
@@ -381,8 +393,8 @@ func (s *frameSink) countPicture(width, height int) {
 			mode = "D3D11VA"
 		}
 	}
-	log.Printf("decode: first picture %dx%d, %s (%d bytes per frame)",
-		width, height, mode, width*height*4)
+	log.Printf("decode: first picture %dx%d, %s (%d bytes per frame in the UI section)",
+		width, height, mode, width*height*3/2)
 }
 
 // refreshMode publishes the decoder mode for /api/state. Before the first
@@ -450,6 +462,12 @@ func (s *frameSink) snapshotPicture() (*image.RGBA, error) {
 	pic, ok := s.pub.Latest()
 	if !ok {
 		return nil, errors.New("no picture available yet")
+	}
+	if pic.Format == frames.FormatNV12 {
+		// Convert the planes the way the UI's GPU renderer does, so the
+		// screenshot shows what is on screen.
+		rgba := yuv.NV12ToRGBA(nil, pic.Pixels, pic.UV, pic.Width, pic.Height, pic.Stride, pic.Stride, pic.Color)
+		return &image.RGBA{Pix: rgba, Stride: pic.Width * 4, Rect: image.Rect(0, 0, pic.Width, pic.Height)}, nil
 	}
 	return &image.RGBA{Pix: pic.Pixels, Stride: pic.Stride, Rect: image.Rect(0, 0, pic.Width, pic.Height)}, nil
 }

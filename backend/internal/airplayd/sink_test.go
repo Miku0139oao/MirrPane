@@ -16,6 +16,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/framefeed"
 	"github.com/Miku0139oao/MirrPane/backend/internal/frames"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"golang.org/x/sys/windows"
 )
 
@@ -122,15 +123,23 @@ func TestLandscape2KNativeReceiverPath(t *testing.T) {
 		if !ok || f.Width != w || f.Height != h || f.Seq <= seq {
 			t.Fatalf("frame %d: got %dx%d seq=%d after %d", i, f.Width, f.Height, f.Seq, seq)
 		}
+		if f.Format != frames.FormatNV12 {
+			t.Fatalf("frame %d: format %d, want NV12", i, f.Format)
+		}
+		if len(f.Pixels) != f.Stride*h || len(f.UV) != f.Stride*((h+1)/2) {
+			t.Fatalf("frame %d: planes %d/%d bytes for stride %d", i, len(f.Pixels), len(f.UV), f.Stride)
+		}
 		seq = f.Seq
-		left := f.Pixels[(h-1)*f.Stride+4:]
-		right := f.Pixels[(h-1)*f.Stride+4*(w-2):]
+		// Convert the planes the way the UI's GPU renderer does.
+		rgba := yuv.NV12ToRGBA(nil, f.Pixels, f.UV, w, h, f.Stride, f.Stride, f.Color)
+		left := rgba[(h-1)*w*4+4:]
+		right := rgba[(h-1)*w*4+4*(w-2):]
 		if left[0] < 220 || left[2] > 30 || right[0] > 30 || right[2] < 220 {
 			t.Fatalf("frame %d: last visible row has unexpected colors: left=%v right=%v", i, left[:4], right[:4])
 		}
 	}
 	if pub.ConsumerAllowsGPUShare() || pub.ConsumerStats().Adopted != 12 {
-		t.Fatalf("expected 12 native RGBA adoptions, got %+v", pub.ConsumerStats())
+		t.Fatalf("expected 12 native adoptions, got %+v", pub.ConsumerStats())
 	}
 	t.Logf("12 landscape %dx%d pictures decoded by %s and adopted by native reader", w, h, sink.Mode())
 }
@@ -261,8 +270,8 @@ func TestFrameSinkGPUZeroCopySnapshotAndConsumerFallback(t *testing.T) {
 		t.Fatal("sink produced no picture after ConsumerFlagNoGPUShare")
 	}
 	_, format, ok = pub.LatestSlot()
-	if !ok || format != frames.FormatRGBA || sink.Stats().GPUZeroCopy {
-		t.Fatalf("expected immediate CPU FormatRGBA (%d) fallback, got ok=%v format=%d", frames.FormatRGBA, ok, format)
+	if !ok || format != frames.FormatNV12 || sink.Stats().GPUZeroCopy {
+		t.Fatalf("expected immediate CPU FormatNV12 (%d) fallback, got ok=%v format=%d", frames.FormatNV12, ok, format)
 	}
 
 	assertSinkSnapshot(t, sink)

@@ -3,6 +3,7 @@
 package decode
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -10,6 +11,8 @@ import (
 	"runtime"
 	"time"
 	"unsafe"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 var ErrNoFrame = errors.New("decode: no frame ready")
@@ -421,6 +424,216 @@ func (d *Decoder) copyImageTo(dst []byte, dstStride int) (DecodeTimings, error) 
 	return timings, nil
 }
 
+// CopyNV12To copies the received picture into y and uv as NV12, without a
+// colour conversion: y receives height rows of yStride bytes (width used) and
+// uv ceil(height/2) rows of uvStride bytes (2*ceil(width/2) used, Cb and Cr
+// interleaved). Both strides must hold whole rows: len(y) >= yStride*height
+// and len(uv) >= uvStride*ceil(height/2), and uvStride must be even. It
+// reports where the time went and the colour conversion the samples need
+// (a yuv.Color: the matrix and whether they are full range), which the GPU
+// renderer uses to convert them while sampling. Like CopyImageTo it consumes
+// the picture; a D3D11VA picture is downloaded once and shared with
+// CopyImageTo and EncoderFrame for the same picture.
+func (d *Decoder) CopyNV12To(y, uv []byte, yStride, uvStride int) (DecodeTimings, yuv.Color, error) {
+	var timings DecodeTimings
+	if d.ctx == nil {
+		return timings, 0, errors.New("decode: decoder is closed")
+	}
+	if !d.frameReady || d.frame == nil {
+		return timings, 0, errors.New("decode: no received picture")
+	}
+	hardware := d.hardwareFormat != pixelNone
+	timings, color, err := d.copyNV12To(y, uv, yStride, uvStride)
+	d.frameReady = false
+	if err != nil {
+		if hardware && !errors.Is(err, errShortDestination) {
+			d.recordHardwareFailure(err)
+		}
+		return timings, color, err
+	}
+	if hardware {
+		d.health.success()
+	}
+	return timings, color, nil
+}
+
+func (d *Decoder) copyNV12To(y, uv []byte, yStride, uvStride int) (DecodeTimings, yuv.Color, error) {
+	var timings DecodeTimings
+	src, transferNanos, err := d.systemFrame()
+	timings.TransferNanos = transferNanos
+	if err != nil {
+		return timings, 0, err
+	}
+	w, h := int(src.Width), int(src.Height)
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return timings, 0, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	}
+	cw, ch := (w+1)/2, (h+1)/2
+	if yStride < w {
+		return timings, 0, fmt.Errorf("%w: luma stride %d shorter than a row (%d)", errShortDestination, yStride, w)
+	}
+	if uvStride < 2*cw || uvStride%2 != 0 {
+		return timings, 0, fmt.Errorf("%w: chroma stride %d cannot hold a row of %d bytes", errShortDestination, uvStride, 2*cw)
+	}
+	if len(y) < yStride*h {
+		return timings, 0, fmt.Errorf("%w: luma buffer is %d bytes, need %d", errShortDestination, len(y), yStride*h)
+	}
+	if len(uv) < uvStride*ch {
+		return timings, 0, fmt.Errorf("%w: chroma buffer is %d bytes, need %d", errShortDestination, len(uv), uvStride*ch)
+	}
+	matrix, full := d.colorConversion()
+	color := nv12ColorOf(matrix, full != 0)
+	convertStart := qpcNow()
+	switch src.Format {
+	case pixelNV12, pixelYUV420P, pixelYUVJ420P:
+		if src.LineSize[0] < 0 || src.LineSize[1] < 0 || (src.Format == pixelYUV420P || src.Format == pixelYUVJ420P) && src.LineSize[2] < 0 {
+			break // flipped planes take the general conversion below
+		}
+		copyPlane(y, yStride, unsafe.Slice(src.Data[0], int(src.LineSize[0])*h), int(src.LineSize[0]), w, h)
+		if src.Format == pixelNV12 {
+			copyPlane(uv, uvStride, unsafe.Slice(src.Data[1], int(src.LineSize[1])*ch), int(src.LineSize[1]), 2*cw, ch)
+		} else {
+			interleavePlane(uv, uvStride,
+				unsafe.Slice(src.Data[1], int(src.LineSize[1])*ch), int(src.LineSize[1]),
+				unsafe.Slice(src.Data[2], int(src.LineSize[2])*ch), int(src.LineSize[2]), cw, ch)
+		}
+		timings.ConvertNanos = qpcElapsedNanos(convertStart)
+		return timings, color, nil
+	}
+	// Any other layout the software decoder picks (full-range JPEG YUV,
+	// 4:2:2, ...): let swscale produce NV12 in the decoder's buffer first.
+	buf, stride, err := d.convertToNV12(src)
+	if err != nil {
+		return timings, color, err
+	}
+	copyPlane(y, yStride, buf[:stride*h], stride, w, h)
+	copyPlane(uv, uvStride, buf[stride*h:], stride, 2*cw, ch)
+	timings.ConvertNanos = qpcElapsedNanos(convertStart)
+	return timings, color, nil
+}
+
+// copyPlane copies rows rows of rowBytes bytes from src (srcStride) to dst
+// (dstStride). Both planes hold whole rows.
+func copyPlane(dst []byte, dstStride int, src []byte, srcStride, rowBytes, rows int) {
+	if dstStride == srcStride {
+		copy(dst[:srcStride*rows], src[:srcStride*rows])
+		return
+	}
+	for r := 0; r < rows; r++ {
+		copy(dst[r*dstStride:r*dstStride+rowBytes], src[r*srcStride:r*srcStride+rowBytes])
+	}
+}
+
+// interleavePlane writes u and v into dst as interleaved pairs, pairs per
+// row for rows rows, as NV12's chroma plane holds them.
+func interleavePlane(dst []byte, dstStride int, u []byte, uStride int, v []byte, vStride int, pairs, rows int) {
+	for r := 0; r < rows; r++ {
+		ur := u[r*uStride : r*uStride+pairs]
+		vr := v[r*vStride : r*vStride+pairs]
+		out := dst[r*dstStride : r*dstStride+2*pairs]
+		x := 0
+		for ; x+4 <= pairs; x += 4 {
+			binary.LittleEndian.PutUint64(out[2*x:], uint64(ur[x])|uint64(vr[x])<<8|
+				uint64(ur[x+1])<<16|uint64(vr[x+1])<<24|
+				uint64(ur[x+2])<<32|uint64(vr[x+2])<<40|
+				uint64(ur[x+3])<<48|uint64(vr[x+3])<<56)
+		}
+		for ; x < pairs; x++ {
+			out[2*x], out[2*x+1] = ur[x], vr[x]
+		}
+	}
+}
+
+// nv12ColorOf maps FFmpeg's swscale matrix constants and range flag to the
+// yuv.Color the renderers take.
+func nv12ColorOf(matrix int32, full bool) yuv.Color {
+	c := yuv.BT601
+	switch matrix {
+	case matrixBT709:
+		c = yuv.BT709
+	case matrixBT2020:
+		c = yuv.BT2020
+	}
+	if full {
+		c |= yuv.FullRange
+	}
+	return c
+}
+
+// swsColorOf is the inverse of nv12ColorOf: the swscale matrix constant and
+// range flag for a yuv.Color.
+func swsColorOf(color yuv.Color) (matrix, full int32) {
+	switch color & yuv.MatrixMask {
+	case yuv.BT709:
+		matrix = matrixBT709
+	case yuv.BT2020:
+		matrix = matrixBT2020
+	default:
+		matrix = matrixBT601
+	}
+	if color&yuv.FullRange != 0 {
+		full = 1
+	}
+	return matrix, full
+}
+
+// NV12ToRGBA converts an NV12 picture in system memory (planes as CopyNV12To
+// fills them, for example a published shared-memory slot) into RGBA in dst
+// with swscale, using the matrix and range color names. dst must hold height
+// rows of dstStride bytes with at least width*4 bytes used per row. Large
+// pictures are converted in parallel row bands. It is the path for a second
+// CPU consumer that needs RGBA while the UI shows the NV12 planes directly.
+func (d *Decoder) NV12ToRGBA(y, uv []byte, w, h, yStride, uvStride int, color yuv.Color, dst []byte, dstStride int) (DecodeTimings, error) {
+	var timings DecodeTimings
+	if d.ff == nil {
+		return timings, errors.New("decode: decoder is closed")
+	}
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return timings, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	}
+	cw, ch := (w+1)/2, (h+1)/2
+	rowBytes := w * 4
+	if dstStride < rowBytes {
+		return timings, fmt.Errorf("%w: stride %d shorter than a row (%d)", errShortDestination, dstStride, rowBytes)
+	}
+	if len(dst) < (h-1)*dstStride+rowBytes {
+		return timings, fmt.Errorf("%w: buffer is %d bytes, need %d", errShortDestination, len(dst), (h-1)*dstStride+rowBytes)
+	}
+	if yStride < w || len(y) < yStride*h || uvStride < 2*cw || uvStride%2 != 0 || len(uv) < uvStride*ch {
+		return timings, fmt.Errorf("%w: NV12 planes too small for %dx%d", errShortDestination, w, h)
+	}
+	matrix, full := swsColorOf(color)
+	coeff := d.ff.scaleCoefficients(matrix)
+	convertStart := qpcNow()
+	data := [4]*byte{&y[0], &uv[0]}
+	lines := [4]int32{int32(yStride), int32(uvStride)}
+	if d.scaleBandsPlanes(pixelNV12, data, lines, w, h, dst, dstStride, scalePoint, matrix, full, coeff) {
+		runtime.KeepAlive(y)
+		runtime.KeepAlive(uv)
+		runtime.KeepAlive(dst)
+		timings.ConvertNanos = qpcElapsedNanos(convertStart)
+		return timings, nil
+	}
+	d.scaler = d.ff.scaleContext(d.scaler, int32(w), int32(h), pixelNV12, int32(w), int32(h), pixelRGBA, scalePoint, 0, 0, 0)
+	if d.scaler == 0 {
+		return timings, errors.New("decode: allocate color converter")
+	}
+	if ret := d.ff.scaleColorspace(d.scaler, coeff, full, coeff, 1, 0, 1<<16, 1<<16); ret < 0 {
+		return timings, d.ff.error("set color range", ret)
+	}
+	output := [4]*byte{&dst[0]}
+	outLines := [4]int32{int32(dstStride)}
+	rows := d.ff.scale(d.scaler, &data[0], &lines[0], 0, int32(h), &output[0], &outLines[0])
+	runtime.KeepAlive(y)
+	runtime.KeepAlive(uv)
+	runtime.KeepAlive(dst)
+	timings.ConvertNanos = qpcElapsedNanos(convertStart)
+	if rows != int32(h) {
+		return timings, fmt.Errorf("decode: converted %d rows, want %d", rows, h)
+	}
+	return timings, nil
+}
+
 // systemFrame returns the received picture in system memory, downloading a
 // D3D11VA surface into the decoder's software frame the first time it is asked
 // for. Later calls for the same picture reuse the download, so feeding the
@@ -513,29 +726,41 @@ func (d *Decoder) EncoderFrame() (SystemFrame, error) {
 	}
 	// Full-range JPEG YUV and any other layout the software decoder picks:
 	// convert once into a decoder-owned NV12 buffer.
-	d.encScaler = d.ff.scaleContext(d.encScaler, src.Width, src.Height, src.Format, src.Width, src.Height, pixelNV12, scaleBilinear, 0, 0, 0)
-	if d.encScaler == 0 {
-		return out, errors.New("decode: allocate encoder color converter")
-	}
-	stride := w
-	need := stride * (h + h/2)
-	if cap(d.encBuf) < need {
-		d.encBuf = make([]byte, need)
-	}
-	buf := d.encBuf[:need]
-	dst := [4]*byte{&buf[0], &buf[stride*h]}
-	dstLines := [4]int32{int32(stride), int32(stride)}
-	srcData := [4]*byte{src.Data[0], src.Data[1], src.Data[2]}
-	srcLines := [4]int32{src.LineSize[0], src.LineSize[1], src.LineSize[2]}
-	rows := d.ff.scale(d.encScaler, &srcData[0], &srcLines[0], 0, src.Height, &dst[0], &dstLines[0])
-	if rows != src.Height {
-		return out, fmt.Errorf("decode: converted %d rows, want %d", rows, src.Height)
+	buf, stride, err := d.convertToNV12(src)
+	if err != nil {
+		return out, err
 	}
 	out.Format = pixelNV12
 	out.Data[0] = buf[:stride*h]
 	out.Data[1] = buf[stride*h:]
 	out.LineSize[0], out.LineSize[1] = stride, stride
 	return out, nil
+}
+
+// convertToNV12 converts a system frame in a layout other than NV12 or
+// YUV420P into the decoder's packed NV12 buffer (row stride width) with
+// swscale and returns the buffer and its stride.
+func (d *Decoder) convertToNV12(src *avFrame) (buf []byte, stride int, err error) {
+	d.encScaler = d.ff.scaleContext(d.encScaler, src.Width, src.Height, src.Format, src.Width, src.Height, pixelNV12, scaleBilinear, 0, 0, 0)
+	if d.encScaler == 0 {
+		return nil, 0, errors.New("decode: allocate encoder color converter")
+	}
+	w, h := int(src.Width), int(src.Height)
+	stride = w
+	need := stride * (h + h/2)
+	if cap(d.encBuf) < need {
+		d.encBuf = make([]byte, need)
+	}
+	buf = d.encBuf[:need]
+	dst := [4]*byte{&buf[0], &buf[stride*h]}
+	dstLines := [4]int32{int32(stride), int32(stride)}
+	srcData := [4]*byte{src.Data[0], src.Data[1], src.Data[2]}
+	srcLines := [4]int32{src.LineSize[0], src.LineSize[1], src.LineSize[2]}
+	rows := d.ff.scale(d.encScaler, &srcData[0], &srcLines[0], 0, src.Height, &dst[0], &dstLines[0])
+	if rows != src.Height {
+		return nil, 0, fmt.Errorf("decode: converted %d rows, want %d", rows, src.Height)
+	}
+	return buf, stride, nil
 }
 
 // colorConversion uses the frame metadata and the same defaults in both
