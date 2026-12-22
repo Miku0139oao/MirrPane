@@ -587,3 +587,94 @@ func BenchmarkD3D11SharedTexture2K(b *testing.B) {
 	}
 	b.ReportMetric(float64(convertNanos)/float64(b.N), "convert-ns/op")
 }
+
+// TestD3D11PoolSlotTexturesAlternate checks the per-slot texture cache: the
+// first two renders into a slot use two different shared textures and the
+// third reuses the first (the spare), so the last published texture is never
+// the one being written.
+func TestD3D11PoolSlotTexturesAlternate(t *testing.T) {
+	dev, ctx := createTestD3D11Device(t)
+	defer ctx.release()
+	defer dev.release()
+	pool := newD3D11Pool()
+	defer pool.close()
+	tex := makeTestNV12Array(t, dev, ctx, 320, 256)
+	defer tex.release()
+	pic := d3d11Picture{texture: tex, arraySlice: 1, width: 320, height: 240, matrix: matrixBT709}
+
+	s1, err := pool.renderFrame(pic, 0)
+	if err != nil {
+		t.Fatalf("renderFrame 1: %v", err)
+	}
+	s2, err := pool.renderFrame(pic, 0)
+	if err != nil {
+		t.Fatalf("renderFrame 2: %v", err)
+	}
+	if s1.SharedHandle == s2.SharedHandle {
+		t.Fatal("second render reused the texture that was just published")
+	}
+	s3, err := pool.renderFrame(pic, 0)
+	if err != nil {
+		t.Fatalf("renderFrame 3: %v", err)
+	}
+	if s3.SharedHandle != s1.SharedHandle {
+		t.Fatalf("third render = %#x, want the cached spare %#x", s3.SharedHandle, s1.SharedHandle)
+	}
+	if pool.slots[0].sharedHandle != s3.SharedHandle || pool.spares[0].sharedHandle != s2.SharedHandle {
+		t.Fatalf("slot cache state = current %#x spare %#x, want %#x / %#x",
+			pool.slots[0].sharedHandle, pool.spares[0].sharedHandle, s3.SharedHandle, s2.SharedHandle)
+	}
+	// Another pool slot has its own textures.
+	other, err := pool.renderFrame(pic, 1)
+	if err != nil {
+		t.Fatalf("renderFrame slot 1: %v", err)
+	}
+	if other.SharedHandle == s1.SharedHandle || other.SharedHandle == s2.SharedHandle {
+		t.Fatal("slot 1 shares a texture with slot 0")
+	}
+}
+
+// TestD3D11PoolCompletionPaths renders through the D3D11.4 fence completion
+// when available and through the event query after the fence is dropped,
+// checking both produce the expected picture.
+func TestD3D11PoolCompletionPaths(t *testing.T) {
+	dev, ctx := createTestD3D11Device(t)
+	defer ctx.release()
+	defer dev.release()
+	pool := newD3D11Pool()
+	defer pool.close()
+	tex := makeTestNV12Array(t, dev, ctx, 320, 256)
+	defer tex.release()
+	pic := d3d11Picture{texture: tex, arraySlice: 1, width: 320, height: 240, matrix: matrixBT709}
+
+	if _, err := pool.renderFrame(pic, 0); err != nil {
+		t.Fatalf("renderFrame: %v", err)
+	}
+	fenceUsed := pool.fence != nil
+	if fenceUsed {
+		if _, err := pool.renderFrame(pic, 0); err != nil {
+			t.Fatalf("renderFrame (second fence frame): %v", err)
+		}
+		if pool.fenceValue < 2 {
+			t.Fatalf("fence value = %d, want at least 2", pool.fenceValue)
+		}
+		pool.dropFence()
+	}
+	if _, err := pool.renderFrame(pic, 0); err != nil {
+		t.Fatalf("renderFrame (event query): %v", err)
+	}
+	if pool.fence != nil {
+		t.Fatal("fence was recreated after dropFence")
+	}
+	img, err := pool.readbackSlotRGBA(0)
+	if err != nil {
+		t.Fatalf("readbackSlotRGBA: %v", err)
+	}
+	pixel := img.Pixels[2*img.Stride+64*4:]
+	for i, want := range []int{188, 120, 63} {
+		if diff := int(pixel[i]) - want; diff < -4 || diff > 4 {
+			t.Fatalf("RGB = %v, want [188 120 63]", pixel[:3])
+		}
+	}
+	t.Logf("D3D11.4 fence completion used: %v", fenceUsed)
+}

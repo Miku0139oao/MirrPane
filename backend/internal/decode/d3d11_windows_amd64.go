@@ -1,5 +1,5 @@
 // Package decode D3D11 VideoProcessor zero-copy surface pool (Windows amd64, CGO_ENABLED=0).
-// All COM vtable indices and struct layouts match Windows 10 SDK (10.0.26100.0) d3d11.h, d3d11_1.h, d3d10.h, dxgi.h.
+// All COM vtable indices and struct layouts match Windows 10 SDK (10.0.26100.0) d3d11.h, d3d11_1.h, d3d11_3.h, d3d11_4.h, d3d10.h, dxgi.h.
 package decode
 
 import (
@@ -87,6 +87,9 @@ const (
 	vtblDeviceGetRemovedReason    = 39
 	vtblDeviceGetImmediateContext = 40
 
+	// ID3D11Device5 (inherits ID3D11Device4)
+	vtblDevice5CreateFence = 68
+
 	// ID3D11DeviceContext
 	vtblContextMap          = 14
 	vtblContextUnmap        = 15
@@ -94,6 +97,13 @@ const (
 	vtblContextGetData      = 29
 	vtblContextCopyResource = 47
 	vtblContextFlush        = 111
+
+	// ID3D11DeviceContext4 (inherits ID3D11DeviceContext3)
+	vtblContext4Signal = 147
+
+	// ID3D11Fence (inherits ID3D11DeviceChild)
+	vtblFenceGetCompletedValue    = 8
+	vtblFenceSetEventOnCompletion = 9
 
 	// ID3D10Multithread
 	vtblMultithreadEnter        = 3
@@ -135,14 +145,17 @@ const (
 )
 
 var (
-	iidID3D11Texture2D     = windows.GUID{Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89, Data4: [8]byte{0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}}
-	iidID3D10Multithread   = windows.GUID{Data1: 0x9b7e4e00, Data2: 0x342c, Data3: 0x4106, Data4: [8]byte{0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}}
-	iidID3D11VideoDevice   = windows.GUID{Data1: 0x10ec4d5b, Data2: 0x975a, Data3: 0x4689, Data4: [8]byte{0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33}}
-	iidID3D11VideoContext  = windows.GUID{Data1: 0x61f21c45, Data2: 0x3c0e, Data3: 0x4a74, Data4: [8]byte{0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4}}
-	iidID3D11VideoContext1 = windows.GUID{Data1: 0xa7f026da, Data2: 0xa5f8, Data3: 0x4487, Data4: [8]byte{0xa5, 0x64, 0x15, 0xe3, 0x43, 0x57, 0x65, 0x1e}}
-	iidID3D11VPEnum1       = windows.GUID{Data1: 0x465217f2, Data2: 0x5568, Data3: 0x43cf, Data4: [8]byte{0xb5, 0xb9, 0xf6, 0x1d, 0x54, 0x53, 0x1c, 0xa1}}
-	iidIDXGIResource       = windows.GUID{Data1: 0x035f3ab4, Data2: 0x482e, Data3: 0x4e50, Data4: [8]byte{0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b}}
-	iidIDXGIDevice         = windows.GUID{Data1: 0x54ec77fa, Data2: 0x1377, Data3: 0x44e6, Data4: [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}
+	iidID3D11Texture2D      = windows.GUID{Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89, Data4: [8]byte{0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}}
+	iidID3D10Multithread    = windows.GUID{Data1: 0x9b7e4e00, Data2: 0x342c, Data3: 0x4106, Data4: [8]byte{0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0}}
+	iidID3D11VideoDevice    = windows.GUID{Data1: 0x10ec4d5b, Data2: 0x975a, Data3: 0x4689, Data4: [8]byte{0xb9, 0xe4, 0xd0, 0xaa, 0xc3, 0x0f, 0xe3, 0x33}}
+	iidID3D11VideoContext   = windows.GUID{Data1: 0x61f21c45, Data2: 0x3c0e, Data3: 0x4a74, Data4: [8]byte{0x9c, 0xea, 0x67, 0x10, 0x0d, 0x9a, 0xd5, 0xe4}}
+	iidID3D11VideoContext1  = windows.GUID{Data1: 0xa7f026da, Data2: 0xa5f8, Data3: 0x4487, Data4: [8]byte{0xa5, 0x64, 0x15, 0xe3, 0x43, 0x57, 0x65, 0x1e}}
+	iidID3D11VPEnum1        = windows.GUID{Data1: 0x465217f2, Data2: 0x5568, Data3: 0x43cf, Data4: [8]byte{0xb5, 0xb9, 0xf6, 0x1d, 0x54, 0x53, 0x1c, 0xa1}}
+	iidIDXGIResource        = windows.GUID{Data1: 0x035f3ab4, Data2: 0x482e, Data3: 0x4e50, Data4: [8]byte{0xb4, 0x1f, 0x8a, 0x7f, 0x8b, 0xd8, 0x96, 0x0b}}
+	iidIDXGIDevice          = windows.GUID{Data1: 0x54ec77fa, Data2: 0x1377, Data3: 0x44e6, Data4: [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}
+	iidID3D11Device5        = windows.GUID{Data1: 0x8ffde202, Data2: 0xa0e7, Data3: 0x45df, Data4: [8]byte{0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0}}
+	iidID3D11DeviceContext4 = windows.GUID{Data1: 0x917600da, Data2: 0xf58c, Data3: 0x4c33, Data4: [8]byte{0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24}}
+	iidID3D11Fence          = windows.GUID{Data1: 0xaffde9d1, Data2: 0x1df7, Data3: 0x4bb7, Data4: [8]byte{0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}}
 )
 
 // C ABI struct layouts verified against Windows 10 SDK (x64).
@@ -345,6 +358,13 @@ type d3d11Pool struct {
 	videoContext1 *comObject
 	query         *comObject
 	adapterLUID   uint64
+	// D3D11.4 fence completion: context4 signals fence after the conversion and
+	// waitQueryCompletion waits on fenceEvent instead of polling GetData. All
+	// three stay nil on runtimes without D3D11.4 and the event query is used.
+	context4   *comObject
+	fence      *comObject
+	fenceEvent uintptr
+	fenceValue uint64
 
 	vpEnum      *comObject
 	vp          *comObject
@@ -358,6 +378,7 @@ type d3d11Pool struct {
 	configured  bool
 
 	slots    [gpuSlotCount]d3d11SlotSurface
+	spares   [gpuSlotCount]d3d11SlotSurface
 	lastSlot int
 
 	staging  *comObject
@@ -446,6 +467,7 @@ func (p *d3d11Pool) ensureDevice(dev *comObject) (err error) {
 		return hresultErr("CreateQuery(EVENT)", r1)
 	}
 	p.query = query
+	p.initFence(dev, ctx)
 
 	luid, err := queryAdapterLUID(dev)
 	if err != nil {
@@ -453,6 +475,64 @@ func (p *d3d11Pool) ensureDevice(dev *comObject) (err error) {
 	}
 	p.adapterLUID = luid
 	return nil
+}
+
+// initFence creates the D3D11.4 fence and completion event used to wait for a
+// conversion without polling the event query. Any missing interface leaves the
+// fence nil and the event query path is used unchanged.
+func (p *d3d11Pool) initFence(dev, ctx *comObject) {
+	dev5, err := dev.queryInterface(&iidID3D11Device5)
+	if err != nil {
+		return
+	}
+	defer dev5.release()
+	ctx4, err := ctx.queryInterface(&iidID3D11DeviceContext4)
+	if err != nil {
+		return
+	}
+	var fence *comObject
+	r1, _, _ := syscall.SyscallN(
+		dev5.method(vtblDevice5CreateFence),
+		uintptr(unsafe.Pointer(dev5)),
+		0, // InitialValue
+		0, // D3D11_FENCE_FLAG_NONE
+		uintptr(unsafe.Pointer(&iidID3D11Fence)),
+		uintptr(unsafe.Pointer(&fence)),
+	)
+	if hrFailed(r1) || fence == nil {
+		ctx4.release()
+		return
+	}
+	event, err := windows.CreateEvent(nil, 0, 0, nil)
+	if err != nil || event == 0 {
+		fence.release()
+		ctx4.release()
+		return
+	}
+	p.context4 = ctx4
+	p.fence = fence
+	p.fenceEvent = uintptr(event)
+	p.fenceValue = 0
+}
+
+// dropFence releases the fence state after a signaling failure so this and
+// later frames use the event query. No notification is pending when it is
+// called (a failed Signal registered nothing, and a failed SetEventOnCompletion
+// did not register one either).
+func (p *d3d11Pool) dropFence() {
+	if p.fence != nil {
+		p.fence.release()
+		p.fence = nil
+	}
+	if p.context4 != nil {
+		p.context4.release()
+		p.context4 = nil
+	}
+	if p.fenceEvent != 0 {
+		_ = windows.CloseHandle(windows.Handle(p.fenceEvent))
+		p.fenceEvent = 0
+	}
+	p.fenceValue = 0
 }
 
 func queryAdapterLUID(dev *comObject) (uint64, error) {
@@ -800,25 +880,34 @@ func (p *d3d11Pool) renderFrame(pic d3d11Picture, slotIndex int) (GPUSurface, er
 		return GPUSurface{}, err
 	}
 
+	// Each slot keeps two shared textures and alternates between them, so a
+	// reader that still samples the last published texture never sees it
+	// overwritten by the next conversion into that slot.
+	target, reused, err := p.slotTarget(slotIndex, uint32(w), uint32(h))
+	if err != nil {
+		return GPUSurface{}, err
+	}
 	p.lockContext()
-	slot, err := p.renderLocked(pic, &srcDesc)
+	err = p.renderLocked(pic, &srcDesc, target.tex)
 	p.unlockContext()
 	if err != nil {
+		if !reused {
+			target.tex.release()
+		}
 		return GPUSurface{}, err
 	}
 
 	if err := p.waitQueryCompletion(); err != nil {
-		slot.tex.release()
+		if !reused {
+			target.tex.release()
+		}
 		return GPUSurface{}, err
 	}
 
-	// A reader may still sample a resource after releasing its slot claim.
-	// Replace the slot's texture to preserve the in-flight draw.
-	p.slots[slotIndex].tex.release()
-	p.slots[slotIndex] = slot
+	p.installSlotSurface(slotIndex, target)
 	p.lastSlot = slotIndex
 	return GPUSurface{
-		SharedHandle: slot.sharedHandle,
+		SharedHandle: target.sharedHandle,
 		AdapterLUID:  p.adapterLUID,
 		Width:        w,
 		Height:       h,
@@ -829,13 +918,49 @@ func (p *d3d11Pool) renderFrame(pic d3d11Picture, slotIndex int) (GPUSurface, er
 	}, nil
 }
 
-func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc) (_ d3d11SlotSurface, err error) {
+// slotTarget picks the surface a render into slotIndex draws into: the slot's
+// spare texture when one matches the picture size and device, otherwise a
+// newly created shared texture. reused reports whether the spare is drawn into
+// (so a failed render leaves it intact instead of releasing it).
+func (p *d3d11Pool) slotTarget(slotIndex int, w, h uint32) (d3d11SlotSurface, bool, error) {
+	spare := p.spares[slotIndex]
+	if spare.tex != nil && spare.device == p.device && spare.width == w && spare.height == h {
+		return spare, true, nil
+	}
+	if spare.tex != nil {
+		spare.tex.release()
+		p.spares[slotIndex] = d3d11SlotSurface{}
+	}
+	surf, err := p.newSharedSurface(w, h)
+	if err != nil {
+		return d3d11SlotSurface{}, false, err
+	}
+	return surf, false, nil
+}
+
+// installSlotSurface publishes target as the slot's current surface; the
+// previously published texture becomes the spare when it belongs to the same
+// device and has the same size, and is released otherwise.
+func (p *d3d11Pool) installSlotSurface(slotIndex int, target d3d11SlotSurface) {
+	old := p.slots[slotIndex]
+	if old.tex != nil && old.device == target.device && old.width == target.width && old.height == target.height {
+		p.spares[slotIndex] = old
+	} else {
+		if old.tex != nil {
+			old.tex.release()
+		}
+		p.spares[slotIndex] = d3d11SlotSurface{}
+	}
+	p.slots[slotIndex] = target
+}
+
+func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc, target *comObject) error {
 	outW, outH := uint32(pic.width), uint32(pic.height)
 	if err := p.ensureVideoProcessor(srcDesc.Width, srcDesc.Height, outW, outH, srcDesc.Format); err != nil {
-		return d3d11SlotSurface{}, err
+		return err
 	}
 	if err := p.configureVideoProcessor(pic); err != nil {
-		return d3d11SlotSurface{}, err
+		return err
 	}
 
 	ivDesc := d3d11VideoProcessorInputViewDesc{
@@ -854,31 +979,22 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc) 
 		uintptr(unsafe.Pointer(&inView)),
 	)
 	if hrFailed(r1) || inView == nil {
-		return d3d11SlotSurface{}, hresultErr("CreateVideoProcessorInputView", r1)
+		return hresultErr("CreateVideoProcessorInputView", r1)
 	}
 	defer inView.release()
 
-	slot, err := p.newSharedSurface(outW, outH)
-	if err != nil {
-		return d3d11SlotSurface{}, err
-	}
-	defer func() {
-		if err != nil {
-			slot.tex.release()
-		}
-	}()
 	ovDesc := d3d11VideoProcessorOutputViewDesc{ViewDimension: d3d11VPOVDimensionTexture2D}
 	var outView *comObject
 	r1, _, _ = syscall.SyscallN(
 		p.videoDevice.method(vtblVideoDeviceCreateVideoProcessorOutputView),
 		uintptr(unsafe.Pointer(p.videoDevice)),
-		uintptr(unsafe.Pointer(slot.tex)),
+		uintptr(unsafe.Pointer(target)),
 		uintptr(unsafe.Pointer(p.vpEnum)),
 		uintptr(unsafe.Pointer(&ovDesc)),
 		uintptr(unsafe.Pointer(&outView)),
 	)
 	if hrFailed(r1) || outView == nil {
-		return d3d11SlotSurface{}, hresultErr("CreateVideoProcessorOutputView", r1)
+		return hresultErr("CreateVideoProcessorOutputView", r1)
 	}
 	defer outView.release()
 
@@ -897,9 +1013,30 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc) 
 	)
 	runtime.KeepAlive(inView)
 	if hrFailed(r1) {
-		return d3d11SlotSurface{}, hresultErr("VideoProcessorBlt", r1)
+		return hresultErr("VideoProcessorBlt", r1)
 	}
 
+	// Mark completion with the fence when D3D11.4 is available (the wait is a
+	// single event wait), otherwise with the event query GetData polls.
+	if p.fence != nil && p.context4 != nil {
+		next := p.fenceValue + 1
+		r1, _, _ = syscall.SyscallN(
+			p.context4.method(vtblContext4Signal),
+			uintptr(unsafe.Pointer(p.context4)),
+			uintptr(unsafe.Pointer(p.fence)),
+			uintptr(next),
+		)
+		if r1 == hrSOK {
+			p.fenceValue = next
+			// Flush the completion marker before a second D3D11 device imports the surface.
+			_, _, _ = syscall.SyscallN(
+				p.context.method(vtblContextFlush),
+				uintptr(unsafe.Pointer(p.context)),
+			)
+			return nil
+		}
+		p.dropFence()
+	}
 	// Flush the completion marker before a second D3D11 device imports the surface.
 	_, _, _ = syscall.SyscallN(
 		p.context.method(vtblContextEnd),
@@ -910,11 +1047,58 @@ func (p *d3d11Pool) renderLocked(pic d3d11Picture, srcDesc *d3d11Texture2DDesc) 
 		p.context.method(vtblContextFlush),
 		uintptr(unsafe.Pointer(p.context)),
 	)
-	return slot, nil
+	return nil
 }
 
 func (p *d3d11Pool) waitQueryCompletion() error {
 	const timeout = 50 * time.Millisecond
+	if p.fence != nil && p.fenceEvent != 0 && p.fenceValue != 0 {
+		value := p.fenceValue
+		r1, _, _ := syscall.SyscallN(
+			p.fence.method(vtblFenceSetEventOnCompletion),
+			uintptr(unsafe.Pointer(p.fence)),
+			uintptr(value),
+			p.fenceEvent,
+		)
+		if r1 == hrSOK {
+			deadline := time.Now().Add(timeout)
+			for {
+				remaining := time.Until(deadline).Milliseconds()
+				if remaining <= 0 {
+					return errors.New("decode: d3d11 GPU sync query timed out")
+				}
+				wait, err := windows.WaitForSingleObject(windows.Handle(p.fenceEvent), uint32(remaining)+1)
+				if err == nil && wait == windows.WAIT_OBJECT_0 {
+					// A previous timed-out frame can leave a stale signal on the
+					// event; only the fence reaching this frame's value counts.
+					done, _, _ := syscall.SyscallN(
+						p.fence.method(vtblFenceGetCompletedValue),
+						uintptr(unsafe.Pointer(p.fence)),
+					)
+					if done >= uintptr(value) {
+						return nil
+					}
+					continue
+				}
+				if err == nil && wait == uint32(windows.WAIT_TIMEOUT) {
+					return errors.New("decode: d3d11 GPU sync query timed out")
+				}
+				return fmt.Errorf("decode: d3d11 GPU fence wait failed (%v, wait result %d)", err, wait)
+			}
+		}
+		// The notification could not be registered: mark completion with the
+		// event query instead. Nothing is pending on the event for this frame.
+		p.dropFence()
+		_, _, _ = syscall.SyscallN(
+			p.context.method(vtblContextEnd),
+			uintptr(unsafe.Pointer(p.context)),
+			uintptr(unsafe.Pointer(p.query)),
+		)
+		_, _, _ = syscall.SyscallN(
+			p.context.method(vtblContextFlush),
+			uintptr(unsafe.Pointer(p.context)),
+		)
+	}
 	start := time.Now()
 	for iter := 0; ; iter++ {
 		var done int32
@@ -1063,9 +1247,33 @@ func (p *d3d11Pool) close() {
 	for i := range p.slots {
 		p.slots[i].tex.release()
 		p.slots[i] = d3d11SlotSurface{}
+		p.spares[i].tex.release()
+		p.spares[i] = d3d11SlotSurface{}
 	}
 	p.lastSlot = -1
 	p.closeDevice()
+}
+
+// releaseSlot releases both cached textures of one pool slot and forgets the
+// last-published marker when it pointed at that slot.
+func (p *d3d11Pool) releaseSlot(index int) {
+	p.slots[index].tex.release()
+	p.slots[index] = d3d11SlotSurface{}
+	p.spares[index].tex.release()
+	p.spares[index] = d3d11SlotSurface{}
+	if p.lastSlot == index {
+		p.lastSlot = -1
+	}
+}
+
+// empty reports whether no pool slot holds a shared texture any more.
+func (p *d3d11Pool) empty() bool {
+	for i := range p.slots {
+		if p.slots[i].tex != nil || p.spares[i].tex != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // Each shared surface belongs to its mailbox slot until a writer reclaims
@@ -1091,6 +1299,19 @@ func (p *d3d11Pool) closeDevice() {
 	p.outW = 0
 	p.outH = 0
 	p.configured = false
+	if p.fence != nil {
+		p.fence.release()
+		p.fence = nil
+	}
+	if p.context4 != nil {
+		p.context4.release()
+		p.context4 = nil
+	}
+	if p.fenceEvent != 0 {
+		_ = windows.CloseHandle(windows.Handle(p.fenceEvent))
+		p.fenceEvent = 0
+	}
+	p.fenceValue = 0
 	if p.query != nil {
 		p.query.release()
 		p.query = nil

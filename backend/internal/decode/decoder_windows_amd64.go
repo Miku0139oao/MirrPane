@@ -301,15 +301,9 @@ func (d *Decoder) ReleaseGPUSlot(index int) {
 	if d.gpu == nil || index < 0 || index >= gpuSlotCount {
 		return
 	}
-	d.gpu.slots[index].tex.release()
-	d.gpu.slots[index] = d3d11SlotSurface{}
-	if d.gpu.lastSlot == index {
-		d.gpu.lastSlot = -1
-	}
-	for _, slot := range d.gpu.slots {
-		if slot.tex != nil {
-			return
-		}
+	d.gpu.releaseSlot(index)
+	if !d.gpu.empty() {
+		return
 	}
 	d.gpu.close()
 	d.gpu = nil
