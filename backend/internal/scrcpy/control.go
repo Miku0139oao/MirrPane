@@ -8,6 +8,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -38,6 +39,13 @@ const (
 	controlMsgTypeScanFile                 byte = 22
 
 	injectTextMaxLength = 300
+
+	// clipboardTextMaxLength is the longest text a SET_CLIPBOARD message can
+	// carry (control_msg.h: SC_CONTROL_MSG_MAX_SIZE - 14 bytes of header).
+	clipboardTextMaxLength = deviceMsgMaxSize - 14
+	// scanFilePathMaxLength is the longest path a SCAN_FILE message can carry
+	// (control_msg.h: SC_CONTROL_MSG_SCAN_FILE_PATH_MAX_LENGTH).
+	scanFilePathMaxLength = 256
 )
 
 // TouchAction represents an Android MotionEvent action for touch injection.
@@ -84,6 +92,9 @@ type Controller struct {
 	conn   net.Conn // w when it is a socket: the deadline target and socket to close
 	closed bool
 	broken error
+	// clipSeq numbers SET_CLIPBOARD messages; the device echoes the sequence
+	// back in ACK_CLIPBOARD.
+	clipSeq atomic.Uint64
 	// onBroken, when set, is notified once with the error that poisoned the
 	// controller; the session uses it to end the session. Called holding slot.
 	onBroken func(error)
@@ -311,6 +322,61 @@ func (c *Controller) Rotate() error {
 func (c *Controller) RequestKeyframe() error {
 	msg := encodeEmpty(controlMsgTypeResetVideo)
 	return c.writeMsgWithin(msg[:], panelWriteTimeout)
+}
+
+// SetClipboard sends text to the device's clipboard. paste also asks the
+// device to paste it into the focused field. Text longer than the protocol
+// limit is truncated at a UTF-8 boundary; empty text sends nothing (scrcpy
+// never sends a zero-length SET_CLIPBOARD). The write is bounded by
+// panelWriteTimeout so a wedged control socket fails the call instead of
+// holding the caller forever.
+func (c *Controller) SetClipboard(text string, paste bool) error {
+	msg := c.encodeSetClipboard(text, paste)
+	if msg == nil {
+		return nil
+	}
+	return c.writeMsgAfterSerial(msg, panelWriteTimeout)
+}
+
+func (c *Controller) encodeSetClipboard(text string, paste bool) []byte {
+	n := utf8TruncateLen(text, clipboardTextMaxLength)
+	if n == 0 {
+		return nil
+	}
+	// [type][sequence:8 BE][paste:1][len:4 BE][utf8 text]
+	buf := make([]byte, 1+8+1+4+n)
+	buf[0] = controlMsgTypeSetClipboard
+	binary.BigEndian.PutUint64(buf[1:9], c.clipSeq.Add(1))
+	if paste {
+		buf[9] = 1
+	}
+	binary.BigEndian.PutUint32(buf[10:14], uint32(n))
+	copy(buf[14:], text[:n])
+	return buf
+}
+
+// ScanFile asks the device's media scanner to index a file that was pushed
+// to its storage, so it shows up in the gallery and file apps. Paths longer
+// than the protocol allows are truncated at a UTF-8 boundary.
+func (c *Controller) ScanFile(path string) error {
+	msg := encodeScanFile(path)
+	if msg == nil {
+		return nil
+	}
+	return c.writeMsg(msg)
+}
+
+func encodeScanFile(path string) []byte {
+	n := utf8TruncateLen(path, scanFilePathMaxLength)
+	if n == 0 {
+		return nil
+	}
+	// [type][len:4 BE][utf8 path]
+	buf := make([]byte, 1+4+n)
+	buf[0] = controlMsgTypeScanFile
+	binary.BigEndian.PutUint32(buf[1:5], uint32(n))
+	copy(buf[5:], path[:n])
+	return buf
 }
 
 // ExpandNotificationPanel expands the Android notification shade.

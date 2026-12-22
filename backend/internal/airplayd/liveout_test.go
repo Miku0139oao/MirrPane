@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -899,7 +900,7 @@ func TestLiveOutputReportedInAPIState(t *testing.T) {
 		}
 		return body
 	}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil)
 	if body := query(h); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 0 {
 		t.Fatalf("live fields with no consumer = url %q clients %d, want the URL and 0", body.ObsURL, body.ObsClients)
 	}
@@ -910,7 +911,7 @@ func TestLiveOutputReportedInAPIState(t *testing.T) {
 		t.Fatalf("live fields with one consumer = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
 	// Without a live output the fields are omitted.
-	noLive := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil)
+	noLive := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil)
 	if body := query(noLive); body.ObsURL != "" || body.ObsClients != 0 {
 		t.Fatalf("live fields without a live output = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
@@ -1614,10 +1615,12 @@ func drainKeyframes(t *testing.T, sub *liveSubscriber) []uint32 {
 	}
 }
 
-// A consumer joining an encoding tap gets an IDR on the next encoded picture
-// instead of waiting for the periodic keyframe, and the periodic keyframe
-// follows wall-clock time (half a second), not a frame count: at 34 fps a
-// 30-frame GOP would last almost a second.
+// A consumer joining an encoding tap gets an IDR on the next encoded picture,
+// every picture for the burst window after the join is a keyframe (so a
+// player that probes the stream and then starts at the next keyframe starts
+// within a frame of finishing its probe), and after the burst keyframes
+// follow wall-clock time (0.5 s), not a frame count: at 34 fps a 30-frame GOP
+// would last almost a second.
 func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
 	fx := loadRecordFixture(t)
@@ -1634,27 +1637,32 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 		t.Fatalf("the picture that opened the encoder was encoded: %v", pts)
 	}
 
-	// Feed pictures at 29 ms (34 fps) and record every video keyframe tag.
-	for i := 1; i <= 20; i++ {
+	// Feed pictures at 29 ms (34 fps). The burst covers pictures 1..17
+	// (29..493 ms), so each is forced as an IDR; after that the next
+	// wall-clock keyframe is 500 ms after the last one (493+500 = 993 ms),
+	// which picture 35 at 1015 ms is the first to reach.
+	for i := 1; i <= 40; i++ {
 		clock.advance(29 * time.Millisecond)
 		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, i*7))
 		live.waitEncoder()
 	}
-	// First picture at 29 ms gets the IDR for the joining subscriber, then the
-	// wall-clock keyframe once 500 ms have passed: frame 19 at 551 ms, not
-	// frame 30.
 	keyTimes := drainKeyframes(t, first)
-	if len(keyTimes) != 2 || keyTimes[0] != 29 || keyTimes[1] != 551 {
-		t.Fatalf("keyframe timestamps = %v, want [29 551] (wall-clock interval at 34 fps)", keyTimes)
+	var want []uint32
+	for k := 1; k <= 17; k++ {
+		want = append(want, uint32(29*k))
 	}
-	if requests, _ := fake().state(); requests != 2 {
-		t.Fatalf("encoder keyframe requests = %d, want 2 (join and interval)", requests)
+	want = append(want, 1015)
+	if !slices.Equal(keyTimes, want) {
+		t.Fatalf("keyframe timestamps = %v, want %v (join burst, then wall-clock interval at 34 fps)", keyTimes, want)
+	}
+	if requests, _ := fake().state(); requests != len(want) {
+		t.Fatalf("encoder keyframe requests = %d, want %d", requests, len(want))
 	}
 
-	// A late subscriber starts on the very next picture, not at the next
-	// periodic keyframe (which is ~500 ms away).
+	// A late subscriber starts on the very next picture: its own burst forces
+	// the IDR instead of waiting for the periodic keyframe.
 	late, _ := live.addSub()
-	clock.advance(29 * time.Millisecond) // 609 ms
+	clock.advance(29 * time.Millisecond) // 1189 ms, 174 ms after the last keyframe
 	live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 99))
 	live.waitEncoder()
 	expectMetadata(t, takeLiveTag(t, late), true, true)
@@ -1662,12 +1670,12 @@ func TestLiveOutputEncoderKeyframesOnJoinAndWallClock(t *testing.T) {
 		t.Fatalf("late subscriber did not get the AVC sequence header: % x", cfgTag.data[:5])
 	}
 	lateKey := takeLiveTag(t, late)
-	expectVideoTag(t, lateKey, 609, true)
-	if keys := drainKeyframes(t, first); len(keys) != 1 || keys[0] != 609 {
-		t.Fatalf("first subscriber saw keyframes %v for the join, want the forced IDR at 609", keys)
+	expectVideoTag(t, lateKey, 1189, true)
+	if keys := drainKeyframes(t, first); len(keys) != 1 || keys[0] != 1189 {
+		t.Fatalf("first subscriber saw keyframes %v for the join, want the forced IDR at 1189", keys)
 	}
-	if requests, _ := fake().state(); requests != 3 {
-		t.Fatalf("encoder keyframe requests = %d, want 3 (join, interval, late join)", requests)
+	if requests, _ := fake().state(); requests != len(want)+1 {
+		t.Fatalf("encoder keyframe requests = %d, want %d (burst, interval, late join)", requests, len(want)+1)
 	}
 }
 

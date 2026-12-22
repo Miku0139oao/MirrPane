@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -195,6 +197,13 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 		return
 	}
 	opt.Serial = serial
+	// Clipboard sync: device→PC texts arrive through the scrcpy control
+	// reader; PC→device texts are polled and sent once the session exists.
+	var clip *clipboardBridge
+	if opt.ClipboardSync {
+		clip = newClipboardBridge(true, m.log.Printf)
+		opt.OnClipboard = clip.DeviceText
+	}
 	startCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	sess, err := scrcpy.Start(startCtx, client, opt)
 	cancel()
@@ -229,6 +238,17 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	defer cancelRun()
 	if audioOK && m.speaker != nil {
 		go m.pumpAudio(runCtx, sess)
+	}
+	if clip != nil {
+		clip.setSend(func(text string) error {
+			ctrl := sess.Control()
+			if ctrl == nil {
+				return errors.New("Android 控制通道未建立")
+			}
+			return ctrl.SetClipboard(text, false)
+		})
+		clip.Start()
+		go m.pumpClipboard(runCtx, clip)
 	}
 
 	m.sink.ResetStream()
@@ -317,6 +337,100 @@ func (m *androidManager) pumpAudio(ctx context.Context, sess androidAudioReader)
 			m.live.WriteAudio(samples, 48000, 2)
 		}
 	}
+}
+
+// pumpClipboard checks the PC clipboard for new text until the session ends.
+func (m *androidManager) pumpClipboard(ctx context.Context, clip *clipboardBridge) {
+	t := time.NewTicker(clipboardPollInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			clip.PollPC()
+		}
+	}
+}
+
+// androidPushResult reports what a drag-and-drop transfer sent to the device.
+type androidPushResult struct {
+	Pushed []string             `json:"pushed"`
+	Failed []androidPushFailure `json:"failed"`
+}
+
+type androidPushFailure struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
+}
+
+// androidDownloadDir is where dropped files land: the phone's user-visible
+// Download folder, where the Files app and media scanner pick them up.
+const androidDownloadDir = "/sdcard/Download/"
+
+const (
+	// maxAndroidPushFiles caps one drop: each file is a separate adb push and
+	// the UI waits for the answer before reporting the result.
+	maxAndroidPushFiles = 32
+	// maxAndroidPushBody leaves room for a full batch of long Windows paths.
+	maxAndroidPushBody = 64 << 10
+	// androidPushTimeout bounds a whole batch (large files over USB or Wi-Fi).
+	androidPushTimeout = 10 * time.Minute
+)
+
+// adbPushFile copies one file to the device; a variable so tests can record
+// and fail pushes without a real adb executable.
+var adbPushFile = func(ctx context.Context, client *adb.Client, serial, local, remote string) error {
+	return client.Push(ctx, serial, local, remote)
+}
+
+// PushFiles copies local files into the device's Download folder and asks the
+// media scanner to index them, so they show up in the gallery and file apps.
+// Every file is attempted; per-file failures are reported in Failed. An error
+// is returned only when there is no live session or adb is unavailable.
+func (m *androidManager) PushFiles(ctx context.Context, paths []string) (androidPushResult, error) {
+	res := androidPushResult{Pushed: []string{}, Failed: []androidPushFailure{}}
+	m.mu.Lock()
+	sess := m.sess
+	live := m.phase == androidLive
+	serial := m.serial
+	m.mu.Unlock()
+	if sess == nil || !live {
+		return res, errors.New("沒有進行中的 Android 工作階段")
+	}
+	client, err := m.androidClient()
+	if err != nil {
+		return res, err
+	}
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: "找不到檔案"})
+			continue
+		}
+		if info.IsDir() {
+			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: "不支援資料夾，請拖曳檔案"})
+			continue
+		}
+		name := filepath.Base(p)
+		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
+			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: "無效的檔案名稱"})
+			continue
+		}
+		remote := androidDownloadDir + name
+		if err := adbPushFile(ctx, client, serial, p, remote); err != nil {
+			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: err.Error()})
+			continue
+		}
+		if ctrl := sess.Control(); ctrl != nil {
+			if err := ctrl.ScanFile(remote); err != nil {
+				// The file is on the phone; only the media-scanner hint failed.
+				m.log.Printf("android: scan file %s: %v", remote, err)
+			}
+		}
+		res.Pushed = append(res.Pushed, name)
+	}
+	return res, nil
 }
 
 // pcm16le converts little-endian signed 16-bit PCM bytes to samples.

@@ -382,7 +382,7 @@ func TestSidecarAndroidOptionsWireContract(t *testing.T) {
 	s.baseURL = srv.URL
 	s.mu.Unlock()
 
-	if err := s.AndroidConnect("R58M12345", 0, 0, 0, true); err != nil {
+	if err := s.AndroidConnect("R58M12345", 0, 0, 0, true, false); err != nil {
 		t.Fatalf("AndroidConnect: %v", err)
 	}
 	if err := s.AndroidDisplayPower(false); err != nil {
@@ -400,8 +400,8 @@ func TestSidecarAndroidOptionsWireContract(t *testing.T) {
 		bodies[c.path] = m
 	}
 	conn := bodies["/api/android/connect"]
-	if conn == nil || conn["keepActive"] != true || conn["serial"] != "R58M12345" {
-		t.Fatalf("AndroidConnect body = %v, want serial and keepActive:true", conn)
+	if conn == nil || conn["keepActive"] != true || conn["serial"] != "R58M12345" || conn["clipboardSync"] != false {
+		t.Fatalf("AndroidConnect body = %v, want serial, keepActive:true and clipboardSync:false", conn)
 	}
 	disp := bodies["/api/android/display"]
 	if disp == nil || disp["on"] != false {

@@ -32,7 +32,7 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	req.Host = "127.0.0.1:54321"
@@ -91,7 +91,7 @@ func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil)
+	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
 	req.Host = "127.0.0.1:54321"
@@ -211,7 +211,7 @@ func TestAndroidDisplayToggleAppliesPolarityAndState(t *testing.T) {
 	am, msgs := pipeAndroidSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil)
+	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil)
 
 	post := func(body string) *httptest.ResponseRecorder {
 		t.Helper()

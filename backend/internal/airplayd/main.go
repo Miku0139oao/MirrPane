@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -383,8 +384,12 @@ func Main() {
 		os.Exit(1)
 	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
+	// The SRT output pulls the live stream from the loopback FLV listener, so
+	// it reads live.URL() lazily: the URL is set once that listener is up.
+	srtOut := newSRTOutput(log.Default(), live.URL)
+	defer srtOut.Close()
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, dataFolder),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, dataFolder),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
@@ -418,6 +423,16 @@ func Main() {
 		}()
 		defer liveSrv.Close()
 		note("live: %s", liveURL)
+	}
+
+	// The SRT output stays off until enabled in settings; a saved port starts
+	// it with the receiver.
+	if cfg.SRTPort > 0 {
+		if srtPort, err := srtOut.Start(cfg.SRTPort); err != nil {
+			log.Printf("srt: %v", err)
+		} else {
+			note("srt: srt://%s", net.JoinHostPort(ip, strconv.Itoa(srtPort)))
+		}
 	}
 
 	stop := make(chan os.Signal, 1)
