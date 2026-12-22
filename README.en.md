@@ -13,9 +13,9 @@
 
 [繁體中文](README.md) | **English**
 
-**[Download Installer v0.10.5 (Recommended)][setup]** · [Portable, Full][win64] · [Portable, Lite][lite] · [User Guide](docs/guide.en.md) · [Release Notes][release]
+**[Download Installer v0.10.5 (Recommended)][setup]** · [Portable, Full][win64] · [Portable, Lite][lite] · [User Guide](docs/guide.en.md) · [Roadmap & Known Issues](docs/roadmap.en.md) · [Benchmarks & Comparison](docs/benchmarks.en.md) · [Release Notes][release]
 
-<sub>No admin rights · Portable writes no registry keys · Hardware-accelerated · Free &amp; open source</sub>
+<sub>No admin rights · Portable writes no registry keys by default · Hardware-accelerated · Free &amp; open source</sub>
 
 </div>
 
@@ -31,12 +31,12 @@ No companion app on your phone, no ads, no clunky setup. Open MirrPane and your 
 
 | Feature | Why It's Handy |
 | :--- | :--- |
-| **iPhone / iPad Wireless Mirroring** | On the same Wi-Fi, open Control Center → Screen Mirroring and pick the receiver. AAC-ELD audio plays through native Windows `winmm waveOut` with live volume, mute, and three jitter profiles (low latency / balanced / stable). |
-| **Android Mirroring & Control** | Connect over USB debugging or Android 11+ wireless debugging, then tap, drag, scroll, and navigate right from your PC. Android 11+ audio plays in sync. **Screen-off control** (`Ctrl+O`) blanks the phone panel while mirroring and input keep working, and keeps the phone awake by default. Embeds scrcpy server 5.0.1 — just bring `adb`. |
+| **iPhone / iPad Wireless Mirroring** | On the same Wi-Fi, open Control Center → Screen Mirroring and pick the receiver. AAC-ELD audio plays through native Windows `winmm waveOut` with live volume, mute, three jitter profiles (low latency / balanced / stable), and an output-device selector under Settings → Audio. |
+| **Android Mirroring & Control** | Connect over USB debugging or Android 11+ wireless debugging, then tap, drag, scroll, and navigate right from your PC. Android 11+ audio plays in sync. **Screen-off control** (`Ctrl+O`) blanks the phone panel while mirroring and input keep working, and keeps the phone awake by default. Embeds scrcpy server 5.0.1; when `adb` is missing, the Android devices dialog downloads Google Platform Tools in one click (verified against the checksum in Google's repository manifest). |
 | **Screen Recording (MP4 / MKV)** | Record from the toolbar or `Ctrl+R`. While recording, the button expands into a stop pill with a timer, and a `REC mm:ss` pill over the bottom of the picture shows live size and filename (visible even when the toolbar is hidden). Saves **MP4** (H.264 + AAC-LC 256 kbps) by default or **MKV** (lossless PCM; play it in VLC or MPV), with quality presets (高 / 標準 / 精簡), a custom filename template (e.g. `{date:yyyy-MM-dd}-{source}`) and a custom save folder. |
-| **Native-Quality OBS Output** | Serves a local HTTP-FLV stream on `127.0.0.1` while mirroring (default `http://127.0.0.1:47821/live.flv`). Point an OBS Media Source at it to receive original H.264 + AAC-LC (192 kbps) instead of re-capturing a scaled window. Zero encoding when no client is connected, and strictly loopback-only. |
-| **Fast, Clean Native UI** | D3D11VA hardware decoding (with software fallback), native MyGo UI, and a single CGO-free `MirrPane.exe`. Hide the toolbar in one click (`B`; hover within 40 DIP of the top edge or press `F10` to bring it back), with a four-tab Settings window and full keyboard shortcuts. |
-| **Simple Install & Peace of Mind** | Choose a per-user installer or portable archives (settings stay in the app folder, no registry keys). Pinned FFmpeg runtime management auto-downloads and SHA-256-verifies on first launch for the lite build. Includes update checks, single-instance locking, optional manual approval, and a trusted-device list. |
+| **Native-Quality OBS Output** | Serves a local HTTP-FLV stream on `127.0.0.1` while mirroring (default `http://127.0.0.1:47821/live.flv`). Point an OBS Media Source at it to receive original H.264 + AAC-LC (192 kbps) instead of re-capturing a scaled window. A frameless video-only window is also available for OBS Window Capture (and can feed OBS Virtual Camera too). Zero encoding when no client is connected, and strictly loopback-only. |
+| **Fast, Clean Native UI** | D3D11VA hardware decoding (with software fallback), native MyGo UI, and a single CGO-free `MirrPane.exe`. Hide the toolbar in one click (`B`; hover within 40 DIP of the top edge or press `F10` to bring it back), with a six-tab Settings window (General, Graphics &amp; decoding, Picture, Audio, Recording &amp; OBS, and System), remembered window placement and size, automatic window aspect adjustment on rotation (can be turned off), snapshots (`Ctrl+S`) copied to the clipboard, and full keyboard shortcuts. |
+| **Simple Install & Peace of Mind** | Choose a per-user installer or portable archives (settings stay in the app folder; no registry keys by default, only the HKCU Run entry when Launch at sign-in is enabled), with optional minimize-to-tray on close and launch at sign-in. Pinned FFmpeg runtime management auto-downloads and SHA-256-verifies on first launch for the lite build. Includes update checks, single-instance locking, optional manual approval, and a trusted-device list. |
 
 > A quick note on encoding: Android video and AirPlay recording/streaming started before the first picture **pass the original H.264 through unchanged**. Because iPhones only send keyframes when mirroring starts or rotates, mid-stream AirPlay recording re-encodes with Windows Media Foundation (selectable 高 / 標準 / 精簡 quality), while mid-stream OBS connections re-encode at high quality. MP4 recording converts in the background after you stop and keeps the `.mkv` file with a notice if conversion fails.
 
@@ -62,7 +62,7 @@ No companion app on your phone, no ads, no clunky setup. Open MirrPane and your 
   <br><sub><b>Live Toolbar</b> — Android Back, Home, Recents, and Rotate controls (built-in demo test pattern)</sub>
 </p>
 
-<sub>* Screenshots are from v0.10.3; the mirrored picture uses the built-in demo test pattern.</sub>
+<sub>* Screenshots are from v0.10.3; the mirrored picture uses the built-in demo test pattern. Starting with v0.10.6, Settings gains an additional System tab.</sub>
 
 ---
 
@@ -74,8 +74,8 @@ Mirror in three steps:
 2. **Stay on the same network** — Allow **private networks** when Windows Firewall prompts you, and make sure your phone and PC share the same Wi-Fi / LAN.
 3. **Select “鏡屏”** — On your iPhone or iPad, open **Control Center → Screen Mirroring** and pick **鏡屏**. Paired devices are trusted on first use automatically, so no PC confirmation is needed by default.
 
-- **For Android**: install `adb` with `winget install --id Google.PlatformTools -e`, enable USB or wireless debugging on the phone, and pick it under **Android 裝置** on the waiting screen.
-- **For OBS**: start mirroring first, then add a **Media Source** in OBS, uncheck **Local file**, and paste the URL from **Settings → Recording & OBS → OBS output** (default `http://127.0.0.1:47821/live.flv`, one-click copy; set Network Buffering to 0 and put `fpsprobesize=0` in FFmpeg Options). See [User Guide: OBS Output](docs/guide.en.md#55-obs-output-native-quality) for setup and the latency notes.
+- **For Android**: enable USB or wireless debugging on the phone and pick it under **Android 裝置** on the waiting screen; if `adb` is missing, the dialog offers a one-click download (or install it with `winget install --id Google.PlatformTools -e`).
+- **For OBS**: start mirroring first, then add a **Media Source** in OBS, uncheck **Local file**, and paste the URL from **Settings → Recording & OBS → OBS output** (default `http://127.0.0.1:47821/live.flv`, one-click copy; set Network Buffering to 0 and put `fpsprobesize=0` in FFmpeg Options). For a virtual camera, feed the same Media Source into OBS and start **OBS Virtual Camera**; for Window Capture, open the frameless video-only window. See [User Guide: OBS Output](docs/guide.en.md#55-obs-output-native-quality) for setup and the latency notes.
 
 ---
 
@@ -84,7 +84,7 @@ Mirror in three steps:
 | Build | File | Best For |
 | :--- | :--- | :--- |
 | **Windows Installer (Recommended)** | [`MirrPane-0.10.5-setup.exe`][setup] | Most users. Per-user install to `%LOCALAPPDATA%\Programs\MirrPane` with no admin rights, a Start Menu shortcut, and an uninstall entry. |
-| **Portable, Full** | [`MirrPane-0.10.5-win64.zip`][win64] | Zero install, no registry keys. Bundles the FFmpeg runtime so it runs offline straight after extracting. |
+| **Portable, Full** | [`MirrPane-0.10.5-win64.zip`][win64] | Zero install, writes no registry keys by default. Bundles the FFmpeg runtime so it runs offline straight after extracting. |
 | **Portable, Lite** | [`MirrPane-0.10.5-win64-lite.zip`][lite] | Smallest download (~8 MB). Automatically fetches and SHA-256-verifies the pinned FFmpeg runtime on first launch, then runs offline. |
 
 <sub>To verify a download, compare `Get-FileHash` output against the `.sha256` file beside it (for example, [`MirrPane-0.10.5-win64.zip.sha256`][checksum]). See [v0.10.5 Release Notes][release] or the [v0.10.5 Tagged Source][source-tag].</sub>
@@ -96,7 +96,7 @@ Mirror in three steps:
 | Key | Action | Key | Action |
 | :--- | :--- | :--- | :--- |
 | `F11` | Fullscreen | `Ctrl+R` | Start / stop recording |
-| `Ctrl+T` | Always on top | `Ctrl+S` | Snapshot |
+| `Ctrl+T` | Always on top | `Ctrl+S` | Snapshot (also copied to the clipboard) |
 | `B` | Hide / show toolbar (top 40 DIP or `F10` restores) | `Ctrl+O` | Android screen-off toggle |
 | `M` | Mute | `Ctrl+,` / `Ctrl+K` | Open Settings |
 | `I` | Performance HUD | `Ctrl+L` | Open Logs |
@@ -110,10 +110,11 @@ Full controls and UI walkthrough live in the [User Guide](docs/guide.en.md).
 
 Quick links to the relevant sections of the [User Guide](docs/guide.en.md):
 
-- **Phone cannot find MirrPane under Screen Mirroring?** Check same subnet, firewall access for private networks & UDP 5353, and VPN TUN mode → [Troubleshooting](docs/guide.en.md#8-troubleshooting)
-- **No sound or frequent disconnects?** Check toolbar mute, Windows volume mixer, Bluetooth headphones, or switch the jitter profile to **stable** → [Audio help](docs/guide.en.md#no-sound)
-- **Android can't find `adb`, or shows unauthorized / offline?** Verify Platform Tools, try a data-capable USB cable, or regenerate the wireless pairing code → [Android help](docs/guide.en.md#the-android-dialog-cannot-find-adb)
+- **Phone cannot find MirrPane under Screen Mirroring?** Check same subnet, firewall access for private networks & UDP 5353, and VPN TUN mode → [Troubleshooting](docs/guide.en.md#8-troubleshooting) · [Firewall and VPN](docs/guide.en.md#firewall-and-vpn)
+- **No sound or frequent disconnects?** Check the output device, toolbar mute, Windows volume mixer, Bluetooth headphones, or switch the jitter profile to **stable** → [Audio help](docs/guide.en.md#no-sound)
+- **Android can't find `adb`, or shows unauthorized / offline?** Download `adb` in one click from the dialog, or verify Platform Tools, try a data-capable USB cable, or regenerate the wireless pairing code → [Android help](docs/guide.en.md#the-android-dialog-cannot-find-adb)
 - **Where are files saved, and how do updates/uninstall work?** → [File locations](docs/guide.en.md#7-file-locations) · [Updating & uninstalling](docs/guide.en.md#9-updating-and-uninstalling)
+- **Curious about future plans, known limitations, or how it compares?** → [Roadmap & Known Issues](docs/roadmap.en.md) · [Benchmarks & Comparison](docs/benchmarks.en.md)
 - **Still stuck or found a bug?** → [GitHub Issues](https://github.com/Miku0139oao/MirrPane/issues) (include recent lines from `Ctrl+L` logs)
 
 ---
@@ -175,7 +176,7 @@ MirrPane/
 │   ├── go.mod
 │   └── go.sum
 ├── assets/                     # Logo, Windows icon, and architecture diagrams
-├── docs/                       # User guides (zh-TW / en) and screenshots
+├── docs/                       # User guides, roadmap, benchmarks (zh-TW / en), and screenshots
 ├── scripts/                    # FFmpeg fetch, ABI gen, icon, license, and capture scripts
 ├── third_party/                # Third-party notices and FFmpeg ABI maintenance docs
 ├── LICENSE                     # GPL-3.0 license
@@ -308,7 +309,7 @@ A static `ffmpeg.exe` alone does not supply the required DLLs. Supported DLL ver
 - **Key protection**: Windows DPAPI protects the receiver's pairing key seed, and file permissions restrict access to config and trust files.
 - **Loopback isolation**: The management API listens on loopback and checks `Host` and `Origin`; OBS HTTP-FLV output binds `127.0.0.1` and rejects non-local requests.
 - **Android & updates**: Android sessions talk only to the selected device via local `adb`, validating serials and wireless addresses. Update checks read only public GitHub release metadata, upload nothing local, and can be disabled.
-- **Portable footprint**: Portable builds keep settings, preferences, and keys inside the app folder. The sole exception is MyGo's shader cache under `%LOCALAPPDATA%\MyGo\ShaderCache`.
+- **Portable footprint**: Portable builds keep settings, preferences, and keys inside the app folder. The sole exception is MyGo's shader cache under `%LOCALAPPDATA%\MyGo\ShaderCache`. Enabling Launch at sign-in writes a single HKCU Run entry for the current user.
 
 </details>
 

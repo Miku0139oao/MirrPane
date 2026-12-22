@@ -1022,6 +1022,36 @@ func (s *Sidecar) SetAudio(muted *bool, volume *float64) error {
 	return err
 }
 
+// AudioDeviceList is the receiver's playback device selection: the names of
+// the output devices it can play on, the current system default's name (when
+// known) and the device currently selected ("" for the system default).
+type AudioDeviceList struct {
+	Selected string   `json:"selected"`
+	Devices  []string `json:"devices"`
+	Default  string   `json:"default"`
+}
+
+// AudioDevices lists the receiver's playback devices and selection.
+func (s *Sidecar) AudioDevices() (AudioDeviceList, error) {
+	var resp AudioDeviceList
+	if err := s.requestJSON(http.MethodGet, "/api/audio/devices", nil, &resp, 4*time.Second); err != nil {
+		return resp, err
+	}
+	return resp, nil
+}
+
+// SetAudioDevice switches the receiver's playback device; an empty name
+// restores the system default. The receiver applies the switch immediately,
+// saves it to config.json and returns its updated view.
+func (s *Sidecar) SetAudioDevice(name string) (AudioDeviceList, error) {
+	var resp AudioDeviceList
+	if err := s.postJSON("/api/audio/device", map[string]string{"name": name}, &resp); err != nil {
+		return resp, err
+	}
+	s.triggerPoll()
+	return resp, nil
+}
+
 // TakeSnapshot captures the latest decoded frame to PNG and returns the file path.
 func (s *Sidecar) TakeSnapshot() (string, error) {
 	var resp struct {

@@ -213,6 +213,7 @@ var icons = struct {
 	record, recordStop                              *ui.SVG
 	hide                                            *ui.SVG
 	help                                            *ui.SVG
+	system                                          *ui.SVG
 }{
 	volume:     svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M17.8 6.6a8 8 0 0 1 0 10.8"/>`),
 	mute:       svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.5 9.7l4.6 4.6M20.1 9.7l-4.6 4.6"/>`),
@@ -252,6 +253,8 @@ var icons = struct {
 	// An eye struck through: hides the toolbar.
 	hide: svgIcon(`<path d="M3.5 12s3.2-6 8.5-6 8.5 6 8.5 6-3.2 6-8.5 6-8.5-6-8.5-6z"/><circle cx="12" cy="12" r="2.7"/><path d="M4.4 4.4l15.2 15.2"/>`),
 	help: svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
+	// A window with a taskbar strip and a notification dot: the 系統 tab.
+	system: svgIcon(`<rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><path d="M3.5 15.2h17"/><circle cx="7" cy="17.4" r="0.8" fill="currentColor" stroke="none"/>`),
 }
 
 // ---------- shared building blocks ----------

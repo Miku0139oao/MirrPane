@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
@@ -51,6 +52,18 @@ type mirrpaneApp struct {
 	artworkRetryDelay time.Duration
 
 	win *mygo.Window
+	// cleanWin is the optional frameless picture-only window for OBS Window
+	// Capture (see cleanwin.go); nil when closed.
+	cleanWin *mygo.Window
+	// tray is the notification-area icon while 關閉視窗時縮到系統匣 is on.
+	tray *mygo.Tray
+	// quitting is set when the app is really ending (tray 結束), so the
+	// close handler lets the window go instead of hiding it to the tray.
+	quitting bool
+	// orient tracks the displayed picture's effective orientation (after the
+	// view rotation) so the window's proportions can follow when it flips
+	// (see notePictureOrientation).
+	orient orientationTracker
 	// Optional UI dispatcher for headless tests, set before any workers start.
 	dispatchOverride func(func())
 
@@ -105,6 +118,17 @@ type mirrpaneApp struct {
 	configDraft   configDraft
 	initialConfig configDraft
 	settingsTab   int
+	// Audio output device selector (settings → 音訊). The list is fetched
+	// from the receiver each time the settings dialog opens or the audio tab
+	// is shown; audioDeviceChoice is the device name the receiver reported as
+	// selected ("" = system default).
+	audioDevices        []string
+	audioDeviceDefault  string
+	audioDeviceChoice   string
+	audioDevicesLoaded  bool
+	audioDevicesLoading bool
+	audioDevicesErr     string
+	audioDeviceBusy     bool
 	// recordNameDraft is the file name template shown in the settings input.
 	// It holds the default template text while the preference is empty and is
 	// committed to the preference as it is edited.
@@ -130,8 +154,13 @@ type mirrpaneApp struct {
 	androidPairCode    string
 	androidMdns        []AndroidMdnsService
 	androidWirelessTab int
-	inputCh            chan AndroidInput
-	androidPointer     bool
+	// adbInstallBusy and adbInstallPct track the one-click platform-tools
+	// download started from the Android dialog when adb is missing
+	// (installADB); the percentage is -1 while the size is unknown.
+	adbInstallBusy bool
+	adbInstallPct  int
+	inputCh        chan AndroidInput
+	androidPointer bool
 	// androidDisplay* track the panel state the user last asked for while a
 	// toggle request or the 350ms snapshot poll is in flight, so rapid Ctrl+O
 	// presses alternate instead of resending the stale snapshot's target.
@@ -284,7 +313,17 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	})
 	// StateKey may have restored fullscreen before the callbacks existed.
 	a.fullscreen = win.IsFullScreen()
-	win.OnClose(func(*mygo.CloseEvent) {
+	win.OnClose(func(e *mygo.CloseEvent) {
+		if a.quitting || a.closed.Load() {
+			a.shutdown()
+			return
+		}
+		if a.prefs.CloseToTray && a.tray != nil {
+			// Keep the receiver and any recording running in the tray.
+			e.PreventDefault()
+			win.Hide()
+			return
+		}
 		a.shutdown()
 	})
 
@@ -348,6 +387,8 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	a.applyAppearance(a.appearanceDark())
 	a.watchAppearance()
 	a.startUpdateChecks()
+	a.syncTray()
+	a.syncAutostart()
 }
 
 // applyAppearance selects the palette for dark, rebuilds the theme from it and
@@ -437,6 +478,14 @@ func (a *mirrpaneApp) repaintTitleBar() {
 func (a *mirrpaneApp) shutdown() {
 	if a.closed.Swap(true) {
 		return
+	}
+	if a.cleanWin != nil && !a.cleanWin.IsDestroyed() {
+		a.cleanWin.Destroy()
+	}
+	a.cleanWin = nil
+	if a.tray != nil {
+		a.tray.Destroy()
+		a.tray = nil
 	}
 	close(a.prefChanges)
 	close(a.inputCh)
@@ -980,6 +1029,7 @@ func (a *mirrpaneApp) presentFrame(now time.Time) {
 		if img, ok := a.frameSrc.Latest(); ok && img != nil {
 			a.presentVideoFrame(img)
 			a.fpsFrames++
+			a.notePictureOrientation(img.Rect.Dx(), img.Rect.Dy())
 		}
 	}
 	if elapsed := now.Sub(a.fpsStart); elapsed >= time.Second {
@@ -1889,8 +1939,23 @@ func (a *mirrpaneApp) takeSnapshot() {
 			a.toastAsync("截圖失敗：" + err.Error())
 			return
 		}
-		a.toastActionAsync("已儲存截圖："+filepath.Base(path), "開啟資料夾", filepath.Dir(path))
+		msg := "已儲存截圖：" + filepath.Base(path)
+		if copyPNGToClipboard(path) {
+			msg = "已儲存截圖並複製到剪貼簿：" + filepath.Base(path)
+		}
+		a.toastActionAsync(msg, "開啟資料夾", filepath.Dir(path))
 	}()
+}
+
+// copyPNGToClipboard puts the PNG file at path on the system clipboard as an
+// image. It reports whether the clipboard accepted it; the saved file stays
+// the primary result either way.
+func copyPNGToClipboard(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	return mygo.Clipboard.Write(transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, data)))) == nil
 }
 
 func (a *mirrpaneApp) toastActionAsync(msg, label, folder string) {
@@ -1970,6 +2035,9 @@ func (a *mirrpaneApp) openSettings() {
 	if a.recordNameDraft == "" {
 		a.recordNameDraft = recname.Default
 	}
+	// The playback device list is fetched fresh from the receiver.
+	a.audioDevicesLoaded = false
+	a.audioDevicesErr = ""
 	a.showSettings = true
 }
 
@@ -3267,6 +3335,10 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 						a.toggleRecording()
 					}), false)
 				}
+				pick(menuItem(c, "more-clean", icons.display, "純畫面視窗（OBS）", "", false, a.cleanWindowOpen(), false, false, func() {
+					a.moreMenuOpen = false
+					a.toggleCleanWindow()
+				}), false)
 				pick(menuItem(c, "more-pin", icons.pin, pinLabel(a.alwaysOnTop), "Ctrl+T", false, a.alwaysOnTop, false, false, func() {
 					a.moreMenuOpen = false
 					a.toggleAlwaysOnTop()
@@ -3831,6 +3903,23 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 							ui.Text(c, a.androidErr).FontSize(12.5).TextColor(colWarn).Grow(1)
 						})
 						if adbMissing {
+							if a.adbInstallBusy {
+								ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
+									ui.Spinner(c)
+									label := "正在下載並安裝 adb…"
+									if a.adbInstallPct >= 0 {
+										label = fmt.Sprintf("正在下載並安裝 adb… %d%%", a.adbInstallPct)
+									}
+									ui.Text(c, label).FontSize(12.5).TextColor(colInk)
+								})
+							} else {
+								ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
+									if softButton(c, "android-install-adb", icons.external, "一鍵下載並安裝 adb", false, a.installADB) {
+									}
+									ui.Text(c, "從 Google 下載 platform-tools、驗證校驗碼後安裝到程式資料夾的 platform-tools（約 8 MB）。").
+										FontSize(12).TextColor(colMuted).Grow(1)
+								})
+							}
 							const cmd = "winget install --id Google.PlatformTools -e"
 							ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
 								ui.Text(c, cmd).Font(fontMono).FontSize(12.5).TextColor(colInk).Grow(1)
@@ -4046,11 +4135,11 @@ func (a *mirrpaneApp) buildLogsModal(c *ui.Context) {
 }
 
 // settingsTabNames are the settings dialog's tabs, in order.
-var settingsTabNames = []string{"一般", "圖形與解碼", "畫面", "音訊", "錄影與 OBS"}
+var settingsTabNames = []string{"一般", "圖形與解碼", "畫面", "音訊", "錄影與 OBS", "系統"}
 
-var settingsTabHeadTitles = []string{"一般設定", "圖形與解碼", "畫面設定", "音訊設定", "錄影與 OBS 輸出"}
+var settingsTabHeadTitles = []string{"一般設定", "圖形與解碼", "畫面設定", "音訊設定", "錄影與 OBS 輸出", "系統與視窗"}
 
-var settingsTabIcons = []*ui.SVG{icons.settings, icons.display, icons.image, icons.volume, icons.record}
+var settingsTabIcons = []*ui.SVG{icons.settings, icons.display, icons.image, icons.volume, icons.record, icons.system}
 
 // settingsDirty reports whether the dialog holds restart-required edits.
 func (a *mirrpaneApp) settingsDirty() bool {
@@ -4154,6 +4243,8 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 					a.buildSettingsAudio(c)
 				case 4:
 					a.buildSettingsRecording(c)
+				case 5:
+					a.buildSettingsSystem(c)
 				}
 			})
 		}
@@ -4717,7 +4808,141 @@ func (a *mirrpaneApp) resetPicturePrefs() {
 	a.pendingToast = "已重設畫面偏好"
 }
 
+// audioDeviceLabel is how the device selector names a choice: the system
+// default shows the current default device's name when the receiver knows
+// it, and every other entry is the device name itself.
+func audioDeviceLabel(name, def string) string {
+	if name == "" {
+		if def != "" {
+			return "系統預設（" + def + "）"
+		}
+		return "系統預設"
+	}
+	return name
+}
+
+// audioDeviceOptions builds the selector's choices for the current selection.
+// A selected device that is no longer present (unplugged since it was chosen)
+// stays listed so the selector shows the saved choice instead of snapping to
+// the default.
+func audioDeviceOptions(devices []string, selected, def string) []string {
+	opts := []string{audioDeviceLabel("", def)}
+	seen := map[string]bool{"": true}
+	for _, d := range devices {
+		if !seen[d] {
+			seen[d] = true
+			opts = append(opts, d)
+		}
+	}
+	if !seen[selected] {
+		opts = append(opts, selected)
+	}
+	return opts
+}
+
+// audioDeviceName maps a selector label back to the device name the receiver
+// API expects: "" for the system default option.
+func audioDeviceName(label, def string) string {
+	if label == audioDeviceLabel("", def) {
+		return ""
+	}
+	return label
+}
+
+// loadAudioDevices fetches the receiver's playback devices and selection for
+// the settings selector. It is a no-op in demo mode.
+func (a *mirrpaneApp) loadAudioDevices() {
+	if a.demo || a.closed.Load() || a.audioDevicesLoading {
+		return
+	}
+	a.audioDevicesLoading = true
+	go func() {
+		list, err := a.sidecar.AudioDevices()
+		a.dispatchUI(func() {
+			a.audioDevicesLoading = false
+			if err != nil {
+				a.audioDevicesErr = err.Error()
+				return
+			}
+			a.audioDevicesErr = ""
+			a.audioDevices = list.Devices
+			a.audioDeviceDefault = list.Default
+			a.audioDeviceChoice = list.Selected
+			a.audioDevicesLoaded = true
+		})
+	}()
+}
+
+// selectAudioDevice switches the receiver's playback device ("" restores the
+// system default) and updates the selector from the receiver's answer.
+func (a *mirrpaneApp) selectAudioDevice(name string) {
+	if a.demo || a.audioDeviceBusy || a.closed.Load() {
+		return
+	}
+	a.audioDeviceBusy = true
+	go func() {
+		list, err := a.sidecar.SetAudioDevice(name)
+		a.dispatchUI(func() {
+			a.audioDeviceBusy = false
+			if err != nil {
+				a.pendingToast = "切換音訊輸出裝置失敗：" + err.Error()
+				return
+			}
+			a.audioDevices = list.Devices
+			a.audioDeviceDefault = list.Default
+			a.audioDeviceChoice = list.Selected
+			if list.Selected == "" {
+				a.pendingToast = "音訊輸出：" + audioDeviceLabel("", list.Default)
+			} else {
+				a.pendingToast = "音訊輸出：" + list.Selected
+			}
+		})
+	}()
+}
+
 func (a *mirrpaneApp) buildSettingsAudio(c *ui.Context) {
+	settingsCard(c, func() {
+		sectionLabel(c, "輸出裝置")
+		if a.demo {
+			ui.Text(c, "預覽模式不連接接收器，無法列出輸出裝置。").FontSize(12.5).TextColor(colMuted)
+			return
+		}
+		if !a.audioDevicesLoaded && !a.audioDevicesLoading && a.audioDevicesErr == "" {
+			a.loadAudioDevices()
+		}
+		if a.audioDevicesErr != "" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+				ui.Text(c, "無法取得輸出裝置："+a.audioDevicesErr).FontSize(12.5).TextColor(colWarn).Grow(1)
+				if softButton(c, "set-audio-retry", icons.refresh, "重試", false, func() {
+					a.audioDevicesErr = ""
+					a.loadAudioDevices()
+				}) {
+				}
+			})
+			return
+		}
+		if !a.audioDevicesLoaded {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(9).Children(func() {
+				ui.Spinner(c)
+				ui.Text(c, "正在列出輸出裝置…").FontSize(12.5).TextColor(colMuted)
+			})
+			return
+		}
+		opts := audioDeviceOptions(a.audioDevices, a.audioDeviceChoice, a.audioDeviceDefault)
+		choice := audioDeviceLabel(a.audioDeviceChoice, a.audioDeviceDefault)
+		settingRow(c, "播放裝置", "切換後立即生效並儲存；裝置拔除時會自動改用系統預設", func(d ui.Element) {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				sel := describe(ui.Select(c.Key("set-audio-dev"), &choice, opts).Width(236).Label("播放裝置").Disabled(a.audioDeviceBusy), d)
+				if sel.Changed() {
+					a.selectAudioDevice(audioDeviceName(choice, a.audioDeviceDefault))
+				}
+				if iconButtonQuiet(c, "set-audio-refresh", icons.refresh, "重新整理輸出裝置", a.audioDevicesLoading, false).Clicked() {
+					a.loadAudioDevices()
+				}
+			})
+		})
+	})
+
 	settingsCard(c, func() {
 		sectionLabel(c, "播放")
 		vol := a.prefs.Volume
@@ -4744,6 +4969,54 @@ func (a *mirrpaneApp) buildSettingsAudio(c *ui.Context) {
 			&bufIdx, audioBufLabels...) {
 			a.configDraft.audioBuffer = audioBuffers[bufIdx]
 		}
+	})
+}
+
+// buildSettingsSystem is the 系統 tab: how the window behaves with the
+// notification area, Windows sign-in, and picture rotation, plus the
+// picture-only window for OBS Window Capture. Everything here is an instant
+// preference, saved as it changes.
+func (a *mirrpaneApp) buildSettingsSystem(c *ui.Context) {
+	settingsCard(c, func() {
+		sectionLabel(c, "視窗與啟動")
+		tray := a.prefs.CloseToTray
+		if switchRow(c, "set-tray", "關閉視窗時縮到系統匣",
+			"接收器與錄影會在背景繼續運作；從系統匣圖示可重新開啟視窗或結束程式", &tray) {
+			next := a.prefs
+			next.CloseToTray = tray
+			a.savePrefs(next)
+			a.syncTray()
+		}
+		startup := a.prefs.LaunchAtStartup
+		if switchRow(c, "set-autostart", "開機時自動啟動",
+			"登入 Windows 後自動啟動鏡屏（設為縮到系統匣時會直接待在系統匣）", &startup) {
+			if a.setLaunchAtStartup(startup) {
+				next := a.prefs
+				next.LaunchAtStartup = startup
+				a.savePrefs(next)
+			}
+		}
+		resize := a.prefs.AutoResizeOnRotate
+		if switchRow(c, "set-autoresize", "旋轉時自動調整視窗比例",
+			"畫面由直式變橫式（或相反）時，視窗寬高跟著對調，並縮到螢幕範圍內", &resize) {
+			next := a.prefs
+			next.AutoResizeOnRotate = resize
+			a.savePrefs(next)
+		}
+	})
+
+	settingsCard(c, func() {
+		sectionLabel(c, "OBS 純畫面視窗")
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+			label := "開啟純畫面視窗"
+			if a.cleanWindowOpen() {
+				label = "關閉純畫面視窗"
+			}
+			if softButton(c, "sys-clean", icons.display, label, false, a.toggleCleanWindow) {
+			}
+			ui.Text(c, "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。").
+				FontSize(12.5).TextColor(colMuted).Grow(1)
+		})
 	})
 }
 
@@ -4855,6 +5128,16 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 		}
 		ui.Text(c, "OBS 新增「媒體來源」→ 取消勾選「本機檔案」→ 在「輸入」貼上網址（請先開始鏡像）。「網路緩衝」請設為 0（大於 0 會讓 OBS 重播分析時讀到的畫面，固定多出約 1 秒延遲），並在「FFmpeg 選項」填入 fpsprobesize=0，把開始播放前的分析從約 40 個畫面（0.7～1.2 秒）縮到幾個。Android 與 AirPlay 首張畫面前為原始 H.264 直通；AirPlay 中途開始時以高品質重編碼，每 0.5 秒一個關鍵影格。").
 			FontSize(12.5).TextColor(colMuted)
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+			label := "開啟純畫面視窗"
+			if a.cleanWindowOpen() {
+				label = "關閉純畫面視窗"
+			}
+			if softButton(c, "obs-clean", icons.display, label, false, a.toggleCleanWindow) {
+			}
+			ui.Text(c, "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。").
+				FontSize(12).TextColor(colFaint).Grow(1)
+		})
 	})
 }
 

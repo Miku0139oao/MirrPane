@@ -83,8 +83,159 @@ func (c *localIPCache) refreshLocked(now time.Time) {
 	c.expires = now.Add(ttl)
 }
 
+// audioDeviceList is the JSON contract of GET /api/audio/devices and the
+// response of POST /api/audio/device.
+type audioDeviceList struct {
+	Selected string   `json:"selected"`
+	Devices  []string `json:"devices"`
+	Default  string   `json:"default"`
+}
+
+// audioDeviceAPI serves the audio output device endpoints and owns the selected
+// device name, so /api/state and the device endpoints never race on
+// cfg.AudioDevice.
+type audioDeviceAPI struct {
+	mu      sync.Mutex
+	cfg     *config.Config
+	dir     string
+	speaker *audioout.Player
+
+	// Test seams; nil uses the real winmm enumeration.
+	devicesFn func() ([]audioout.OutputDevice, error)
+	defaultFn func() (audioout.OutputDevice, error)
+}
+
+func newAudioDeviceAPI(cfg *config.Config, dir string, speaker *audioout.Player) *audioDeviceAPI {
+	return &audioDeviceAPI{cfg: cfg, dir: dir, speaker: speaker}
+}
+
+// selected returns the configured output device name; empty means the system
+// default.
+func (a *audioDeviceAPI) selected() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg == nil {
+		return ""
+	}
+	return a.cfg.AudioDevice
+}
+
+func (a *audioDeviceAPI) devices() ([]audioout.OutputDevice, error) {
+	fn := a.devicesFn
+	if fn == nil {
+		fn = audioout.OutputDevices
+	}
+	return fn()
+}
+
+func (a *audioDeviceAPI) defaultName() string {
+	fn := a.defaultFn
+	if fn == nil {
+		fn = audioout.DefaultOutputDevice
+	}
+	d, err := fn()
+	if err != nil {
+		return ""
+	}
+	return d.Name
+}
+
+func (a *audioDeviceAPI) snapshot(devices []audioout.OutputDevice) audioDeviceList {
+	names := make([]string, 0, len(devices))
+	for _, d := range devices {
+		names = append(names, d.Name)
+	}
+	return audioDeviceList{
+		Selected: a.selected(),
+		Devices:  names,
+		Default:  a.defaultName(),
+	}
+}
+
+// handleList serves GET /api/audio/devices.
+func (a *audioDeviceAPI) handleList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	devices, err := a.devices()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(a.snapshot(devices))
+}
+
+// handleSet serves POST /api/audio/device. The body is {"name": "..."}, with
+// an empty name selecting the system default. The switch is applied first and
+// then persisted to config.json; a save failure is reported after the switch.
+func (a *audioDeviceAPI) handleSet(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		Name *string `json:"name"`
+	}
+	if !decodeAPIJSON(w, r, &req) {
+		return
+	}
+	if req.Name == nil {
+		http.Error(w, "missing 'name'", http.StatusBadRequest)
+		return
+	}
+	name := *req.Name
+	devices, err := a.devices()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if name != "" && !hasOutputDevice(devices, name) {
+		http.Error(w, "unknown audio device: "+name, http.StatusBadRequest)
+		return
+	}
+
+	a.mu.Lock()
+	if a.cfg != nil {
+		a.cfg.AudioDevice = name
+	}
+	if a.speaker != nil {
+		a.speaker.SetDevice(name)
+	}
+	var saveErr error
+	switch {
+	case a.cfg == nil:
+		saveErr = errors.New("config unavailable")
+	case a.dir == "":
+		saveErr = errors.New("config directory unavailable")
+	default:
+		saveErr = a.cfg.Save(a.dir)
+	}
+	a.mu.Unlock()
+	if saveErr != nil {
+		http.Error(w, "save config: "+saveErr.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(a.snapshot(devices))
+}
+
+func hasOutputDevice(devices []audioout.OutputDevice, name string) bool {
+	for _, d := range devices {
+		if d.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // apiHandler serves the localhost endpoints the app polls and calls. It is
-// bound to 127.0.0.1 only.
+// bound to 127.0.0.1 only. cfgDir is the folder config.json lives in, where
+// POST /api/audio/device persists the selected output device; it is variadic
+// so tests that never exercise settings persistence can omit it.
 func apiHandler(
 	info protocol.DeviceInfo,
 	port int,
@@ -97,8 +248,14 @@ func apiHandler(
 	am *androidManager,
 	rec *screenRecorder,
 	live *liveOutput,
+	cfgDir ...string,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
+	dir := ""
+	if len(cfgDir) > 0 {
+		dir = cfgDir[0]
+	}
+	audioDevices := newAudioDeviceAPI(cfg, dir, speaker)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -177,6 +334,7 @@ func apiHandler(
 			ColorRange:      cfg.ColorRange,
 			ScaleFilter:     cfg.ScaleFilter,
 			AudioBuffer:     cfg.AudioBuffer,
+			AudioDevice:     audioDevices.selected(),
 			RequireApproval: cfg.RequireApproval,
 			Android:         androidState,
 
@@ -556,6 +714,9 @@ func apiHandler(
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
+
+	mux.HandleFunc("/api/audio/devices", audioDevices.handleList)
+	mux.HandleFunc("/api/audio/device", audioDevices.handleSet)
 
 	mux.HandleFunc("/api/snapshot", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -71,6 +72,77 @@ func TestConfigDefaultsAndNormalization(t *testing.T) {
 		cfg3.DecoderMode != "software" || cfg3.ColorRange != "full" ||
 		cfg3.ScaleFilter != "bicubic" || cfg3.AudioBuffer != "low" {
 		t.Fatalf("round-trip mismatch: %+v", cfg3)
+	}
+}
+
+func TestAudioDeviceNormalizationAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load fresh: %v", err)
+	}
+	if cfg.AudioDevice != "" {
+		t.Fatalf("fresh AudioDevice = %q, want empty", cfg.AudioDevice)
+	}
+
+	// Valid names, including non-ASCII, survive a save/load round trip.
+	const device = "喇叭 (Realtek(R) Audio)"
+	cfg.AudioDevice = device
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.AudioDevice != device {
+		t.Fatalf("AudioDevice round-trip = %q, want %q", reloaded.AudioDevice, device)
+	}
+
+	// Surrounding whitespace is trimmed.
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(`{"name":"鏡屏","audioDevice":"  Headphones  "}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trimmed, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trimmed.AudioDevice != "Headphones" {
+		t.Fatalf("trimmed AudioDevice = %q, want Headphones", trimmed.AudioDevice)
+	}
+
+	// Oversized or malformed values fall back to the system default.
+	long := strings.Repeat("a", maxAudioDeviceBytes+1)
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(`{"name":"鏡屏","audioDevice":"`+long+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oversized, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if oversized.AudioDevice != "" {
+		t.Fatalf("oversized AudioDevice kept %d bytes", len(oversized.AudioDevice))
+	}
+	malformed := &Config{AudioDevice: string([]byte{0xff, 0xfe})}
+	if err := malformed.fill("鏡屏"); err != nil {
+		t.Fatal(err)
+	}
+	if malformed.AudioDevice != "" {
+		t.Fatalf("malformed AudioDevice = %q, want empty", malformed.AudioDevice)
+	}
+	withNUL := &Config{AudioDevice: "Speakers\x00"}
+	if err := withNUL.fill("鏡屏"); err != nil {
+		t.Fatal(err)
+	}
+	if withNUL.AudioDevice != "" {
+		t.Fatalf("AudioDevice with NUL = %q, want empty", withNUL.AudioDevice)
+	}
+	blank := &Config{AudioDevice: "   "}
+	if err := blank.fill("鏡屏"); err != nil {
+		t.Fatal(err)
+	}
+	if blank.AudioDevice != "" {
+		t.Fatalf("blank AudioDevice = %q, want empty", blank.AudioDevice)
 	}
 }
 

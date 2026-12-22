@@ -57,11 +57,18 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
+[Registry]
+; Launch at sign-in writes this value while the app runs; uninstalling removes
+; it if present without creating it at install time.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "MirrPane"; Flags: uninsdeletevalue dontcreatekey
+
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\config"
 Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\screenshots"
 Type: filesandordirs; Name: "{app}\ffmpeg"
+; Android platform-tools installed by the app's one-click adb download.
+Type: filesandordirs; Name: "{app}\platform-tools"
 ; Pre-merge layout: the receiver and its runtime lived under backend\.
 Type: filesandordirs; Name: "{app}\backend\ffmpeg"
 Type: files; Name: "{app}\backend\airplayd.exe"

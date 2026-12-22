@@ -164,6 +164,12 @@ type Player struct {
 	handle       uintptr
 	devEvent     windows.Handle
 	devSignature string
+	// pinned is the selected output device name; empty means the system
+	// default. devID and devPinned record what the open handle was opened on so
+	// endpoint probes query the same device.
+	pinned       string
+	devID        uintptr
+	devPinned    bool
 	lastProgress time.Time
 	nextProbe    time.Time
 	reopenAt     time.Time
@@ -183,11 +189,13 @@ type Player struct {
 
 	// Test seams. All are nil in production: the real winmm path is used.
 	submitBuf func(b *buffer, frames int) error // replaces waveOutWrite
-	openDev   func() error                      // replaces waveOutOpen + prepare
+	openDev   func(id uintptr) error            // replaces waveOutOpen + prepare
 	closeDev  func()                            // replaces waveOutClose
 	resetDev  func()                            // replaces waveOutReset
 	availDev  func() bool                       // replaces Available
 	probeDev  func() (string, error)            // replaces defaultDeviceSignature
+	probeID   func(id uintptr) (string, error)  // replaces deviceSignature
+	listDev   func() ([]OutputDevice, error)    // replaces OutputDevices
 	now       func() time.Time                  // nil uses the monotonic wall clock
 
 	doneEvent windows.Handle // manual-reset event signaled by Close
@@ -281,6 +289,8 @@ func newPlayer(profile string, supervisor bool) *Player {
 		pumpDone:   make(chan struct{}),
 		availDev:   Available,
 		probeDev:   defaultDeviceSignature,
+		probeID:    deviceSignature,
+		listDev:    OutputDevices,
 	}
 	for i := range p.bufs {
 		p.bufs[i].data = make([]byte, bufFrames*BytesPerFr)

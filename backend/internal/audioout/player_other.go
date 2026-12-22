@@ -7,7 +7,10 @@
 // The API mirrors the Windows build so shared receiver code compiles unchanged.
 package audioout
 
-import "sync/atomic"
+import (
+	"errors"
+	"sync/atomic"
+)
 
 // SampleRate and Channels describe the format Write accepts.
 const (
@@ -39,6 +42,24 @@ type Player struct {
 
 // Available reports whether an output device exists.
 func Available() bool { return false }
+
+// OutputDevice mirrors the Windows device descriptor.
+type OutputDevice struct {
+	Name string
+	ID   uint32
+}
+
+var errNoOutputDevice = errors.New("audioout: no output device")
+
+// OutputDevices reports no output devices: only the Windows backend enumerates
+// hardware.
+func OutputDevices() ([]OutputDevice, error) { return []OutputDevice{}, nil }
+
+// DefaultOutputDevice reports that no system default device is known.
+func DefaultOutputDevice() (OutputDevice, error) { return OutputDevice{}, errNoOutputDevice }
+
+// SetDevice is a no-op: audio is discarded on this platform.
+func (p *Player) SetDevice(name string) {}
 
 // Open always succeeds; the discarded audio keeps the pipeline identical.
 func Open() (*Player, error) { return &Player{}, nil }

@@ -15,7 +15,7 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 | Network | PC and phone on the same local network (same Wi-Fi or router) |
 | iPhone / iPad | Any model that supports AirPlay Screen Mirroring |
 | Android | Android 11 or later (audio needs 11+; video works from 5.0) |
-| Android connection | `adb` (Android Platform Tools) on the PC, see section 3 |
+| Android connection | `adb` (Android Platform Tools) on the PC, see section 4; if it is missing, the Android devices dialog downloads it in one click |
 | Privileges | No administrator rights required |
 
 ---
@@ -35,14 +35,14 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 - **Full** `MirrPane-<version>-win64.zip`: bundles the FFmpeg runtime; extract and run offline.
 - **Lite** `MirrPane-<version>-win64-lite.zip`: no FFmpeg (about 8 MB). The **first launch needs a network connection**; it downloads and SHA-256-verifies the pinned runtime.
 
-Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings (by default) stay in that folder; no registry keys are written. Recordings can be saved to another folder chosen in Settings.
+Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings (by default) stay in that folder; no registry keys are written (enabling Launch at sign-in writes a Run entry for the current user). Recordings can be saved to another folder chosen in Settings.
 
 > To verify a download, compare its SHA-256 from `Get-FileHash` with the `.sha256` file beside it.
 
 ### 2.3 What the first launch shows
 
 1. **Windows SmartScreen**: release builds are not code-signed yet, so Windows may show “Windows protected your PC”. Choose **More info → Run anyway**.
-2. **Windows Firewall**: the first launch asks whether `MirrPane.exe` may access the network. Allow **private networks** (AirPlay and wireless Android debugging need it). If you dismissed it, re-allow the app under **Windows Security → Firewall & network protection → Allow an app through firewall**.
+2. **Windows Firewall**: the first launch asks whether `MirrPane.exe` may access the network. Allow **private networks** (AirPlay and wireless Android debugging need it). If you dismissed it, re-allow the app under **Windows Security → Firewall & network protection → Allow an app through firewall**. Port numbers, network profiles and VPN troubleshooting are in section 8, Firewall and VPN.
 3. The window shows “starting receiver”, then the **waiting screen**.
 
 > Only one MirrPane runs per logon session. Launching it again brings the existing window to the front instead of starting a second receiver.
@@ -69,10 +69,10 @@ Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane
 
 ### Audio
 
-AirPlay audio plays through the **current default Windows playback device**. If you hear nothing:
+AirPlay audio plays through the device chosen under **Settings → Audio → Output device**; the default, **System default**, follows the current default Windows playback device. If you hear nothing:
 
 1. Make sure the toolbar is not muted and the volume is not 0 (`M` toggles mute).
-2. In the Windows volume mixer, make sure MirrPane is not muted.
+2. Make sure **Settings → Audio → Output device** points at the right playback device (or System default), and that MirrPane is not muted in the Windows volume mixer.
 3. Make sure Bluetooth headphones (for example AirPods) are connected to **this PC** and are being worn; unworn headphones play “somewhere” you cannot hear.
 4. If it is still silent, see the troubleshooting steps in section 8.
 
@@ -80,20 +80,21 @@ AirPlay audio plays through the **current default Windows playback device**. If 
 
 ## 4. Using an Android phone (ADB / scrcpy)
 
-MirrPane embeds the [scrcpy](https://github.com/Genymobile/scrcpy) 5.0.1 client; you do not need to install scrcpy, but the PC needs Android's `adb`.
+MirrPane embeds the [scrcpy](https://github.com/Genymobile/scrcpy) 5.0.1 client; you do not need to install scrcpy, but the PC needs Android's `adb` (if it is missing, MirrPane can download it in one click — see 4.1).
 
 ### 4.1 Prepare `adb` (once)
 
 Any of these:
 
-- **winget** (recommended):
+- **One-click download inside MirrPane (recommended)**: when the PC has no `adb`, press **Android 裝置** on the waiting screen; under the error message the dialog shows a **一鍵下載並安裝 adb** button. MirrPane downloads Google's Android Platform Tools (the platform-tools zip, about 8 MB), verifies it against the checksum published in Google's repository manifest, and extracts it into the program folder's `platform-tools` (next to `MirrPane.exe`, already part of MirrPane's search order). It needs no administrator rights and does not modify `PATH`. If you are offline or the download fails, the manual options below still work.
+- **winget**:
 
   ```powershell
   winget install --id Google.PlatformTools -e
   ```
 
 - Or download [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools), extract it and add the folder to `PATH`.
-- MirrPane searches: the `MIRRPANE_ADB` environment variable → `PATH` → the WinGet install → `%LOCALAPPDATA%\Android\Sdk\platform-tools` → an Android SDK under your user folder → `platform-tools` beside the app.
+- MirrPane searches: the `MIRRPANE_ADB` environment variable → `PATH` → the WinGet install → `%LOCALAPPDATA%\Android\Sdk\platform-tools` → an Android SDK under your user folder → `platform-tools` beside the app → `C:\platform-tools`.
 - You can also point `MIRRPANE_ADB` directly at `adb.exe`.
 
 ### 4.2 Enable USB debugging on the phone
@@ -144,7 +145,7 @@ Any of these:
 
 - In Android mode a **double click does not toggle fullscreen** (it would send two taps to the phone); use `F11` or the fullscreen button. On narrower windows the navigation keys, screen-off control and recording fold into the **More (⋯)** menu at the far right of the toolbar.
 - Android sessions can be recorded too (the toolbar's record button or `Ctrl+R`); see [Screen recording](#53-screen-recording).
-- Android audio (Android 11+) plays as 48 kHz stereo through the default Windows output; volume, mute and the anti-jitter buffer are shared with AirPlay.
+- Android audio (Android 11+) plays as 48 kHz stereo through the device chosen under Settings → Audio → Output device (System default follows the Windows default); volume, mute and the anti-jitter buffer are shared with AirPlay.
 - Android text input currently forwards only navigation keys (arrows, Enter, Backspace, Delete, Tab, Esc); **letters and IME typing are not supported yet**. Type directly on the phone when needed.
 - To end an Android session: the power button at the far right of the toolbar, or **Android 裝置 → Disconnect**.
 - AirPlay and Android are mutually exclusive: if an iPhone starts mirroring while Android is connected, Android yields; while AirPlay is live, Android connections are refused.
@@ -168,14 +169,14 @@ Any of these:
 
 ![Live toolbar and HUD](images/live.png)
 
-The toolbar hides after 2 seconds without pointer movement; move the pointer to reveal it. You can also hide it with one click using the hide-toolbar button (a slashed-eye icon) at the right of the toolbar or the `B` key; a manually hidden toolbar ignores ordinary pointer movement and comes back at the top edge of the window, on a click on the picture (AirPlay), with `B` / `F10`, or when the next session starts. On narrower windows the camera, pin, logs and recording fold into the **More (⋯)** menu at the far right; on narrow Android windows the navigation keys and recording fold into More too. From left to right:
+The toolbar hides after 2 seconds without pointer movement; move the pointer to reveal it. You can also hide it with one click using the hide-toolbar button (a slashed-eye icon) at the right of the toolbar or the `B` key; a manually hidden toolbar ignores ordinary pointer movement and comes back at the top edge of the window, on a click on the picture (AirPlay), with `B` / `F10`, or when the next session starts. On narrower windows the camera, video-only window, pin, logs and recording fold into the **More (⋯)** menu at the far right; on narrow Android windows the navigation keys and recording fold into More too. From left to right:
 
 | Control | Meaning |
 | :--- | :--- |
 | Sender · resolution · fps | Current source and stream state; Android adds “· Android”, and screen-off control adds “· screen-off” |
 | Android navigation keys | While Android is connected the left side of the toolbar offers Back, Home, Recents, Rotate and screen-off control; on narrower windows they fold into More |
 | Speaker + slider | Mute and volume (`M` toggles mute) |
-| Camera | Snapshot (`Ctrl+S`) into `screenshots\` |
+| Camera | Snapshot (`Ctrl+S`) saved as PNG into `screenshots\` and copied to the clipboard at the same time (paste it straight into other apps) |
 | Record (● / ■) | Start/stop recording (`Ctrl+R`) into `recordings\` by default (configurable in Settings); while recording the button expands into a stop pill with the elapsed clock, and a `REC mm:ss` pill with the live file size and file name appears at the bottom of the picture |
 | Display icon | “Display” menu: rotate, flip, fill, performance HUD |
 | Pin | Always on top (`Ctrl+T`) |
@@ -187,7 +188,7 @@ The toolbar hides after 2 seconds without pointer movement; move the pointer to 
 
 **Display menu** (the display icon in the toolbar):
 
-- **Rotate 90°** (`R`)
+- **Rotate 90°** (`R`); when the picture's orientation flips from portrait to landscape or back (the phone rotates, or you press `R`), the window adjusts its aspect ratio to fit the picture (on by default; turn it off under Settings → System)
 - **Flip horizontally** (`H`)
 - **Fill the window** (`Z`): crop the edges to fill; off keeps the full aspect ratio
 - **Performance HUD** (`I`)
@@ -220,7 +221,7 @@ While mirroring, press the toolbar's record icon (or `Ctrl+R`) to start and pres
 
 ![Settings](images/settings.png)
 
-Five sections in the sidebar (the tabs move above the content on narrow windows). Settings that apply instantly take effect immediately; settings that need a restart collect in the footer as “changes need a restart”, and **Apply and restart** restarts the receiver (the current mirroring drops briefly).
+Six sections in the sidebar (General, Graphics & decoding, Picture, Audio, Recording & OBS, and System; the tabs move above the content on narrow windows). Settings that apply instantly take effect immediately; settings that need a restart collect in the footer as “changes need a restart”, and **Apply and restart** restarts the receiver (the current mirroring drops briefly).
 
 **General**
 
@@ -253,13 +254,22 @@ Five sections in the sidebar (the tabs move above the content on narrow windows)
 
 **Audio**
 
+- Output device (instant): under **Output device → Playback device**, pick the playback device for AirPlay and Android audio; **System default (device name)** follows the current default Windows playback device, or choose any listed playback device. A change applies and is saved immediately (the playback device is reopened and queued audio is dropped, so you may hear a very brief gap); the refresh button beside it lists the devices again. If the chosen device is temporarily absent (for example headphones unplugged), the system default is used until the device returns, then playback switches back automatically, and the saved choice stays in the list.
 - Volume and mute (M)
 - Anti-jitter buffer (needs restart): low latency / balanced / stable. Low latency reacts fastest, keeping about 50 ms queued on the device; it deepens itself automatically (up to 70 ms) if playback underruns or the device responds slowly, and relaxes back to 50 ms once playback stays clean. Stable absorbs Wi-Fi bursts with a larger buffer.
 
 **Recording & OBS** (instant)
 
 - Recording: format (MP4 by default, H.264 + AAC; MKV for lossless PCM audio, needs VLC or MPV), quality (高 / 標準 / 精簡; affects re-encoded recordings only), file name (template, see 5.3) and save location (defaults to `recordings\` in the program folder; **變更…** picks another folder, **恢復預設** restores the default, **開啟** opens the current folder; all apply to the next recording).
-- OBS output: the local native-quality FLV stream URL, **複製網址** and connection status (see 5.5).
+- OBS output: the local native-quality FLV stream URL, **複製網址** and connection status (see 5.5); the section also has an **開啟純畫面視窗** button.
+
+**System** (instant)
+
+- Minimize to tray on close: closing the main window does not quit the app; the receiver and any recording keep running in the background, and the tray icon reopens the window, opens the video-only window or quits. Combined with Launch at sign-in, a startup launch goes straight to the tray.
+- Launch at sign-in: starts MirrPane when you sign in to Windows; enabling it writes a startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (the executable path plus `-autostart`) and disabling it removes it. A portable folder that moves gets its entry refreshed on the next launch; in the portable build this is the only option that writes the registry.
+- Adjust window aspect on rotation (on by default): when the picture's orientation flips from portrait to landscape or back (the phone rotates, or you press `R`), the window's width and height are swapped and scaled down to fit the screen work area; maximized, fullscreen or minimized windows are left alone.
+- OBS video-only window: **開啟純畫面視窗** / **關閉純畫面視窗** opens or closes the frameless video-only window (see 5.5).
+- Window memory: the main window remembers its last position, size and fullscreen state (`config\window-state.json`) and restores them on the next launch.
 
 ### 5.5 OBS output (native quality)
 
@@ -267,6 +277,8 @@ Capturing MirrPane with OBS's Window Capture or Display Capture gives OBS a scal
 
 - **URL**: Settings → Recording & OBS → OBS output shows the current URL (default `http://127.0.0.1:47821/live.flv`; **複製網址** copies it) and the connection status (waiting for OBS / OBS connected). Pass `--live-port` to the receiver to change the listening port; if the default port is taken, a free one is picked automatically, and Settings always shows the actual address.
 - **OBS setup**: start mirroring first (AirPlay or Android), then in OBS choose Sources → + → Media Source, untick **Local file**, paste the URL into **Input**, set **Network Buffering** to 0, and put `fpsprobesize=0` in **FFmpeg Options**; leave the other options at their defaults. OBS decodes it as a normal live stream and does not re-encode the picture again.
+- **Video-only window (for OBS Window Capture)**: to use Window Capture instead of a Media Source, or to treat the picture as an ordinary window source, open the **video-only window** while mirroring: press **開啟純畫面視窗** under Settings → Recording & OBS (or the System tab), use **純畫面視窗（OBS）** in the toolbar's **More (⋯)** menu on narrow windows, or pick **純畫面視窗** from the tray menu when minimize-to-tray is on. It is a separate frameless window that shows only the mirrored picture, with the fixed title “鏡屏 MirrPane 純畫面”; it can be resized freely, dragged anywhere to move, and closes with `Esc`. Pick it in OBS under Window Capture and neither the toolbar, the HUD nor the UI gets captured. It shows the same picture as the main window (rotation, flip and scaling preferences apply too), but the picture still goes through window scaling; use the Media Source for original quality.
+- **OBS Virtual Camera**: MirrPane does not register a system virtual camera itself; when you need one, feed the MirrPane live output into an OBS Media Source (with the settings above: Network Buffering 0, `fpsprobesize=0`), then press **Start Virtual Camera** in OBS so other apps (video calls, browsers, streaming software) can use the MirrPane picture as a camera. If you prefer Window Capture, combine it with the video-only window above.
 - **Latency**: the stream itself adds almost nothing (measured: about 3 ms from receiving a picture to writing the FLV tag); what you see comes from the player. Two things add a fixed delay when OBS reads an `http://` stream through FFmpeg: (1) with **Network Buffering** above 0, the frames FFmpeg reads while analysing the stream are queued and replayed once playback starts, so the analysis time becomes a permanent delay (about 0.7 s at 60 fps, about 1.2 s for 4K landscape at ~34 fps); at 0 (disabled) those frames are discarded and OBS starts at the first keyframe after analysis, with no accumulated delay. (2) FFmpeg reads about 40 frames by default to determine H.264's frame rate; `fpsprobesize=0` in **FFmpeg Options** skips that, so analysis takes only a few frames (about 0.05–0.13 s). With both set, OBS shows its first picture about 0.1–0.6 s after connecting (depending on how far the next keyframe is) and after that only MirrPane's own processing time remains. A re-encoded stream started mid-AirPlay sends a keyframe every 0.5 s and sends one immediately when OBS connects (Android and a stream started before AirPlay's first picture pass the original stream through, and the keyframe interval is the device's). VLC 3.0 measured about 1.2 s of latency from its own format analysis and buffering; lowering its network cache helps little.
 - **Quality**: Android video and a stream started before AirPlay's first picture pass the **original H.264 through** without re-encoding, keeping the source resolution and quality. When OBS connects in the middle of an AirPlay stream, the decoded picture is re-encoded with the Windows Media Foundation H.264 encoder at the high quality target (the same as recording quality 高), at the stream's resolution, with a keyframe every 0.5 s so the player's first picture (and recovery after a dropped connection) comes sooner. The AirPlay stream resolution follows Settings → Resolution (see the quality note in 5.3).
 - **Audio**: 48 kHz stereo PCM is encoded to AAC-LC at 192 kbps with the AAC encoder built into the FFmpeg runtime and muxed into the FLV alongside the video; AirPlay audio-only sessions work too. The stream always carries an audio track: while the source has no sound yet (AirPlay audio has not started, or a silent source) the track is filled with silence on the picture clock, so OBS never stalls in analysis waiting for an audio stream.
@@ -284,11 +296,11 @@ Capturing MirrPane with OBS's Window Capture or Display Capture gives OBS a scal
 | `F1` / `?` | Shortcut reference |
 | `F10` | Reveal and focus live toolbar |
 | `F11` | Fullscreen |
-| `Esc` | Close settings/logs, leave fullscreen; in Android mode: Back |
+| `Esc` | Close settings/logs/video-only window, leave fullscreen; in Android mode: Back |
 | `Ctrl+T` | Always on top |
 | `Ctrl+,` or `Ctrl+K` | Settings |
 | `Ctrl+L` | Logs |
-| `Ctrl+S` | Snapshot (while mirroring) |
+| `Ctrl+S` | Snapshot (while mirroring; also copied to the clipboard) |
 | `Ctrl+R` | Start/stop recording (while mirroring) |
 | `Ctrl+D` | Disconnect (while mirroring) |
 | `Ctrl+O` | Screen-off / screen-on toggle (while Android mirroring) |
@@ -330,6 +342,54 @@ Single-letter shortcuts do not fire while a text field has focus.
 - Check Windows Firewall allows `MirrPane.exe` (private networks) and mDNS on UDP 5353.
 - A VPN in TUN mode or a virtual adapter can route mDNS to the wrong interface; disable it temporarily.
 - Press **Re-broadcast** on the waiting screen, or restart MirrPane.
+- See Firewall and VPN below for ports, network profiles and VPN details.
+
+### Firewall and VPN
+
+#### Ports MirrPane uses
+
+| Purpose | Protocol & port | Direction | Firewall requirement |
+| :--- | :--- | :--- | :--- |
+| AirPlay control (RTSP) | TCP 7000 (default; a free port is picked automatically when taken) | iPhone/iPad → PC | Allow inbound to `MirrPane.exe` (private networks) |
+| Mirroring video stream | TCP random port (assigned by the OS at each start) | iPhone/iPad → PC | Same (the same `MirrPane.exe`) |
+| AirPlay audio (RTP) | UDP random port (assigned by the OS at each start) | iPhone/iPad → PC | Same |
+| mDNS / Bonjour advertisement | UDP 5353 (multicast) | Both ways on the LAN | Allow `MirrPane.exe` and UDP 5353 (private networks); `adb mdns services` for Android wireless debugging discovers phones the same way |
+| OBS live output | TCP 47821 (default; a free port is picked automatically when taken), bound to `127.0.0.1` only | Local OBS → local | No inbound rule needed (loopback only) |
+| Local management API | TCP random port, bound to `127.0.0.1` only | MirrPane UI → receiver | No inbound rule needed (loopback only) |
+| Android (USB / wireless) | Local `adb` (its server listens on `127.0.0.1` only, default port 5037) creates a `127.0.0.1` TCP forward with `adb forward` | Local → phone | No inbound rule needed; USB needs no network, and wireless debugging connects outbound from the PC to the phone's pairing/connect ports |
+
+AirPlay's video and audio ports are assigned by the OS at each start, so the simplest reliable approach is to **allow `MirrPane.exe` on private networks** rather than opening a single port. The OBS output and management API bind `127.0.0.1` only, never appear on the LAN, and need no firewall rules.
+
+#### Windows Defender Firewall
+
+- If the “Windows Security Alert” appears on first launch, tick **Private networks** and click **Allow access**; there is no need to tick Public networks.
+- If you dismissed it or want to fix it later: open **Windows Security → Firewall & network protection → Allow an app through firewall**, find MirrPane (or `MirrPane.exe`) and tick Private. You can also add it with **Add another app**. A portable build that moved to a new folder needs the new `MirrPane.exe` path allowed again.
+- For a manual rule, allow inbound TCP and UDP for `MirrPane.exe` on private networks, and make sure no other firewall product blocks UDP 5353.
+
+#### Network profile: Public vs Private
+
+- Windows classifies Wi-Fi / Ethernet networks as **Private** or **Public**; Public applies stricter firewall rules by default, so the connection may fail even after you allowed the app.
+- On a home router, set the current network to Private: Settings → Network & internet → Wi-Fi / Ethernet → properties of the current connection → Network profile type → Private.
+
+#### VPN
+
+- With a VPN on (especially TUN mode or a full-tunnel route), mDNS multicast and phone-to-PC connections can be routed into the VPN tunnel and stop working. MirrPane prefers Ethernet/Wi-Fi LAN interfaces with an IPv4 gateway and skips TUN adapters and reserved ranges, but OS-level routing can still get in the way.
+- When using a VPN, exclude the LAN subnet (for example `192.168.x.0/24`) from it (split tunnelling), or disable the VPN temporarily to test. Some VPNs block LAN multicast; allow LAN access in the VPN client.
+- The OBS output and local API use `127.0.0.1` only and are not affected by a VPN.
+
+#### Wi-Fi AP isolation and guest networks
+
+- With router **AP isolation / client isolation** enabled, devices on the same Wi-Fi cannot talk to each other, so AirPlay and wireless Android debugging fail.
+- Guest networks usually enable isolation and restrict multicast by default; put the phone and PC on the same main network (or turn isolation off).
+- Mobile data on the phone, Ethernet on the PC and a router that does not forward multicast also hide the receiver.
+
+#### Connectivity tests
+
+1. Run `ipconfig` on the PC to confirm its IPv4 address (the waiting screen's left rail also shows IP:port).
+2. Connect the phone to the same Wi-Fi and check its IP address (iPhone: Settings → Wi-Fi → current network → Details); both should be in the same subnet (for example both `192.168.1.x` with the same subnet mask).
+3. Run `ping <phone IP>` on the PC. Phones may not answer ping because of power saving or settings; you can instead test the PC's IP from a ping-capable app on the phone.
+4. On the PC, confirm MirrPane is listening: `netstat -ano | findstr :7000` should show TCP 7000 (or the port shown on the waiting screen); `netstat -ano | findstr :47821` should show `127.0.0.1:47821`.
+5. If the two devices cannot ping each other on the same Wi-Fi, the cause is usually router isolation or the VPN; if ping works but the phone's list still hides MirrPane, it is usually firewall UDP 5353 / multicast or the VPN.
 
 ### The picture keeps dropping
 
@@ -339,7 +399,7 @@ Single-letter shortcuts do not fire while a text field has focus.
 ### No sound
 
 1. Toolbar volume is above 0 and not muted (`M`).
-2. In the Windows volume mixer MirrPane is not muted and the default output is correct.
+2. **Settings → Audio → Output device** points at the right playback device (or System default), and MirrPane is not muted in the Windows volume mixer.
 3. Bluetooth headphones are connected to **this PC** and being worn (unworn AirPods play where you cannot hear them).
 4. In **Settings → Audio**, set the anti-jitter buffer to **stable**, or raise the volume.
 5. Android: make sure the phone is Android 11+ and its media volume is not 0.
@@ -351,9 +411,10 @@ AirPlay prefers port 7000. When it is taken MirrPane picks another port, but the
 
 ### The Android dialog cannot find adb
 
-- Install Platform Tools: `winget install --id Google.PlatformTools -e`, then restart MirrPane.
+- Press **一鍵下載並安裝 adb** in the Android devices dialog: MirrPane downloads Platform Tools, verifies the checksum from Google's repository manifest and extracts them into the program folder's `platform-tools` (next to `MirrPane.exe`).
+- Or install Platform Tools manually: `winget install --id Google.PlatformTools -e`, then restart MirrPane.
 - Or set `MIRRPANE_ADB` to the full path of `adb.exe`.
-- If adb itself misbehaves, run `adb start-server` in a terminal to see its error.
+- adb's local forwarding (`127.0.0.1` only) needs no inbound firewall rule; if adb itself misbehaves, run `adb start-server` in a terminal to see its error.
 
 ### Android shows “unauthorized” or “offline”
 
@@ -404,6 +465,7 @@ The check reads only GitHub's public release metadata and uploads nothing local;
 - Windows protects the pairing key seed with DPAPI; file permissions restrict the configuration and trust list.
 - The local management API listens on `127.0.0.1` only and validates `Host` and `Origin`.
 - An Android session talks only to the selected device through the local `adb`; input events go nowhere else, and device serials and wireless addresses are validated.
+- Enabling Launch at sign-in writes a single startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and removes it when disabled; no other setting writes the registry.
 
 ---
 

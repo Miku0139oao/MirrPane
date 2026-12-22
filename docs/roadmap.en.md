@@ -1,0 +1,73 @@
+# MirrPane Roadmap & Known Issues
+
+[繁體中文](roadmap.md)
+
+> This page collects the current state of MirrPane, what is new in the next release, near-term plans, large wishlist items that are under evaluation or not planned, and known issues. Items and priorities may change between releases; shipped behaviour is defined by [Releases](https://github.com/Miku0139oao/MirrPane/releases) and the [User Guide](guide.en.md).
+
+## Current state: what 0.10.x delivered
+
+The recent 0.10.x releases grew MirrPane from an AirPlay-only receiver into a desktop tool that can record and feed OBS:
+
+| Version | Highlights |
+| :--- | :--- |
+| 0.10.0 | Screen recording: lossless H.264 + PCM capture for AirPlay and Android (written to Matroska first). |
+| 0.10.1 | Choose the recording folder; AirPlay recordings started mid-stream re-encode with the Media Foundation H.264 encoder; the FFmpeg runtime includes the Media Foundation encoder. |
+| 0.10.2 | Recordings default to MP4 (H.264 + AAC-LC) with quality presets (高 / 標準 / 精簡) and conversion progress; new native-quality local HTTP-FLV stream for OBS (Media Source). |
+| 0.10.3 | Hardware H.264 encoder (software fallback), smoother AirPlay frames (reusable D3D11VA download frame), MP4 compatibility fix for Windows Media Player, refreshed UI (graphite palette, card-based settings, dedicated Recording & OBS tab). |
+| 0.10.4 | Shorter keyframe interval for the live OBS stream (0.5 s), MKV cleanup retries, custom recording filename templates. |
+| 0.10.5 | Lower live-output and landscape latency: asynchronous encoding, parallel NV12/YUV420P→RGBA conversion, encoder pre-open, wall-clock keyframes every 500 ms, and an AAC track in every FLV stream; also fixes a crash when encoders were opened concurrently on machines without a hardware encoder. Measured numbers are in [Benchmarks](benchmarks.en.md). |
+
+## New in 0.10.6 (next release, in development)
+
+These features are being added in the next release (0.10.6); they may still change before release, and the release notes are authoritative once it ships.
+
+- **Audio output device selection**: Settings → Audio → Output device picks the playback device for AirPlay and Android audio (system default or any listed playback device); changes apply immediately, and a chosen device that is temporarily absent falls back to the system default until it returns.
+- **One-click Android `adb` download**: when `adb` is missing, the Android devices dialog offers **一鍵下載並安裝 adb**, which downloads Google Platform Tools, verifies it against the checksum (SHA-256 preferred) published in Google's SDK repository manifest, and extracts it into the program folder's `platform-tools` (next to `MirrPane.exe`); manual installation still works.
+- **Frameless OBS video-only window**: a separate borderless window that shows only the mirrored picture, titled “鏡屏 MirrPane 純畫面”, resizable freely, draggable from anywhere and closed with `Esc`; open it from Settings → Recording & OBS or the System tab, from the toolbar's More (⋯) menu on narrow windows, or from the tray menu, for OBS Window Capture and OBS Virtual Camera.
+- **Snapshots copied to the clipboard**: `Ctrl+S` still saves a PNG and now also copies the image to the clipboard, ready to paste into other apps.
+- **Automatic window aspect on rotation**: in the new System tab, on by default; when the picture's orientation flips from portrait to landscape or back (the phone rotates, or you press `R`), the window swaps width and height and scales to fit the screen work area.
+- **Tray residency and launch at sign-in**: a new System settings tab offers Minimize to tray on close (closing the window keeps the receiver and any recording running; the tray icon reopens the window, opens the video-only window or quits) and Launch at sign-in (writes a Run entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; combined with minimize-to-tray, a startup launch goes straight to the tray).
+
+## Planned (near term)
+
+- **Virtual camera integration guide**: a dedicated write-up of the “OBS Media Source → MirrPane live output → OBS Virtual Camera” setup, its latency and its limits (currently covered in [User Guide 5.5](guide.en.md#55-obs-output-native-quality)).
+- **More benchmarks**: reproducible measurements and methodology for more resolutions, Android sessions and players (OBS / VLC / ffplay); see [Benchmarks](benchmarks.en.md) for what exists today.
+- **More troubleshooting cases**: expand the firewall, router and VPN notes from real reports (see [Firewall and VPN](guide.en.md#firewall-and-vpn) for what exists today).
+- **Move re-encoded screen recording off the receive thread**: evaluate encoding AirPlay mid-stream recordings on a worker goroutine so 4K landscape recording at the same time is less demanding (not scheduled yet).
+
+## Under evaluation / not planned
+
+Large wishlist items that are **not supported** today, with the concrete reason and any workaround:
+
+| Request | Status | Why, and what you can do instead |
+| :--- | :--- | :--- |
+| Wired iOS mirroring (USB Lightning / USB-C) | Not planned | Would require talking to the device over usbmux and implementing a QuickTime receiver (media stream and H.264 packaging) — a project of its own. Nothing is scheduled; wireless AirPlay covers most cases. |
+| Multiple devices mirroring at once / split screen | Not planned | The receiver and shared-memory frame pipeline are designed around a single source (AirPlay and Android are mutually exclusive); concurrent sessions would need a new decode, display and audio-mixing architecture. |
+| Miracast / Google Cast | Not planned | Different protocol stacks (Wi-Fi Direct, the Cast protocols) that share almost nothing with the AirPlay implementation; only AirPlay and Android ADB are supported. |
+| HEVC / HDR / high refresh rates (e.g. 120 Hz) | Under evaluation, not implemented | The whole chain (capability advertisement, decoding, colour conversion, recording and OBS muxing) is built around H.264 8-bit SDR at an advertised maximum of 60 fps; supporting more needs end-to-end negotiation and packaging work, not a local change. |
+| Two-way audio / microphone | Not planned | AirPlay microphone input is not implemented, and there is no Windows microphone capture or return path; Android microphone forwarding is not implemented either. |
+| Cross-device clipboard and drag-and-drop | Partly feasible, not planned | Android could be extended through scrcpy's existing mechanisms (technically feasible); iOS has no system-level path without a companion app on the phone, which conflicts with the “no app on your phone” product direction. |
+| OBS SRT / NDI output | Not planned | Only local HTTP-FLV (loopback `127.0.0.1`) is provided; SRT needs extra libraries and NDI needs a licensed SDK. You can relay the local stream through OBS or another tool in the meantime. |
+| Built-in virtual camera | Not planned | A Windows virtual camera requires registering a Media Foundation Virtual Camera and implementing its COM interfaces, with high install and signing cost; see the workaround below. |
+
+**OBS Virtual Camera workaround**: add a Media Source in OBS pointing at the MirrPane live output (Network Buffering 0, FFmpeg Options `fpsprobesize=0`), then press **Start Virtual Camera** in OBS so other apps can use the MirrPane picture as a camera. Step-by-step instructions are in [User Guide 5.5](guide.en.md#55-obs-output-native-quality).
+
+## Known issues
+
+### Known limitations (not supported)
+
+- **No AirPlay 2, HEVC or HDR**: mirroring is AirPlay 1-style H.264, SDR, with an advertised maximum of 60 fps; see “HEVC / HDR / high refresh rates” above.
+- **AirPlay is display-only**: you cannot control an iPhone or iPad from the PC; mouse and keyboard control applies to Android only.
+- **Android text input forwards navigation keys only**: letters and IME input are not supported yet; type directly on the phone when needed.
+- **One source at a time**: AirPlay and Android are mutually exclusive, and multiple simultaneous devices are not supported.
+
+### Known performance limitations (known behaviour or planned improvements)
+
+- **AirPlay audio-only to OBS probes slowly in FFmpeg** (known limitation, player-side behaviour): an audio-only session's FLV has a single audio track and no video track, so OBS's bundled FFmpeg takes longer to finish probing before playback starts. Streams with video are unaffected (every stream carries an audio track, filled with silence when the source is silent). This is treated as FFmpeg-side behaviour; no change is scheduled.
+- **Without a hardware H.264 encoder, the first picture is delayed** (known limitation, software encoder behaviour): AirPlay recordings or OBS streams started mid-stream need re-encoding; on a machine with no usable hardware H.264 encoder the software Media Foundation encoder is used, and it buffers about 16 pictures before its first output, so the first picture appears later. With a hardware encoder there is no such buffering.
+- **Re-encoded screen recording still runs synchronously on the receive thread** (planned improvement, not scheduled): Android recordings and AirPlay recordings started before the first picture pass the original H.264 through and are unaffected; an AirPlay recording started mid-stream re-encodes on the same thread that receives pictures, so recording while mirroring 4K landscape can be demanding. 0.10.5 moved OBS live encoding onto a worker goroutine; the same change for recording is listed under Planned.
+
+---
+
+- [Benchmarks & Comparison](benchmarks.en.md)
+- [User Guide](guide.en.md) · [Project home](../README.en.md)

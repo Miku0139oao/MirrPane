@@ -26,9 +26,20 @@ type endpoint struct {
 	signature  string
 	complete   bool // mark submitted headers done immediately
 	submitted  []*buffer
+	devices    []OutputDevice     // present devices for pinned lookups
+	idSigs     map[uintptr]string // endpoint signature per device id; missing uses signature
+	openIDs    []uintptr          // device ids passed to waveOutOpen, in order
 }
 
 func (e *endpoint) advance(d time.Duration) { e.now += d }
+
+// sigFor returns the endpoint signature of one device id.
+func (e *endpoint) sigFor(id uintptr) string {
+	if sig, ok := e.idSigs[id]; ok {
+		return sig
+	}
+	return e.signature
+}
 
 func newSupervisedTestPlayer(ep *endpoint) *Player {
 	p := &Player{
@@ -48,19 +59,22 @@ func newSupervisedTestPlayer(ep *endpoint) *Player {
 			}
 			return ep.signature, nil
 		},
+		probeID: func(id uintptr) (string, error) { return ep.sigFor(id), nil },
+		listDev: func() ([]OutputDevice, error) { return ep.devices, nil },
 	}
 	for i := range p.bufs {
 		p.bufs[i].data = make([]byte, bufFrames*BytesPerFr)
 		p.bufs[i].hdr.Data = uintptr(unsafe.Pointer(&p.bufs[i].data[0]))
 		p.bufs[i].hdr.BufferLength = uint32(len(p.bufs[i].data))
 	}
-	p.openDev = func() error {
+	p.openDev = func(id uintptr) error {
 		ep.openCalls++
+		ep.openIDs = append(ep.openIDs, id)
 		if ep.failOpen {
 			return errors.New("audioout: waveOutOpen: 4")
 		}
 		p.handle = 1
-		p.devSignature = ep.signature
+		p.devSignature = ep.sigFor(id)
 		for i := range p.bufs {
 			p.bufs[i].inFlight = false
 			p.bufs[i].prepared = true

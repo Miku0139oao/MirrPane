@@ -21,6 +21,137 @@ func TestWaveMapperResolvesEndpointID(t *testing.T) {
 	}
 }
 
+// waveOutGetDevCapsW fills the caller's buffer using WAVEOUTCAPSW's Win32
+// layout, which is 84 bytes on both 32- and 64-bit Windows.
+func TestWaveOutCapsLayout(t *testing.T) {
+	if got := unsafe.Sizeof(waveOutCaps{}); got != 84 {
+		t.Fatalf("sizeof(waveOutCaps) = %d, want 84", got)
+	}
+}
+
+// OutputDevices lists the waveOut devices present on this machine.
+func TestOutputDevicesListsPresentDevices(t *testing.T) {
+	n, _, _ := procWaveOutGetNumDevs.Call()
+	if n == 0 {
+		t.Skip("no waveOut output devices")
+	}
+	devices, err := OutputDevices()
+	if err != nil {
+		t.Fatalf("OutputDevices: %v", err)
+	}
+	if len(devices) == 0 {
+		t.Fatal("OutputDevices returned no devices while waveOutGetNumDevs reported", n)
+	}
+	seen := map[uint32]bool{}
+	for _, d := range devices {
+		if d.Name == "" {
+			t.Errorf("device %d has an empty name", d.ID)
+		}
+		if d.ID >= uint32(n) {
+			t.Errorf("device %q has id %d, want < %d", d.Name, d.ID, n)
+		}
+		if seen[d.ID] {
+			t.Errorf("duplicate device id %d", d.ID)
+		}
+		seen[d.ID] = true
+	}
+	t.Logf("waveOut devices: %+v", devices)
+}
+
+// DefaultOutputDevice, when determinable, names a device in the present list.
+func TestDefaultOutputDeviceIsListed(t *testing.T) {
+	if n, _, _ := procWaveOutGetNumDevs.Call(); n == 0 {
+		t.Skip("no waveOut output devices")
+	}
+	d, err := DefaultOutputDevice()
+	if err != nil {
+		t.Logf("default output device undetermined: %v", err)
+		return
+	}
+	devices, err := OutputDevices()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, present := range devices {
+		if present.ID == d.ID {
+			if present.Name != d.Name {
+				t.Fatalf("default device %+v disagrees with listed %+v", d, present)
+			}
+			return
+		}
+	}
+	t.Fatalf("default device %+v is not among present devices %+v", d, devices)
+}
+
+// Switching between the default mapper and a pinned device must never
+// deadlock, and the player must come back with a live device shortly after.
+func TestSetDeviceSwitchesPinnedAndDefault(t *testing.T) {
+	if n, _, _ := procWaveOutGetNumDevs.Call(); n == 0 {
+		t.Skip("no waveOut output devices")
+	}
+	devices, err := OutputDevices()
+	if err != nil || len(devices) == 0 {
+		t.Fatalf("OutputDevices: %v (%d devices)", err, len(devices))
+	}
+	p := NewReceiverPlayer("balanced")
+	defer p.Close()
+
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if ok() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("%s: timed out (present=%v err=%v)", what, p.DevicePresent(), p.DeviceError())
+	}
+	waitFor("initial open", p.DevicePresent)
+
+	// SetDevice must be callable from any goroutine and return promptly.
+	switchTo := func(name string) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			p.SetDevice(name)
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("SetDevice(%q) deadlocked", name)
+		}
+	}
+
+	switchTo("")
+	waitFor("default device", p.DevicePresent)
+	if err := p.DeviceError(); err != nil {
+		t.Fatalf("DeviceError after default switch: %v", err)
+	}
+
+	first := devices[0]
+	switchTo(first.Name)
+	waitFor("pinned device "+first.Name, func() bool {
+		p.devMu.Lock()
+		defer p.devMu.Unlock()
+		return p.handle != 0 && p.devPinned && p.devID == uintptr(first.ID)
+	})
+	if err := p.DeviceError(); err != nil {
+		t.Fatalf("DeviceError after pinning %q: %v", first.Name, err)
+	}
+
+	switchTo("")
+	waitFor("back to default", func() bool {
+		p.devMu.Lock()
+		defer p.devMu.Unlock()
+		return p.handle != 0 && !p.devPinned
+	})
+	if err := p.DeviceError(); err != nil {
+		t.Fatalf("DeviceError after returning to default: %v", err)
+	}
+}
+
 func TestSilentDeviceMaintainsSampleRate(t *testing.T) {
 	if os.Getenv("MIRRPANE_AUDIO_DEVICE_TEST") != "1" {
 		t.Skip("set MIRRPANE_AUDIO_DEVICE_TEST=1 to exercise the real waveOut device")

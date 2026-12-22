@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -24,6 +25,9 @@ const (
 
 	dpapiPrefix  = "dpapi:"
 	keySeedBytes = 32
+	// maxAudioDeviceBytes caps the stored output device name; longer or
+	// malformed values reset to the system default.
+	maxAudioDeviceBytes = 256
 )
 
 // Config is everything that survives a restart.
@@ -47,6 +51,9 @@ type Config struct {
 	ColorRange  string `json:"colorRange,omitempty"`  // auto | full | limited
 	ScaleFilter string `json:"scaleFilter,omitempty"` // fast | bilinear | bicubic
 	AudioBuffer string `json:"audioBuffer,omitempty"` // low | balanced | stable
+	// AudioDevice pins audio output to the named output device; empty uses the
+	// system default.
+	AudioDevice string `json:"audioDevice,omitempty"`
 
 	// RequireApproval keeps the manual owner-approval gate for new senders.
 	// Off by default: a sender that completes pair-verify is trusted on first
@@ -171,6 +178,10 @@ func (c *Config) fill(defaultName string) error {
 	case "low", "balanced", "stable":
 	default:
 		c.AudioBuffer = "balanced"
+	}
+	c.AudioDevice = strings.TrimSpace(c.AudioDevice)
+	if len(c.AudioDevice) > maxAudioDeviceBytes || !utf8.ValidString(c.AudioDevice) || strings.ContainsRune(c.AudioDevice, 0) {
+		c.AudioDevice = ""
 	}
 	return nil
 }
