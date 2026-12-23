@@ -3,9 +3,9 @@
 # package.ps1 uses these by default; scripts/native-dlls.ps1 verifies the archive
 # SHA-256, the per-file SHA256SUMS and the shared-memory protocol identity before
 # staging them. The Native DLLs workflow rewrites this file after publishing.
-fingerprint=9e1116e4ad7953b04b2e28a3207134a63416f93cb5eafdea3fbddb0ff95d0e7b
+fingerprint=cd5fa6e7e5b1d24ad1485412a7fed9431566c03e1e6a8f7f836b6eb46a47517f
 protocol=1
 magic=0x31304d4853424f4d
-tag=native-dlls-9e1116e4ad79
-asset=MirrPane-native-9e1116e4ad79-win64.zip
-sha256=8dbd3a0a1dd4c0c837c8edc5c656001cb9947a8af738142768022fab7bd342ba
+tag=native-dlls-cd5fa6e7e5b1
+asset=MirrPane-native-cd5fa6e7e5b1-win64.zip
+sha256=8681e89b43a7c84db4e403b90909b5965bb7db6ec8892669161fafc77174056e
