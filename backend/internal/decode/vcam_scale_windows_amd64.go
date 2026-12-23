@@ -52,15 +52,19 @@ func (d *Decoder) scaleFrameNV12To(dst []byte, dstW, dstH, fitX, fitY, fitW, fit
 	matrix, full := d.colorConversion()
 	color := nv12ColorOf(matrix, full != 0)
 	switch src.Format {
-	case pixelNV12, pixelYUV420P:
+	case pixelNV12, pixelYUV420P, pixelYUVJ420P:
+		// Planar 4:2:0 layouts are scaled straight from the decoder's planes;
+		// the colour matrix and range come from the frame metadata, so a
+		// full-range YUVJ420P source is converted to studio range by swscale
+		// in one step rather than through convertToNV12 first.
 		data := [4]*byte{src.Data[0], src.Data[1], src.Data[2], src.Data[3]}
 		lines := [4]int32{src.LineSize[0], src.LineSize[1], src.LineSize[2], src.LineSize[3]}
 		timings.ConvertNanos, err = d.scaleNV12Planes(dst, dstW, dstH, fitX, fitY, fitW, fitH, src.Format, data, lines, w, h, color)
 		return timings, err
 	}
-	// Any other layout the software decoder picks (full-range JPEG YUV, 4:2:2,
-	// ...): let swscale produce NV12 in the decoder's buffer first, then scale
-	// those planes.
+	// Any other layout the software decoder picks (4:2:2, 4:4:4, ...): let
+	// swscale produce NV12 in the decoder's buffer first, then scale those
+	// planes.
 	buf, stride, err := d.convertToNV12(src)
 	if err != nil {
 		return timings, err
@@ -114,7 +118,7 @@ func (d *Decoder) scaleNV12Planes(dst []byte, dstW, dstH, fitX, fitY, fitW, fitH
 		fitX+fitW > dstW || fitY+fitH > dstH {
 		return 0, fmt.Errorf("decode: invalid NV12 fit rect %d,%d %dx%d in %dx%d", fitX, fitY, fitW, fitH, dstW, dstH)
 	}
-	if srcFormat != pixelNV12 && srcFormat != pixelYUV420P {
+	if srcFormat != pixelNV12 && srcFormat != pixelYUV420P && srcFormat != pixelYUVJ420P {
 		return 0, fmt.Errorf("decode: unsupported NV12 source format %d", srcFormat)
 	}
 	start := qpcNow()
@@ -154,11 +158,14 @@ func (d *Decoder) scaleNV12Planes(dst []byte, dstW, dstH, fitX, fitY, fitW, fitH
 		d.vcamBuf = make([]byte, fitNeed)
 	}
 	scratch := d.vcamBuf[:fitNeed]
+	// sws_getCachedContext frees the old context when the parameters change
+	// before allocating the new one, so a failure returns 0 and leaves the
+	// old pointer dangling: store the result first, like the other scalers.
 	sc := d.ff.scaleContext(d.vcamScaler, int32(srcW), int32(srcH), srcFormat, int32(fitW), int32(fitH), pixelNV12, scaleBilinear, 0, 0, 0)
+	d.vcamScaler = sc
 	if sc == 0 {
 		return 0, errors.New("decode: allocate NV12 scaler")
 	}
-	d.vcamScaler = sc
 	// srcRange/dstRange: 0 = studio (limited), 1 = full. The destination is
 	// always BT.709 studio, matching MIRRPANE_NV12_COLOR_BT709_STUDIO.
 	if ret := d.ff.scaleColorspace(sc, srcCoeff, srcFull, dstCoeff, 0, 0, 1<<16, 1<<16); ret < 0 {

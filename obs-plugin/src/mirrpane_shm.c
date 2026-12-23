@@ -136,7 +136,7 @@ void mirrpane_vcam_set_request(struct mirrpane_reader *r, uint32_t width, uint32
 	if (!r || !r->hdr)
 		return;
 	mirrpane_store64(&r->hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD],
-	                 mirrpane_vcam_request_word(width, height, format));
+	                 mirrpane_vcam_request_word(width, height, format, r->pid));
 }
 
 void mirrpane_vcam_detach(struct mirrpane_reader *r)
@@ -233,12 +233,13 @@ bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *o
 	uint64_t handle = slot->shared_handle;
 
 	/* The capacity is a byte budget, the same check the producer makes: any
-	   aspect ratio whose tightly packed rows fit the slot is valid. */
+	   aspect ratio whose tightly packed rows fit the slot is valid. The
+	   checks are written so no 32-bit product can wrap. */
 	bool ok = false;
 	if (width > 0 && height > 0) {
 		if (format == MIRRPANE_FORMAT_RGBA) {
 			uint64_t row = (uint64_t)width * 4;
-			if (stride == row && row * height <= r->slot_stride) {
+			if (stride == row && row <= r->slot_stride && (uint64_t)height <= r->slot_stride / row) {
 				out->pixels = r->base + MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)index * r->slot_stride;
 				ok = true;
 			}
@@ -246,10 +247,13 @@ bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *o
 			ok = handle != 0;
 		} else if (format == MIRRPANE_FORMAT_NV12) {
 			/* Tightly packed NV12: even dimensions, stride == width for both
-			   planes, BT.709 studio colour, width*height*3/2 within the slot. */
+			   planes, BT.709 studio colour, width*height*3/2 within the slot.
+			   luma = w*h cannot wrap uint64 (both are 32-bit), and the split
+			   comparison keeps luma + luma/2 from wrapping. */
 			uint64_t luma = (uint64_t)width * (uint64_t)height;
 			if (width >= 2 && height >= 2 && (width & 1u) == 0 && (height & 1u) == 0 && stride == width &&
-			    flags == MIRRPANE_NV12_COLOR_BT709_STUDIO && luma + luma / 2 <= r->slot_stride) {
+			    flags == MIRRPANE_NV12_COLOR_BT709_STUDIO && luma <= r->slot_stride &&
+			    luma / 2 <= r->slot_stride - luma) {
 				uint8_t *data = r->base + MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)index * r->slot_stride;
 				out->pixels = data;
 				out->uv = data + luma;

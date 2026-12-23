@@ -46,8 +46,10 @@ system-audio source.
 tests). Every frame the filter:
 
 1. checks the receiver's liveness (`OpenProcess`), stamps the request word
-   (`Reserved1[3]`: negotiated width, height and format, see
-   `mirrpane_vcam_request_word`) and the virtual-camera attach word and
+   (`Reserved1[3]`: negotiated width, height, format and the low 16 bits of
+   its pid, see `mirrpane_vcam_request_word`; the receiver only honours it
+   while the attach word carries the same pid, so a request left behind by a
+   crashed camera is ignored) and the virtual-camera attach word and
    heartbeat (`mirrpane_vcam_attach` on the first frame or a new receiver
    generation, `mirrpane_vcam_heartbeat` afterwards);
 2. locks the newest CPU picture through the shared-memory slot claim

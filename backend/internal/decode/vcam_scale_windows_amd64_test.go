@@ -210,6 +210,28 @@ func TestScaleNV12PlanesColorSpace(t *testing.T) {
 	near(t, "full-range grey -> studio Y", int(dst[0]), 126, 3)
 	near(t, "full-range grey -> studio U", int(dst[w*h]), 128, 2)
 	near(t, "full-range grey -> studio V", int(dst[w*h+1]), 128, 2)
+
+	// A full-range planar YUVJ420P source (the software decoder's layout for
+	// JPEG-range streams) goes straight to swscale: neutral grey 128 becomes
+	// studio ~126 in one conversion, not two.
+	planeY := make([]byte, w*h)
+	planeU := make([]byte, w*h/4)
+	planeV := make([]byte, w*h/4)
+	for i := range planeY {
+		planeY[i] = 128
+	}
+	for i := range planeU {
+		planeU[i] = 128
+		planeV[i] = 128
+	}
+	data := [4]*byte{&planeY[0], &planeU[0], &planeV[0], nil}
+	lines := [4]int32{w, w / 2, w / 2, 0}
+	if _, err := d.scaleNV12Planes(dst, w, h, 0, 0, w, h, pixelYUVJ420P, data, lines, w, h, yuv.BT709|yuv.FullRange); err != nil {
+		t.Fatalf("scaleNV12Planes YUVJ420P: %v", err)
+	}
+	near(t, "YUVJ420P full-range grey -> studio Y", int(dst[0]), 126, 3)
+	near(t, "YUVJ420P full-range grey -> studio U", int(dst[w*h]), 128, 2)
+	near(t, "YUVJ420P full-range grey -> studio V", int(dst[w*h+1]), 128, 2)
 }
 
 // Invalid requests are contract errors, not hardware faults.

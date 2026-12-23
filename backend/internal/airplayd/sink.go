@@ -356,6 +356,12 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		}
 		return false
 	}
+	if vcamNV12 && (width%2 != 0 || height%2 != 0) {
+		// The NV12 scaler works on even 4:2:0 dimensions. An odd decoded
+		// picture falls back to the CPU RGBA picture, which the filter scales
+		// itself as before.
+		vcamNV12 = false
+	}
 	s.width.Store(int64(width))
 	s.height.Store(int64(height))
 
@@ -487,10 +493,14 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	if vcamNV12 && obsClaim != nil {
 		fit = obsfeed.FitRect(width, height, vcamReq.Width, vcamReq.Height)
 	}
+	// uiComplete marks a UI slot that was filled before the virtual camera's
+	// scaling step failed: the UI picture is still published on its own.
+	uiComplete := false
 	switch {
 	case obsClaim != nil && vcamNV12 && uiClaim != nil:
 		timings, color, err = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
 		if err == nil {
+			uiComplete = true
 			var scaleTimings decode.DecodeTimings
 			scaleTimings, err = s.dec.ScaleNV12Planes(obsClaim.Pixels(), vcamReq.Width, vcamReq.Height,
 				fit.X, fit.Y, fit.W, fit.H, uiClaim.Pixels(), uiClaim.UV(), width, height,
@@ -506,6 +516,20 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		timings, err = s.dec.CopyImageTo(obsClaim.Pixels(), obsClaim.Stride())
 	}
 	if err != nil {
+		if uiComplete {
+			// The UI slot is complete and does not depend on the camera's
+			// scaler: publish it and drop only the camera's slot.
+			obsClaim.Cancel()
+			s.dec.ReleaseGPUSlot(uiClaim.Index())
+			uiClaim.CommitNV12(color)
+			s.zeroCopy = false
+			s.gate.Published(true)
+			s.countPicture(width, height)
+			s.refreshMode(true)
+			s.errRate.printf("video: convert for virtual camera: %v", err)
+			s.metrics.record(decodeTime, timings, s.pub.LastPublishNanos())
+			return true
+		}
 		uiClaim.Cancel()
 		obsClaim.Cancel() // no-op when the OBS slot was already committed as GPU
 		if uiLive {

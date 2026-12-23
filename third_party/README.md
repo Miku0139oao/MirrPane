@@ -99,3 +99,11 @@ slot format 3 (`FormatNV12`) and the virtual-camera request word in
 `Reserved1[3]` were added without a version bump: an older DLL ignores the
 NV12 slot and receives RGBA, an older receiver ignores the request word and
 publishes RGBA, and the two sides fall back to the RGBA path in both cases.
+The request word carries the low 16 bits of the requesting process's pid
+(bits 48..63); the receiver only acts on it while `Reserved1[1]` names the
+same pid, so a stale request from a crashed camera never steers another
+camera's output.
+
+The fingerprint hashes text sources with CRLF normalized to LF, so the same
+commit gets the same fingerprint whether it was checked out with
+`core.autocrlf=true` or `false`.

@@ -1934,7 +1934,7 @@ static void TestComFilter(FakeSection& section)
 	/* The filter stamped its negotiated output into the request word
 	   (Reserved1[3]): 64x36 NV12. */
 	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0),
-	             (LONG64)mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_NV12));
+	             (LONG64)mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId()));
 
 	/* Run: paced frames with advancing timestamps. */
 	const REFERENCE_TIME runStart = 10000000; /* 1 second */
@@ -2077,7 +2077,7 @@ static void TestComFilter(FakeSection& section)
 	vcamWord = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
 	CHECK_EQ_INT((uint32_t)(vcamWord >> 32) & MIRRPANE_VCAM_ATTACHED, MIRRPANE_VCAM_ATTACHED);
 	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0),
-	             (LONG64)mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_NV12));
+	             (LONG64)mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId()));
 
 	/* Disconnect stops the stream and releases the connection. */
 	CHECK_HR(pin->Disconnect());
@@ -2155,7 +2155,7 @@ static void TestNv12FastPath(FakeSection& section)
 		CHECK(WaitUntil(
 			[&] {
 				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
-				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12);
+				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId());
 			},
 			2000));
 		std::vector<uint8_t> nv((size_t)w * h * 3 / 2);
@@ -2206,7 +2206,7 @@ static void TestNv12FastPath(FakeSection& section)
 		CHECK(WaitUntil(
 			[&] {
 				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
-				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_YUY2);
+				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_YUY2, GetCurrentProcessId());
 			},
 			2000));
 		std::vector<uint8_t> nv((size_t)w * h * 3 / 2);
@@ -2267,7 +2267,7 @@ static void TestNv12FastPath(FakeSection& section)
 		CHECK(WaitUntil(
 			[&] {
 				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
-				       (LONG64)mirrpane_vcam_request_word(rw, h, MIRRPANE_VCAM_FORMAT_RGB24);
+				       (LONG64)mirrpane_vcam_request_word(rw, h, MIRRPANE_VCAM_FORMAT_RGB24, GetCurrentProcessId());
 			},
 			2000));
 		section.PublishNv12Solid(63, 102, 240, rw, h); /* BT.709 studio red */
@@ -2318,25 +2318,32 @@ static void TestNv12FastPath(FakeSection& section)
 		CHECK(WaitUntil(
 			[&] {
 				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
-				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12);
+				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId());
 			},
 			2000));
 		section.PublishNv12Solid(63, 102, 240, 4, 4);
 		const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+		/* The single published picture is re-locked on every tick until a new
+		   one arrives: three consecutive good samples prove the cached frame is
+		   kept rather than replaced by black on a repeated sequence. */
 		bool saw = WaitUntil(
 			[&] {
 				size_t n = fake->SampleCount();
-				for (size_t i = n > 6 ? n - 6 : 0; i < n; i++) {
+				int run = 0;
+				for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
 					FakeInputPin::Sample s = fake->SampleAt(i);
-					if (s.preroll || (int)s.length != frameBytes)
+					if (s.preroll || (int)s.length != frameBytes) {
+						run = 0;
 						continue;
+					}
 					const uint8_t* yp = s.data.data();
 					const uint8_t* uvp = s.data.data() + w * h;
 					bool ok = yp[18 * w + 32] >= 61 && yp[18 * w + 32] <= 65 && yp[18 * w + 5] == 16 &&
 					          yp[18 * w + 60] == 16 && uvp[(18 / 2) * w + 32] >= 100 && uvp[(18 / 2) * w + 32] <= 104 &&
 					          uvp[(18 / 2) * w + 33] >= 238 && uvp[(18 / 2) * w + 4] == 128 &&
 					          uvp[(18 / 2) * w + 5] == 128;
-					if (ok)
+					run = ok ? run + 1 : 0;
+					if (run >= 3)
 						return true;
 				}
 				return false;

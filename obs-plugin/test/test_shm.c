@@ -363,6 +363,13 @@ static void test_picture(void)
 	nv->stride = 8192; /* 50,331,648 bytes > 37,748,736 */
 	CHECK(!mirrpane_lock_picture(&r, &pic));
 	CHECK(nv->claim == MIRRPANE_CLAIM_FREE);
+	/* Huge 32-bit dimensions whose w*h*3/2 would wrap uint64 must be refused
+	   by the dimension cap, never accepted with an out-of-range chroma pointer. */
+	nv->width = 0xAAAB5496u;
+	nv->height = 0xFFFF0120u;
+	nv->stride = nv->width;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(nv->claim == MIRRPANE_CLAIM_FREE);
 	nv->flags = 0;
 	mirrpane_store64(&f.hdr->publish, 0);
 
@@ -378,16 +385,17 @@ static void test_vcam_request(void)
 	CHECK(mirrpane_open_named(&r, f.name));
 
 	/* The request word layout: width bits 0..15, height 16..31, format
-	   32..35, version 1 at 40..47. */
-	CHECK(mirrpane_vcam_request_word(1920, 1080, MIRRPANE_VCAM_FORMAT_NV12) ==
-	      (1920ull | (1080ull << 16) | (1ull << 40)));
-	CHECK(mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_RGB24) ==
-	      (64ull | (36ull << 16) | (2ull << 32) | (1ull << 40)));
+	   32..35, version 1 at 40..47, low 16 bits of the pid at 48..63. */
+	const uint32_t pid = GetCurrentProcessId();
+	CHECK(mirrpane_vcam_request_word(1920, 1080, MIRRPANE_VCAM_FORMAT_NV12, pid) ==
+	      (1920ull | (1080ull << 16) | (1ull << 40) | ((uint64_t)(pid & 0xFFFFu) << 48)));
+	CHECK(mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_RGB24, 0x1234) ==
+	      (64ull | (36ull << 16) | (2ull << 32) | (1ull << 40) | (0x1234ull << 48)));
 	CHECK(MIRRPANE_VCAM_FORMAT_NV12 == 0 && MIRRPANE_VCAM_FORMAT_YUY2 == 1 && MIRRPANE_VCAM_FORMAT_RGB24 == 2);
 
 	mirrpane_vcam_set_request(&r, 1280, 720, MIRRPANE_VCAM_FORMAT_YUY2);
 	CHECK(mirrpane_load64(&f.hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD]) ==
-	      mirrpane_vcam_request_word(1280, 720, MIRRPANE_VCAM_FORMAT_YUY2));
+	      mirrpane_vcam_request_word(1280, 720, MIRRPANE_VCAM_FORMAT_YUY2, pid));
 	CHECK(mirrpane_load64(&f.hdr->reserved1[1]) == 0 && mirrpane_load64(&f.hdr->reserved1[2]) == 0);
 	CHECK(mirrpane_load32(&f.hdr->consumer_flags) == 0);
 
@@ -404,7 +412,7 @@ static void test_vcam_request(void)
 	mirrpane_vcam_detach(&r);
 	CHECK(mirrpane_load64(&f.hdr->reserved1[1]) == foreign);
 	CHECK(mirrpane_load64(&f.hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD]) ==
-	      mirrpane_vcam_request_word(640, 480, MIRRPANE_VCAM_FORMAT_NV12));
+	      mirrpane_vcam_request_word(640, 480, MIRRPANE_VCAM_FORMAT_NV12, pid));
 
 	/* NULL reader is a no-op. */
 	mirrpane_vcam_set_request(NULL, 1, 1, 0);

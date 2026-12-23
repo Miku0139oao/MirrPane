@@ -70,9 +70,11 @@ extern "C" {
  *
  * reserved1[1] = pid | flags << 32, reserved1[2] = heartbeat, and
  * reserved1[3] = request word: the output the filter negotiated so the
- * producer can pre-scale a picture for it. A filter or producer that does not
- * know the request word leaves it zero and both sides fall back to the CPU
- * RGBA picture.
+ * producer can pre-scale a picture for it, stamped with the low 16 bits of
+ * the requesting process's pid so a request left behind by a crashed camera
+ * is ignored once another process holds the attach word. A filter or producer
+ * that does not know the request word leaves it zero and both sides fall back
+ * to the CPU RGBA picture.
  */
 #define MIRRPANE_VCAM_ATTACHED (1u << 0)
 
@@ -82,11 +84,15 @@ extern "C" {
 #define MIRRPANE_VCAM_FORMAT_YUY2 1u
 #define MIRRPANE_VCAM_FORMAT_RGB24 2u
 
-/* bits 0..15 width, 16..31 height, 32..35 format, 40..47 request version */
-static __inline uint64_t mirrpane_vcam_request_word(uint32_t width, uint32_t height, uint32_t format)
+/* bits 0..15 width, 16..31 height, 32..35 format, 40..47 request version,
+   48..63 low 16 bits of the requesting process's pid (the producer ignores a
+   request whose pid does not match the attach word in reserved1[1], so a stale
+   request left by a crashed camera cannot steer a different camera's output) */
+static __inline uint64_t mirrpane_vcam_request_word(uint32_t width, uint32_t height, uint32_t format, uint32_t pid)
 {
 	return (uint64_t)(width & 0xFFFFu) | ((uint64_t)(height & 0xFFFFu) << 16) |
-	       ((uint64_t)(format & 0xFu) << 32) | ((uint64_t)MIRRPANE_VCAM_REQUEST_VERSION << 40);
+	       ((uint64_t)(format & 0xFu) << 32) | ((uint64_t)MIRRPANE_VCAM_REQUEST_VERSION << 40) |
+	       ((uint64_t)(pid & 0xFFFFu) << 48);
 }
 
 #define MIRRPANE_CLAIM_FREE 0u

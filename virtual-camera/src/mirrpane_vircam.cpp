@@ -2136,13 +2136,17 @@ void VircamFilter::UpdateFrame()
 						m_nv12RGBA = (uint8_t*)malloc(need);
 						m_nv12RGBACap = m_nv12RGBA ? need : 0;
 					}
-					if (m_nv12RGBA && (!m_haveFrame || pic.seq != m_frameSeq || m_frameFmt != (int)m_outFmt)) {
-						vircam_nv12_to_rgba(pic.pixels, (int)pic.width, (int)pic.height, m_nv12RGBA);
-						vircam_render(m_nv12RGBA, (int)pic.width, (int)pic.height, (int)pic.width * 4, 0,
-						              m_frame, m_outW, m_outH, m_outFmt);
-						m_frameSeq = pic.seq;
-						m_frameFmt = (int)m_outFmt;
-						m_haveFrame = true;
+					if (m_nv12RGBA) {
+						if (!m_haveFrame || pic.seq != m_frameSeq || m_frameFmt != (int)m_outFmt) {
+							vircam_nv12_to_rgba(pic.pixels, (int)pic.width, (int)pic.height, m_nv12RGBA);
+							vircam_render(m_nv12RGBA, (int)pic.width, (int)pic.height, (int)pic.width * 4, 0,
+							              m_frame, m_outW, m_outH, m_outFmt);
+							m_frameSeq = pic.seq;
+							m_frameFmt = (int)m_outFmt;
+							m_haveFrame = true;
+						}
+						/* The cached picture is still valid when the same
+						   sequence is polled again, so keep it adopted. */
 						adopted = true;
 					}
 				}

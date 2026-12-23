@@ -907,8 +907,9 @@ func TestAcquireNV12CommitAndLatest(t *testing.T) {
 		t.Fatal("consumer's NV12 picture changed with the next publish")
 	}
 
-	// Odd dimensions and oversized pictures are refused before a slot is taken.
-	for _, dim := range [][2]int{{0, 4}, {4, 0}, {3, 4}, {4, 3}} {
+	// Odd dimensions, pictures past the slot capacity and oversized pictures
+	// are refused before a slot is taken.
+	for _, dim := range [][2]int{{0, 4}, {4, 0}, {3, 4}, {4, 3}, {4096, 2306}, {4098, 2}} {
 		if cl, err := p.AcquireNV12(dim[0], dim[1]); err == nil {
 			cl.Cancel()
 			t.Fatalf("AcquireNV12(%d,%d) succeeded, want error", dim[0], dim[1])
@@ -947,6 +948,7 @@ func TestNV12LatestRejectsInvalidSlots(t *testing.T) {
 		{"colour", func(s *slotEntry) { s.Flags = 0 }},
 		{"colour unknown", func(s *slotEntry) { s.Flags = 2 }},
 		{"too large", func(s *slotEntry) { s.Width = 8192; s.Height = 4096; s.Stride = 8192 }},
+		{"overflowing dims", func(s *slotEntry) { s.Width = 0xAAAB5496; s.Height = 0xFFFF0120; s.Stride = 0xAAAB5496 }},
 	}
 	for _, tc := range cases {
 		saved := *slot
@@ -971,33 +973,42 @@ func TestVCamRequestWord(t *testing.T) {
 	if _, ok := p.VCamRequest(); ok {
 		t.Fatal("zero request word reported as a request")
 	}
-	word := EncodeVCamRequest(1920, 1080, VCamFormatNV12)
-	if want := uint64(1920) | uint64(1080)<<16 | uint64(1)<<40; word != want {
-		t.Fatalf("EncodeVCamRequest(1920,1080,NV12) = %#x, want %#x", word, want)
+	const pid = 0x1234
+	// The request is only honoured while the attach word carries the same pid.
+	atomic.StoreUint64(&p.hdr.Reserved1[1], uint64(VCamFlagAttached)<<32|pid)
+	word := EncodeVCamRequest(1920, 1080, VCamFormatNV12, pid)
+	if want := uint64(1920) | uint64(1080)<<16 | uint64(1)<<40 | uint64(pid)<<48; word != want {
+		t.Fatalf("EncodeVCamRequest(1920,1080,NV12,0x%x) = %#x, want %#x", pid, word, want)
 	}
-	if want := uint64(64) | uint64(36)<<16 | uint64(VCamFormatRGB24)<<32 | uint64(1)<<40; EncodeVCamRequest(64, 36, VCamFormatRGB24) != want {
-		t.Fatalf("EncodeVCamRequest(64,36,RGB24) = %#x, want %#x", EncodeVCamRequest(64, 36, VCamFormatRGB24), want)
+	if want := uint64(64) | uint64(36)<<16 | uint64(VCamFormatRGB24)<<32 | uint64(1)<<40 | uint64(0xABCD)<<48; EncodeVCamRequest(64, 36, VCamFormatRGB24, 0xABCD) != want {
+		t.Fatalf("EncodeVCamRequest(64,36,RGB24) = %#x, want %#x", EncodeVCamRequest(64, 36, VCamFormatRGB24, 0xABCD), want)
 	}
 	for _, f := range []int{VCamFormatNV12, VCamFormatYUY2, VCamFormatRGB24} {
-		atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, f))
+		atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, f, pid))
 		req, ok := p.VCamRequest()
 		if !ok || req.Width != 1280 || req.Height != 720 || req.Format != f {
 			t.Fatalf("VCamRequest format %d = %+v ok=%v", f, req, ok)
 		}
 	}
+	// A request stamped by another process (a crashed camera's leftover) is
+	// ignored while this process holds the attach word.
+	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, VCamFormatNV12, pid+1))
+	if req, ok := p.VCamRequest(); ok {
+		t.Fatalf("VCamRequest accepted a request from another pid: %+v", req)
+	}
 	bad := []struct {
 		name string
 		word uint64
 	}{
-		{"version 0", uint64(64) | uint64(36)<<16 | uint64(VCamFormatNV12)<<32},
-		{"version 2", uint64(64) | uint64(36)<<16 | uint64(2)<<40},
-		{"odd width", EncodeVCamRequest(63, 36, VCamFormatNV12)},
-		{"odd height", EncodeVCamRequest(64, 35, VCamFormatNV12)},
-		{"zero", EncodeVCamRequest(0, 36, VCamFormatNV12)},
-		{"too wide", EncodeVCamRequest(4098, 36, VCamFormatNV12)},
-		{"too tall", EncodeVCamRequest(64, 2306, VCamFormatNV12)},
-		{"format 3", EncodeVCamRequest(64, 36, 3)},
-		{"format 15", EncodeVCamRequest(64, 36, 15)},
+		{"version 0", uint64(64) | uint64(36)<<16 | uint64(VCamFormatNV12)<<32 | uint64(pid)<<48},
+		{"version 2", uint64(64) | uint64(36)<<16 | uint64(2)<<40 | uint64(pid)<<48},
+		{"odd width", EncodeVCamRequest(63, 36, VCamFormatNV12, pid)},
+		{"odd height", EncodeVCamRequest(64, 35, VCamFormatNV12, pid)},
+		{"zero", EncodeVCamRequest(0, 36, VCamFormatNV12, pid)},
+		{"too wide", EncodeVCamRequest(4098, 36, VCamFormatNV12, pid)},
+		{"too tall", EncodeVCamRequest(64, 2306, VCamFormatNV12, pid)},
+		{"format 3", EncodeVCamRequest(64, 36, 3, pid)},
+		{"format 15", EncodeVCamRequest(64, 36, 15, pid)},
 	}
 	for _, tc := range bad {
 		atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], tc.word)
@@ -1007,7 +1018,8 @@ func TestVCamRequestWord(t *testing.T) {
 	}
 	// A valid request is ignored by VCamActive: the camera must also hold the
 	// attach word and a fresh heartbeat.
-	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, VCamFormatNV12))
+	atomic.StoreUint64(&p.hdr.Reserved1[1], 0)
+	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, VCamFormatNV12, pid))
 	if p.VCamActive() {
 		t.Fatal("request word alone made the camera active")
 	}
@@ -1029,10 +1041,20 @@ func TestVCamRequestStampRestoreClear(t *testing.T) {
 		t.Fatalf("VCamRequest = %+v ok=%v", req, ok)
 	}
 	// Another instance replaces the word; this instance's heartbeat restores it.
-	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(640, 480, VCamFormatYUY2))
+	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(640, 480, VCamFormatYUY2, int(a.pid)))
 	a.VirtualCameraHeartbeat()
 	if req, ok := p.VCamRequest(); !ok || req.Width != 1920 || req.Format != VCamFormatNV12 {
 		t.Fatalf("heartbeat did not restore the request: %+v ok=%v", req, ok)
+	}
+	// A request stamped by another process is ignored until the heartbeat
+	// restores this process's word.
+	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(640, 480, VCamFormatNV12, int(a.pid)+1))
+	if req, ok := p.VCamRequest(); ok {
+		t.Fatalf("request from another pid accepted: %+v", req)
+	}
+	a.VirtualCameraHeartbeat()
+	if req, ok := p.VCamRequest(); !ok || req.Width != 1920 {
+		t.Fatalf("heartbeat did not restore the request after a foreign pid: %+v ok=%v", req, ok)
 	}
 	// A second instance shares the process: the first detaching leaves both
 	// the attach word and the request in place.

@@ -97,6 +97,9 @@ const NV12ColorBT709Studio uint32 = 1
 //	bits 16..31  height (even, 2..2304)
 //	bits 32..35  format (0 NV12, 1 YUY2, 2 RGB24)
 //	bits 40..47  request version (1); 0 means no request
+//	bits 48..63  low 16 bits of the requesting process's pid; a request is
+//	             only honoured while the attach word carries the same pid,
+//	             so a request left by a crashed camera is ignored
 const (
 	VCamRequestWord    = 3
 	vcamRequestVersion = 1
@@ -111,10 +114,11 @@ type VCamRequest struct {
 	Format        int
 }
 
-// EncodeVCamRequest builds the Reserved1[3] word the DirectShow filter stamps.
-func EncodeVCamRequest(width, height, format int) uint64 {
+// EncodeVCamRequest builds the Reserved1[3] word the DirectShow filter stamps
+// for the process pid.
+func EncodeVCamRequest(width, height, format, pid int) uint64 {
 	return uint64(width&0xFFFF) | uint64(height&0xFFFF)<<16 |
-		uint64(format&0xF)<<32 | uint64(vcamRequestVersion)<<40
+		uint64(format&0xF)<<32 | uint64(vcamRequestVersion)<<40 | uint64(pid&0xFFFF)<<48
 }
 
 // Audio ring constants: 48 kHz stereo signed 16-bit little-endian PCM in
@@ -554,14 +558,19 @@ func (p *Publisher) VCamActive() bool {
 
 // VCamRequest reports the output the attached virtual camera asked for
 // (Reserved1[3]). ok is false when no request was stamped, the word carries
-// another request version, or the size or format is unusable; the producer
-// then publishes the CPU RGBA picture as before.
+// another request version or a pid other than the attach word's, or the size
+// or format is unusable; the producer then publishes the CPU RGBA picture as
+// before.
 func (p *Publisher) VCamRequest() (VCamRequest, bool) {
 	if p == nil || p.hdr == nil {
 		return VCamRequest{}, false
 	}
 	w := atomic.LoadUint64(&p.hdr.Reserved1[VCamRequestWord])
 	if uint32(w>>40)&0xFF != vcamRequestVersion {
+		return VCamRequest{}, false
+	}
+	attach := atomic.LoadUint64(&p.hdr.Reserved1[1])
+	if uint32(w>>48)&0xFFFF != uint32(attach)&0xFFFF {
 		return VCamRequest{}, false
 	}
 	req := VCamRequest{
@@ -576,7 +585,8 @@ func (p *Publisher) VCamRequest() (VCamRequest, bool) {
 	if req.Format != VCamFormatNV12 && req.Format != VCamFormatYUY2 && req.Format != VCamFormatRGB24 {
 		return VCamRequest{}, false
 	}
-	if uint64(req.Width)*uint64(req.Height)*3/2 > p.stride {
+	luma := uint64(req.Width) * uint64(req.Height)
+	if luma > uint64(p.stride) || luma/2 > uint64(p.stride)-luma {
 		return VCamRequest{}, false
 	}
 	return req, true
@@ -722,20 +732,21 @@ func (p *Publisher) AcquireNV12(width, height int) (*Claim, error) {
 	if p == nil || p.hdr == nil {
 		return nil, errors.New("obsfeed: publisher is closed")
 	}
-	if width < 2 || height < 2 || width%2 != 0 || height%2 != 0 {
-		return nil, fmt.Errorf("obsfeed: NV12 picture %dx%d needs even dimensions of at least 2x2", width, height)
+	if width < 2 || height < 2 || width%2 != 0 || height%2 != 0 ||
+		width > SlotCapacityWidth || height > SlotCapacityHeight {
+		return nil, fmt.Errorf("obsfeed: NV12 picture %dx%d needs even dimensions within %dx%d", width, height, SlotCapacityWidth, SlotCapacityHeight)
 	}
-	need := uint64(width) * uint64(height) * 3 / 2
-	if need > p.stride {
-		return nil, fmt.Errorf("obsfeed: NV12 frame of %dx%d needs %d bytes, slot holds %d", width, height, need, p.stride)
+	luma := uint64(width) * uint64(height)
+	if luma > uint64(p.stride) || luma/2 > uint64(p.stride)-luma {
+		return nil, fmt.Errorf("obsfeed: NV12 frame of %dx%d needs %d bytes, slot holds %d", width, height, luma+luma/2, p.stride)
 	}
+	need := int(luma + luma/2)
 	i := p.claimSlot()
 	if i < 0 {
 		atomic.AddUint64(&p.hdr.Dropped, 1)
 		return nil, ErrNoSlot
 	}
-	dst := unsafe.Slice((*byte)(unsafe.Add(p.slots, uintptr(i)*uintptr(p.stride))), int(need))
-	luma := width * height
+	dst := unsafe.Slice((*byte)(unsafe.Add(p.slots, uintptr(i)*uintptr(p.stride))), need)
 	return &Claim{
 		pub:       p,
 		index:     i,
@@ -744,7 +755,7 @@ func (p *Publisher) AcquireNV12(width, height int) (*Claim, error) {
 		rowStride: width,
 		format:    FormatNV12,
 		pixels:    dst[:need],
-		uv:        dst[luma:need],
+		uv:        dst[int(luma):need],
 	}, nil
 }
 
@@ -1205,7 +1216,7 @@ func (c *Consumer) SetVirtualCameraRequest(width, height, format int) {
 	if c == nil || c.hdr == nil {
 		return
 	}
-	c.vcamRequest = EncodeVCamRequest(width, height, format)
+	c.vcamRequest = EncodeVCamRequest(width, height, format, int(c.pid))
 	atomic.StoreUint64(&c.hdr.Reserved1[VCamRequestWord], c.vcamRequest)
 }
 
@@ -1327,25 +1338,30 @@ func (c *Consumer) Latest() (Picture, bool) {
 		if stride < width*4 {
 			return Picture{}, false
 		}
-		need := stride * height
-		if uint64(need) > c.stride {
+		need := uint64(stride) * uint64(height)
+		if need > uint64(c.stride) {
 			return Picture{}, false
 		}
-		out := make([]byte, need)
-		copy(out, unsafe.Slice((*byte)(base), need))
+		out := make([]byte, int(need))
+		copy(out, unsafe.Slice((*byte)(base), int(need)))
 		pic = Picture{Width: width, Height: height, Stride: stride, Pixels: out, Format: FormatRGBA}
 	case FormatNV12:
 		flags := atomic.LoadUint32(&slot.Flags)
 		if width < 2 || height < 2 || width%2 != 0 || height%2 != 0 || stride != width ||
-			flags != NV12ColorBT709Studio || uint64(width)*uint64(height)*3/2 > c.stride {
+			flags != NV12ColorBT709Studio {
 			return Picture{}, false
 		}
-		luma := width * height
-		y := make([]byte, luma)
-		uv := make([]byte, luma/2)
-		buf := unsafe.Slice((*byte)(base), luma+luma/2)
-		copy(y, buf[:luma])
-		copy(uv, buf[luma:])
+		luma := uint64(slot.Width) * uint64(slot.Height)
+		if luma > uint64(c.stride) || luma/2 > uint64(c.stride)-luma {
+			return Picture{}, false
+		}
+		yLen := int(luma)
+		uvLen := yLen / 2
+		y := make([]byte, yLen)
+		uv := make([]byte, uvLen)
+		buf := unsafe.Slice((*byte)(base), yLen+uvLen)
+		copy(y, buf[:yLen])
+		copy(uv, buf[yLen:])
 		pic = Picture{Width: width, Height: height, Stride: width, Pixels: y, UV: uv, Format: FormatNV12, Color: flags}
 	default:
 		return Picture{}, false
