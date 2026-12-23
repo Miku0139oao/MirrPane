@@ -78,6 +78,14 @@ func (a *mirrpaneApp) quitFromTray() {
 	mygo.App.Quit()
 }
 
+// quitForUpdate ends the app when the installer asks for it to exit. It runs
+// the same path as the tray's 結束 from the UI thread, so settings are flushed,
+// an active recording is finalized, the receiver stops cleanly and the
+// close-to-tray preference does not keep the window hidden and alive.
+func (a *mirrpaneApp) quitForUpdate() {
+	a.dispatchUI(a.quitFromTray)
+}
+
 // setLaunchAtStartup turns the per-user Windows startup entry on or off for
 // the running executable. Demo sessions never write the registry. It reports
 // whether the registry write succeeded; on failure a toast explains why.

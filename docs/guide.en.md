@@ -468,7 +468,7 @@ It downloads the FFmpeg runtime (about 2 MB) and verifies its SHA-256; a network
 
 MirrPane checks for new releases shortly after launch and every 12 hours after that (turn it off under Settings → General → Updates). When a newer version exists, that section shows "a newer version vX.Y.Z is available":
 
-- **Get it**: opens the release page. With the installer, download the new `MirrPane-<version>-setup.exe` and install it over the current version — settings and trusted devices are kept. Portable users extract the new zip over the old folder.
+- **Get it**: opens the release page. With the installer, download the new `MirrPane-<version>-setup.exe` and install it over the current version (the installer closes a running MirrPane automatically, and apps using the virtual camera do not need to be closed) — settings and trusted devices are kept. Portable users close MirrPane and any app using the virtual camera, then extract the new zip over the old folder.
 - **Skip this version**: hides the announcement for that version only; later releases still show.
 - **Check now**: one manual query.
 
@@ -476,7 +476,7 @@ The check reads only GitHub's public release metadata and uploads nothing local;
 
 ### Updating manually
 
-- **Update**: run the newer installer over the old one (settings in `config\` are kept). For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`, `recordings\`). Close MirrPane and any app using the virtual camera (a streaming program, for example) before overwriting, or `virtual-camera\MirrPaneVirtualCamera.dll` stays locked.
+- **Update**: run the newer installer over the old one (settings in `config\` are kept). The installer closes a running MirrPane automatically (including when it is set to minimize to the notification area on close). Apps that are using the virtual camera (Discord, browsers, OBS and so on) do not need to be closed: the installer moves the loaded `virtual-camera\MirrPaneVirtualCamera.dll` aside and puts the new one in place, and those apps use the new DLL after they restart. For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`, `recordings\`). Close MirrPane and any app using the virtual camera (a streaming program, for example) before overwriting, or `virtual-camera\MirrPaneVirtualCamera.dll` stays locked.
 
 ### Uninstalling
 

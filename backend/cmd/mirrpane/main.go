@@ -60,6 +60,9 @@ func main() {
 	defer releaseInstance()
 
 	installDir := resolveInstallDir(*installDirFlag)
+	if !*demoFlag {
+		cleanupStaleVirtualCameraImages(installDir)
+	}
 	var frameSrc FrameSource
 	if *demoFlag {
 		frameSrc = NewDemoFrameSource(2560, 1178)
@@ -128,6 +131,11 @@ func main() {
 			Content:         ui.View(app.view),
 		})
 		app.attachWindow(win)
+		if !*demoFlag {
+			// Let the installer ask this build to exit cleanly before it
+			// replaces files; older builds fall back to a window close.
+			watchUpdateQuit(app.quitForUpdate)
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

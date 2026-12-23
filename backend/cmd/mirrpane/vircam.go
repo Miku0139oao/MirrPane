@@ -78,6 +78,42 @@ func (a *mirrpaneApp) vircamBundledPath() string {
 	return filepath.Join(a.installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 }
 
+// cleanupStaleVirtualCameraImages removes virtual camera DLL images that the
+// installer moved aside during an update while another application (a
+// browser, Discord, OBS) had the filter loaded. Such a process keeps the
+// renamed image locked until it exits, so removal fails quietly and is
+// retried on every launch. If the live DLL is missing, an update was
+// interrupted after moving the old image aside and before copying the new
+// one: put a saved image back so the registered camera keeps working.
+func cleanupStaleVirtualCameraImages(installDir string) {
+	dir := filepath.Join(installDir, "virtual-camera")
+	live := filepath.Join(dir, "MirrPaneVirtualCamera.dll")
+	matches, err := filepath.Glob(filepath.Join(dir, "MirrPaneVirtualCamera.dll.old-*"))
+	if err != nil || len(matches) == 0 {
+		return
+	}
+	stale := matches[:0]
+	for _, path := range matches {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			stale = append(stale, path)
+		}
+	}
+	if len(stale) == 0 {
+		return
+	}
+	if _, err := os.Stat(live); os.IsNotExist(err) {
+		for i, path := range stale {
+			if os.Rename(path, live) == nil {
+				stale = append(stale[:i], stale[i+1:]...)
+				break
+			}
+		}
+	}
+	for _, path := range stale {
+		_ = os.Remove(path)
+	}
+}
+
 // vircamRoots returns the per-user and machine-wide registration roots, with
 // the test overrides applied.
 func (a *mirrpaneApp) vircamRoots() (user, machine vircamRoot) {
