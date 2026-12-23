@@ -4,17 +4,22 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 // The DirectShow video input device registration. The CLSID, friendly name and
 // FilterData bytes must match virtual-camera\src\mirrpane_vircam.cpp, whose
-// DllRegisterServer writes the same per-user keys.
+// DllRegisterServer writes the same keys.
 const (
 	vircamModule        = "MirrPaneVirtualCamera"
 	vircamFriendlyName  = "鏡屏 MirrPane"
@@ -36,18 +41,48 @@ var vircamFilterData = []byte{
 	0x00, 0x38, 0x9B, 0x71,
 }
 
-func vircamCLSIDPath(classes string) string {
-	return classes + `\CLSID\` + vircamCLSID
+// errVircamNotModule reports a bundled path whose file name is not the filter
+// module, which the elevated helper refuses to register.
+var errVircamNotModule = errors.New("不是虛擬攝影機元件")
+
+// vircamRoot is one class-registration root: HKCU\Software\Classes (per-user)
+// or HKLM\Software\Classes (machine-wide). Tests point the roots at scratch
+// HKCU keys through mirrpaneApp.vircamClassesPath and
+// vircamMachineClassesPath.
+type vircamRoot struct {
+	hive registry.Key
+	path string
 }
 
-func vircamInstancePath(classes string) string {
-	return classes + `\CLSID\` + vircamCategoryCLSID + `\Instance\` + vircamCLSID
+// vircamUserRoot is the per-user class root; classes overrides it in tests.
+func vircamUserRoot(classes string) vircamRoot {
+	if classes == "" {
+		classes = vircamDefaultClasses
+	}
+	return vircamRoot{hive: registry.CURRENT_USER, path: classes}
+}
+
+// vircamMachineRoot is the machine-wide class root; classes overrides it in
+// tests (a scratch HKCU key, so the tests need no administrator rights).
+func vircamMachineRoot(classes string) vircamRoot {
+	if classes != "" {
+		return vircamRoot{hive: registry.CURRENT_USER, path: classes}
+	}
+	return vircamRoot{hive: registry.LOCAL_MACHINE, path: vircamDefaultClasses}
+}
+
+func vircamCLSIDPath(root vircamRoot) string {
+	return root.path + `\CLSID\` + vircamCLSID
+}
+
+func vircamInstancePath(root vircamRoot) string {
+	return root.path + `\CLSID\` + vircamCategoryCLSID + `\Instance\` + vircamCLSID
 }
 
 // vircamReadString reads a non-empty string value; ok is false when the key
 // or value is missing or empty.
-func vircamReadString(path, value string) (string, bool) {
-	k, err := registry.OpenKey(registry.CURRENT_USER, path, registry.QUERY_VALUE)
+func vircamReadString(root vircamRoot, path, value string) (string, bool) {
+	k, err := registry.OpenKey(root.hive, path, registry.QUERY_VALUE)
 	if err != nil {
 		return "", false
 	}
@@ -60,15 +95,15 @@ func vircamReadString(path, value string) (string, bool) {
 }
 
 // vircamRegisteredDLL returns the DLL path in our InprocServer32 key.
-func vircamRegisteredDLL(classes string) (string, bool) {
-	return vircamReadString(vircamCLSIDPath(classes)+`\InprocServer32`, "")
+func vircamRegisteredDLL(root vircamRoot) (string, bool) {
+	return vircamReadString(root, vircamCLSIDPath(root)+`\InprocServer32`, "")
 }
 
 // vircamInstancePresent reports whether the device's Instance key under the
 // video input device category exists, which is what makes the filter
 // enumerable as a camera.
-func vircamInstancePresent(classes string) bool {
-	k, err := registry.OpenKey(registry.CURRENT_USER, vircamInstancePath(classes), registry.QUERY_VALUE)
+func vircamInstancePresent(root vircamRoot) bool {
+	k, err := registry.OpenKey(root.hive, vircamInstancePath(root), registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
@@ -83,22 +118,22 @@ func vircamInstancePresent(classes string) bool {
 // behind by a failed or partial install, or one written by an older build
 // with different values, fails this check and is reported as outdated so the
 // card offers to write every key again.
-func vircamRegistrationComplete(classes string) bool {
-	clsidPath := vircamCLSIDPath(classes)
-	if name, ok := vircamReadString(clsidPath, ""); !ok || name != vircamFriendlyName {
+func vircamRegistrationComplete(root vircamRoot) bool {
+	clsidPath := vircamCLSIDPath(root)
+	if name, ok := vircamReadString(root, clsidPath, ""); !ok || name != vircamFriendlyName {
 		return false
 	}
-	if tm, ok := vircamReadString(clsidPath+`\InprocServer32`, "ThreadingModel"); !ok || tm != "Both" {
+	if tm, ok := vircamReadString(root, clsidPath+`\InprocServer32`, "ThreadingModel"); !ok || tm != "Both" {
 		return false
 	}
-	instance := vircamInstancePath(classes)
-	if id, ok := vircamReadString(instance, "CLSID"); !ok || !strings.EqualFold(id, vircamCLSID) {
+	instance := vircamInstancePath(root)
+	if id, ok := vircamReadString(root, instance, "CLSID"); !ok || !strings.EqualFold(id, vircamCLSID) {
 		return false
 	}
-	if name, ok := vircamReadString(instance, "FriendlyName"); !ok || name != vircamFriendlyName {
+	if name, ok := vircamReadString(root, instance, "FriendlyName"); !ok || name != vircamFriendlyName {
 		return false
 	}
-	k, err := registry.OpenKey(registry.CURRENT_USER, instance, registry.QUERY_VALUE)
+	k, err := registry.OpenKey(root.hive, instance, registry.QUERY_VALUE)
 	if err != nil {
 		return false
 	}
@@ -110,29 +145,37 @@ func vircamRegistrationComplete(classes string) bool {
 // vircamRegistrationFingerprint is a compact string of the registered values,
 // part of the status cache signature so a change made outside the app (or a
 // partial write) re-runs detection.
-func vircamRegistrationFingerprint(classes string) string {
-	clsidPath := vircamCLSIDPath(classes)
-	instance := vircamInstancePath(classes)
-	name, _ := vircamReadString(clsidPath, "")
-	tm, _ := vircamReadString(clsidPath+`\InprocServer32`, "ThreadingModel")
-	id, _ := vircamReadString(instance, "CLSID")
-	iname, _ := vircamReadString(instance, "FriendlyName")
+func vircamRegistrationFingerprint(root vircamRoot) string {
+	clsidPath := vircamCLSIDPath(root)
+	instance := vircamInstancePath(root)
+	name, _ := vircamReadString(root, clsidPath, "")
+	tm, _ := vircamReadString(root, clsidPath+`\InprocServer32`, "ThreadingModel")
+	id, _ := vircamReadString(root, instance, "CLSID")
+	iname, _ := vircamReadString(root, instance, "FriendlyName")
 	var data []byte
-	if k, err := registry.OpenKey(registry.CURRENT_USER, instance, registry.QUERY_VALUE); err == nil {
+	if k, err := registry.OpenKey(root.hive, instance, registry.QUERY_VALUE); err == nil {
 		data, _, _ = k.GetBinaryValue("FilterData")
 		k.Close()
 	}
 	return fmt.Sprintf("%s|%s|%s|%s|%x", name, tm, id, iname, data)
 }
 
-func vircamSignatureOf(bundled, classes string) vircamStatusSignature {
-	sig := vircamStatusSignature{bundled: stampOf(bundled), hasInstance: vircamInstancePresent(classes)}
-	if dllPath, ok := vircamRegisteredDLL(classes); ok {
+func vircamRootSignatureOf(root vircamRoot) vircamRootSignature {
+	sig := vircamRootSignature{hasInstance: vircamInstancePresent(root)}
+	if dllPath, ok := vircamRegisteredDLL(root); ok {
 		sig.installed = dllPath
 		sig.instStamp = stampOf(dllPath)
 	}
-	sig.values = vircamRegistrationFingerprint(classes)
+	sig.values = vircamRegistrationFingerprint(root)
 	return sig
+}
+
+func vircamSignatureOf(bundled string, user, machine vircamRoot) vircamStatusSignature {
+	return vircamStatusSignature{
+		bundled: stampOf(bundled),
+		user:    vircamRootSignatureOf(user),
+		machine: vircamRootSignatureOf(machine),
+	}
 }
 
 // vircamSamePath reports whether two DLL paths name the same location,
@@ -149,77 +192,118 @@ func vircamSamePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
 }
 
-// detectVircam inspects the bundled DLL, the registered DLL path and the
-// device category entry. registered is true whenever any per-user
-// registration exists, even without a bundled DLL, so the settings card can
-// still offer 移除.
-func detectVircam(bundled, classes string) (state vircamState, registered bool) {
-	dllPath, hasDLL := vircamRegisteredDLL(classes)
-	hasInstance := vircamInstancePresent(classes)
-	registered = hasDLL || hasInstance
-	if _, err := os.Stat(bundled); err != nil {
-		return vircamBundledMissing, registered
-	}
+// vircamScopeState evaluates one registration root without looking at the
+// bundled DLL: not installed when neither key exists, outdated when the keys
+// are incomplete, point at another DLL, or carry values this build does not
+// write, and installed otherwise.
+func vircamScopeState(bundled string, root vircamRoot) vircamState {
+	dllPath, hasDLL := vircamRegisteredDLL(root)
+	hasInstance := vircamInstancePresent(root)
 	if !hasDLL && !hasInstance {
-		return vircamNotInstalled, registered
+		return vircamNotInstalled
 	}
 	if !hasDLL || !hasInstance {
 		// Half-registered (one of the two keys is missing): offer the
 		// install/update button, which writes every key again.
-		return vircamOutdated, registered
+		return vircamOutdated
 	}
 	if !vircamSamePath(dllPath, bundled) {
 		// Another path (for example an older portable folder that may since
 		// have been deleted): offer 更新 even when the DLL bytes happen to
 		// match, so the registration points at this copy.
-		return vircamOutdated, registered
+		return vircamOutdated
 	}
-	if !vircamRegistrationComplete(classes) {
+	if !vircamRegistrationComplete(root) {
 		// Keys exist at the right path but a value is missing or differs from
 		// what this build writes (a partial install, or a registration from
 		// an older build): offer 更新 to write every key again.
-		return vircamOutdated, registered
+		return vircamOutdated
 	}
-	return vircamInstalled, registered
+	return vircamInstalled
 }
 
-func detectVircamState(bundled, classes string) vircamState {
-	state, _ := detectVircam(bundled, classes)
-	return state
+// detectVircam inspects the bundled DLL and both registration roots. The
+// merged HKCR view resolves the class from HKCU before HKLM and merges the
+// category Instance keys, so an existing per-user registration is the
+// effective one; otherwise the machine-wide one is. machineWide reports
+// whether a machine-wide registration exists, which decides whether changing
+// or removing the registration needs the elevated helper. registered is true
+// whenever any key exists under either root, even without a bundled DLL, so
+// the settings card can still offer 移除.
+func detectVircam(bundled string, user, machine vircamRoot) vircamDetection {
+	userState := vircamScopeState(bundled, user)
+	machineState := vircamScopeState(bundled, machine)
+	det := vircamDetection{
+		registered:  userState != vircamNotInstalled || machineState != vircamNotInstalled,
+		machineWide: machineState != vircamNotInstalled,
+	}
+	if _, err := os.Stat(bundled); err != nil {
+		det.state = vircamBundledMissing
+		return det
+	}
+	if userState != vircamNotInstalled {
+		det.state = userState
+		return det
+	}
+	det.state = machineState
+	return det
+}
+
+func detectVircamState(bundled string, user, machine vircamRoot) vircamState {
+	return detectVircam(bundled, user, machine).state
 }
 
 // installVirtualCamera registers the bundled filter DLL for the current user
-// as a DirectShow video input device (appears as "鏡屏 MirrPane" in capture
-// apps). The InprocServer32 path points at the bundled DLL itself.
-func installVirtualCamera(bundled, classes string) error {
-	data, err := os.ReadFile(bundled)
-	if err != nil {
-		return fmt.Errorf("找不到隨附的虛擬攝影機檔案：%w", err)
-	}
-	if len(data) == 0 {
-		return fmt.Errorf("隨附的虛擬攝影機檔案是空的")
-	}
-	dllPath, err := filepath.Abs(bundled)
+// under HKCU\Software\Classes (appears as "鏡屏 MirrPane" in capture apps that
+// read the per-user class root). The InprocServer32 path points at the bundled
+// DLL itself.
+func installVirtualCamera(bundled string, user vircamRoot) error {
+	dllPath, err := vircamBundledDLL(bundled)
 	if err != nil {
 		return err
 	}
-	wasInstalled := detectVircamState(bundled, classes) == vircamInstalled
-	if err := writeVirtualCameraKeys(classes, dllPath); err != nil {
+	wasInstalled := vircamScopeState(bundled, user) == vircamInstalled
+	if err := writeVirtualCameraKeys(user, dllPath); err != nil {
 		// Never leave a half-written registration behind: a partial install
 		// would otherwise show up as "update available" rather than as a
 		// failed install. A previously complete registration is kept as-is
 		// (detection reports any incomplete update as outdated again).
 		if !wasInstalled {
-			_ = removeVirtualCamera(classes)
+			_ = removeVirtualCamera(user)
 		}
 		return err
 	}
 	return nil
 }
 
-func writeVirtualCameraKeys(classes, dllPath string) error {
-	clsidPath := vircamCLSIDPath(classes)
-	k, _, err := registry.CreateKey(registry.CURRENT_USER, clsidPath, registry.SET_VALUE|registry.CREATE_SUB_KEY)
+// installVirtualCameraMachine writes the machine-wide registration under
+// HKLM\Software\Classes. It runs inside the elevated helper process (see
+// vircamMachineHelperMain), so it only touches HKLM: the signed-in user's
+// per-user keys are removed by the calling process afterwards, because the
+// helper may run as a different administrator account.
+func installVirtualCameraMachine(bundled string, machine vircamRoot) error {
+	dllPath, err := vircamBundledDLL(bundled)
+	if err != nil {
+		return err
+	}
+	// The helper runs with administrator rights on a path taken from its
+	// command line; only ever register the filter module itself.
+	if !strings.EqualFold(filepath.Base(dllPath), vircamModule+".dll") {
+		return fmt.Errorf("%w：%s", errVircamNotModule, filepath.Base(dllPath))
+	}
+	wasInstalled := vircamScopeState(bundled, machine) == vircamInstalled
+	if err := writeVirtualCameraKeys(machine, dllPath); err != nil {
+		if !wasInstalled {
+			_ = removeVirtualCamera(machine)
+		}
+		return err
+	}
+	return nil
+}
+
+func writeVirtualCameraKeys(root vircamRoot, dllPath string) error {
+	clsidPath := vircamCLSIDPath(root)
+	k, _, err := registry.CreateKey(root.hive, clsidPath, registry.SET_VALUE|registry.CREATE_SUB_KEY)
 	if err != nil {
 		return err
 	}
@@ -229,7 +313,7 @@ func writeVirtualCameraKeys(classes, dllPath string) error {
 		return err
 	}
 
-	ik, _, err := registry.CreateKey(registry.CURRENT_USER, clsidPath+`\InprocServer32`, registry.SET_VALUE)
+	ik, _, err := registry.CreateKey(root.hive, clsidPath+`\InprocServer32`, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
@@ -242,7 +326,7 @@ func writeVirtualCameraKeys(classes, dllPath string) error {
 		return err
 	}
 
-	dk, _, err := registry.CreateKey(registry.CURRENT_USER, vircamInstancePath(classes), registry.SET_VALUE)
+	dk, _, err := registry.CreateKey(root.hive, vircamInstancePath(root), registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
@@ -257,20 +341,20 @@ func writeVirtualCameraKeys(classes, dllPath string) error {
 	return err
 }
 
-// removeVirtualCamera deletes this user's registration of the filter. Missing
-// keys are ignored, so removing twice is harmless, and other devices under
-// the video input device category are never touched.
-func removeVirtualCamera(classes string) error {
-	instanceParent := classes + `\CLSID\` + vircamCategoryCLSID + `\Instance`
+// removeVirtualCamera deletes this device's registration under one root.
+// Missing keys are ignored, so removing twice is harmless, and other devices
+// under the video input device category are never touched.
+func removeVirtualCamera(root vircamRoot) error {
+	instanceParent := root.path + `\CLSID\` + vircamCategoryCLSID + `\Instance`
 	paths := []string{
-		vircamInstancePath(classes),
+		vircamInstancePath(root),
 		instanceParent,
-		vircamCLSIDPath(classes) + `\InprocServer32`,
-		vircamCLSIDPath(classes),
+		vircamCLSIDPath(root) + `\InprocServer32`,
+		vircamCLSIDPath(root),
 	}
 	var firstErr error
 	for _, p := range paths {
-		err := registry.DeleteKey(registry.CURRENT_USER, p)
+		err := registry.DeleteKey(root.hive, p)
 		if err == nil || err == registry.ErrNotExist {
 			continue
 		}
@@ -284,4 +368,188 @@ func removeVirtualCamera(classes string) error {
 		}
 	}
 	return firstErr
+}
+
+// ---------------------------------------------------------------------------
+// Machine-wide registration through the UAC prompt
+
+// Exit codes of the elevated helper process.
+const (
+	vircamHelperOK      = 0
+	vircamHelperFailed  = 1
+	vircamHelperBadArgs = 2
+	vircamHelperBadDLL  = 3
+)
+
+// vircamMachineHelperMain is the hidden helper mode of this executable: it
+// runs with administrator rights and writes (or removes) the machine-wide
+// HKLM registration. The parent waits for the process and reads its exit code;
+// no output is exchanged, so nothing is written to a user-controlled file.
+func vircamMachineHelperMain(mode string, args []string) int {
+	fs := flag.NewFlagSet("mirrpane-vircam", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dll := fs.String("dll", "", "")
+	if err := fs.Parse(args); err != nil {
+		return vircamHelperBadArgs
+	}
+	machine := vircamMachineRoot("")
+	switch mode {
+	case vircamHelperInstallArg:
+		if _, err := vircamBundledDLL(*dll); err != nil {
+			return vircamHelperBadDLL
+		}
+		if err := installVirtualCameraMachine(*dll, machine); err != nil {
+			if errors.Is(err, errVircamNotModule) {
+				return vircamHelperBadDLL
+			}
+			return vircamHelperFailed
+		}
+	case vircamHelperRemoveArg:
+		if err := removeVirtualCamera(machine); err != nil {
+			return vircamHelperFailed
+		}
+	default:
+		return vircamHelperBadArgs
+	}
+	return vircamHelperOK
+}
+
+var (
+	modShell32              = windows.NewLazySystemDLL("shell32.dll")
+	procShellExecuteExW     = modShell32.NewProc("ShellExecuteExW")
+	modUser32               = windows.NewLazySystemDLL("user32.dll")
+	procSendMessageTimeoutW = modUser32.NewProc("SendMessageTimeoutW")
+)
+
+const (
+	seeMaskNoCloseProcess = 0x00000040
+	seeMaskFlagNoUI       = 0x00000400
+	seeMaskNoAsync        = 0x00000100
+	swHide                = 0
+	hwndBroadcast         = 0xFFFF
+	wmDeviceChange        = 0x0219
+	dbtDevNodesChanged    = 0x0007
+	smtoAbortIfHung       = 0x0002
+)
+
+// shellExecuteInfo mirrors SHELLEXECUTEINFOW (shellapi.h).
+type shellExecuteInfo struct {
+	cbSize         uint32
+	fMask          uint32
+	hwnd           windows.Handle
+	lpVerb         *uint16
+	lpFile         *uint16
+	lpParameters   *uint16
+	lpDirectory    *uint16
+	nShow          int32
+	hInstApp       windows.Handle
+	lpIDList       uintptr
+	lpClass        *uint16
+	hkeyClass      windows.Handle
+	dwHotKey       uint32
+	hIconOrMonitor windows.Handle
+	hProcess       windows.Handle
+}
+
+// vircamQuoteArg quotes one argument for a Windows command line.
+func vircamQuoteArg(arg string) string {
+	if arg != "" && !strings.ContainsAny(arg, " \t\"") {
+		return arg
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	backslashes := 0
+	for _, r := range arg {
+		switch r {
+		case '\\':
+			backslashes++
+		case '"':
+			b.WriteString(strings.Repeat("\\", backslashes*2+1))
+			b.WriteByte('"')
+			backslashes = 0
+		default:
+			if backslashes > 0 {
+				b.WriteString(strings.Repeat("\\", backslashes))
+				backslashes = 0
+			}
+			b.WriteRune(r)
+		}
+	}
+	if backslashes > 0 {
+		b.WriteString(strings.Repeat("\\", backslashes*2))
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// vircamRunElevated runs this executable's hidden helper with administrator
+// rights through the UAC prompt and waits for it. It returns nil when the
+// helper succeeded, errVircamCancelled when the user declined the prompt, and
+// an error otherwise.
+func vircamRunElevated(machineInstall bool, dll string) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	args := vircamQuoteArg(vircamHelperRemoveArg)
+	if machineInstall {
+		args = vircamQuoteArg(vircamHelperInstallArg) + " -dll " + vircamQuoteArg(dll)
+	}
+	verb, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	file, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	params, err := windows.UTF16PtrFromString(args)
+	if err != nil {
+		return err
+	}
+	info := shellExecuteInfo{
+		cbSize:       uint32(unsafe.Sizeof(shellExecuteInfo{})),
+		fMask:        seeMaskNoCloseProcess | seeMaskFlagNoUI | seeMaskNoAsync,
+		lpVerb:       verb,
+		lpFile:       file,
+		lpParameters: params,
+		nShow:        swHide,
+	}
+	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
+	if r == 0 {
+		if errors.Is(callErr, windows.ERROR_CANCELLED) {
+			return errVircamCancelled
+		}
+		return fmt.Errorf("無法啟動系統管理員權限的安裝程式：%w", callErr)
+	}
+	if info.hProcess == 0 {
+		return fmt.Errorf("無法取得系統管理員權限的安裝程式")
+	}
+	defer windows.CloseHandle(info.hProcess)
+	wait, err := windows.WaitForSingleObject(info.hProcess, 120000)
+	if err != nil {
+		return fmt.Errorf("等待系統管理員權限的安裝程式失敗：%w", err)
+	}
+	if wait == uint32(windows.WAIT_TIMEOUT) {
+		return fmt.Errorf("等待系統管理員權限的安裝程式逾時")
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(info.hProcess, &code); err != nil {
+		return fmt.Errorf("無法讀取系統管理員權限的安裝程式結果：%w", err)
+	}
+	switch code {
+	case vircamHelperOK:
+		return nil
+	case vircamHelperBadDLL:
+		return fmt.Errorf("找不到隨附的虛擬攝影機檔案")
+	default:
+		return fmt.Errorf("系統管理員權限的安裝程式執行失敗（代碼 %d）", code)
+	}
+}
+
+// vircamNotifyDeviceChange tells running windows a capture device may have
+// appeared or disappeared so apps that keep a device list re-enumerate it
+// instead of waiting for a restart. Best effort: hung windows are skipped.
+func vircamNotifyDeviceChange() {
+	procSendMessageTimeoutW.Call(hwndBroadcast, wmDeviceChange, dbtDevNodesChanged, 0, smtoAbortIfHung, 1000, 0)
 }

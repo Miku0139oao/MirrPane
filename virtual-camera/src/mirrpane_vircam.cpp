@@ -12,9 +12,12 @@
  * plugin over the ConsumerFlags word: while the camera is attached the
  * receiver publishes CPU RGBA into the section for both consumers.
  *
- * Registration is per user (HKCU\Software\Classes) so no elevation is needed;
- * the MirrPane settings page writes the same keys when it installs the
- * component. DllRegisterServer also registers for the current user.
+ * DllRegisterServer registers for the current user under
+ * HKCU\Software\Classes so regsvr32 needs no elevation. The MirrPane settings
+ * page writes the same keys, preferring the machine-wide
+ * HKLM\Software\Classes root through an administrator prompt so apps that do
+ * not read the per-user root (for example 抖音直播伴侶) can enumerate the
+ * camera too.
  */
 #ifndef NOMINMAX
 #define NOMINMAX

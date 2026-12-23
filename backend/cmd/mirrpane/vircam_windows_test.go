@@ -18,16 +18,19 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// newTestVircamClasses isolates the virtual camera registration tests in a
-// scratch HKCU key so the real per-user DirectShow registration is never
-// touched, and removes every key they create.
-func newTestVircamClasses(t *testing.T) string {
+// newTestVircamRoots isolates the virtual camera registration tests in scratch
+// HKCU keys (one for the per-user root and one standing in for the
+// machine-wide root) so the real DirectShow registrations are never touched,
+// and removes every key they create.
+func newTestVircamRoots(t *testing.T) (user, machine vircamRoot) {
 	t.Helper()
-	classes := fmt.Sprintf(`Software\MirrPaneTest-vircam-%d`, os.Getpid())
-	instanceParent := classes + `\CLSID\` + vircamCategoryCLSID + `\Instance`
-	instancePath := instanceParent + `\` + vircamCLSID
-	clsidPath := classes + `\CLSID\` + vircamCLSID
-	cleanup := func() {
+	base := fmt.Sprintf(`Software\MirrPaneTest-vircam-%d`, os.Getpid())
+	userPath := base + `\user`
+	machinePath := base + `\machine`
+	cleanupRoot := func(classes string) {
+		instanceParent := classes + `\CLSID\` + vircamCategoryCLSID + `\Instance`
+		instancePath := instanceParent + `\` + vircamCLSID
+		clsidPath := classes + `\CLSID\` + vircamCLSID
 		_ = registry.DeleteKey(registry.CURRENT_USER, instancePath)
 		_ = registry.DeleteKey(registry.CURRENT_USER, instanceParent)
 		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID\`+vircamCategoryCLSID)
@@ -36,9 +39,14 @@ func newTestVircamClasses(t *testing.T) string {
 		_ = registry.DeleteKey(registry.CURRENT_USER, classes+`\CLSID`)
 		_ = registry.DeleteKey(registry.CURRENT_USER, classes)
 	}
+	cleanup := func() {
+		cleanupRoot(userPath)
+		cleanupRoot(machinePath)
+		_ = registry.DeleteKey(registry.CURRENT_USER, base)
+	}
 	cleanup()
 	t.Cleanup(cleanup)
-	return classes
+	return vircamUserRoot(userPath), vircamMachineRoot(machinePath)
 }
 
 func readRegString(t *testing.T, path, value string) string {
@@ -73,22 +81,22 @@ func writeRegString(t *testing.T, path, value, data string) {
 // the category entry, and removal cleans every key while leaving other
 // cameras alone.
 func TestVirtualCameraInstallDetectRemove(t *testing.T) {
-	classes := newTestVircamClasses(t)
+	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 
-	if got := detectVircamState(bundled, classes); got != vircamBundledMissing {
+	if got := detectVircamState(bundled, user, machine); got != vircamBundledMissing {
 		t.Fatalf("without bundled DLL: state = %v, want bundled missing", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err == nil || !strings.Contains(err.Error(), "找不到隨附的虛擬攝影機檔案") {
+	if err := installVirtualCamera(bundled, user); err == nil || !strings.Contains(err.Error(), "找不到隨附的虛擬攝影機檔案") {
 		t.Fatalf("install without bundled DLL: err = %v", err)
 	}
 
 	writeTestFile(t, bundled, "vcam v1")
-	if got := detectVircamState(bundled, classes); got != vircamNotInstalled {
+	if got := detectVircamState(bundled, user, machine); got != vircamNotInstalled {
 		t.Fatalf("fresh: state = %v, want not installed", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 
@@ -96,7 +104,7 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clsidPath := classes + `\CLSID\` + vircamCLSID
+	clsidPath := vircamCLSIDPath(user)
 	if got := readRegString(t, clsidPath, ""); got != vircamFriendlyName {
 		t.Fatalf("CLSID default = %q, want %q", got, vircamFriendlyName)
 	}
@@ -107,7 +115,7 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 	if got := readRegString(t, inproc, "ThreadingModel"); got != "Both" {
 		t.Fatalf("ThreadingModel = %q, want Both", got)
 	}
-	instance := vircamInstancePath(classes)
+	instance := vircamInstancePath(user)
 	if got := readRegString(t, instance, "CLSID"); got != vircamCLSID {
 		t.Fatalf("Instance CLSID = %q, want %q", got, vircamCLSID)
 	}
@@ -123,24 +131,27 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 	if err != nil || !bytes.Equal(data, vircamFilterData) || len(data) != 88 {
 		t.Fatalf("FilterData = %d bytes (%v), want the 88-byte blob", len(data), err)
 	}
-	if got := detectVircamState(bundled, classes); got != vircamInstalled {
+	if got := detectVircamState(bundled, user, machine); got != vircamInstalled {
 		t.Fatalf("after install: state = %v, want installed", got)
+	}
+	if det := detectVircam(bundled, user, machine); !det.registered || det.machineWide {
+		t.Fatalf("per-user install detection = %+v, want registered and not machine-wide", det)
 	}
 
 	// A registration whose values are missing or differ from what this build
 	// writes is outdated, so the card offers to write every key again.
 	writeRegString(t, inproc, "ThreadingModel", "Apartment")
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("wrong ThreadingModel: state = %v, want outdated", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("repair ThreadingModel: %v", err)
 	}
 	writeRegString(t, instance, "FriendlyName", "Other Camera")
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("wrong Instance FriendlyName: state = %v, want outdated", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("repair FriendlyName: %v", err)
 	}
 	ik, err := registry.OpenKey(registry.CURRENT_USER, instance, registry.SET_VALUE)
@@ -152,27 +163,27 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 		t.Fatalf("delete FilterData: %v", err)
 	}
 	ik.Close()
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("missing FilterData: state = %v, want outdated", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("repair FilterData: %v", err)
 	}
 	writeRegString(t, clsidPath, "", "Someone Else")
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("wrong CLSID name: state = %v, want outdated", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("repair CLSID name: %v", err)
 	}
-	if got := detectVircamState(bundled, classes); got != vircamInstalled {
+	if got := detectVircamState(bundled, user, machine); got != vircamInstalled {
 		t.Fatalf("after repairs: state = %v, want installed", got)
 	}
 
 	// Updating the bundled DLL in place keeps the registration current: the
 	// InprocServer32 path is the bundled DLL itself.
 	writeTestFile(t, bundled, "vcam v2 longer")
-	if got := detectVircamState(bundled, classes); got != vircamInstalled {
+	if got := detectVircamState(bundled, user, machine); got != vircamInstalled {
 		t.Fatalf("newer bundled DLL at the registered path: state = %v, want installed", got)
 	}
 
@@ -181,29 +192,29 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 	staleDLL := filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll")
 	writeTestFile(t, staleDLL, "vcam v0")
 	writeRegString(t, inproc, "", staleDLL)
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("stale registered DLL: state = %v, want outdated", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if got := readRegString(t, inproc, ""); got != abs {
 		t.Fatalf("InprocServer32 after update = %q, want %q", got, abs)
 	}
-	if got := detectVircamState(bundled, classes); got != vircamInstalled {
+	if got := detectVircamState(bundled, user, machine); got != vircamInstalled {
 		t.Fatalf("after update: state = %v, want installed", got)
 	}
 	// A registered DLL that disappeared is outdated too.
 	writeRegString(t, inproc, "", filepath.Join(installDir, "gone", "MirrPaneVirtualCamera.dll"))
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("missing registered DLL: state = %v, want outdated", got)
 	}
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
 
 	// A sibling camera device under the same category is never touched.
-	sibling := classes + `\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{11111111-2222-3333-4444-555555555555}`
+	sibling := user.path + `\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{11111111-2222-3333-4444-555555555555}`
 	sk, _, err := registry.CreateKey(registry.CURRENT_USER, sibling, registry.SET_VALUE)
 	if err != nil {
 		t.Fatalf("create sibling device: %v", err)
@@ -215,10 +226,10 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 	sk.Close()
 	t.Cleanup(func() { _ = registry.DeleteKey(registry.CURRENT_USER, sibling) })
 
-	if err := removeVirtualCamera(classes); err != nil {
+	if err := removeVirtualCamera(user); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	if got := detectVircamState(bundled, classes); got != vircamNotInstalled {
+	if got := detectVircamState(bundled, user, machine); got != vircamNotInstalled {
 		t.Fatalf("after remove: state = %v, want not installed", got)
 	}
 	if _, err := registry.OpenKey(registry.CURRENT_USER, clsidPath, registry.QUERY_VALUE); err == nil {
@@ -231,19 +242,107 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 		t.Fatalf("sibling camera changed: %q", got)
 	}
 	// Removing twice is harmless.
-	if err := removeVirtualCamera(classes); err != nil {
+	if err := removeVirtualCamera(user); err != nil {
 		t.Fatalf("remove twice: %v", err)
 	}
 
 	// A CLSID without its category entry counts as outdated (half-registered).
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("reinstall: %v", err)
 	}
 	if err := registry.DeleteKey(registry.CURRENT_USER, instance); err != nil {
 		t.Fatalf("drop instance: %v", err)
 	}
-	if got := detectVircamState(bundled, classes); got != vircamOutdated {
+	if got := detectVircamState(bundled, user, machine); got != vircamOutdated {
 		t.Fatalf("half-registered: state = %v, want outdated", got)
+	}
+}
+
+// The machine-wide registration (HKLM\Software\Classes in production, a
+// scratch root in tests) makes the camera visible to apps that do not read
+// the per-user class root. The elevated helper only accepts the filter module
+// itself, and the merged class view prefers an existing per-user registration
+// while machineWide still reports the machine keys.
+func TestVirtualCameraMachineRegistration(t *testing.T) {
+	user, machine := newTestVircamRoots(t)
+	installDir := t.TempDir()
+	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
+	writeTestFile(t, bundled, "vcam bytes")
+	abs, err := filepath.Abs(bundled)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The helper refuses any file that is not the filter module.
+	other := filepath.Join(installDir, "virtual-camera", "Other.dll")
+	writeTestFile(t, other, "not the filter")
+	if err := installVirtualCameraMachine(other, machine); err == nil || !strings.Contains(err.Error(), "不是虛擬攝影機元件") {
+		t.Fatalf("machine install of a foreign DLL: err = %v", err)
+	}
+	if det := detectVircam(bundled, user, machine); det.state != vircamNotInstalled || det.registered || det.machineWide {
+		t.Fatalf("foreign DLL wrote keys: %+v", det)
+	}
+
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine install: %v", err)
+	}
+	if got := readRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, ""); got != abs {
+		t.Fatalf("machine InprocServer32 = %q, want %q", got, abs)
+	}
+	det := detectVircam(bundled, user, machine)
+	if det.state != vircamInstalled || !det.registered || !det.machineWide {
+		t.Fatalf("machine install detection = %+v, want installed + registered + machine-wide", det)
+	}
+	if got := vircamScopeState(bundled, user); got != vircamNotInstalled {
+		t.Fatalf("machine install wrote the per-user root: %v", got)
+	}
+
+	// A stale machine registration is outdated and still machine-wide.
+	staleDLL := filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll")
+	writeTestFile(t, staleDLL, "vcam old")
+	writeRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, "", staleDLL)
+	det = detectVircam(bundled, user, machine)
+	if det.state != vircamOutdated || !det.machineWide || !det.registered {
+		t.Fatalf("stale machine registration = %+v, want outdated + machine-wide", det)
+	}
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine update: %v", err)
+	}
+
+	// An existing per-user registration is the effective one in the merged
+	// class view (it shadows HKLM), even while the machine keys stay in place.
+	writeTestFile(t, staleDLL, "vcam old")
+	if err := installVirtualCamera(bundled, user); err != nil {
+		t.Fatalf("per-user install: %v", err)
+	}
+	writeRegString(t, vircamCLSIDPath(user)+`\InprocServer32`, "", staleDLL)
+	det = detectVircam(bundled, user, machine)
+	if det.state != vircamOutdated || !det.machineWide {
+		t.Fatalf("per-user registration shadows machine: %+v, want outdated + machine-wide", det)
+	}
+	if err := removeVirtualCamera(user); err != nil {
+		t.Fatalf("remove per-user: %v", err)
+	}
+	if det = detectVircam(bundled, user, machine); det.state != vircamInstalled || !det.machineWide {
+		t.Fatalf("machine registration after per-user removal = %+v, want installed + machine-wide", det)
+	}
+
+	// Without the bundled DLL the state is bundled-missing but the
+	// registration is still reported so the card can offer 移除.
+	if err := os.Remove(bundled); err != nil {
+		t.Fatal(err)
+	}
+	det = detectVircam(bundled, user, machine)
+	if det.state != vircamBundledMissing || !det.registered || !det.machineWide {
+		t.Fatalf("machine registration without bundled DLL = %+v, want bundled missing + registered + machine-wide", det)
+	}
+	writeTestFile(t, bundled, "vcam bytes")
+
+	if err := removeVirtualCamera(machine); err != nil {
+		t.Fatalf("machine remove: %v", err)
+	}
+	if det = detectVircam(bundled, user, machine); det.state != vircamNotInstalled || det.registered || det.machineWide {
+		t.Fatalf("after machine remove = %+v, want not installed", det)
 	}
 }
 
@@ -253,22 +352,23 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 // may have been deleted); an in-place update at the registered path stays
 // installed.
 func TestVirtualCameraStatusCachesByPath(t *testing.T) {
-	classes := newTestVircamClasses(t)
+	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 	writeTestFile(t, bundled, "vcam v1")
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.vircamClassesPath = classes
+	a.vircamClassesPath = user.path
+	a.vircamMachineClassesPath = machine.path
 	if got := a.vircamStatus(); got != vircamInstalled {
 		t.Fatalf("status = %v, want installed", got)
 	}
-	if !a.vircamRegisteredCache {
-		t.Fatal("installed camera not reported as registered")
+	if !a.vircamDetectCache.registered || a.vircamDetectCache.machineWide {
+		t.Fatalf("detection = %+v, want registered per-user only", a.vircamDetectCache)
 	}
 	// Pin the cache window so the next call is guaranteed to hit the cache
 	// regardless of how long the registry writes below take.
@@ -278,7 +378,7 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 	// would load the other folder's DLL.
 	other := filepath.Join(installDir, "other", "MirrPaneVirtualCamera.dll")
 	writeTestFile(t, other, "vcam v1")
-	writeRegString(t, vircamCLSIDPath(classes)+`\InprocServer32`, "", other)
+	writeRegString(t, vircamCLSIDPath(user)+`\InprocServer32`, "", other)
 	if got := a.vircamStatus(); got != vircamInstalled {
 		t.Fatalf("status inside the one-second cache = %v, want cached installed", got)
 	}
@@ -289,7 +389,7 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 
 	// Repointing at the bundled DLL restores installed, and updating the
 	// bundled DLL in place keeps it installed: DirectShow loads that path.
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("repoint: %v", err)
 	}
 	a.vircamStatusAt = time.Time{}
@@ -308,30 +408,54 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 	if got := a.vircamStatus(); got != vircamInstalled {
 		t.Fatalf("in-place bundled update = %v, want installed", got)
 	}
+
+	// The machine-wide root is revalidated by the same signature: moving the
+	// registration there (as the elevated helper does) shows up as installed
+	// and machine-wide once the cache lapses.
+	if err := removeVirtualCamera(user); err != nil {
+		t.Fatalf("remove per-user: %v", err)
+	}
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine install: %v", err)
+	}
+	a.vircamStatusAt = time.Time{}
+	if got := a.vircamStatus(); got != vircamInstalled || !a.vircamDetectCache.machineWide {
+		t.Fatalf("machine status = %v %+v, want installed + machine-wide", got, a.vircamDetectCache)
+	}
+	writeRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, "", other)
+	a.vircamStatusAt = time.Now().Add(time.Minute)
+	if got := a.vircamStatus(); got != vircamInstalled {
+		t.Fatalf("machine status inside the one-second cache = %v, want cached installed", got)
+	}
+	a.vircamStatusAt = time.Time{}
+	if got := a.vircamStatus(); got != vircamOutdated {
+		t.Fatalf("machine status for a DLL at another path = %v, want outdated", got)
+	}
 }
 
 // A registration left by an older folder can still be removed from a build
 // that does not ship the bundled DLL; the card explains the missing component
 // and offers only 移除.
 func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
-	classes := newTestVircamClasses(t)
+	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 	writeTestFile(t, bundled, "vcam bytes")
-	if err := installVirtualCamera(bundled, classes); err != nil {
+	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("install: %v", err)
 	}
 	if err := os.Remove(bundled); err != nil {
 		t.Fatal(err)
 	}
-	state, registered := detectVircam(bundled, classes)
-	if state != vircamBundledMissing || !registered {
-		t.Fatalf("detectVircam without bundled DLL = (%v, %v), want bundled missing + registered", state, registered)
+	det := detectVircam(bundled, user, machine)
+	if det.state != vircamBundledMissing || !det.registered {
+		t.Fatalf("detectVircam without bundled DLL = %+v, want bundled missing + registered", det)
 	}
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.vircamClassesPath = classes
+	a.vircamClassesPath = user.path
+	a.vircamMachineClassesPath = machine.path
 	a.settingsTab = 4
 	a.openSettings()
 	waiting := guardWaitingState()
@@ -352,7 +476,7 @@ func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
 	if err := view.Click("移除"); err != nil {
 		t.Fatalf("clicking 移除: %v", err)
 	}
-	if vircamInstancePresent(classes) {
+	if vircamInstancePresent(user) {
 		t.Fatal("device Instance key survived remove")
 	}
 	view.Frame()
@@ -361,17 +485,37 @@ func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
 	}
 }
 
+// vircamWaitIdle waits for a background install or removal to finish and
+// applies the UI callbacks it queued.
+func vircamWaitIdle(t *testing.T, a *mirrpaneApp, drain func()) {
+	t.Helper()
+	waitFor(t, "the virtual camera operation to finish", func() bool {
+		drain()
+		return !a.vircamBusy
+	})
+	drain()
+}
+
 // The virtual camera card reports the install state, installs the bundled
-// DLL's registration with one click, shows when the camera is pulling frames,
-// updates an outdated registration, and removes it.
+// DLL's machine-wide registration with one click, shows when the camera is
+// pulling frames, updates an outdated registration, and removes it.
 func TestSettingsVirtualCameraCard(t *testing.T) {
-	classes := newTestVircamClasses(t)
+	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	writeTestFile(t, filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll"), "vcam bytes")
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
-	a.vircamClassesPath = classes
+	drain := queueTestUI(a)
+	a.vircamClassesPath = user.path
+	a.vircamMachineClassesPath = machine.path
+	// Stand-in for the elevated helper: writes the scratch machine root.
+	a.vircamElevate = func(machineInstall bool, dll string) error {
+		if machineInstall {
+			return installVirtualCameraMachine(dll, machine)
+		}
+		return removeVirtualCamera(machine)
+	}
 	a.settingsTab = 4
 	a.openSettings()
 
@@ -388,18 +532,23 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 		t.Fatalf("安裝虛擬攝影機 button missing or clipped: ok=%v bounds=%+v", ok, btn.Bounds)
 	}
 
-	// One click writes the per-user DirectShow registration.
+	// One click runs the elevated helper, which writes the machine-wide
+	// registration under the scratch machine root.
 	if err := view.Click("安裝虛擬攝影機"); err != nil {
 		t.Fatalf("clicking 安裝虛擬攝影機: %v", err)
 	}
-	if got := readRegString(t, vircamCLSIDPath(classes)+`\InprocServer32`, ""); got == "" {
-		t.Fatal("InprocServer32 not written by the card's install button")
+	vircamWaitIdle(t, a, drain)
+	if got := readRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, ""); got == "" {
+		t.Fatal("machine InprocServer32 not written by the card's install button")
 	}
-	if !vircamInstancePresent(classes) {
-		t.Fatal("device Instance key not written by the card's install button")
+	if !vircamInstancePresent(machine) {
+		t.Fatal("machine device Instance key not written by the card's install button")
+	}
+	if vircamInstancePresent(user) {
+		t.Fatal("per-user keys left behind after the machine-wide install")
 	}
 	view.Frame()
-	if !view.HasText("已安裝虛擬攝影機，請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」") {
+	if !view.HasText("已安裝虛擬攝影機（全系統），請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」") {
 		t.Fatalf("install toast missing: %v", view.Texts())
 	}
 	if !hasExactText(view, "已安裝") {
@@ -430,7 +579,7 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 	// re-points it at the bundled DLL and restores 已安裝.
 	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &waiting})
 	writeTestFile(t, filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll"), "vcam old")
-	inprocPath := vircamCLSIDPath(classes) + `\InprocServer32`
+	inprocPath := vircamCLSIDPath(machine) + `\InprocServer32`
 	writeRegString(t, inprocPath, "", filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll"))
 	a.invalidateVircamStatus()
 	view.Frame()
@@ -444,6 +593,7 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 	if err := view.Click("更新虛擬攝影機"); err != nil {
 		t.Fatalf("clicking 更新虛擬攝影機: %v", err)
 	}
+	vircamWaitIdle(t, a, drain)
 	bundledAbs, err := filepath.Abs(filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll"))
 	if err != nil {
 		t.Fatal(err)
@@ -456,17 +606,19 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 		t.Fatalf("updated status missing: %v", view.Texts())
 	}
 
-	// Removing clears the registration and offers install again.
+	// Removing goes through the elevated helper too and clears the
+	// registration, offering install again.
 	if err := view.Click("移除"); err != nil {
 		t.Fatalf("clicking 移除: %v", err)
 	}
+	vircamWaitIdle(t, a, drain)
+	view.Frame()
 	if !hasExactText(view, "已移除虛擬攝影機「鏡屏 MirrPane」") {
 		t.Fatalf("remove toast missing: %v", view.Texts())
 	}
-	if vircamInstancePresent(classes) {
-		t.Fatal("device Instance key survived remove")
+	if vircamInstancePresent(machine) {
+		t.Fatal("machine device Instance key survived remove")
 	}
-	view.Frame()
 	if !hasExactText(view, "未安裝") {
 		t.Fatalf("not-installed status missing after remove: %v", view.Texts())
 	}
@@ -483,10 +635,155 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 	if !hasExactText(view, "此建置未隨附虛擬攝影機元件") {
 		t.Fatalf("missing bundled DLL status missing: %v", view.Texts())
 	}
-	for _, label := range []string{"安裝虛擬攝影機", "更新虛擬攝影機", "重新安裝虛擬攝影機", "移除"} {
+	for _, label := range []string{"安裝虛擬攝影機", "更新虛擬攝影機", "重新安裝虛擬攝影機", "安裝到全系統", "移除"} {
 		if _, ok := view.AccessByRole(ui.RoleButton, label); ok {
 			t.Fatalf("missing bundled DLL still offered %q: %v", label, view.Texts())
 		}
+	}
+}
+
+// Declining the administrator prompt falls back to the per-user registration,
+// which the card marks as 僅目前使用者 and offers to move to 安裝到全系統. Once
+// a machine-wide registration exists, updating or removing it needs the
+// elevated helper: declining leaves it untouched instead of writing a
+// per-user registration that would shadow the machine one.
+func TestVirtualCameraInstallFallsBackWhenElevationDeclined(t *testing.T) {
+	user, machine := newTestVircamRoots(t)
+	installDir := t.TempDir()
+	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
+	writeTestFile(t, bundled, "vcam bytes")
+
+	a := newMirrPaneApp(installDir, &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
+	a.vircamClassesPath = user.path
+	a.vircamMachineClassesPath = machine.path
+	elevateErr := errVircamCancelled
+	a.vircamElevate = func(machineInstall bool, dll string) error {
+		if elevateErr != nil {
+			return elevateErr
+		}
+		if machineInstall {
+			return installVirtualCameraMachine(dll, machine)
+		}
+		return removeVirtualCamera(machine)
+	}
+	a.settingsTab = 4
+	a.openSettings()
+	waiting := guardWaitingState()
+	waiting.ObsURL = "http://127.0.0.1:47821/live.flv"
+	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &waiting})
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+
+	// Declined UAC on a fresh install: per-user keys are written instead.
+	if err := view.Click("安裝虛擬攝影機"); err != nil {
+		t.Fatalf("clicking 安裝虛擬攝影機: %v", err)
+	}
+	vircamWaitIdle(t, a, drain)
+	if !vircamInstancePresent(user) {
+		t.Fatal("per-user registration not written after the declined prompt")
+	}
+	if vircamInstancePresent(machine) {
+		t.Fatal("machine registration written although the prompt was declined")
+	}
+	view.Frame()
+	if !view.HasText("已安裝虛擬攝影機（僅目前使用者）；抖音直播伴侶等以系統管理員身分執行的程式需要按「安裝到全系統」") {
+		t.Fatalf("per-user fallback toast missing: %v", view.Texts())
+	}
+	if !hasExactText(view, "已安裝（僅目前使用者）") {
+		t.Fatalf("per-user-only status missing: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "重新安裝虛擬攝影機"); ok {
+		t.Fatalf("per-user-only state offers 重新安裝: %v", view.Texts())
+	}
+	upgrade, ok := view.AccessByRole(ui.RoleButton, "安裝到全系統")
+	if !ok || upgrade.Bounds.H < 30 {
+		t.Fatalf("per-user-only state does not offer 安裝到全系統: ok=%v bounds=%+v", ok, upgrade.Bounds)
+	}
+
+	// Accepting the prompt moves the registration to the machine root and
+	// drops the per-user keys that would shadow it.
+	elevateErr = nil
+	if err := view.Click("安裝到全系統"); err != nil {
+		t.Fatalf("clicking 安裝到全系統: %v", err)
+	}
+	vircamWaitIdle(t, a, drain)
+	if vircamInstancePresent(user) {
+		t.Fatal("per-user keys survived the machine-wide install")
+	}
+	if !vircamInstancePresent(machine) {
+		t.Fatal("machine registration missing after 安裝到全系統")
+	}
+	view.Frame()
+	if !view.HasText("已安裝虛擬攝影機（全系統），請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」") {
+		t.Fatalf("machine install toast missing: %v", view.Texts())
+	}
+	if !hasExactText(view, "已安裝") {
+		t.Fatalf("installed status missing: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "重新安裝虛擬攝影機"); !ok {
+		t.Fatalf("machine-wide state does not offer 重新安裝虛擬攝影機: %v", view.Texts())
+	}
+
+	// Declining the prompt while updating a machine-wide registration leaves
+	// everything as it was: no per-user fallback shadows the machine keys.
+	inprocPath := vircamCLSIDPath(machine) + `\InprocServer32`
+	stale := filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll")
+	writeTestFile(t, stale, "vcam old")
+	writeRegString(t, inprocPath, "", stale)
+	a.invalidateVircamStatus()
+	view.Frame()
+	if !hasExactText(view, "有新版可更新") {
+		t.Fatalf("outdated status missing: %v", view.Texts())
+	}
+	elevateErr = errVircamCancelled
+	if err := view.Click("更新虛擬攝影機"); err != nil {
+		t.Fatalf("clicking 更新虛擬攝影機: %v", err)
+	}
+	vircamWaitIdle(t, a, drain)
+	if vircamInstancePresent(user) {
+		t.Fatal("declined update wrote a per-user registration")
+	}
+	if got := readRegString(t, inprocPath, ""); got != stale {
+		t.Fatalf("declined update changed the machine InprocServer32 to %q", got)
+	}
+	view.Frame()
+	if !hasExactText(view, "需要系統管理員權限才能變更全系統的虛擬攝影機") {
+		t.Fatalf("declined update toast missing: %v", view.Texts())
+	}
+	// Let the toast go away so it no longer covers the buttons.
+	view.Advance(10 * time.Second)
+	view.Frame()
+
+	// Declining the prompt while removing a machine-wide registration keeps it.
+	if err := view.Click("移除"); err != nil {
+		t.Fatalf("clicking 移除: %v", err)
+	}
+	vircamWaitIdle(t, a, drain)
+	if !vircamInstancePresent(machine) {
+		t.Fatal("declined removal deleted the machine registration")
+	}
+	view.Frame()
+	if !hasExactText(view, "已取消移除虛擬攝影機") {
+		t.Fatalf("declined removal toast missing: %v", view.Texts())
+	}
+	// Let the toast go away so it no longer covers the button.
+	view.Advance(10 * time.Second)
+	view.Frame()
+
+	// Accepting the removal clears the machine registration.
+	elevateErr = nil
+	if err := view.Click("移除"); err != nil {
+		t.Fatalf("clicking 移除: %v", err)
+	}
+	vircamWaitIdle(t, a, drain)
+	if vircamInstancePresent(machine) {
+		t.Fatal("machine registration survived remove")
+	}
+	view.Frame()
+	if !hasExactText(view, "已移除虛擬攝影機「鏡屏 MirrPane」") || !hasExactText(view, "未安裝") {
+		t.Fatalf("post-removal state missing: %v", view.Texts())
 	}
 }
 

@@ -22,10 +22,17 @@ func main() {
 	// its first argument. Dispatch before the UI registers flags or takes the
 	// single-instance mutex, so the child never opens a window and never
 	// competes with its own UI.
-	if len(os.Args) > 1 && os.Args[1] == airplayd.SelfExecArg {
-		os.Args = append(os.Args[:1], os.Args[2:]...)
-		airplayd.Main()
-		return
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case airplayd.SelfExecArg:
+			os.Args = append(os.Args[:1], os.Args[2:]...)
+			airplayd.Main()
+			return
+		case vircamHelperInstallArg, vircamHelperRemoveArg:
+			// Elevated helper that writes or removes the machine-wide (HKLM)
+			// virtual camera registration; see vircam_windows.go.
+			os.Exit(vircamMachineHelperMain(os.Args[1], os.Args[2:]))
+		}
 	}
 	installDirFlag := flag.String("install-dir", "", "override the installation directory holding config\\ and logs\\ (default: the executable's folder)")
 	shmFlag := flag.String("shm", fmt.Sprintf(`Local\MirrPaneFrames-%d`, os.Getpid()), "shared-memory section for this receiver and its viewer")

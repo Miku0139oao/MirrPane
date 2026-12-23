@@ -35,7 +35,7 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 - **Full** `MirrPane-<version>-win64.zip`: bundles the FFmpeg runtime; extract and run offline.
 - **Lite** `MirrPane-<version>-win64-lite.zip`: no FFmpeg (about 8 MB). The **first launch needs a network connection**; it downloads and SHA-256-verifies the pinned runtime.
 
-Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings (by default) stay in that folder and no registry keys are written by default; the only exceptions are the current user's Run entry when Launch at sign-in is enabled, and the current user's `HKCU\Software\Classes` camera registration when you press 安裝虛擬攝影機 (press 移除 to delete it). Recordings can be saved to another folder chosen in Settings.
+Extract to a writable folder (for example `D:\Tools\MirrPane`) and run `MirrPane.exe`. Settings, logs, screenshots and recordings (by default) stay in that folder and no registry keys are written by default; the only exceptions are the current user's Run entry when Launch at sign-in is enabled, and the camera registration written when you press 安裝虛擬攝影機 (by default the machine-wide `HKLM\Software\Classes`, which needs administrator rights; if you decline, the current user's `HKCU\Software\Classes`; press 移除 to delete it). Recordings can be saved to another folder chosen in Settings.
 
 > To verify a download, compare its SHA-256 from `Get-FileHash` with the `.sha256` file beside it.
 
@@ -264,13 +264,13 @@ Six sections in the sidebar (General, Graphics & decoding, Picture, Audio, Recor
 
 - Recording: format (MP4 by default, H.264 + AAC; MKV for lossless PCM audio, needs VLC or MPV), quality (高 / 標準 / 精簡; affects re-encoded recordings only), file name (template, see 5.3) and save location (defaults to `recordings\` in the program folder; **變更…** picks another folder, **恢復預設** restores the default, **開啟** opens the current folder; all apply to the next recording).
 - OBS output: the local native-quality FLV stream URL, **複製網址**, plugin status and connection status (see 5.5), with an expandable **OBS 設定說明** guide below.
-- Virtual camera: status (not installed / installed / update available; **使用中** while MirrPane is supplying pictures), **安裝虛擬攝影機** / **更新虛擬攝影機** / **重新安裝虛擬攝影機** and **移除** (see 5.6).
+- Virtual camera: status (not installed / installed / installed for the current user only / update available; **使用中** while MirrPane is supplying pictures), **安裝虛擬攝影機** / **更新虛擬攝影機** / **重新安裝虛擬攝影機** / **安裝到全系統** and **移除** (see 5.6).
 - SRT output (experimental): an on/off switch, the URL (`srt://<LAN IP>:47822`, **複製網址** copies it) and connection status (see 5.5).
 
 **System** (instant)
 
 - Minimize to tray on close: closing the main window does not quit the app; the receiver and any recording keep running in the background, and the tray icon reopens the window, opens the video-only window or quits. Combined with Launch at sign-in, a startup launch goes straight to the tray.
-- Launch at sign-in: starts MirrPane when you sign in to Windows; enabling it writes a startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (the executable path plus `-autostart`) and disabling it removes it. A portable folder that moves gets its entry refreshed on the next launch; in the portable build the only other registry write is the `HKCU\Software\Classes` camera registration when you press 安裝虛擬攝影機 (see 5.6).
+- Launch at sign-in: starts MirrPane when you sign in to Windows; enabling it writes a startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (the executable path plus `-autostart`) and disabling it removes it. A portable folder that moves gets its entry refreshed on the next launch; in the portable build the only other registry write is the camera registration when you press 安裝虛擬攝影機 (machine-wide `HKLM\Software\Classes` or, if you decline the prompt, the current user's `HKCU\Software\Classes`; see 5.6).
 - Adjust window aspect on rotation (on by default): when the picture's orientation flips from portrait to landscape or back (the phone rotates, or you press `R`), the window's width and height are swapped and scaled down to fit the screen work area; maximized, fullscreen or minimized windows are left alone.
 - OBS video-only window: **開啟純畫面視窗** / **關閉純畫面視窗** opens or closes the frameless video-only window (see 5.5).
 - Window memory: the main window remembers its last position, size and fullscreen state (`config\window-state.json`) and restores them on the next launch.
@@ -297,8 +297,8 @@ Capturing MirrPane with OBS's Window Capture or Display Capture gives OBS a scal
 
 When a streaming or video app (for example 抖音直播伴侶) only accepts a camera source and not FLV / SRT, use the DirectShow virtual camera built into MirrPane: no OBS and no other driver needed. Pictures come straight from MirrPane's decoded shared memory, at the same latency as the OBS plugin, with no extra encoding or window capture.
 
-- **Install**: Settings → Recording & OBS → Virtual camera → **安裝虛擬攝影機**. Registration is written under the current user's `HKCU\Software\Classes`, so it needs **no administrator rights** and no reboot; **移除** undoes it at any time. After updating or moving a portable folder, if the registration still points at the old location the status reads **有新版可更新**; press **更新虛擬攝影機** to point it at the current folder. When installed, **重新安裝虛擬攝影機** rewrites every registration value.
-- **Use**: pick **鏡屏 MirrPane** in the app's camera / video source list. It offers 1920×1080, 1280×720 and 640×480 at 30 or 60 fps (formats NV12, YUY2, RGB24). While mirroring it updates live; before mirroring starts or while the receiver is offline it shows a black picture. The picture is scaled to fit the camera frame with its aspect ratio kept and any extra area filled black (no stretching).
+- **Install**: Settings → Recording & OBS → Virtual camera → **安裝虛擬攝影機**. MirrPane first asks for administrator rights (UAC) and writes the registration machine-wide under `HKLM\Software\Classes`, so apps running as administrator (for example 抖音直播伴侶) can see it, just like OBS Virtual Camera; accepting also removes any earlier per-user `HKCU\Software\Classes` registration. If you decline the prompt, it falls back to the current user's `HKCU\Software\Classes` (enough for apps running as you, such as Discord or browsers), the status reads **已安裝（僅目前使用者）**, and **安裝到全系統** tries again later. No reboot is needed; **移除** undoes it at any time (updating, reinstalling or removing a machine-wide registration also needs administrator rights, and declining leaves it unchanged). After updating or moving a portable folder, if the registration still points at the old location the status reads **有新版可更新**; press **更新虛擬攝影機** to point it at the current folder. When installed, **重新安裝虛擬攝影機** rewrites every registration value.
+- **Use**: pick **鏡屏 MirrPane** in the app's camera / video source list. It offers 1920×1080, 1280×720 and 640×480 at 30 or 60 fps (formats NV12, YUY2, RGB24). The camera is available as soon as it is installed — you do not need to connect AirPlay first. While mirroring it updates live; before mirroring starts or while the receiver is offline it shows a black picture. After installing or updating, MirrPane asks running windows to re-enumerate capture devices, but some apps (for example 抖音直播伴侶) still need a restart before the new camera appears. The picture is scaled to fit the camera frame with its aspect ratio kept and any extra area filled black (no stretching).
 - **Picture only, no sound**: the virtual camera is a video source; select the system / desktop audio in the streaming app for sound. When you want picture and sound together in OBS, use the native OBS plugin (see 5.5).
 - **Together with the OBS plugin**: while a virtual camera is connected, MirrPane switches to CPU-copied frames; the OBS plugin keeps working (just without GPU zero-copy) until the virtual camera stops.
 - **Limits**: only **64-bit** DirectShow applications can open the camera. 32-bit DirectShow apps may still list “鏡屏 MirrPane” but cannot open it (the component is a 64-bit DLL); Media Foundation apps do not see the camera at all.
@@ -348,7 +348,7 @@ Single-letter shortcuts do not fire while a text field has focus.
 | FFmpeg | `ffmpeg\` in the program folder (lite downloads on first launch) | same |
 | MyGo shader cache | `%LOCALAPPDATA%\MyGo\ShaderCache` | same |
 | OBS plugin (written when you press 安裝 OBS 外掛) | `%ProgramData%\obs-studio\plugins\MirrPaneOBS\bin\64bit\MirrPaneOBS.dll` | same |
-| Virtual camera (written when you press 安裝虛擬攝影機) | `HKCU\Software\Classes\CLSID\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}` and `HKCU\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}` | same |
+| Virtual camera (written when you press 安裝虛擬攝影機) | `HKLM\Software\Classes\CLSID\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}` and `HKLM\Software\Classes\CLSID\{860BB310-5D01-11d0-BD3B-00A0C911CE86}\Instance\{7C4E2B1A-5D3F-4A96-9E2C-1B8F6D3A4E57}` (needs administrator rights; if you decline, the same paths under `HKCU\Software\Classes`) | same |
 
 ---
 
@@ -442,10 +442,10 @@ AirPlay prefers port 7000. When it is taken MirrPane picks another port, but the
 
 ### The streaming app does not list the “鏡屏 MirrPane” camera
 
-- Check Settings → Recording & OBS → Virtual camera shows **已安裝**; if it shows not installed or **有新版可更新**, press **安裝虛擬攝影機** / **更新虛擬攝影機**.
+- Check Settings → Recording & OBS → Virtual camera shows **已安裝**; if it shows not installed or **有新版可更新**, press **安裝虛擬攝影機** / **更新虛擬攝影機**. If it shows **已安裝（僅目前使用者）**, the UAC prompt was declined earlier: apps running as administrator (such as 抖音直播伴侶) do not see a per-user HKCU camera — press **安裝到全系統** and allow administrator rights.
 - **Restart** the streaming app after installing or updating so it lists the cameras again.
 - Only **64-bit** apps can open it; 32-bit apps may still list the camera but cannot open it.
-- If the camera shows a black picture, start mirroring in MirrPane (AirPlay or Android) first; the camera updates once pictures arrive.
+- If the camera shows a black picture, start mirroring in MirrPane (AirPlay or Android) first; the camera updates once pictures arrive. Connecting AirPlay first is not needed for the camera to appear in the list.
 - Sound is not part of the virtual camera; choose system / desktop audio in the streaming app.
 
 ### Wrong aspect ratio or black bars
@@ -483,7 +483,7 @@ The check reads only GitHub's public release metadata and uploads nothing local;
 - **Uninstall (installer)**: Settings → Apps → Installed apps → MirrPane → Uninstall; you can remove settings and logs with it.
 - **Portable**: delete the folder; back up `config\` first if you want to keep settings.
 - **OBS plugin**: if you pressed 安裝 OBS 外掛, the DLL lives in `%ProgramData%\obs-studio\plugins\MirrPaneOBS\`; neither uninstalling nor deleting the app folder removes it. Delete the whole `MirrPaneOBS` folder when you no longer need it.
-- **Virtual camera**: the installer's uninstall removes the virtual camera's registry entries; for the portable build press **移除** under Settings → Recording & OBS → Virtual camera first, then delete the folder.
+- **Virtual camera**: press **移除** under Settings → Recording & OBS → Virtual camera first (removing a machine-wide registration needs administrator rights). The installer's uninstall removes the current user's registry entries but not the machine-wide `HKLM` registration; for the portable build press **移除** before deleting the folder.
 
 ---
 
@@ -493,7 +493,7 @@ The check reads only GitHub's public release metadata and uploads nothing local;
 - Windows protects the pairing key seed with DPAPI; file permissions restrict the configuration and trust list.
 - The local management API listens on `127.0.0.1` only and validates `Host` and `Origin`.
 - An Android session talks only to the selected device through the local `adb`; input events go nowhere else, and device serials and wireless addresses are validated.
-- Enabling Launch at sign-in writes a single startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and removes it when disabled; pressing 安裝虛擬攝影機 writes the virtual camera entries under the current user's `HKCU\Software\Classes`, and 移除 deletes them; no other setting writes the registry.
+- Enabling Launch at sign-in writes a single startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and removes it when disabled; pressing 安裝虛擬攝影機 writes only the virtual camera entries (machine-wide under `HKLM\Software\Classes`, which needs administrator rights; the current user's `HKCU\Software\Classes` if you decline), and 移除 deletes them; no other setting writes the registry.
 
 ---
 

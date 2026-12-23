@@ -91,19 +91,34 @@ registration without touching the real one):
   video input category expects)
 
 `DllUnregisterServer` removes the same keys. In the app, **Settings → Recording
-& OBS → Virtual camera** does the same registration through Go
+& OBS → Virtual camera** writes the same keys through Go
 (`backend/cmd/mirrpane/vircam_windows.go`), pointing at the DLL bundled beside
-`MirrPane.exe` in `virtual-camera\MirrPaneVirtualCamera.dll`. The card reports
-four states: **installed** when every registered value (class name,
-`InprocServer32` path and `ThreadingModel`, and the Instance key's `CLSID`,
-`FriendlyName` and `FilterData`) matches what this build writes and the path
-is the bundled DLL; **update available** when the path differs, one of the two
-keys is missing, or any value is missing or differs (a partial install, or a
-registration from an older build) — pressing the button rewrites every key;
-**component missing** when the bundled DLL is absent (only **移除** is offered
-for a leftover registration); and **not installed**. The status shows
-**使用中** while the receiver reports the camera is pulling frames. No
-`regsvr32` is needed for normal use.
+`MirrPane.exe` in `virtual-camera\MirrPaneVirtualCamera.dll`. Installing prefers
+the machine-wide root `HKEY_LOCAL_MACHINE\Software\Classes`: the app
+re-executes itself with `--mirrpane-vircam-install -dll <path>` through the UAC
+prompt (the hidden helper only touches HKLM and only registers a file named
+`MirrPaneVirtualCamera.dll`), then drops the signed-in user's `HKCU` keys. Apps
+that do not read the per-user class root — 抖音直播伴侶 enumerates only the
+machine-wide cameras (OBS Virtual Camera, WebcastMate) — need this machine-wide
+registration; the per-user root is what Discord, browsers and ffmpeg see. If
+the user declines the UAC prompt, a fresh install falls back to the per-user
+keys, which the card marks **已安裝（僅目前使用者）** and offers **安裝到全系統**
+for. Updating, reinstalling or removing a machine-wide registration runs
+`--mirrpane-vircam-install` / `--mirrpane-vircam-remove` elevated and is left
+unchanged when the prompt is declined. After every successful change the app
+broadcasts `WM_DEVICECHANGE` (`DBT_DEVNODES_CHANGED`) so running apps
+re-enumerate devices. The card reports four states: **installed** when every
+registered value (class name, `InprocServer32` path and `ThreadingModel`, and
+the Instance key's `CLSID`, `FriendlyName` and `FilterData`) matches what this
+build writes and the path is the bundled DLL; **update available** when the
+path differs, one of the two keys is missing, or any value is missing or
+differs (a partial install, or a registration from an older build) — pressing
+the button rewrites every key; **component missing** when the bundled DLL is
+absent (only **移除** is offered for a leftover registration); and **not
+installed**. An existing per-user registration is the effective one in the
+merged class view (it shadows HKLM). The status shows **使用中** while the
+receiver reports the camera is pulling frames. No `regsvr32` is needed for
+normal use.
 
 ## Building and testing
 
@@ -128,8 +143,11 @@ ffmpeg -f dshow -i video="鏡屏 MirrPane" -frames:v 5 out%d.png
 ## Limits
 
 - 64-bit DirectShow applications only; 32-bit DirectShow apps may still list
-  "鏡屏 MirrPane" (the registration is shared per-user) but cannot open the
+  "鏡屏 MirrPane" when the per-user registration exists but cannot open the
   64-bit DLL. Media Foundation apps do not see the camera.
+- The camera is enumerable as soon as it is registered, before any AirPlay or
+  Android session; without a published picture it outputs black. Apps that
+  cache their device list (抖音直播伴侶) may need a restart after installing.
 - Video only (no audio pin).
 - One picture source per process; several apps may each open the camera and
   receive the same shared-memory frames.

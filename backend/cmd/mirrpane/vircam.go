@@ -1,14 +1,20 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"time"
 )
 
 // Virtual camera states reported by the settings card. The DirectShow filter
-// (virtual-camera\src\mirrpane_vircam.cpp) is registered per user under
-// HKCU\Software\Classes; installVirtualCamera points its InprocServer32 at the
-// bundled DLL next to MirrPane.exe, so no copy or elevation is needed.
+// (virtual-camera\src\mirrpane_vircam.cpp) is registered under the class root
+// (HKCU or HKLM \Software\Classes); installVirtualCamera points its
+// InprocServer32 at the bundled DLL next to MirrPane.exe, so no copy is needed.
+// Apps that do not read the per-user class root (抖音直播伴侶) only see the
+// machine-wide HKLM registration, so installing prefers that one and needs
+// administrator rights.
 type vircamState int
 
 const (
@@ -18,20 +24,47 @@ const (
 	vircamOutdated
 )
 
-// vircamDefaultClasses is the per-user class root the installer writes.
-// Tests point mirrpaneApp.vircamClassesPath at a scratch key instead.
+// vircamDefaultClasses is the class root under HKCU and HKLM that DirectShow
+// device registrations live in. Tests point mirrpaneApp.vircamClassesPath and
+// vircamMachineClassesPath at scratch keys instead.
 const vircamDefaultClasses = `Software\Classes`
 
-// vircamStatusSignature identifies the bundled DLL, the registered DLL path,
-// both files' metadata and the registered values (name, ThreadingModel,
-// Instance CLSID/FriendlyName/FilterData) so the cached verdict is rechecked
-// when any of them changes.
-type vircamStatusSignature struct {
-	bundled     fileStamp
+// Hidden helper modes: MirrPane re-executes itself with one of these as the
+// first argument through the UAC prompt to write or remove the machine-wide
+// (HKLM) registration.
+const (
+	vircamHelperInstallArg = "--mirrpane-vircam-install"
+	vircamHelperRemoveArg  = "--mirrpane-vircam-remove"
+)
+
+// errVircamCancelled reports that the user declined the administrator prompt;
+// the install flow falls back to the per-user registration where that is safe.
+var errVircamCancelled = errors.New("已取消系統管理員授權")
+
+// vircamDetection is the verdict of detectVircam.
+type vircamDetection struct {
+	state       vircamState
+	registered  bool // any key exists under either root (the card offers 移除)
+	machineWide bool // a machine-wide (HKLM) registration exists
+}
+
+// vircamRootSignature identifies one registration root's values so the cached
+// verdict is rechecked when the keys change outside the app.
+type vircamRootSignature struct {
 	installed   string
 	instStamp   fileStamp
 	hasInstance bool
 	values      string
+}
+
+// vircamStatusSignature identifies the bundled DLL and both registration
+// roots' DLL paths, file metadata and registered values (name, ThreadingModel,
+// Instance CLSID/FriendlyName/FilterData) so the cached verdict is rechecked
+// when any of them changes.
+type vircamStatusSignature struct {
+	bundled fileStamp
+	user    vircamRootSignature
+	machine vircamRootSignature
 }
 
 // vircamBundledPath is the filter DLL shipped with this build.
@@ -39,16 +72,29 @@ func (a *mirrpaneApp) vircamBundledPath() string {
 	return filepath.Join(a.installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 }
 
-func (a *mirrpaneApp) vircamClasses() string {
-	if a.vircamClassesPath != "" {
-		return a.vircamClassesPath
+// vircamRoots returns the per-user and machine-wide registration roots, with
+// the test overrides applied.
+func (a *mirrpaneApp) vircamRoots() (user, machine vircamRoot) {
+	return vircamUserRoot(a.vircamClassesPath), vircamMachineRoot(a.vircamMachineClassesPath)
+}
+
+// vircamBundledDLL checks the bundled filter DLL and returns its absolute
+// path. Both the app and the elevated helper refuse to register a missing or
+// empty file.
+func vircamBundledDLL(bundled string) (string, error) {
+	info, err := os.Stat(bundled)
+	if err != nil {
+		return "", fmt.Errorf("找不到隨附的虛擬攝影機檔案：%w", err)
 	}
-	return vircamDefaultClasses
+	if info.IsDir() || info.Size() == 0 {
+		return "", fmt.Errorf("隨附的虛擬攝影機檔案是空的")
+	}
+	return filepath.Abs(bundled)
 }
 
 // vircamStatus caches the installed virtual camera check for a second, like
 // obsPluginStatus: the settings view calls it every frame, and the cached
-// verdict is revalidated by file metadata, the registered DLL path and the
+// verdict is revalidated by file metadata, the registered DLL paths and the
 // registered values only.
 func (a *mirrpaneApp) vircamStatus() vircamState {
 	now := time.Now()
@@ -57,12 +103,14 @@ func (a *mirrpaneApp) vircamStatus() vircamState {
 	}
 	a.vircamStatusAt = now.Add(time.Second)
 	bundled := a.vircamBundledPath()
-	classes := a.vircamClasses()
-	sig := vircamSignatureOf(bundled, classes)
+	user, machine := a.vircamRoots()
+	sig := vircamSignatureOf(bundled, user, machine)
 	if a.vircamStatusValid && sig == a.vircamStatusSig {
 		return a.vircamStatusCache
 	}
-	a.vircamStatusCache, a.vircamRegisteredCache = detectVircam(bundled, classes)
+	det := detectVircam(bundled, user, machine)
+	a.vircamDetectCache = det
+	a.vircamStatusCache = det.state
 	a.vircamStatusSig = sig
 	a.vircamStatusValid = true
 	return a.vircamStatusCache
@@ -71,4 +119,115 @@ func (a *mirrpaneApp) vircamStatus() vircamState {
 func (a *mirrpaneApp) invalidateVircamStatus() {
 	a.vircamStatusAt = time.Time{}
 	a.vircamStatusValid = false
+}
+
+// vircamElevateFn returns the function that performs the machine-wide
+// registration or removal with administrator rights. Tests replace
+// mirrpaneApp.vircamElevate so no UAC prompt appears.
+func (a *mirrpaneApp) vircamElevateFn() func(machineInstall bool, dll string) error {
+	if a.vircamElevate != nil {
+		return a.vircamElevate
+	}
+	return vircamRunElevated
+}
+
+// startVircamInstall runs from the card's install, update, reinstall or
+// 安裝到全系統 button. It registers the bundled DLL machine-wide through the
+// UAC prompt; when the user declines and no machine-wide registration exists
+// yet, it falls back to the per-user registration so apps running as the user
+// (Discord, browsers) can still use the camera. The toast is delivered through
+// pendingToast when the operation finishes.
+func (a *mirrpaneApp) startVircamInstall() {
+	if a.vircamBusy {
+		return
+	}
+	bundled := a.vircamBundledPath()
+	user, machine := a.vircamRoots()
+	machineWide := a.vircamDetectCache.machineWide
+	elevate := a.vircamElevateFn()
+	a.vircamBusy = true
+	go func() {
+		msg := vircamInstallWorker(bundled, user, machine, machineWide, elevate)
+		a.dispatchUI(func() {
+			a.vircamBusy = false
+			a.invalidateVircamStatus()
+			a.pendingToast = msg
+		})
+	}()
+}
+
+// vircamInstallWorker performs the install off the UI thread. machineWide is
+// whether a machine-wide registration already exists: changing one always
+// needs the elevated helper, while a fresh install or per-user registration
+// falls back to the per-user keys when elevation is declined or unavailable.
+func vircamInstallWorker(bundled string, user, machine vircamRoot, machineWide bool, elevate func(bool, string) error) string {
+	dllPath, err := vircamBundledDLL(bundled)
+	if err != nil {
+		return "虛擬攝影機安裝失敗：" + err.Error()
+	}
+	err = elevate(true, dllPath)
+	if err == nil {
+		// The per-user keys shadow the machine-wide ones in the merged class
+		// view. The helper only writes HKLM (it may run as another account), so
+		// the signed-in user's keys are dropped here.
+		_ = removeVirtualCamera(user)
+		vircamNotifyDeviceChange()
+		return "已安裝虛擬攝影機（全系統），請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」"
+	}
+	if machineWide {
+		if errors.Is(err, errVircamCancelled) {
+			return "需要系統管理員權限才能變更全系統的虛擬攝影機"
+		}
+		return "虛擬攝影機安裝失敗：" + err.Error()
+	}
+	if perr := installVirtualCamera(bundled, user); perr != nil {
+		return "虛擬攝影機安裝失敗：" + perr.Error()
+	}
+	vircamNotifyDeviceChange()
+	if errors.Is(err, errVircamCancelled) {
+		return "已安裝虛擬攝影機（僅目前使用者）；抖音直播伴侶等以系統管理員身分執行的程式需要按「安裝到全系統」"
+	}
+	return "已安裝虛擬攝影機（僅目前使用者）；無法取得系統管理員權限，抖音直播伴侶等程式可能看不到"
+}
+
+// startVircamRemove runs from the card's 移除 button. A machine-wide
+// registration is removed through the UAC prompt (its toast arrives through
+// pendingToast); a per-user registration is removed directly and the returned
+// message is shown as the toast right away.
+func (a *mirrpaneApp) startVircamRemove() string {
+	if a.vircamBusy {
+		return ""
+	}
+	user, _ := a.vircamRoots()
+	if !a.vircamDetectCache.machineWide {
+		msg := "已移除虛擬攝影機「鏡屏 MirrPane」"
+		if err := removeVirtualCamera(user); err != nil {
+			msg = "移除虛擬攝影機失敗：" + err.Error()
+		} else {
+			vircamNotifyDeviceChange()
+		}
+		a.invalidateVircamStatus()
+		return msg
+	}
+	elevate := a.vircamElevateFn()
+	a.vircamBusy = true
+	go func() {
+		err := elevate(false, "")
+		msg := "已移除虛擬攝影機「鏡屏 MirrPane」"
+		switch {
+		case err == nil:
+			_ = removeVirtualCamera(user)
+			vircamNotifyDeviceChange()
+		case errors.Is(err, errVircamCancelled):
+			msg = "已取消移除虛擬攝影機"
+		default:
+			msg = "移除虛擬攝影機失敗：" + err.Error()
+		}
+		a.dispatchUI(func() {
+			a.vircamBusy = false
+			a.invalidateVircamStatus()
+			a.pendingToast = msg
+		})
+	}()
+	return ""
 }

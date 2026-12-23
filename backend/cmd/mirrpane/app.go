@@ -123,13 +123,19 @@ type mirrpaneApp struct {
 	obsPluginStatusSig   obsPluginSignature
 	obsPluginStatusValid bool
 	// vircamStatusAt and friends cache the installed virtual camera check (see
-	// vircam.go); vircamClassesPath overrides the per-user class root in tests.
-	vircamStatusAt        time.Time
-	vircamStatusCache     vircamState
-	vircamStatusSig       vircamStatusSignature
-	vircamStatusValid     bool
-	vircamRegisteredCache bool
-	vircamClassesPath     string
+	// vircam.go). vircamClassesPath and vircamMachineClassesPath override the
+	// per-user and machine-wide class roots in tests, vircamElevate replaces
+	// the UAC helper launcher in tests, and vircamBusy is set while an
+	// elevated install or removal is in flight (UI thread only).
+	vircamStatusAt           time.Time
+	vircamStatusCache        vircamState
+	vircamStatusSig          vircamStatusSignature
+	vircamStatusValid        bool
+	vircamDetectCache        vircamDetection
+	vircamClassesPath        string
+	vircamMachineClassesPath string
+	vircamElevate            func(machineInstall bool, dll string) error
+	vircamBusy               bool
 
 	// Live-view presentation state.
 	quarterTurns int
@@ -5742,17 +5748,26 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 				vircamInUse = st.VirtualCamera
 			}
 			vircamStateNow := a.vircamStatus()
-			vircamRegisteredNow := a.vircamRegisteredCache
+			vircamDet := a.vircamDetectCache
+			vircamRegisteredNow := vircamDet.registered
 			vircamStatus, vircamDot, vircamCol, vircamAction := "未安裝", colMuted, colMuted, "安裝虛擬攝影機"
 			switch vircamStateNow {
 			case vircamInstalled:
-				vircamStatus, vircamDot, vircamCol, vircamAction = "已安裝", colOK, colOK, "重新安裝虛擬攝影機"
+				if vircamDet.machineWide {
+					vircamStatus, vircamDot, vircamCol, vircamAction = "已安裝", colOK, colOK, "重新安裝虛擬攝影機"
+				} else {
+					// Only the per-user registration exists: apps that do not
+					// read HKCU\Software\Classes (抖音直播伴侶) cannot see it.
+					vircamStatus, vircamDot, vircamCol, vircamAction = "已安裝（僅目前使用者）", colWarn, colWarn, "安裝到全系統"
+				}
 			case vircamOutdated:
 				vircamStatus, vircamDot, vircamCol, vircamAction = "有新版可更新", colWarn, colWarn, "更新虛擬攝影機"
 			case vircamBundledMissing:
 				vircamStatus, vircamDot, vircamCol, vircamAction = "此建置未隨附虛擬攝影機元件", colFaint, colMuted, ""
 			}
-			if vircamInUse {
+			if a.vircamBusy {
+				vircamStatus, vircamDot, vircamCol, vircamAction = "處理中…", colMuted, colMuted, ""
+			} else if vircamInUse {
 				vircamStatus, vircamDot, vircamCol = "使用中", colOK, colOK
 			}
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -5761,7 +5776,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 				statusDot(c, vircamDot, 6)
 				ui.Text(c, vircamStatus).FontSize(12.5).TextColor(vircamCol).SingleLine()
 			})
-			const vircamHint = "安裝後在抖音直播伴侶等 DirectShow 應用程式的攝影機來源選擇「鏡屏 MirrPane」；只提供畫面，聲音請用應用程式的系統音來源。"
+			const vircamHint = "安裝後（可能需要重新啟動）在抖音直播伴侶等 DirectShow 應用程式的攝影機來源選擇「鏡屏 MirrPane」；只提供畫面，聲音請用應用程式的系統音來源。"
 			well(c).Row().FillWidth().MinHeight(40).Padding(4, 6, 4, 10).AlignItems(ui.Center).Gap(10).Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(5).Children(func() {
 					ui.Text(c, "虛擬攝影機（其他直播軟體）").FontSize(13).TextColor(colInk).Tooltip(vircamHint)
@@ -5771,30 +5786,22 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 				// Offer 移除 whenever any registration exists, including a
 				// build whose bundled DLL is missing: otherwise the card could
 				// not clear a registration left by an older folder.
-				if vircamRegisteredNow {
+				if vircamRegisteredNow && !a.vircamBusy {
 					if softButton(c, "vircam-remove", nil, "移除", false, func() {
-						if err := removeVirtualCamera(a.vircamClasses()); err != nil {
-							c.Toast("移除虛擬攝影機失敗：" + err.Error())
-							return
+						if msg := a.startVircamRemove(); msg != "" {
+							c.Toast(msg)
 						}
-						a.invalidateVircamStatus()
-						c.Toast("已移除虛擬攝影機「鏡屏 MirrPane」")
 					}) {
 					}
 				}
-				if vircamAction != "" {
+				if vircamAction != "" && !a.vircamBusy {
 					if softButton(c, "vircam-install", nil, vircamAction, false, func() {
-						if err := installVirtualCamera(a.vircamBundledPath(), a.vircamClasses()); err != nil {
-							c.Toast("虛擬攝影機安裝失敗：" + err.Error())
-							return
-						}
-						a.invalidateVircamStatus()
-						c.Toast("已安裝虛擬攝影機，請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」")
+						a.startVircamInstall()
 					}) {
 					}
 				}
 			})
-			ui.Text(c, "安裝到目前使用者，不需系統管理員權限；64 位元 DirectShow 應用程式可直接選用。只提供畫面，聲音請在應用程式選擇系統音來源。").
+			ui.Text(c, "安裝會先要求系統管理員權限寫入全系統（取消時改為只安裝到目前使用者），之後以系統管理員身分執行的應用程式（如抖音直播伴侶）也能選用；64 位元 DirectShow 應用程式可直接選取。只提供畫面，聲音請在應用程式選擇系統音來源。").
 				FontSize(12).TextColor(colFaint).LineHeight(1.5)
 		}).Padding(14, 18).Gap(12)
 
