@@ -315,8 +315,22 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// independent consumers: the picture is produced when any one is live.
 	uiLive := s.pub != nil && s.gate.Allow(s.pub.ConsumerStats())
 	vcamActive := s.obs != nil && s.obs.VCamActive()
-	obsLive := s.obs != nil && (s.obs.ConsumerActive() || vcamActive)
+	pluginActive := s.obs != nil && s.obs.ConsumerActive()
+	obsLive := pluginActive || vcamActive
 	live := uiLive || obsLive
+	// When the virtual camera is the only OBS-section consumer and stamped a
+	// request word, the producer builds the picture it negotiated (scaled and
+	// letterboxed NV12) so the filter only copies or re-packs it. With the OBS
+	// plugin attached too the section keeps its RGBA/GPU picture and the
+	// camera falls back to reading RGBA. An older filter leaves the request
+	// word zero and gets RGBA as before.
+	var vcamReq obsfeed.VCamRequest
+	vcamNV12 := false
+	if vcamActive && !pluginActive {
+		if req, ok := s.obs.VCamRequest(); ok {
+			vcamReq, vcamNV12 = req, true
+		}
+	}
 
 	decodeStart := time.Now()
 	s.decoderUsed = true
@@ -385,7 +399,13 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	}
 	var obsClaim *obsfeed.Claim
 	if obsLive {
-		c, err := s.obs.Acquire(width, height)
+		var c *obsfeed.Claim
+		var err error
+		if vcamNV12 {
+			c, err = s.obs.AcquireNV12(vcamReq.Width, vcamReq.Height)
+		} else {
+			c, err = s.obs.Acquire(width, height)
+		}
 		if err == nil {
 			obsClaim = c
 		} else if !errors.Is(err, obsfeed.ErrNoSlot) {
@@ -456,13 +476,33 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// CPU readback. The UI slot carries NV12 planes, which the UI's GPU
 	// renderer converts to RGB while sampling: the download copies the
 	// decoder's planes with no colour conversion and a third less data than
-	// RGBA. The OBS section carries RGBA for the plugin's CPU path, converted
-	// from the same NV12 planes when both consumers are live.
+	// RGBA. A virtual camera that negotiated NV12 gets its own pre-scaled,
+	// letterboxed NV12 picture (scaled by swscale from the decoder's planes,
+	// or from the UI planes when the window is visible too). The OBS plugin's
+	// CPU path carries RGBA, converted from the same NV12 planes when both
+	// consumers are live.
 	var timings decode.DecodeTimings
 	var color yuv.Color
-	if uiClaim != nil {
+	fit := obsfeed.Rect{}
+	if vcamNV12 && obsClaim != nil {
+		fit = obsfeed.FitRect(width, height, vcamReq.Width, vcamReq.Height)
+	}
+	switch {
+	case obsClaim != nil && vcamNV12 && uiClaim != nil:
 		timings, color, err = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
-	} else {
+		if err == nil {
+			var scaleTimings decode.DecodeTimings
+			scaleTimings, err = s.dec.ScaleNV12Planes(obsClaim.Pixels(), vcamReq.Width, vcamReq.Height,
+				fit.X, fit.Y, fit.W, fit.H, uiClaim.Pixels(), uiClaim.UV(), width, height,
+				uiClaim.Stride(), uiClaim.Stride(), color)
+			timings.ConvertNanos += scaleTimings.ConvertNanos
+		}
+	case obsClaim != nil && vcamNV12:
+		timings, err = s.dec.ScaleNV12To(obsClaim.Pixels(), vcamReq.Width, vcamReq.Height,
+			fit.X, fit.Y, fit.W, fit.H)
+	case uiClaim != nil:
+		timings, color, err = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
+	default:
 		timings, err = s.dec.CopyImageTo(obsClaim.Pixels(), obsClaim.Stride())
 	}
 	if err != nil {
@@ -480,7 +520,7 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		}
 		return false
 	}
-	if uiClaim != nil && obsClaim != nil && !obsGPURendered {
+	if uiClaim != nil && obsClaim != nil && !obsGPURendered && !vcamNV12 {
 		if _, convErr := s.dec.NV12ToRGBA(uiClaim.Pixels(), uiClaim.UV(), width, height,
 			uiClaim.Stride(), uiClaim.Stride(), color, obsClaim.Pixels(), obsClaim.Stride()); convErr != nil {
 			uiClaim.Cancel()
@@ -504,7 +544,11 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		if releasedGPU {
 			s.dec.ReleaseGPUSlot(obsGPUSlot(obsClaim.Index()))
 		}
-		obsClaim.Commit()
+		if vcamNV12 {
+			obsClaim.CommitNV12(obsfeed.NV12ColorBT709Studio)
+		} else {
+			obsClaim.Commit()
+		}
 		if releasedGPU {
 			s.obs.BumpTextureEpoch()
 		}

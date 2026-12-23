@@ -18,6 +18,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
 	"github.com/Miku0139oao/MirrPane/backend/internal/scrcpy"
+	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 )
 
 // openOBSPlugin opens the publisher and a consumer that stands in for the OBS
@@ -349,6 +350,245 @@ func TestFrameSinkPublishesToVirtualCamera(t *testing.T) {
 	if _, ok := plugin.Latest(); ok {
 		t.Fatal("GPU slot was reported as a CPU RGBA picture")
 	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// With a request word (Reserved1[3]) the sink builds the virtual camera's
+// picture itself: scaled and letterboxed NV12 at the requested size and in
+// BT.709 studio range, which the filter copies without scaling. While the OBS
+// plugin is attached too the section keeps its RGBA/GPU picture and the
+// camera falls back to reading RGBA; detaching the plugin brings the NV12
+// request back.
+func TestFrameSinkPublishesNV12ToVirtualCamera(t *testing.T) {
+	stream, err := os.ReadFile(filepath.Join("..", "decode", "testdata", "sample.h264"))
+	if err != nil {
+		t.Fatalf("fixture missing: %v", err)
+	}
+	units := splitTestAccessUnits(stream)
+	if len(units) == 0 {
+		t.Fatal("fixture has no access units")
+	}
+
+	obsPub, cam := openOBSPlugin(t, "vircamnv12")
+	cam.Detach() // only the virtual camera is attached
+	cam.AttachVirtualCamera(obsfeed.VCamFlagAttached)
+	t.Cleanup(cam.DetachVirtualCamera)
+	cam.SetVirtualCameraRequest(1280, 720, obsfeed.VCamFormatNV12)
+	if req, ok := obsPub.VCamRequest(); !ok || req.Width != 1280 || req.Height != 720 {
+		t.Fatalf("VCamRequest = %+v ok=%v", req, ok)
+	}
+
+	dec, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	sink := newFrameSink(dec, nil, nil, nil, nil, obsPub)
+	defer sink.Close()
+
+	var idr []byte
+	for _, u := range units {
+		if sink.Handle(&mirror.Frame{Valid: true, Data: u}) {
+			idr = u
+			break
+		}
+	}
+	if idr == nil {
+		t.Fatal("fixture produced no picture")
+	}
+	_, format, ok := obsPub.LatestSlot()
+	if !ok || format != obsfeed.FormatNV12 {
+		t.Fatalf("virtual camera slot: ok=%v format=%d, want NV12", ok, format)
+	}
+	pic, ok := cam.Latest()
+	if !ok || pic.Format != obsfeed.FormatNV12 || pic.Color != obsfeed.NV12ColorBT709Studio ||
+		pic.Width != 1280 || pic.Height != 720 || pic.Stride != 1280 ||
+		len(pic.Pixels) != 1280*720 || len(pic.UV) != 1280*720/2 {
+		t.Fatalf("virtual camera NV12 picture: ok=%v format=%d color=%d %dx%d stride=%d (%d+%d bytes)",
+			ok, pic.Format, pic.Color, pic.Width, pic.Height, pic.Stride, len(pic.Pixels), len(pic.UV))
+	}
+	// The 320x240 (4:3) source fits 1280x720 (16:9) as 960x720 at x=160.
+	fit := obsfeed.FitRect(320, 240, 1280, 720)
+	if fit != (obsfeed.Rect{X: 160, Y: 0, W: 960, H: 720}) {
+		t.Fatalf("FitRect = %+v", fit)
+	}
+	if got := pic.Pixels[360*1280+10]; got != 16 {
+		t.Fatalf("left bar Y = %d, want 16", got)
+	}
+	if got := pic.Pixels[360*1280+1270]; got != 16 {
+		t.Fatalf("right bar Y = %d, want 16", got)
+	}
+	if pic.UV[180*1280+10] != 128 || pic.UV[180*1280+11] != 128 || pic.UV[180*1280+1270] != 128 || pic.UV[180*1280+1271] != 128 {
+		t.Fatal("letterbox bars are not neutral black chroma (128)")
+	}
+
+	// The picture's centre must match the decoded source picture converted to
+	// RGBA: convert both and compare the RGB channels (the scaler is bilinear
+	// and the output BT.709 studio, so allow rounding).
+	ref, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("reference NewDecoder: %v", err)
+	}
+	defer ref.Close()
+	refDecoded := false
+	for _, u := range units {
+		if err := ref.ReceiveAccessUnit(u, true); err == nil {
+			refDecoded = true
+			break
+		}
+	}
+	if !refDecoded {
+		t.Fatal("reference decode produced no picture")
+	}
+	rw, rh := ref.FrameSize()
+	if rw != 320 || rh != 240 {
+		t.Fatalf("fixture size %dx%d, want 320x240", rw, rh)
+	}
+	refRGBA := make([]byte, rw*rh*4)
+	if _, err := ref.CopyImageTo(refRGBA, rw*4); err != nil {
+		t.Fatalf("reference CopyImageTo: %v", err)
+	}
+	gotRGBA := yuv.NV12ToRGBA(nil, pic.Pixels, pic.UV, pic.Width, pic.Height, pic.Stride, pic.Stride, yuv.Color(pic.Color))
+	// The 3x upscale maps source column sx to fit column 3*sx+1 (and source
+	// row 120 to row 361); a flat source patch must keep its colour there.
+	sx := flatSourceX(refRGBA, rw, rh, 120)
+	if sx < 0 {
+		t.Fatal("fixture has no flat source column to compare")
+	}
+	dx, dy := fit.X+3*sx+1, 361
+	for _, c := range []int{0, 1, 2} {
+		got := int(gotRGBA[(dy*1280+dx)*4+c])
+		want := int(refRGBA[(120*rw+sx)*4+c])
+		if absInt(got-want) > 12 {
+			t.Errorf("scaled RGB[%d] at (%d,%d) = %d, want ~%d (source %d,%d)", c, dx, dy, got, want, sx, 120)
+		}
+	}
+	// A bar pixel converts to black (16/128 studio converts to RGB ~0).
+	for _, c := range []int{0, 1, 2} {
+		if v := int(gotRGBA[(360*1280+10)*4+c]); v > 2 {
+			t.Errorf("bar RGB[%d] = %d, want ~0", c, v)
+		}
+	}
+
+	// The OBS plugin attaches too: the section carries the plugin's RGBA/GPU
+	// picture and the camera falls back to reading RGBA.
+	plugin, err := obsfeed.OpenConsumer(obsPub.Name())
+	if err != nil {
+		t.Fatalf("OpenConsumer: %v", err)
+	}
+	t.Cleanup(plugin.Close)
+	plugin.SetWantGPU(true)
+	if !sink.Handle(&mirror.Frame{Valid: true, Data: idr}) {
+		t.Fatal("picture not produced with the plugin attached")
+	}
+	_, format, ok = obsPub.LatestSlot()
+	if !ok || format == obsfeed.FormatNV12 {
+		t.Fatalf("slot with plugin and camera attached: ok=%v format=%d, want RGBA/GPU", ok, format)
+	}
+	if pic, ok := cam.Latest(); !ok || pic.Format != obsfeed.FormatRGBA || pic.Width != 320 || pic.Height != 240 {
+		t.Fatalf("camera fallback picture: ok=%v format=%d %dx%d", ok, pic.Format, pic.Width, pic.Height)
+	}
+	plugin.Close()
+	if !sink.Handle(&mirror.Frame{Valid: true, Data: idr}) {
+		t.Fatal("picture not produced after the plugin detached")
+	}
+	if _, format, ok := obsPub.LatestSlot(); !ok || format != obsfeed.FormatNV12 {
+		t.Fatalf("slot after plugin detach: ok=%v format=%d, want NV12", ok, format)
+	}
+}
+
+// With the UI window live and the virtual camera requesting NV12, the UI
+// section gets the full-size NV12 planes and the OBS section the scaled,
+// letterboxed NV12 picture at the requested size, both from one download.
+func TestFrameSinkPublishesNV12ToVirtualCameraWithUI(t *testing.T) {
+	stream, err := os.ReadFile(filepath.Join("..", "decode", "testdata", "sample.h264"))
+	if err != nil {
+		t.Fatalf("fixture missing: %v", err)
+	}
+	units := splitTestAccessUnits(stream)
+	uiName := fmt.Sprintf(`Local\MirrPaneSinkNV12-UI-%d`, os.Getpid())
+	uiPub, err := frames.NewPublisher(uiName, 1920, 1080)
+	if err != nil {
+		t.Fatalf("frames.NewPublisher: %v", err)
+	}
+	t.Cleanup(uiPub.Close)
+	obsPub, cam := openOBSPlugin(t, "vircamnv12ui")
+	cam.Detach()
+	cam.AttachVirtualCamera(obsfeed.VCamFlagAttached)
+	t.Cleanup(cam.DetachVirtualCamera)
+	cam.SetVirtualCameraRequest(640, 480, obsfeed.VCamFormatNV12)
+
+	dec, err := decode.NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	sink := newFrameSink(dec, uiPub, nil, nil, nil, obsPub)
+	defer sink.Close()
+	published := false
+	for _, u := range units {
+		if sink.Handle(&mirror.Frame{Valid: true, Data: u}) {
+			published = true
+			break
+		}
+	}
+	if !published {
+		t.Fatal("fixture produced no picture")
+	}
+	uiPic, ok := uiPub.Latest()
+	if !ok || uiPic.Format != frames.FormatNV12 || uiPic.Width != 320 || uiPic.Height != 240 {
+		t.Fatalf("UI picture: ok=%v format=%d %dx%d", ok, uiPic.Format, uiPic.Width, uiPic.Height)
+	}
+	pic, ok := cam.Latest()
+	if !ok || pic.Format != obsfeed.FormatNV12 || pic.Color != obsfeed.NV12ColorBT709Studio ||
+		pic.Width != 640 || pic.Height != 480 || len(pic.Pixels) != 640*480 || len(pic.UV) != 640*240 {
+		t.Fatalf("camera NV12 picture: ok=%v format=%d %dx%d", ok, pic.Format, pic.Width, pic.Height)
+	}
+	// 320x240 into 640x480 is a full-frame 2x upscale: source column sx lands
+	// at destination column 2*sx+1 (blended with its flat neighbour), so the
+	// colours agree there once both pictures are converted to RGBA.
+	uiRGBA := yuv.NV12ToRGBA(nil, uiPic.Pixels, uiPic.UV, uiPic.Width, uiPic.Height, uiPic.Stride, uiPic.Stride, uiPic.Color)
+	camRGBA := yuv.NV12ToRGBA(nil, pic.Pixels, pic.UV, pic.Width, pic.Height, pic.Stride, pic.Stride, yuv.Color(pic.Color))
+	sx := flatSourceX(uiRGBA, 320, 240, 120)
+	if sx < 0 {
+		t.Fatal("fixture has no flat source column to compare")
+	}
+	for _, c := range []int{0, 1, 2} {
+		got := int(camRGBA[((2*120+1)*640+2*sx+1)*4+c])
+		want := int(uiRGBA[(120*320+sx)*4+c])
+		if absInt(got-want) > 12 {
+			t.Errorf("scaled RGB[%d] = %d, want ~%d (source column %d)", c, got, want, sx)
+		}
+	}
+}
+
+// flatSourceX returns a column in row y whose colour is constant across
+// [x-2, x+2] and not black, so a scaled picture can be compared there without
+// bilinear edge blending.
+func flatSourceX(rgba []byte, w, h, y int) int {
+	if y < 0 || y >= h {
+		return -1
+	}
+	for x := 2; x+2 < w; x++ {
+		base := (y*w + x) * 4
+		c := rgba[base : base+3]
+		flat := true
+		for k := -2; k <= 2; k++ {
+			o := (y*w + x + k) * 4
+			if !bytes.Equal(rgba[o:o+3], c) {
+				flat = false
+				break
+			}
+		}
+		if flat && int(c[0])+int(c[1])+int(c[2]) > 60 {
+			return x
+		}
+	}
+	return -1
 }
 
 // The Android audio pump feeds the plugin ring alongside the recorder and live

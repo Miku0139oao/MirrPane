@@ -15,7 +15,7 @@ system-audio source.
 | Path | Contents |
 | :--- | :--- |
 | `src/mirrpane_vircam.cpp` | COM source filter: `IBaseFilter`, output pin (`IPin`, `IAMStreamConfig`, `IKsPropertySet`), `IMemAllocator` / `IMediaSample2` allocator, `IEnumPins`, `IEnumMediaTypes`, `IClassFactory`, and the COM exports (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer`) |
-| `src/vircam_format.cpp`, `.h` | Pixel conversion and scaling: RGBA/BGRA → NV12 (BT.709 studio range), YUY2 or RGB24, aspect-preserving letterbox |
+| `src/vircam_format.cpp`, `.h` | Pixel conversion and scaling: RGBA/BGRA → NV12 (BT.709 studio range), YUY2 or RGB24 with aspect-preserving letterbox, plus the NV12 fast path (copy to NV12, interleave to YUY2, inverse BT.709 to RGB24) and the NV12 → RGBA inverse |
 | `src/mirrpane_vircam.def` | Export table (the DLL links no DirectShow BaseClasses) |
 | `test/test_vircam.cpp` | Self-test: format math, a full COM session against a private shared-memory section and a fake downstream pin (own and peer-owned allocators, Stop with an empty pool, reconnect with a larger format, `Receive` failure, `IMediaSample` media types), filter-graph lifetime, and `DllRegisterServer` / `DllUnregisterServer` against a scratch per-user key |
 | `build.ps1` | Builds `build\MirrPaneVirtualCamera.dll` and `build\test_vircam.exe`, then runs the self-test |
@@ -31,10 +31,13 @@ system-audio source.
   from `166666` (60 fps) to `10000000` (1 fps) are accepted by `SetFormat` /
   `QueryAccept`. RGB24 widths must be a multiple of 4, because BI_RGB rows are
   4-byte aligned.
-- The mirrored picture is scaled bilinearly into the camera frame with its
-  aspect ratio preserved and the remaining area filled black (BT.709 video-range
-  black: Y=16, U=V=128), never stretched. NV12 and YUY2 are top-down; RGB24 is
-  bottom-up, as DirectShow renderers expect.
+- **The producer pre-scales**: the filter stamps its negotiated output in the
+  request word (`Reserved1[3]`) and the receiver publishes NV12 already scaled
+  bilinearly into the fit rectangle with the rest filled black (BT.709
+  video-range black: Y=16, U=V=128), never stretched. NV12 and YUY2 are
+  top-down; RGB24 is bottom-up, as DirectShow renderers expect. The RGBA
+  fallback path applies the same fit rectangle (`vircam_fit_rect`, mirrored by
+  `obsfeed.FitRect` in Go).
 
 ## Data path
 
@@ -42,32 +45,47 @@ system-audio source.
 (overridable with the `MIRRPANE_VIRCAM_SECTION` environment variable for
 tests). Every frame the filter:
 
-1. checks the receiver's liveness (`OpenProcess`) and stamps the virtual-camera
-   attach word and heartbeat (`mirrpane_vcam_attach` on the first frame or a
-   new receiver generation, `mirrpane_vcam_heartbeat` afterwards);
-2. locks the newest CPU RGBA picture through the shared-memory slot claim
+1. checks the receiver's liveness (`OpenProcess`), stamps the request word
+   (`Reserved1[3]`: negotiated width, height and format, see
+   `mirrpane_vcam_request_word`) and the virtual-camera attach word and
+   heartbeat (`mirrpane_vcam_attach` on the first frame or a new receiver
+   generation, `mirrpane_vcam_heartbeat` afterwards);
+2. locks the newest CPU picture through the shared-memory slot claim
    (`mirrpane_lock_picture`); a DXGI shared-texture (BGRA) slot is released
    without rendering and shown as black;
-3. renders the picture into the filter's internal frame buffer
-   (`vircam_render`) only when the RGBA sequence number or output format
-   changed, then unlocks the picture with `mirrpane_unlock_picture(..., true)`
-   (which updates the adoption counters and releases the slot claim);
+3. renders the picture into the filter's internal frame buffer only when the
+   sequence number or output format changed, then unlocks the picture with
+   `mirrpane_unlock_picture(..., true)` (which updates the adoption counters
+   and releases the slot claim). Two formats can arrive:
+   - **NV12** (`MIRRPANE_FORMAT_NV12`, BT.709 studio range in `slot->flags`):
+     the producer already scaled and letterboxed the picture to the requested
+     output size, so the filter only copies it (NV12), interleaves luma and
+     chroma (YUY2) or converts it back to bottom-up RGB (RGB24) with
+     `vircam_render_nv12` — no scaling and no colour-matrix work for NV12/YUY2.
+     An NV12 picture of another size (a second camera instance requested a
+     different format) goes through `vircam_nv12_to_rgba` and the RGBA scaler.
+   - **RGBA** (an older receiver, or the OBS plugin attached alongside):
+     `vircam_render` scales and letterboxes it as before.
 4. copies the internal frame into the output sample in `DeliverFrame`. A
    missing picture (no mirroring, receiver offline, receiver dead) is shown as
    black.
 
 While a virtual camera is attached, the filter advertises its pid and flags in
 the header (`Reserved1[1]`: low 32 bits pid, high 32 bits
-`MIRRPANE_VCAM_ATTACHED`) and a heartbeat timestamp in `Reserved1[2]`. Every
-frame's heartbeat re-stamps the pid/flags word when another camera process
-(or a detach) replaced it, so several apps can open the camera and any one
-stopping never leaves the others detached; detach uses a compare-and-swap on
-the exact word and leaves a word another process wrote untouched. Instances in
-the same process share a process-wide attachment count, so the word is cleared
-only when the last of them stops. The receiver treats the camera as attached
-while the heartbeat is fresh (2 s window) and switches to CPU RGBA frames
-meanwhile, so the OBS plugin's GPU zero-copy path and the camera do not
-compete for the same textures. The filter detaches on Stop and in its
+`MIRRPANE_VCAM_ATTACHED`), a heartbeat timestamp in `Reserved1[2]` and the
+request word in `Reserved1[3]`. Every frame's heartbeat re-stamps the pid/flags
+word when another camera process (or a detach) replaced it, so several apps
+can open the camera and any one stopping never leaves the others detached;
+detach uses a compare-and-swap on the exact word and leaves a word another
+process wrote untouched (it also clears the request word when it clears the
+attach word). Instances in the same process share a process-wide attachment
+count, so the word is cleared only when the last of them stops. The receiver
+treats the camera as attached while the heartbeat is fresh (2 s window); when
+the camera is the only consumer on the section it publishes the requested NV12
+picture, and while the OBS plugin is attached too it switches to CPU RGBA
+frames so the plugin's GPU zero-copy path and the camera do not compete for
+the same textures. An older receiver ignores the request word and publishes
+RGBA, which this filter still renders. The filter detaches on Stop and in its
 destructor.
 
 Frame pacing follows the graph clock (`IReferenceClock` when the graph

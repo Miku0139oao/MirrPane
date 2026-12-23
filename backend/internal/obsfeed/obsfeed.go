@@ -72,7 +72,50 @@ const (
 const (
 	FormatRGBA     uint32 = 1
 	FormatDXGIBGRA uint32 = 2 // reserved for a GPU zero-copy picture (SharedHandle)
+	// FormatNV12 is a tightly packed NV12 picture produced at the virtual
+	// camera's requested output size (already scaled and letterboxed): the
+	// luma plane holds width*height bytes (row stride width) followed by the
+	// interleaved CbCr plane, width*height/2 bytes (row stride width). Width
+	// and height are even and the slot's Flags word carries the colour
+	// (NV12ColorBT709Studio). Added without a protocol version bump: readers
+	// that only know RGBA/DXGI ignore the slot, and the producer only uses it
+	// while the virtual camera asks for it.
+	FormatNV12 uint32 = 3
 )
+
+// NV12ColorBT709Studio is the slot Flags value of a FormatNV12 picture: BT.709
+// matrix with studio (video) range, the conversion the virtual camera's
+// vircam_format.cpp produces and expects. Other values are refused.
+const NV12ColorBT709Studio uint32 = 1
+
+// Virtual camera request word (Reserved1[3]). The DirectShow filter stamps the
+// output format it negotiated so the producer can pre-scale a picture for it;
+// a filter or producer that does not know the word leaves it zero and both
+// sides fall back to the CPU RGBA picture.
+//
+//	bits  0..15  width  (even, 2..4096)
+//	bits 16..31  height (even, 2..2304)
+//	bits 32..35  format (0 NV12, 1 YUY2, 2 RGB24)
+//	bits 40..47  request version (1); 0 means no request
+const (
+	VCamRequestWord    = 3
+	vcamRequestVersion = 1
+	VCamFormatNV12     = 0
+	VCamFormatYUY2     = 1
+	VCamFormatRGB24    = 2
+)
+
+// VCamRequest is the picture the virtual camera asked the producer to build.
+type VCamRequest struct {
+	Width, Height int
+	Format        int
+}
+
+// EncodeVCamRequest builds the Reserved1[3] word the DirectShow filter stamps.
+func EncodeVCamRequest(width, height, format int) uint64 {
+	return uint64(width&0xFFFF) | uint64(height&0xFFFF)<<16 |
+		uint64(format&0xF)<<32 | uint64(vcamRequestVersion)<<40
+}
 
 // Audio ring constants: 48 kHz stereo signed 16-bit little-endian PCM in
 // self-describing records.
@@ -168,7 +211,7 @@ type header struct {
 	ConsumerAdopted uint64                    // 0x0B0
 	ConsumerWidth   uint32                    // 0x0B8
 	ConsumerHeight  uint32                    // 0x0BC
-	Reserved1       [8]uint64                 // 0x0C0; [0] texture epoch, [1] vcam pid | flags<<32, [2] vcam heartbeat
+	Reserved1       [8]uint64                 // 0x0C0; [0] texture epoch, [1] vcam pid | flags<<32, [2] vcam heartbeat, [3] vcam request word
 	Slots           [SlotCount]slotEntry      // 0x100
 	Tail            [HeaderBytes - 0x1C0]byte // 0x1C0
 }
@@ -509,6 +552,81 @@ func (p *Publisher) VCamActive() bool {
 	return p.now()-ns < int64(ConsumerActiveWindow)
 }
 
+// VCamRequest reports the output the attached virtual camera asked for
+// (Reserved1[3]). ok is false when no request was stamped, the word carries
+// another request version, or the size or format is unusable; the producer
+// then publishes the CPU RGBA picture as before.
+func (p *Publisher) VCamRequest() (VCamRequest, bool) {
+	if p == nil || p.hdr == nil {
+		return VCamRequest{}, false
+	}
+	w := atomic.LoadUint64(&p.hdr.Reserved1[VCamRequestWord])
+	if uint32(w>>40)&0xFF != vcamRequestVersion {
+		return VCamRequest{}, false
+	}
+	req := VCamRequest{
+		Width:  int(w & 0xFFFF),
+		Height: int((w >> 16) & 0xFFFF),
+		Format: int((w >> 32) & 0xF),
+	}
+	if req.Width < 2 || req.Height < 2 || req.Width%2 != 0 || req.Height%2 != 0 ||
+		req.Width > SlotCapacityWidth || req.Height > SlotCapacityHeight {
+		return VCamRequest{}, false
+	}
+	if req.Format != VCamFormatNV12 && req.Format != VCamFormatYUY2 && req.Format != VCamFormatRGB24 {
+		return VCamRequest{}, false
+	}
+	if uint64(req.Width)*uint64(req.Height)*3/2 > p.stride {
+		return VCamRequest{}, false
+	}
+	return req, true
+}
+
+// Rect is a pixel rectangle; FitRect mirrors vircam_fit_rect in
+// virtual-camera/src/vircam_format.cpp.
+type Rect struct {
+	X, Y, W, H int
+}
+
+// FitRect computes the aspect-preserving fit of a srcW x srcH picture into
+// dstW x dstH: centred, with even coordinates and extents so chroma planes
+// stay aligned. The integer rounding is identical to vircam_fit_rect on the
+// native side, so the producer's letterbox and the camera's agree pixel for
+// pixel.
+func FitRect(srcW, srcH, dstW, dstH int) Rect {
+	r := Rect{W: dstW &^ 1, H: dstH &^ 1}
+	if srcW <= 0 || srcH <= 0 || r.W < 2 || r.H < 2 {
+		return r
+	}
+	boxW, boxH := r.W, r.H
+	var w, h int
+	if int64(boxW)*int64(srcH) <= int64(boxH)*int64(srcW) {
+		w = boxW
+		h = int((int64(srcH)*int64(boxW)*2 + int64(srcW)) / (2 * int64(srcW)))
+	} else {
+		h = boxH
+		w = int((int64(srcW)*int64(boxH)*2 + int64(srcH)) / (2 * int64(srcH)))
+	}
+	w &^= 1
+	h &^= 1
+	if w < 2 {
+		w = 2
+	}
+	if h < 2 {
+		h = 2
+	}
+	if w > boxW {
+		w = boxW
+	}
+	if h > boxH {
+		h = boxH
+	}
+	r.W, r.H = w, h
+	r.X = ((boxW - w) / 2) &^ 1
+	r.Y = ((boxH - h) / 2) &^ 1
+	return r
+}
+
 // ConsumerStats is one snapshot of the plugin's consumer words.
 type ConsumerStats struct {
 	PID          uint32
@@ -556,14 +674,16 @@ type Claim struct {
 	width     int
 	height    int
 	rowStride int
+	format    uint32
 	pixels    []byte
+	uv        []byte // NV12 chroma plane; nil for RGBA claims
 	done      bool
 }
 
-// Acquire reserves a free slot for a picture of width x height. The caller
-// must serialise Acquire/Commit/Cancel with other calls on the same publisher
-// (the frame sink's lock does that). It returns ErrNoSlot when every slot is
-// held.
+// Acquire reserves a free slot for an RGBA picture of width x height. The
+// caller must serialise Acquire/Commit/Cancel with other calls on the same
+// publisher (the frame sink's lock does that). It returns ErrNoSlot when every
+// slot is held.
 func (p *Publisher) Acquire(width, height int) (*Claim, error) {
 	if p == nil || p.hdr == nil {
 		return nil, errors.New("obsfeed: publisher is closed")
@@ -588,7 +708,43 @@ func (p *Publisher) Acquire(width, height int) (*Claim, error) {
 		width:     width,
 		height:    height,
 		rowStride: rowStride,
+		format:    FormatRGBA,
 		pixels:    dst[:need],
+	}, nil
+}
+
+// AcquireNV12 reserves a free slot for a tightly packed NV12 picture of
+// width x height (even, at least 2x2): Pixels() is the whole picture
+// (width*height luma bytes followed by width*height/2 interleaved CbCr bytes,
+// row stride width for both planes) and UV() is the chroma half of it.
+// Commit it with CommitNV12.
+func (p *Publisher) AcquireNV12(width, height int) (*Claim, error) {
+	if p == nil || p.hdr == nil {
+		return nil, errors.New("obsfeed: publisher is closed")
+	}
+	if width < 2 || height < 2 || width%2 != 0 || height%2 != 0 {
+		return nil, fmt.Errorf("obsfeed: NV12 picture %dx%d needs even dimensions of at least 2x2", width, height)
+	}
+	need := uint64(width) * uint64(height) * 3 / 2
+	if need > p.stride {
+		return nil, fmt.Errorf("obsfeed: NV12 frame of %dx%d needs %d bytes, slot holds %d", width, height, need, p.stride)
+	}
+	i := p.claimSlot()
+	if i < 0 {
+		atomic.AddUint64(&p.hdr.Dropped, 1)
+		return nil, ErrNoSlot
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Add(p.slots, uintptr(i)*uintptr(p.stride))), int(need))
+	luma := width * height
+	return &Claim{
+		pub:       p,
+		index:     i,
+		width:     width,
+		height:    height,
+		rowStride: width,
+		format:    FormatNV12,
+		pixels:    dst[:need],
+		uv:        dst[luma:need],
 	}, nil
 }
 
@@ -600,24 +756,45 @@ func (c *Claim) Index() int {
 	return c.index
 }
 
-// Pixels is the mapped buffer to fill: height rows of Stride() bytes.
+// Pixels is the mapped buffer to fill: for RGBA, height rows of Stride()
+// bytes; for NV12, the whole tightly packed picture (luma then chroma).
 func (c *Claim) Pixels() []byte { return c.pixels }
 
-// Stride is the row stride, in bytes. It is always width*4.
+// UV is the mapped NV12 chroma plane (the second half of Pixels(), height/2
+// rows of width interleaved CbCr bytes), or nil for an RGBA claim.
+func (c *Claim) UV() []byte { return c.uv }
+
+// Stride is the row stride, in bytes: width*4 for RGBA, width for NV12.
 func (c *Claim) Stride() int { return c.rowStride }
+
+// Format reports the picture format the claim was acquired for.
+func (c *Claim) Format() uint32 { return c.format }
 
 // Commit publishes the filled slot as a CPU RGBA picture.
 func (c *Claim) Commit() {
-	c.commit(FormatRGBA, 0, 0)
+	if c == nil || c.format != FormatRGBA {
+		return
+	}
+	c.commit(FormatRGBA, 0, 0, 0)
+}
+
+// CommitNV12 publishes the filled slot as a tightly packed NV12 picture with
+// the colour metadata in color (NV12ColorBT709Studio; other values are
+// rejected by readers).
+func (c *Claim) CommitNV12(color uint32) {
+	if c == nil || c.format != FormatNV12 {
+		return
+	}
+	c.commit(FormatNV12, 0, 0, color)
 }
 
 // CommitGPU publishes a DXGI shared texture for this slot (reserved for a
 // future GPU zero-copy picture).
 func (c *Claim) CommitGPU(sharedHandle uintptr, adapterLUID uint64) {
-	c.commit(FormatDXGIBGRA, uint64(sharedHandle), adapterLUID)
+	c.commit(FormatDXGIBGRA, uint64(sharedHandle), adapterLUID, 0)
 }
 
-func (c *Claim) commit(format uint32, sharedHandle uint64, adapterLUID uint64) {
+func (c *Claim) commit(format uint32, sharedHandle uint64, adapterLUID uint64, flags uint32) {
 	if c == nil || c.done {
 		return
 	}
@@ -635,6 +812,7 @@ func (c *Claim) commit(format uint32, sharedHandle uint64, adapterLUID uint64) {
 	p.seq++
 	slot.Seq++
 	slot.FrameSeq = p.seq
+	slot.Flags = flags
 	slot.Width = uint32(c.width)
 	slot.Height = uint32(c.height)
 	slot.Stride = uint32(c.rowStride)
@@ -856,8 +1034,17 @@ func (p *Publisher) Close() {
 type Picture struct {
 	Width, Height int
 	Stride        int
-	Pixels        []byte
-	Seq           uint64
+	// Pixels holds the RGBA bytes (stride*height) for FormatRGBA, or the NV12
+	// luma plane (width*height bytes) for FormatNV12.
+	Pixels []byte
+	// Format is FormatRGBA or FormatNV12.
+	Format uint32
+	// UV is the NV12 chroma plane (width*height/2 bytes, interleaved CbCr,
+	// row stride width); nil for RGBA.
+	UV []byte
+	// Color is the NV12 colour metadata (NV12ColorBT709Studio); 0 for RGBA.
+	Color uint32
+	Seq   uint64
 }
 
 // AudioChunk is one PCM record read from the ring.
@@ -887,9 +1074,12 @@ type Consumer struct {
 
 	// Virtual camera reference state: the flags last passed to
 	// AttachVirtualCamera and whether this consumer currently counts as an
-	// attached camera instance.
+	// attached camera instance. vcamRequest is the request word last stamped
+	// by SetVirtualCameraRequest (0 when none), re-stamped by
+	// VirtualCameraHeartbeat like the attach word.
 	vcamFlags    uint32
 	vcamAttached bool
+	vcamRequest  uint64
 	name         string
 }
 
@@ -1005,6 +1195,20 @@ func (c *Consumer) AttachVirtualCamera(flags uint32) {
 	}
 }
 
+// SetVirtualCameraRequest stamps the virtual camera request word
+// (Reserved1[3]) the way the DirectShow filter does once it knows the
+// negotiated output: the producer then builds the picture at that size and
+// format while the camera is attached. The word is remembered and re-stamped
+// by VirtualCameraHeartbeat if another instance replaced it, and cleared by
+// DetachVirtualCamera with the attach word. The C filter mirrors this.
+func (c *Consumer) SetVirtualCameraRequest(width, height, format int) {
+	if c == nil || c.hdr == nil {
+		return
+	}
+	c.vcamRequest = EncodeVCamRequest(width, height, format)
+	atomic.StoreUint64(&c.hdr.Reserved1[VCamRequestWord], c.vcamRequest)
+}
+
 // VirtualCameraHeartbeat stamps the virtual camera's liveness; the producer
 // publishes while it stays fresh. When another camera process or a detach
 // replaced the PID/flags word, it stamps this instance's attach word (with the
@@ -1018,6 +1222,9 @@ func (c *Consumer) VirtualCameraHeartbeat() {
 	want := uint64(c.vcamFlags)<<32 | uint64(c.pid)
 	if atomic.LoadUint64(&c.hdr.Reserved1[1]) != want {
 		atomic.StoreUint64(&c.hdr.Reserved1[1], want)
+	}
+	if c.vcamRequest != 0 && atomic.LoadUint64(&c.hdr.Reserved1[VCamRequestWord]) != c.vcamRequest {
+		atomic.StoreUint64(&c.hdr.Reserved1[VCamRequestWord], c.vcamRequest)
 	}
 }
 
@@ -1051,6 +1258,7 @@ func (c *Consumer) DetachVirtualCamera() {
 			return
 		}
 		if atomic.CompareAndSwapUint64(&c.hdr.Reserved1[1], old, 0) {
+			atomic.StoreUint64(&c.hdr.Reserved1[VCamRequestWord], 0)
 			return
 		}
 	}
@@ -1074,9 +1282,11 @@ func (c *Consumer) Close() {
 	}
 }
 
-// Latest copies the newest published RGBA picture out of its slot. It reports
-// false before the first picture, when the picture was retracted, or when the
-// newest slot carries a format other than CPU RGBA.
+// Latest copies the newest published CPU picture out of its slot: RGBA
+// (FormatRGBA) or tightly packed NV12 (FormatNV12). It reports false before
+// the first picture, when the picture was retracted, when the newest slot
+// carries another format, or when an NV12 slot's size, stride, colour or
+// payload bounds are invalid.
 func (c *Consumer) Latest() (Picture, bool) {
 	if c == nil || c.hdr == nil {
 		return Picture{}, false
@@ -1107,21 +1317,45 @@ func (c *Consumer) Latest() (Picture, bool) {
 	}
 	defer atomic.StoreUint32(&slot.Claim, claimFree)
 	width, height, stride, format := int(slot.Width), int(slot.Height), int(slot.Stride), slot.Format
-	if format != FormatRGBA || width <= 0 || height <= 0 || stride < width*4 {
+	if width <= 0 || height <= 0 {
 		return Picture{}, false
 	}
-	need := stride * height
-	if uint64(need) > c.stride {
+	base := unsafe.Add(c.slots, uintptr(i)*uintptr(c.stride))
+	var pic Picture
+	switch format {
+	case FormatRGBA:
+		if stride < width*4 {
+			return Picture{}, false
+		}
+		need := stride * height
+		if uint64(need) > c.stride {
+			return Picture{}, false
+		}
+		out := make([]byte, need)
+		copy(out, unsafe.Slice((*byte)(base), need))
+		pic = Picture{Width: width, Height: height, Stride: stride, Pixels: out, Format: FormatRGBA}
+	case FormatNV12:
+		flags := atomic.LoadUint32(&slot.Flags)
+		if width < 2 || height < 2 || width%2 != 0 || height%2 != 0 || stride != width ||
+			flags != NV12ColorBT709Studio || uint64(width)*uint64(height)*3/2 > c.stride {
+			return Picture{}, false
+		}
+		luma := width * height
+		y := make([]byte, luma)
+		uv := make([]byte, luma/2)
+		buf := unsafe.Slice((*byte)(base), luma+luma/2)
+		copy(y, buf[:luma])
+		copy(uv, buf[luma:])
+		pic = Picture{Width: width, Height: height, Stride: width, Pixels: y, UV: uv, Format: FormatNV12, Color: flags}
+	default:
 		return Picture{}, false
 	}
-	src := unsafe.Slice((*byte)(unsafe.Add(c.slots, uintptr(i)*uintptr(c.stride))), need)
-	out := make([]byte, need)
-	copy(out, src)
+	pic.Seq = seq
 	c.lastSeq = seq
 	atomic.AddUint64(&c.hdr.ConsumerAdopted, 1)
 	atomic.StoreUint32(&c.hdr.ConsumerWidth, uint32(width))
 	atomic.StoreUint32(&c.hdr.ConsumerHeight, uint32(height))
-	return Picture{Width: width, Height: height, Stride: stride, Pixels: out, Seq: seq}, true
+	return pic, true
 }
 
 // ReadAudio returns the PCM records committed since the previous call. When

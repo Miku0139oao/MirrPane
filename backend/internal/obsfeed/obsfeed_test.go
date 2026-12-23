@@ -88,6 +88,7 @@ func TestLayoutOffsets(t *testing.T) {
 		{"ConsumerWidth", unsafe.Offsetof(h.ConsumerWidth), 0x0B8},
 		{"ConsumerHeight", unsafe.Offsetof(h.ConsumerHeight), 0x0BC},
 		{"Reserved1", unsafe.Offsetof(h.Reserved1), 0x0C0},
+		{"Reserved1[3]", unsafe.Offsetof(h.Reserved1) + 24, 0x0D8},
 		{"Slots", unsafe.Offsetof(h.Slots), 0x100},
 	}
 	for _, c := range checks {
@@ -109,6 +110,7 @@ func TestLayoutOffsets(t *testing.T) {
 	}{
 		{"Seq", unsafe.Offsetof(s.Seq), 0x00},
 		{"Claim", unsafe.Offsetof(s.Claim), 0x08},
+		{"Flags", unsafe.Offsetof(s.Flags), 0x0C},
 		{"FrameSeq", unsafe.Offsetof(s.FrameSeq), 0x10},
 		{"Width", unsafe.Offsetof(s.Width), 0x18},
 		{"Height", unsafe.Offsetof(s.Height), 0x1C},
@@ -831,5 +833,244 @@ func TestPublishGPUAndFormats(t *testing.T) {
 	}
 	if _, ok := c.Latest(); ok {
 		t.Fatal("Go consumer returned a GPU slot as a CPU picture")
+	}
+}
+
+// An NV12 claim publishes a tightly packed picture (BT.709 studio colour in
+// the slot flags); the consumer returns the luma and chroma planes and the
+// header and slot metadata describe it.
+func TestAcquireNV12CommitAndLatest(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	c := openTestConsumer(t, p, clock)
+	const w, h = 8, 6
+	claim, err := p.AcquireNV12(w, h)
+	if err != nil {
+		t.Fatalf("AcquireNV12: %v", err)
+	}
+	if claim.Format() != FormatNV12 || claim.Stride() != w {
+		t.Fatalf("claim format=%d stride=%d, want NV12 stride %d", claim.Format(), claim.Stride(), w)
+	}
+	luma := w * h
+	if len(claim.Pixels()) != luma+luma/2 || len(claim.UV()) != luma/2 {
+		t.Fatalf("claim buffers: pixels %d, uv %d", len(claim.Pixels()), len(claim.UV()))
+	}
+	// Commit()/CommitGPU() must not publish an NV12 claim as another format.
+	claim.Commit()
+	if p.hdr.Publish != 0 {
+		t.Fatal("Commit() published an NV12 claim")
+	}
+	for i := range claim.Pixels() {
+		claim.Pixels()[i] = byte(i*3 + 1)
+	}
+	for i := range claim.UV() {
+		claim.UV()[i] = byte(i*5 + 7)
+	}
+	y := append([]byte(nil), claim.Pixels()[:luma]...)
+	uv := append([]byte(nil), claim.UV()...)
+	claim.CommitNV12(NV12ColorBT709Studio)
+
+	slot := p.hdr.Slots[claim.Index()]
+	if slot.Format != FormatNV12 || slot.Flags != NV12ColorBT709Studio || slot.Stride != w ||
+		slot.Width != w || slot.Height != h {
+		t.Fatalf("NV12 slot: format %d flags %d stride %d %dx%d", slot.Format, slot.Flags, slot.Stride, slot.Width, slot.Height)
+	}
+	if p.hdr.PixelFormat != FormatNV12 || p.hdr.Stride != w || p.hdr.Width != w || p.hdr.Height != h {
+		t.Fatalf("NV12 header: format %d stride %d %dx%d", p.hdr.PixelFormat, p.hdr.Stride, p.hdr.Width, p.hdr.Height)
+	}
+	if got := c.hdr.Slots[claim.Index()].SharedHandle; got != 0 {
+		t.Fatalf("NV12 slot shared handle = %#x, want 0", got)
+	}
+
+	pic, ok := c.Latest()
+	if !ok {
+		t.Fatal("Latest returned no NV12 picture")
+	}
+	if pic.Format != FormatNV12 || pic.Color != NV12ColorBT709Studio || pic.Width != w || pic.Height != h || pic.Stride != w {
+		t.Fatalf("NV12 picture: format %d color %d %dx%d stride %d", pic.Format, pic.Color, pic.Width, pic.Height, pic.Stride)
+	}
+	if !bytes.Equal(pic.Pixels, y) || !bytes.Equal(pic.UV, uv) {
+		t.Fatal("NV12 planes differ from what was committed")
+	}
+	if pic.Seq != 1 {
+		t.Fatalf("NV12 seq = %d, want 1", pic.Seq)
+	}
+	// The consumer's copy is detached from the shared slot.
+	claim2, err := p.AcquireNV12(w, h)
+	if err != nil {
+		t.Fatalf("second AcquireNV12: %v", err)
+	}
+	for i := range claim2.Pixels() {
+		claim2.Pixels()[i] = 0xEE
+	}
+	claim2.CommitNV12(NV12ColorBT709Studio)
+	if !bytes.Equal(pic.Pixels, y) || !bytes.Equal(pic.UV, uv) {
+		t.Fatal("consumer's NV12 picture changed with the next publish")
+	}
+
+	// Odd dimensions and oversized pictures are refused before a slot is taken.
+	for _, dim := range [][2]int{{0, 4}, {4, 0}, {3, 4}, {4, 3}} {
+		if cl, err := p.AcquireNV12(dim[0], dim[1]); err == nil {
+			cl.Cancel()
+			t.Fatalf("AcquireNV12(%d,%d) succeeded, want error", dim[0], dim[1])
+		}
+	}
+	if cl, err := p.AcquireNV12(4096, 2304); err != nil {
+		t.Fatalf("AcquireNV12(4096,2304): %v", err)
+	} else {
+		cl.Cancel()
+	}
+}
+
+// Latest refuses an NV12 slot whose metadata is inconsistent instead of
+// reading past the slot or handing out garbage: wrong stride, odd size, wrong
+// colour flags, or a payload larger than the slot.
+func TestNV12LatestRejectsInvalidSlots(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	c := openTestConsumer(t, p, clock)
+	claim, err := p.AcquireNV12(8, 6)
+	if err != nil {
+		t.Fatalf("AcquireNV12: %v", err)
+	}
+	claim.CommitNV12(NV12ColorBT709Studio)
+	slot := &p.hdr.Slots[claim.Index()]
+	if _, ok := c.Latest(); !ok {
+		t.Fatal("valid NV12 picture rejected")
+	}
+	cases := []struct {
+		name  string
+		patch func(s *slotEntry)
+	}{
+		{"stride", func(s *slotEntry) { s.Stride = 16 }},
+		{"odd width", func(s *slotEntry) { s.Width = 7 }},
+		{"odd height", func(s *slotEntry) { s.Height = 5 }},
+		{"tiny", func(s *slotEntry) { s.Width = 0 }},
+		{"colour", func(s *slotEntry) { s.Flags = 0 }},
+		{"colour unknown", func(s *slotEntry) { s.Flags = 2 }},
+		{"too large", func(s *slotEntry) { s.Width = 8192; s.Height = 4096; s.Stride = 8192 }},
+	}
+	for _, tc := range cases {
+		saved := *slot
+		tc.patch(slot)
+		if _, ok := c.Latest(); ok {
+			t.Errorf("%s: Latest accepted an invalid NV12 slot", tc.name)
+		}
+		if atomic.LoadUint32(&slot.Claim) != claimFree {
+			t.Errorf("%s: rejected NV12 slot left claimed", tc.name)
+		}
+		*slot = saved
+	}
+	if _, ok := c.Latest(); !ok {
+		t.Fatal("valid NV12 picture rejected after restoring the slot")
+	}
+}
+
+// The virtual camera request word (Reserved1[3]) decodes only complete,
+// in-range requests; anything else leaves the producer on the RGBA path.
+func TestVCamRequestWord(t *testing.T) {
+	p, _ := newTestPublisher(t)
+	if _, ok := p.VCamRequest(); ok {
+		t.Fatal("zero request word reported as a request")
+	}
+	word := EncodeVCamRequest(1920, 1080, VCamFormatNV12)
+	if want := uint64(1920) | uint64(1080)<<16 | uint64(1)<<40; word != want {
+		t.Fatalf("EncodeVCamRequest(1920,1080,NV12) = %#x, want %#x", word, want)
+	}
+	if want := uint64(64) | uint64(36)<<16 | uint64(VCamFormatRGB24)<<32 | uint64(1)<<40; EncodeVCamRequest(64, 36, VCamFormatRGB24) != want {
+		t.Fatalf("EncodeVCamRequest(64,36,RGB24) = %#x, want %#x", EncodeVCamRequest(64, 36, VCamFormatRGB24), want)
+	}
+	for _, f := range []int{VCamFormatNV12, VCamFormatYUY2, VCamFormatRGB24} {
+		atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, f))
+		req, ok := p.VCamRequest()
+		if !ok || req.Width != 1280 || req.Height != 720 || req.Format != f {
+			t.Fatalf("VCamRequest format %d = %+v ok=%v", f, req, ok)
+		}
+	}
+	bad := []struct {
+		name string
+		word uint64
+	}{
+		{"version 0", uint64(64) | uint64(36)<<16 | uint64(VCamFormatNV12)<<32},
+		{"version 2", uint64(64) | uint64(36)<<16 | uint64(2)<<40},
+		{"odd width", EncodeVCamRequest(63, 36, VCamFormatNV12)},
+		{"odd height", EncodeVCamRequest(64, 35, VCamFormatNV12)},
+		{"zero", EncodeVCamRequest(0, 36, VCamFormatNV12)},
+		{"too wide", EncodeVCamRequest(4098, 36, VCamFormatNV12)},
+		{"too tall", EncodeVCamRequest(64, 2306, VCamFormatNV12)},
+		{"format 3", EncodeVCamRequest(64, 36, 3)},
+		{"format 15", EncodeVCamRequest(64, 36, 15)},
+	}
+	for _, tc := range bad {
+		atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], tc.word)
+		if req, ok := p.VCamRequest(); ok {
+			t.Errorf("%s: VCamRequest accepted %+v (word %#x)", tc.name, req, tc.word)
+		}
+	}
+	// A valid request is ignored by VCamActive: the camera must also hold the
+	// attach word and a fresh heartbeat.
+	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(1280, 720, VCamFormatNV12))
+	if p.VCamActive() {
+		t.Fatal("request word alone made the camera active")
+	}
+}
+
+// The reference consumer stamps and re-stamps the request word like the C
+// filter: set once, restored by a heartbeat after another instance replaced
+// it, and cleared when the last instance detaches.
+func TestVCamRequestStampRestoreClear(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	a := openTestConsumer(t, p, clock)
+	b := openTestConsumer(t, p, clock)
+	a.Detach()
+	b.Detach()
+	a.AttachVirtualCamera(VCamFlagAttached)
+	a.SetVirtualCameraRequest(1920, 1080, VCamFormatNV12)
+	req, ok := p.VCamRequest()
+	if !ok || req.Width != 1920 || req.Height != 1080 || req.Format != VCamFormatNV12 {
+		t.Fatalf("VCamRequest = %+v ok=%v", req, ok)
+	}
+	// Another instance replaces the word; this instance's heartbeat restores it.
+	atomic.StoreUint64(&p.hdr.Reserved1[VCamRequestWord], EncodeVCamRequest(640, 480, VCamFormatYUY2))
+	a.VirtualCameraHeartbeat()
+	if req, ok := p.VCamRequest(); !ok || req.Width != 1920 || req.Format != VCamFormatNV12 {
+		t.Fatalf("heartbeat did not restore the request: %+v ok=%v", req, ok)
+	}
+	// A second instance shares the process: the first detaching leaves both
+	// the attach word and the request in place.
+	b.AttachVirtualCamera(VCamFlagAttached)
+	a.DetachVirtualCamera()
+	if atomic.LoadUint64(&p.hdr.Reserved1[VCamRequestWord]) == 0 {
+		t.Fatal("one instance's detach cleared the request while another is attached")
+	}
+	b.DetachVirtualCamera()
+	if got := atomic.LoadUint64(&p.hdr.Reserved1[VCamRequestWord]); got != 0 {
+		t.Fatalf("last detach left request word %#x", got)
+	}
+	if _, ok := p.VCamRequest(); ok {
+		t.Fatal("request still reported after detach")
+	}
+}
+
+// FitRect mirrors vircam_fit_rect in virtual-camera/src/vircam_format.cpp; the// vectors are the ones virtual-camera/test/test_vircam.cpp checks.
+func TestFitRect(t *testing.T) {
+	cases := []struct {
+		sw, sh, dw, dh int
+		want           Rect
+	}{
+		{1920, 1080, 1920, 1080, Rect{0, 0, 1920, 1080}},
+		{1920, 1080, 1280, 720, Rect{0, 0, 1280, 720}},
+		{1080, 2400, 1920, 1080, Rect{716, 0, 486, 1080}},
+		{640, 480, 1280, 720, Rect{160, 0, 960, 720}},
+		{1920, 1080, 640, 480, Rect{0, 60, 640, 360}},
+		{4, 4, 64, 36, Rect{14, 0, 36, 36}},
+		{4, 2, 8, 8, Rect{0, 2, 8, 4}},
+		{320, 240, 1920, 1080, Rect{240, 0, 1440, 1080}},
+		{0, 240, 64, 36, Rect{0, 0, 64, 36}},
+		{320, 240, 0, 36, Rect{0, 0, 0, 36}},
+	}
+	for _, c := range cases {
+		got := FitRect(c.sw, c.sh, c.dw, c.dh)
+		if got != c.want {
+			t.Errorf("FitRect(%d,%d -> %d,%d) = %+v, want %+v", c.sw, c.sh, c.dw, c.dh, got, c.want)
+		}
 	}
 }

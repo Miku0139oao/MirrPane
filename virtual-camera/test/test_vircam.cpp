@@ -489,6 +489,108 @@ static void TestFormatMath()
 	CHECK_EQ_INT(yuy2out[1], 42);
 	CHECK_EQ_INT(yuy2out[sizeof(yuy2out) - 2], 172);
 	CHECK_EQ_INT(yuy2out[sizeof(yuy2out) - 1], 26);
+
+	/* NV12 source (the producer's pre-scaled, letterboxed picture): BT.709
+	   studio red, Y 63 and U/V 102/240. NV12 output is an exact copy. */
+	{
+		uint8_t src[4 * 4 * 3 / 2];
+		for (int i = 0; i < 16; i++)
+			src[i] = 63;
+		for (int i = 16; i < 24; i += 2) {
+			src[i] = 102;
+			src[i + 1] = 240;
+		}
+		uint8_t outNv[4 * 4 * 3 / 2];
+		memset(outNv, 0xAA, sizeof(outNv));
+		vircam_render_nv12(src, 4, 4, outNv, VIRCAM_NV12);
+		CHECK(memcmp(src, outNv, sizeof(src)) == 0);
+
+		/* YUY2: Y0 U Y1 V; both rows of a chroma pair share the same U/V. */
+		uint8_t yuy[4 * 4 * 2];
+		memset(yuy, 0xAA, sizeof(yuy));
+		vircam_render_nv12(src, 4, 4, yuy, VIRCAM_YUY2);
+		for (int i = 0; i < 8; i++) {
+			CHECK_EQ_INT(yuy[i * 4 + 0], 63);
+			CHECK_EQ_INT(yuy[i * 4 + 1], 102);
+			CHECK_EQ_INT(yuy[i * 4 + 2], 63);
+			CHECK_EQ_INT(yuy[i * 4 + 3], 240);
+		}
+
+		/* RGB24: bottom-up B,G,R; red converts back to (255, 0, 0). */
+		uint8_t rgb24[4 * 4 * 3];
+		memset(rgb24, 0xAA, sizeof(rgb24));
+		vircam_render_nv12(src, 4, 4, rgb24, VIRCAM_RGB24);
+		for (int i = 0; i < 16; i++) {
+			CHECK_EQ_INT(rgb24[i * 3 + 0], 0);
+			CHECK_EQ_INT(rgb24[i * 3 + 1], 0);
+			CHECK_EQ_INT(rgb24[i * 3 + 2], 255);
+		}
+
+		/* Top row white (Y 235), bottom row black (Y 16): the top row is the
+		   last row in RGB24 memory. */
+		uint8_t wb[4 * 2 * 3 / 2];
+		for (int i = 0; i < 4; i++) {
+			wb[i] = 235;
+			wb[4 + i] = 16;
+		}
+		for (int i = 8; i < 12; i++)
+			wb[i] = 128;
+		uint8_t wbRgb[4 * 2 * 3];
+		vircam_render_nv12(wb, 4, 2, wbRgb, VIRCAM_RGB24);
+		for (int i = 0; i < 12; i++) {
+			CHECK_EQ_INT(wbRgb[i], 0);         /* memory row 0 = bottom (black) */
+			CHECK_EQ_INT(wbRgb[12 + i], 255);  /* memory row 1 = top (white) */
+		}
+
+		/* The BT.709 inverse used by vircam_nv12_to_rgba and the RGB24 path:
+		   the forward test colours round-trip. */
+		struct {
+			int y, u, v;
+			int r, g, b;
+		} cols[] = {
+			{63, 102, 240, 255, 0, 0},    /* red */
+			{172, 42, 26, 0, 255, 0},     /* green */
+			{32, 240, 118, 0, 0, 255},    /* blue */
+			{235, 128, 128, 255, 255, 255}, /* white */
+			{219, 16, 138, 255, 255, 0},  /* yellow */
+			{188, 154, 16, 0, 255, 255},  /* cyan */
+		};
+		for (size_t ci = 0; ci < sizeof(cols) / sizeof(cols[0]); ci++) {
+			for (int i = 0; i < 16; i++)
+				src[i] = (uint8_t)cols[ci].y;
+			for (int i = 16; i < 24; i += 2) {
+				src[i] = (uint8_t)cols[ci].u;
+				src[i + 1] = (uint8_t)cols[ci].v;
+			}
+			uint8_t rgba[4 * 4 * 4];
+			memset(rgba, 0xAA, sizeof(rgba));
+			vircam_nv12_to_rgba(src, 4, 4, rgba);
+			for (int i = 0; i < 16; i++) {
+				CHECK_EQ_INT(rgba[i * 4 + 0], cols[ci].r);
+				CHECK_EQ_INT(rgba[i * 4 + 1], cols[ci].g);
+				CHECK_EQ_INT(rgba[i * 4 + 2], cols[ci].b);
+				CHECK_EQ_INT(rgba[i * 4 + 3], 255);
+			}
+			uint8_t back[4 * 4 * 3];
+			vircam_render_nv12(src, 4, 4, back, VIRCAM_RGB24);
+			for (int i = 0; i < 16; i++) {
+				CHECK_EQ_INT(back[i * 3 + 0], cols[ci].b);
+				CHECK_EQ_INT(back[i * 3 + 1], cols[ci].g);
+				CHECK_EQ_INT(back[i * 3 + 2], cols[ci].r);
+			}
+		}
+
+		/* Odd dimensions and null pointers are ignored. */
+		uint8_t junk[64];
+		memset(junk, 0x5A, sizeof(junk));
+		vircam_render_nv12(src, 3, 4, junk, VIRCAM_NV12);
+		vircam_render_nv12(src, 4, 4, junk, VIRCAM_NV12); /* 24 bytes */
+		bool untouched = true;
+		for (int i = 24; i < 64; i++)
+			untouched = untouched && junk[i] == 0x5A;
+		CHECK(untouched);
+		vircam_nv12_to_rgba(nullptr, 4, 4, junk);
+	}
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1447,9 +1549,44 @@ public:
 		slot->height = (uint32_t)height;
 		slot->stride = (uint32_t)stride;
 		slot->format = MIRRPANE_FORMAT_RGBA;
+		slot->flags = 0;
 		slot->shared_handle = 0;
 		m_seq = slot->seq;
 		InterlockedExchange64((volatile LONG64*)&h->publish, (LONG64)(m_seq << 2));
+	}
+
+	/* Publishes a tightly packed NV12 picture (width*height luma then
+	   width*height/2 interleaved chroma) the way the receiver's producer does
+	   for a virtual camera request. */
+	void PublishNV12(const uint8_t *nv12, int width, int height)
+	{
+		struct mirrpane_header* h = Header();
+		uint8_t* pixels = m_view + MIRRPANE_SLOT_DATA_OFFSET;
+		memcpy(pixels, nv12, (size_t)width * height * 3 / 2);
+		struct mirrpane_slot* slot = &h->slots[0];
+		slot->seq++;
+		slot->frame_seq = slot->seq;
+		slot->width = (uint32_t)width;
+		slot->height = (uint32_t)height;
+		slot->stride = (uint32_t)width;
+		slot->format = MIRRPANE_FORMAT_NV12;
+		slot->flags = MIRRPANE_NV12_COLOR_BT709_STUDIO;
+		slot->shared_handle = 0;
+		m_seq = slot->seq;
+		InterlockedExchange64((volatile LONG64*)&h->publish, (LONG64)(m_seq << 2));
+	}
+
+	void PublishNv12Solid(uint8_t y, uint8_t u, uint8_t v, int width, int height)
+	{
+		std::vector<uint8_t> buf((size_t)width * height * 3 / 2);
+		int luma = width * height;
+		for (int i = 0; i < luma; i++)
+			buf[i] = y;
+		for (int i = 0; i < luma / 2; i += 2) {
+			buf[luma + i] = u;
+			buf[luma + i + 1] = v;
+		}
+		PublishNV12(buf.data(), width, height);
 	}
 
 	void ClearPublish()
@@ -1794,6 +1931,10 @@ static void TestComFilter(FakeSection& section)
 	CHECK_EQ_INT(hdr->consumer_flags, 0);
 	uint64_t hb1 = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[2], 0, 0);
 	CHECK(hb1 != 0);
+	/* The filter stamped its negotiated output into the request word
+	   (Reserved1[3]): 64x36 NV12. */
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0),
+	             (LONG64)mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_NV12));
 
 	/* Run: paced frames with advancing timestamps. */
 	const REFERENCE_TIME runStart = 10000000; /* 1 second */
@@ -1902,6 +2043,7 @@ static void TestComFilter(FakeSection& section)
 	Sleep(100);
 	CHECK_EQ_INT(fake->SampleCount(), stoppedAt);
 	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
 	/* Detach leaves a word another instance wrote in the meantime alone. */
 	struct mirrpane_reader probe;
 	memset(&probe, 0, sizeof(probe));
@@ -1934,6 +2076,8 @@ static void TestComFilter(FakeSection& section)
 	}
 	vcamWord = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
 	CHECK_EQ_INT((uint32_t)(vcamWord >> 32) & MIRRPANE_VCAM_ATTACHED, MIRRPANE_VCAM_ATTACHED);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0),
+	             (LONG64)mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_NV12));
 
 	/* Disconnect stops the stream and releases the connection. */
 	CHECK_HR(pin->Disconnect());
@@ -1981,6 +2125,232 @@ static bool NewVircamFilter(IBaseFilter** filter, IPin** pin, IAMStreamConfig** 
 		return false;
 	}
 	return true;
+}
+
+/* The NV12 path end to end: the filter requests its negotiated output in
+   Reserved1[3] and, when the producer publishes an NV12 picture of exactly
+   that size, copies it (NV12), interleaves it (YUY2) or converts it back to
+   RGB (RGB24) with no scaling. An NV12 picture of another size still renders
+   through the RGBA scaler. */
+static void TestNv12FastPath(FakeSection& section)
+{
+	struct mirrpane_header* hdr = section.Header();
+	const int w = 64, h = 36;
+
+	/* 1) NV12 64x36: the delivered sample is byte-identical to the slot. */
+	{
+		IBaseFilter* filter = nullptr;
+		IPin* pin = nullptr;
+		IAMStreamConfig* cfg = nullptr;
+		if (!NewVircamFilter(&filter, &pin, &cfg)) {
+			CHECK(false);
+			return;
+		}
+		AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_NV12);
+		CHECK_HR(cfg->SetFormat(&fmt));
+		FreeAmMediaTypeFields(&fmt);
+		FakeInputPin* fake = new FakeInputPin();
+		CHECK_HR(pin->Connect(fake, nullptr));
+		CHECK_HR(filter->Run(10000000));
+		CHECK(WaitUntil(
+			[&] {
+				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12);
+			},
+			2000));
+		std::vector<uint8_t> nv((size_t)w * h * 3 / 2);
+		for (int i = 0; i < w * h; i++)
+			nv[i] = (uint8_t)(16 + (i * 7) % 220);
+		for (int i = 0; i < w * h / 2; i++)
+			nv[w * h + i] = (uint8_t)((i & 1) ? 240 : 16);
+		section.PublishNV12(nv.data(), w, h);
+		const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+		bool saw = WaitUntil(
+			[&] {
+				size_t n = fake->SampleCount();
+				for (size_t i = n > 6 ? n - 6 : 0; i < n; i++) {
+					FakeInputPin::Sample s = fake->SampleAt(i);
+					if ((int)s.length == frameBytes && !s.preroll && s.data == nv)
+						return true;
+				}
+				return false;
+			},
+			2000);
+		CHECK(saw);
+		CHECK_HR(filter->Stop());
+		CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+		CHECK_HR(pin->Disconnect());
+		cfg->Release();
+		pin->Release();
+		filter->Release();
+		fake->Release();
+		CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	}
+
+	/* 2) YUY2 64x36: the filter requests YUY2 and interleaves the NV12 luma
+	   and chroma itself. */
+	{
+		IBaseFilter* filter = nullptr;
+		IPin* pin = nullptr;
+		IAMStreamConfig* cfg = nullptr;
+		if (!NewVircamFilter(&filter, &pin, &cfg)) {
+			CHECK(false);
+			return;
+		}
+		AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_YUY2);
+		CHECK_HR(cfg->SetFormat(&fmt));
+		FreeAmMediaTypeFields(&fmt);
+		FakeInputPin* fake = new FakeInputPin();
+		CHECK_HR(pin->Connect(fake, nullptr));
+		CHECK_HR(filter->Run(10000000));
+		CHECK(WaitUntil(
+			[&] {
+				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_YUY2);
+			},
+			2000));
+		std::vector<uint8_t> nv((size_t)w * h * 3 / 2);
+		for (int i = 0; i < w * h; i++)
+			nv[i] = (uint8_t)(16 + (i * 5) % 220);
+		for (int i = 0; i < w * h / 2; i++)
+			nv[w * h + i] = (uint8_t)(16 + (i * 3) % 220);
+		std::vector<uint8_t> want((size_t)w * h * 2);
+		for (int y = 0; y < h; y++) {
+			const uint8_t* yrow = &nv[y * w];
+			const uint8_t* uvrow = &nv[w * h + (y / 2) * w];
+			for (int x = 0; x < w; x += 2) {
+				uint8_t* o = &want[(y * w + x) * 2];
+				o[0] = yrow[x];
+				o[1] = uvrow[x];
+				o[2] = yrow[x + 1];
+				o[3] = uvrow[x + 1];
+			}
+		}
+		section.PublishNV12(nv.data(), w, h);
+		bool saw = WaitUntil(
+			[&] {
+				size_t n = fake->SampleCount();
+				for (size_t i = n > 6 ? n - 6 : 0; i < n; i++) {
+					FakeInputPin::Sample s = fake->SampleAt(i);
+					if (!s.preroll && s.data == want)
+						return true;
+				}
+				return false;
+			},
+			2000);
+		CHECK(saw);
+		CHECK_HR(filter->Stop());
+		CHECK_HR(pin->Disconnect());
+		cfg->Release();
+		pin->Release();
+		filter->Release();
+		fake->Release();
+		CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	}
+
+	/* 3) RGB24 68x36: solid red NV12 comes back as bottom-up B,G,R. */
+	{
+		const int rw = 68;
+		IBaseFilter* filter = nullptr;
+		IPin* pin = nullptr;
+		IAMStreamConfig* cfg = nullptr;
+		if (!NewVircamFilter(&filter, &pin, &cfg)) {
+			CHECK(false);
+			return;
+		}
+		AM_MEDIA_TYPE fmt = MakeFormat(rw, h, 333333, MEDIASUBTYPE_RGB24);
+		CHECK_HR(cfg->SetFormat(&fmt));
+		FreeAmMediaTypeFields(&fmt);
+		FakeInputPin* fake = new FakeInputPin();
+		CHECK_HR(pin->Connect(fake, nullptr));
+		CHECK_HR(filter->Run(10000000));
+		CHECK(WaitUntil(
+			[&] {
+				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+				       (LONG64)mirrpane_vcam_request_word(rw, h, MIRRPANE_VCAM_FORMAT_RGB24);
+			},
+			2000));
+		section.PublishNv12Solid(63, 102, 240, rw, h); /* BT.709 studio red */
+		const int frameBytes = vircam_frame_bytes(rw, h, VIRCAM_RGB24);
+		bool saw = WaitUntil(
+			[&] {
+				size_t n = fake->SampleCount();
+				for (size_t i = n > 6 ? n - 6 : 0; i < n; i++) {
+					FakeInputPin::Sample s = fake->SampleAt(i);
+					if (s.preroll || (int)s.length != frameBytes)
+						continue;
+					bool red = true;
+					for (int px = 0; px < rw * h; px++)
+						red = red && s.data[px * 3 + 0] == 0 && s.data[px * 3 + 1] == 0 && s.data[px * 3 + 2] == 255;
+					if (red)
+						return true;
+				}
+				return false;
+			},
+			2000);
+		CHECK(saw);
+		CHECK_HR(filter->Stop());
+		CHECK_HR(pin->Disconnect());
+		cfg->Release();
+		pin->Release();
+		filter->Release();
+		fake->Release();
+		CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	}
+
+	/* 4) An NV12 picture of another size than the negotiated output (another
+	   camera instance's request won) still renders: 4x4 red into 64x36 fits
+	   36x36 at x=14 with black bars. */
+	{
+		IBaseFilter* filter = nullptr;
+		IPin* pin = nullptr;
+		IAMStreamConfig* cfg = nullptr;
+		if (!NewVircamFilter(&filter, &pin, &cfg)) {
+			CHECK(false);
+			return;
+		}
+		AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_NV12);
+		CHECK_HR(cfg->SetFormat(&fmt));
+		FreeAmMediaTypeFields(&fmt);
+		FakeInputPin* fake = new FakeInputPin();
+		CHECK_HR(pin->Connect(fake, nullptr));
+		CHECK_HR(filter->Run(10000000));
+		CHECK(WaitUntil(
+			[&] {
+				return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+				       (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12);
+			},
+			2000));
+		section.PublishNv12Solid(63, 102, 240, 4, 4);
+		const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+		bool saw = WaitUntil(
+			[&] {
+				size_t n = fake->SampleCount();
+				for (size_t i = n > 6 ? n - 6 : 0; i < n; i++) {
+					FakeInputPin::Sample s = fake->SampleAt(i);
+					if (s.preroll || (int)s.length != frameBytes)
+						continue;
+					const uint8_t* yp = s.data.data();
+					const uint8_t* uvp = s.data.data() + w * h;
+					bool ok = yp[18 * w + 32] >= 61 && yp[18 * w + 32] <= 65 && yp[18 * w + 5] == 16 &&
+					          yp[18 * w + 60] == 16 && uvp[(18 / 2) * w + 32] >= 100 && uvp[(18 / 2) * w + 32] <= 104 &&
+					          uvp[(18 / 2) * w + 33] >= 238 && uvp[(18 / 2) * w + 4] == 128 &&
+					          uvp[(18 / 2) * w + 5] == 128;
+					if (ok)
+						return true;
+				}
+				return false;
+			},
+			2000);
+		CHECK(saw);
+		CHECK_HR(filter->Stop());
+		CHECK_HR(pin->Disconnect());
+		cfg->Release();
+		pin->Release();
+		filter->Release();
+		fake->Release();
+		CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	}
 }
 
 /* JoinFilterGraph must not AddRef the graph: the graph owns its filters, so a
@@ -2287,6 +2657,16 @@ int main()
 		TestReconnectLargerFormat();
 		TestReceiveFailure();
 		section.Close();
+	}
+	{
+		FakeSection nvSection;
+		if (!nvSection.Create()) {
+			printf("FAIL cannot create fake shared section for the NV12 test\n");
+			g_failures++;
+		} else {
+			TestNv12FastPath(nvSection);
+			nvSection.Close();
+		}
 	}
 	if (SUCCEEDED(co))
 		CoUninitialize();

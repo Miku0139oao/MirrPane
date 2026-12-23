@@ -13,8 +13,10 @@ on:
     paths:
       - 'obs-plugin/src/**'
       - 'obs-plugin/include/**'
+      - 'obs-plugin/test/**'
       - 'obs-plugin/build.ps1'
       - 'virtual-camera/src/**'
+      - 'virtual-camera/test/**'
       - 'virtual-camera/build.ps1'
       - 'scripts/native-dlls.ps1'
       - '.github/workflows/native.yml'
@@ -22,8 +24,10 @@ on:
     paths:
       - 'obs-plugin/src/**'
       - 'obs-plugin/include/**'
+      - 'obs-plugin/test/**'
       - 'obs-plugin/build.ps1'
       - 'virtual-camera/src/**'
+      - 'virtual-camera/test/**'
       - 'virtual-camera/build.ps1'
       - 'scripts/native-dlls.ps1'
       - '.github/workflows/native.yml'

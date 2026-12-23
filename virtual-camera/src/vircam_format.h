@@ -57,6 +57,28 @@ void vircam_fill_black(uint8_t *dst, int width, int height, enum vircam_format f
 void vircam_render(const uint8_t *src, int src_w, int src_h, int src_stride, int src_bgra,
                    uint8_t *dst, int dst_w, int dst_h, enum vircam_format format);
 
+/*
+ * Renders one frame from a tightly packed NV12 source (the producer's
+ * pre-scaled and letterboxed picture) of dst_w x dst_h pixels: src holds
+ * dst_w*dst_h luma bytes followed by dst_w*dst_h/2 interleaved CbCr bytes, in
+ * BT.709 studio range (Y 16..235, U/V 16..240), the same colour space the
+ * receiver publishes. dst is a dst_w x dst_h frame in the requested format;
+ * dimensions must be even and at least 2. No scaling happens here:
+ *   - NV12: the source is copied unchanged.
+ *   - YUY2: luma is interleaved with the 2x2-block chroma (Y0 U Y1 V).
+ *   - RGB24: bottom-up B,G,R converted back from BT.709 studio range.
+ */
+void vircam_render_nv12(const uint8_t *src, int dst_w, int dst_h, uint8_t *dst, enum vircam_format format);
+
+/*
+ * Converts a tightly packed w x h NV12 picture (BT.709 studio range, even
+ * dimensions) into opaque RGBA (row stride 4*w) in dst: the inverse of the
+ * RGB -> NV12 conversion above. Used when an NV12 picture has to go through
+ * the scaling RGBA renderer (for example a second camera instance that
+ * negotiated a different size than the producer built).
+ */
+void vircam_nv12_to_rgba(const uint8_t *src, int w, int h, uint8_t *dst);
+
 #ifdef __cplusplus
 }
 #endif

@@ -89,4 +89,13 @@ the per-file `SHA256SUMS`, and the protocol identity exported by both DLLs
 the CI workflows use it by default; `package.ps1 -RebuildNative` (or
 `obs-plugin/build.ps1` + `virtual-camera/build.ps1` directly) builds from
 source with MSVC instead. The fingerprint covers the native sources and build
-scripts only, so Go-only or docs-only commits reuse the pinned package.
+scripts only, so Go-only or docs-only commits reuse the pinned package. Test
+sources (`obs-plugin/test/`, `virtual-camera/test/`) still trigger the workflow
+so the self-tests run, but do not change the fingerprint: the existing release
+for that fingerprint is reused and the lock stays as it is.
+
+The shared-memory protocol `Local\MirrPaneOBS` is version 1 throughout. Its
+slot format 3 (`FormatNV12`) and the virtual-camera request word in
+`Reserved1[3]` were added without a version bump: an older DLL ignores the
+NV12 slot and receives RGBA, an older receiver ignores the request word and
+publishes RGBA, and the two sides fall back to the RGBA path in both cases.

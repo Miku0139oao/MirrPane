@@ -37,6 +37,11 @@
 #include "vircam_format.h"
 #include "mirrpane_shm.h" /* obs-plugin/src, on the include path */
 
+/* The request word carries the format as the vircam_format values. */
+static_assert((int)VIRCAM_NV12 == (int)MIRRPANE_VCAM_FORMAT_NV12, "vircam NV12 format id");
+static_assert((int)VIRCAM_YUY2 == (int)MIRRPANE_VCAM_FORMAT_YUY2, "vircam YUY2 format id");
+static_assert((int)VIRCAM_RGB24 == (int)MIRRPANE_VCAM_FORMAT_RGB24, "vircam RGB24 format id");
+
 /* Must match backend/cmd/mirrpane/vircam_windows.go and the keys
    DllRegisterServer writes. */
 static const CLSID kVircamCLSID = {0x7c4e2b1a, 0x5d3f, 0x4a96, {0x9e, 0x2c, 0x1b, 0x8f, 0x6d, 0x3a, 0x4e, 0x57}};
@@ -1043,6 +1048,10 @@ private:
 	uint64_t m_frameSeq;
 	int m_frameFmt;
 	bool m_haveFrame;
+	/* Scratch RGBA copy used only when an NV12 slot's size differs from the
+	   negotiated output (a second camera instance with another format). */
+	uint8_t* m_nv12RGBA;
+	size_t m_nv12RGBACap;
 	LONGLONG m_qpcFreq;
 };
 
@@ -1630,6 +1639,8 @@ VircamFilter::VircamFilter()
 	  m_frameSeq(0),
 	  m_frameFmt(-1),
 	  m_haveFrame(false),
+	  m_nv12RGBA(nullptr),
+	  m_nv12RGBACap(0),
 	  m_qpcFreq(10000000)
 {
 	ZeroMemory(&m_format, sizeof(m_format));
@@ -2074,6 +2085,12 @@ void VircamFilter::UpdateFrame()
 		m_producerAlive = ProcessAlive(mirrpane_producer_pid(&m_reader));
 	}
 
+	/* Ask the producer for the picture at the negotiated size and format: a
+	   tightly packed NV12 frame already scaled and letterboxed for us, which
+	   the NV12 path below copies (or re-packs) with no scaling. Producers
+	   that do not know the request word ignore it and publish CPU RGBA. */
+	mirrpane_vcam_set_request(&m_reader, (uint32_t)m_outW, (uint32_t)m_outH, (uint32_t)m_outFmt);
+
 	uint64_t nowNs = QpcNowNs(m_qpcFreq);
 	uint64_t gen = mirrpane_generation(&m_reader);
 	if (!m_attached || gen != m_attachedGen) {
@@ -2095,7 +2112,41 @@ void VircamFilter::UpdateFrame()
 	if (m_producerAlive) {
 		struct mirrpane_picture pic;
 		if (mirrpane_lock_picture(&m_reader, &pic)) {
-			if (pic.format == MIRRPANE_FORMAT_RGBA) {
+			bool adopted = false;
+			if (pic.format == MIRRPANE_FORMAT_NV12) {
+				if (pic.color == MIRRPANE_NV12_COLOR_BT709_STUDIO &&
+				    (int)pic.width == m_outW && (int)pic.height == m_outH) {
+					/* The producer already scaled and letterboxed this picture for
+					   the negotiated output: copy it (NV12), interleave it (YUY2)
+					   or convert it back to RGB (RGB24), with no scaling here. */
+					if (!m_haveFrame || pic.seq != m_frameSeq || m_frameFmt != (int)m_outFmt) {
+						vircam_render_nv12(pic.pixels, m_outW, m_outH, m_frame, m_outFmt);
+						m_frameSeq = pic.seq;
+						m_frameFmt = (int)m_outFmt;
+						m_haveFrame = true;
+					}
+					adopted = true;
+				} else if (pic.color == MIRRPANE_NV12_COLOR_BT709_STUDIO) {
+					/* Another camera instance negotiated a different size: go
+					   through the RGBA scaler so this instance still shows the
+					   picture. */
+					size_t need = (size_t)pic.width * pic.height * 4;
+					if (m_nv12RGBACap < need) {
+						free(m_nv12RGBA);
+						m_nv12RGBA = (uint8_t*)malloc(need);
+						m_nv12RGBACap = m_nv12RGBA ? need : 0;
+					}
+					if (m_nv12RGBA && (!m_haveFrame || pic.seq != m_frameSeq || m_frameFmt != (int)m_outFmt)) {
+						vircam_nv12_to_rgba(pic.pixels, (int)pic.width, (int)pic.height, m_nv12RGBA);
+						vircam_render(m_nv12RGBA, (int)pic.width, (int)pic.height, (int)pic.width * 4, 0,
+						              m_frame, m_outW, m_outH, m_outFmt);
+						m_frameSeq = pic.seq;
+						m_frameFmt = (int)m_outFmt;
+						m_haveFrame = true;
+						adopted = true;
+					}
+				}
+			} else if (pic.format == MIRRPANE_FORMAT_RGBA) {
 				if (!m_haveFrame || pic.seq != m_frameSeq || m_frameFmt != (int)m_outFmt) {
 					vircam_render(pic.pixels, (int)pic.width, (int)pic.height, (int)pic.stride, 0,
 					              m_frame, m_outW, m_outH, m_outFmt);
@@ -2103,11 +2154,11 @@ void VircamFilter::UpdateFrame()
 					m_frameFmt = (int)m_outFmt;
 					m_haveFrame = true;
 				}
-				mirrpane_unlock_picture(&m_reader, &pic, true);
-			} else {
-				mirrpane_unlock_picture(&m_reader, &pic, false);
-				m_haveFrame = false;
+				adopted = true;
 			}
+			mirrpane_unlock_picture(&m_reader, &pic, adopted);
+			if (!adopted)
+				m_haveFrame = false;
 		} else if (mirrpane_publish(&m_reader) == 0) {
 			/* No picture is published (mirroring stopped or the receiver
 			   reset its stream): show black rather than the last frame. A
@@ -2284,6 +2335,11 @@ void VircamFilter::Worker()
 	if (m_frame) {
 		free(m_frame);
 		m_frame = nullptr;
+	}
+	if (m_nv12RGBA) {
+		free(m_nv12RGBA);
+		m_nv12RGBA = nullptr;
+		m_nv12RGBACap = 0;
 	}
 	if (m_readerOpen) {
 		if (m_attached) {

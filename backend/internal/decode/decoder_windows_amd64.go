@@ -71,6 +71,8 @@ type Decoder struct {
 	pending                []byte
 	encScaler              uintptr // sws context for EncoderFrame's fallback conversion
 	encBuf                 []byte
+	vcamScaler             uintptr      // sws context for ScaleNV12To's scale + letterbox
+	vcamBuf                []byte       // tightly packed scratch for the scaled NV12 picture
 	bands                  *bandScalers // per-band contexts for parallel RGBA conversion
 	forceBands             int          // test hook: band count; 0 picks it from the picture size
 

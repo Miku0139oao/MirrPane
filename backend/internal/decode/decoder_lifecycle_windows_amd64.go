@@ -254,6 +254,11 @@ func (d *Decoder) release() {
 		d.encScaler = 0
 	}
 	d.encBuf = nil
+	if d.vcamScaler != 0 {
+		d.ff.scaleFree(d.vcamScaler)
+		d.vcamScaler = 0
+	}
+	d.vcamBuf = nil
 	d.gpuRetryAt = time.Time{}
 	d.gpuRetryDelay = 0
 	// A previously published texture can remain current while the FFmpeg

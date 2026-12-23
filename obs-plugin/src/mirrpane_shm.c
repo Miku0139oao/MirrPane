@@ -131,19 +131,30 @@ void mirrpane_vcam_heartbeat(struct mirrpane_reader *r, uint32_t flags, uint64_t
 		mirrpane_store64(&r->hdr->reserved1[1], want);
 }
 
+void mirrpane_vcam_set_request(struct mirrpane_reader *r, uint32_t width, uint32_t height, uint32_t format)
+{
+	if (!r || !r->hdr)
+		return;
+	mirrpane_store64(&r->hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD],
+	                 mirrpane_vcam_request_word(width, height, format));
+}
+
 void mirrpane_vcam_detach(struct mirrpane_reader *r)
 {
 	if (!r || !r->hdr)
 		return;
 	/* Clear only the exact word observed, so a concurrent attach from
-	   another instance is left for its own heartbeat to keep. */
+	   another instance is left for its own heartbeat to keep. The request
+	   word is cleared with the attach word it belongs to. */
 	for (;;) {
 		uint64_t cur = mirrpane_load64(&r->hdr->reserved1[1]);
 		if ((uint32_t)cur != r->pid)
 			return;
 		if ((uint64_t)InterlockedCompareExchange64((volatile LONG64 *)&r->hdr->reserved1[1], 0,
-		                                            (LONG64)cur) == cur)
+		                                           (LONG64)cur) == cur) {
+			mirrpane_store64(&r->hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0);
 			return;
+		}
 	}
 }
 
@@ -218,10 +229,11 @@ bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *o
 	uint32_t height = slot->height;
 	uint32_t stride = slot->stride;
 	uint32_t format = slot->format;
+	uint32_t flags = slot->flags;
 	uint64_t handle = slot->shared_handle;
 
 	/* The capacity is a byte budget, the same check the producer makes: any
-	   aspect ratio whose tightly packed RGBA rows fit the slot is valid. */
+	   aspect ratio whose tightly packed rows fit the slot is valid. */
 	bool ok = false;
 	if (width > 0 && height > 0) {
 		if (format == MIRRPANE_FORMAT_RGBA) {
@@ -232,6 +244,18 @@ bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *o
 			}
 		} else if (format == MIRRPANE_FORMAT_DXGI_BGRA) {
 			ok = handle != 0;
+		} else if (format == MIRRPANE_FORMAT_NV12) {
+			/* Tightly packed NV12: even dimensions, stride == width for both
+			   planes, BT.709 studio colour, width*height*3/2 within the slot. */
+			uint64_t luma = (uint64_t)width * (uint64_t)height;
+			if (width >= 2 && height >= 2 && (width & 1u) == 0 && (height & 1u) == 0 && stride == width &&
+			    flags == MIRRPANE_NV12_COLOR_BT709_STUDIO && luma + luma / 2 <= r->slot_stride) {
+				uint8_t *data = r->base + MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)index * r->slot_stride;
+				out->pixels = data;
+				out->uv = data + luma;
+				out->color = flags;
+				ok = true;
+			}
 		}
 	}
 	if (!ok) {

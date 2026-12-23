@@ -97,6 +97,10 @@ static void test_layout(void)
 	CHECK(sizeof(struct mirrpane_header) == MIRRPANE_HEADER_BYTES);
 	CHECK(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER);
 	CHECK(MP_OFFSETOF(struct mirrpane_header, reserved1) == 0x0C0);
+	CHECK(MP_OFFSETOF(struct mirrpane_header, reserved1) + 8 == 0x0C8);
+	CHECK(MP_OFFSETOF(struct mirrpane_header, reserved1) + 16 == 0x0D0);
+	CHECK(MP_OFFSETOF(struct mirrpane_header, reserved1) + 24 == 0x0D8);
+	CHECK(MP_OFFSETOF(struct mirrpane_slot, flags) == 0x0C);
 	CHECK(MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * SLOT_STRIDE == 0x6C50000ull);
 }
 
@@ -300,6 +304,110 @@ static void test_picture(void)
 	gpu->shared_handle = 0;
 	CHECK(!mirrpane_lock_picture(&r, &pic));
 	CHECK(gpu->claim == MIRRPANE_CLAIM_FREE);
+
+	/* NV12 picture in slot 0: tightly packed luma then interleaved chroma,
+	   stride == width, BT.709 studio colour in slot->flags. */
+	struct mirrpane_slot *nv = &f.hdr->slots[0];
+	nv->width = 8;
+	nv->height = 6;
+	nv->stride = 8;
+	nv->format = MIRRPANE_FORMAT_NV12;
+	nv->flags = MIRRPANE_NV12_COLOR_BT709_STUDIO;
+	nv->frame_seq = 21;
+	mirrpane_store64(&f.hdr->publish, (21ull << 2) | 0);
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.format == MIRRPANE_FORMAT_NV12 && pic.color == MIRRPANE_NV12_COLOR_BT709_STUDIO);
+	CHECK(pic.width == 8 && pic.height == 6 && pic.stride == 8 && pic.seq == 21 && pic.slot == 0);
+	CHECK(pic.pixels != NULL && pic.uv != NULL && pic.uv == pic.pixels + 48);
+	CHECK((uint64_t)(pic.pixels - r.base) == MIRRPANE_SLOT_DATA_OFFSET);
+	memset(pic.pixels, 0x42, 48);
+	memset(pic.uv, 0x84, 24);
+	CHECK(f.base[MIRRPANE_SLOT_DATA_OFFSET] == 0x42 && f.base[MIRRPANE_SLOT_DATA_OFFSET + 48] == 0x84);
+	CHECK(f.base[MIRRPANE_SLOT_DATA_OFFSET + 72] == 0x00); /* payload ends at w*h*3/2 */
+	mirrpane_unlock_picture(&r, &pic, true);
+	CHECK(nv->claim == MIRRPANE_CLAIM_FREE);
+	CHECK(f.hdr->consumer_adopted == 3 && f.hdr->consumer_width == 8 && f.hdr->consumer_height == 6);
+
+	/* Invalid NV12 slots are refused and the claim returned: odd dimensions,
+	   stride other than width, wrong colour flags, and payload past the slot. */
+	nv->width = 7;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(nv->claim == MIRRPANE_CLAIM_FREE);
+	nv->width = 8;
+	nv->height = 5;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	nv->height = 6;
+	nv->stride = 16;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	nv->stride = 8;
+	nv->flags = 0;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	nv->flags = 2;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	nv->flags = MIRRPANE_NV12_COLOR_BT709_STUDIO;
+	nv->width = 0;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	nv->width = 8;
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	mirrpane_unlock_picture(&r, &pic, false);
+	/* A 1080p NV12 picture fits the slot (1080 x 2400 x 1.5 = 3.9 MB); a
+	   picture whose NV12 payload exceeds the byte budget is refused. */
+	nv->width = 1080;
+	nv->height = 2400;
+	nv->stride = 1080;
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.uv == pic.pixels + 1080 * 2400);
+	mirrpane_unlock_picture(&r, &pic, false);
+	nv->width = 8192;
+	nv->height = 4096;
+	nv->stride = 8192; /* 50,331,648 bytes > 37,748,736 */
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(nv->claim == MIRRPANE_CLAIM_FREE);
+	nv->flags = 0;
+	mirrpane_store64(&f.hdr->publish, 0);
+
+	mirrpane_close(&r);
+	destroy_fake(&f);
+}
+
+static void test_vcam_request(void)
+{
+	struct mirrpane_reader r;
+	struct fake_section f;
+	CHECK(create_fake(&f, L"vcamreq", true));
+	CHECK(mirrpane_open_named(&r, f.name));
+
+	/* The request word layout: width bits 0..15, height 16..31, format
+	   32..35, version 1 at 40..47. */
+	CHECK(mirrpane_vcam_request_word(1920, 1080, MIRRPANE_VCAM_FORMAT_NV12) ==
+	      (1920ull | (1080ull << 16) | (1ull << 40)));
+	CHECK(mirrpane_vcam_request_word(64, 36, MIRRPANE_VCAM_FORMAT_RGB24) ==
+	      (64ull | (36ull << 16) | (2ull << 32) | (1ull << 40)));
+	CHECK(MIRRPANE_VCAM_FORMAT_NV12 == 0 && MIRRPANE_VCAM_FORMAT_YUY2 == 1 && MIRRPANE_VCAM_FORMAT_RGB24 == 2);
+
+	mirrpane_vcam_set_request(&r, 1280, 720, MIRRPANE_VCAM_FORMAT_YUY2);
+	CHECK(mirrpane_load64(&f.hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD]) ==
+	      mirrpane_vcam_request_word(1280, 720, MIRRPANE_VCAM_FORMAT_YUY2));
+	CHECK(mirrpane_load64(&f.hdr->reserved1[1]) == 0 && mirrpane_load64(&f.hdr->reserved1[2]) == 0);
+	CHECK(mirrpane_load32(&f.hdr->consumer_flags) == 0);
+
+	/* Detach clears the request together with this process's attach word. */
+	mirrpane_vcam_attach(&r, MIRRPANE_VCAM_ATTACHED, 500);
+	mirrpane_vcam_detach(&r);
+	CHECK(mirrpane_load64(&f.hdr->reserved1[1]) == 0);
+	CHECK(mirrpane_load64(&f.hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD]) == 0);
+
+	/* A foreign attach word is left alone, request included. */
+	const uint64_t foreign = ((uint64_t)MIRRPANE_VCAM_ATTACHED << 32) | 424242u;
+	mirrpane_store64(&f.hdr->reserved1[1], foreign);
+	mirrpane_vcam_set_request(&r, 640, 480, MIRRPANE_VCAM_FORMAT_NV12);
+	mirrpane_vcam_detach(&r);
+	CHECK(mirrpane_load64(&f.hdr->reserved1[1]) == foreign);
+	CHECK(mirrpane_load64(&f.hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD]) ==
+	      mirrpane_vcam_request_word(640, 480, MIRRPANE_VCAM_FORMAT_NV12));
+
+	/* NULL reader is a no-op. */
+	mirrpane_vcam_set_request(NULL, 1, 1, 0);
 
 	mirrpane_close(&r);
 	destroy_fake(&f);
@@ -507,6 +615,7 @@ int main(void)
 	test_layout();
 	test_open();
 	test_picture();
+	test_vcam_request();
 	test_audio();
 	test_gpu_retry();
 	if (failures) {

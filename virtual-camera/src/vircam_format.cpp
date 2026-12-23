@@ -342,3 +342,88 @@ void vircam_render(const uint8_t *src, int src_w, int src_h, int src_stride, int
 	free(rowb);
 	free(xm);
 }
+
+/* Inverse of the RGB -> NV12 conversion above: BT.709 studio range back to
+   8-bit RGB. The coefficients invert the forward integer matrix exactly
+   (Y-16 = (47r+157g+16b)/256, U-128 = (-26r-86g+112b)/256,
+   V-128 = (112r-102g-10b)/256), scaled by 256 and rounded. */
+static inline void nv12_to_rgb(int y, int u, int v, int *r, int *g, int *b)
+{
+	int c = y - 16, d = u - 128, e = v - 128;
+	*r = clamp_u8((298 * c - 2 * d + 460 * e + 128) >> 8);
+	*g = clamp_u8((298 * c - 55 * d - 138 * e + 128) >> 8);
+	*b = clamp_u8((298 * c + 543 * d + e + 128) >> 8);
+}
+
+void vircam_nv12_to_rgba(const uint8_t *src, int w, int h, uint8_t *dst)
+{
+	if (!src || !dst || w < 2 || h < 2 || (w & 1) || (h & 1))
+		return;
+	const uint8_t *uv = src + (size_t)w * h;
+	for (int y = 0; y < h; y++) {
+		const uint8_t *yrow = src + (size_t)y * w;
+		const uint8_t *uvrow = uv + (size_t)(y >> 1) * w;
+		uint8_t *out = dst + (size_t)y * w * 4;
+		for (int x = 0; x < w; x += 2) {
+			for (int k = 0; k < 2; k++) {
+				int r, g, b;
+				nv12_to_rgb(yrow[x + k], uvrow[x], uvrow[x + 1], &r, &g, &b);
+				out[0] = (uint8_t)r;
+				out[1] = (uint8_t)g;
+				out[2] = (uint8_t)b;
+				out[3] = 255;
+				out += 4;
+			}
+		}
+	}
+}
+
+void vircam_render_nv12(const uint8_t *src, int w, int h, uint8_t *dst, enum vircam_format format)
+{
+	if (!src || !dst || w < 2 || h < 2 || (w & 1) || (h & 1))
+		return;
+	int bytes = vircam_frame_bytes(w, h, format);
+	if (bytes <= 0)
+		return;
+	const uint8_t *uv = src + (size_t)w * h;
+	switch (format) {
+	case VIRCAM_NV12:
+		memcpy(dst, src, (size_t)bytes);
+		return;
+	case VIRCAM_YUY2: {
+		for (int y = 0; y < h; y++) {
+			const uint8_t *yrow = src + (size_t)y * w;
+			const uint8_t *uvrow = uv + (size_t)(y >> 1) * w;
+			uint8_t *out = dst + (size_t)y * w * 2;
+			for (int x = 0; x < w; x += 2) {
+				out[0] = yrow[x];
+				out[1] = uvrow[x];
+				out[2] = yrow[x + 1];
+				out[3] = uvrow[x + 1];
+				out += 4;
+			}
+		}
+		return;
+	}
+	case VIRCAM_RGB24:
+	default: {
+		/* DirectShow RGB24: bottom-up rows, B,G,R byte order. */
+		for (int y = 0; y < h; y++) {
+			const uint8_t *yrow = src + (size_t)y * w;
+			const uint8_t *uvrow = uv + (size_t)(y >> 1) * w;
+			uint8_t *out = dst + (size_t)(h - 1 - y) * w * 3;
+			for (int x = 0; x < w; x += 2) {
+				for (int k = 0; k < 2; k++) {
+					int r, g, b;
+					nv12_to_rgb(yrow[x + k], uvrow[x], uvrow[x + 1], &r, &g, &b);
+					out[0] = (uint8_t)b;
+					out[1] = (uint8_t)g;
+					out[2] = (uint8_t)r;
+					out += 3;
+				}
+			}
+		}
+		return;
+	}
+	}
+}

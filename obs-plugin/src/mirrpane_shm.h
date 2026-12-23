@@ -42,6 +42,15 @@ extern "C" {
 
 #define MIRRPANE_FORMAT_RGBA 1u
 #define MIRRPANE_FORMAT_DXGI_BGRA 2u /* DXGI shared B8G8R8A8_TYPELESS handle */
+/* Tightly packed NV12 produced at the virtual camera's requested output size
+   (already scaled and letterboxed): luma plane width*height bytes (row stride
+   width) followed by the interleaved CbCr plane, width*height/2 bytes (row
+   stride width). Width and height are even; slot->flags carries the colour
+   (MIRRPANE_NV12_COLOR_BT709_STUDIO). The producer only publishes this format
+   while the virtual camera asks for it through the request word below, so a
+   reader that does not know it simply never sees it. */
+#define MIRRPANE_FORMAT_NV12 3u
+#define MIRRPANE_NV12_COLOR_BT709_STUDIO 1u
 
 #define MIRRPANE_AUDIO_RATE 48000u
 #define MIRRPANE_AUDIO_CHANNELS 2u
@@ -55,11 +64,30 @@ extern "C" {
 #define MIRRPANE_CONSUMER_WANT_GPU (1u << 1)
 
 /*
- * The virtual camera filter keeps its own words in reserved1[1..2] so it never
+ * The virtual camera filter keeps its own words in reserved1[1..3] so it never
  * shares ConsumerFlags with the OBS plugin: the plugin asks for GPU slots
- * there while the filter reads CPU RGBA pictures.
+ * there while the filter reads CPU pictures.
+ *
+ * reserved1[1] = pid | flags << 32, reserved1[2] = heartbeat, and
+ * reserved1[3] = request word: the output the filter negotiated so the
+ * producer can pre-scale a picture for it. A filter or producer that does not
+ * know the request word leaves it zero and both sides fall back to the CPU
+ * RGBA picture.
  */
 #define MIRRPANE_VCAM_ATTACHED (1u << 0)
+
+#define MIRRPANE_VCAM_REQUEST_WORD 3u
+#define MIRRPANE_VCAM_REQUEST_VERSION 1u
+#define MIRRPANE_VCAM_FORMAT_NV12 0u
+#define MIRRPANE_VCAM_FORMAT_YUY2 1u
+#define MIRRPANE_VCAM_FORMAT_RGB24 2u
+
+/* bits 0..15 width, 16..31 height, 32..35 format, 40..47 request version */
+static __inline uint64_t mirrpane_vcam_request_word(uint32_t width, uint32_t height, uint32_t format)
+{
+	return (uint64_t)(width & 0xFFFFu) | ((uint64_t)(height & 0xFFFFu) << 16) |
+	       ((uint64_t)(format & 0xFu) << 32) | ((uint64_t)MIRRPANE_VCAM_REQUEST_VERSION << 40);
+}
 
 #define MIRRPANE_CLAIM_FREE 0u
 #define MIRRPANE_CLAIM_WRITER 1u
@@ -115,7 +143,7 @@ struct mirrpane_header {
 	uint64_t consumer_adopted; /* 0x0B0 */
 	uint32_t consumer_width; /* 0x0B8 */
 	uint32_t consumer_height; /* 0x0BC */
-	uint64_t reserved1[8]; /* 0x0C0: [0] texture epoch, [1] vcam pid | flags << 32, [2] vcam heartbeat */
+	uint64_t reserved1[8]; /* 0x0C0: [0] texture epoch, [1] vcam pid | flags << 32, [2] vcam heartbeat, [3] vcam request */
 	struct mirrpane_slot slots[MIRRPANE_SLOT_COUNT]; /* 0x100 */
 	uint8_t tail[MIRRPANE_HEADER_BYTES - 0x1C0];
 };
@@ -176,6 +204,7 @@ MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, consumer_width) == 0x0B8, h
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) == 0x0C0, hdr_reserved1);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) + 8 == 0x0C8, hdr_reserved1_1);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) + 16 == 0x0D0, hdr_reserved1_2);
+MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, reserved1) + 24 == 0x0D8, hdr_reserved1_3);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_header, slots) == 0x100, hdr_slots);
 MP_STATIC_ASSERT(sizeof(struct mirrpane_audio_record) == MIRRPANE_AUDIO_RECORD_HEADER, record_size);
 MP_STATIC_ASSERT(MP_OFFSETOF(struct mirrpane_audio_record, timestamp_ns) == 0x08, rec_ts);
@@ -217,11 +246,13 @@ struct mirrpane_reader {
 };
 
 struct mirrpane_picture {
-	uint8_t *pixels; /* CPU RGBA only: height rows of stride bytes */
+	uint8_t *pixels; /* CPU RGBA (height rows of stride bytes) or NV12 luma plane */
+	uint8_t *uv; /* NV12 chroma plane (height/2 rows of width bytes); NULL otherwise */
 	uint32_t width;
 	uint32_t height;
 	uint32_t stride;
 	uint32_t format;
+	uint32_t color; /* NV12 colour (MIRRPANE_NV12_COLOR_BT709_STUDIO); 0 otherwise */
 	uint64_t seq;
 	uint64_t shared_handle; /* DXGI shared HANDLE when format is DXGI_BGRA */
 	uint32_t slot;
@@ -273,12 +304,21 @@ void mirrpane_vcam_attach(struct mirrpane_reader *r, uint32_t flags, uint64_t no
 void mirrpane_vcam_heartbeat(struct mirrpane_reader *r, uint32_t flags, uint64_t now_ns);
 
 /*
+ * Stamps the virtual camera request word (Reserved1[3]): the output size and
+ * format (MIRRPANE_VCAM_FORMAT_*) the filter negotiated. The producer builds
+ * the picture at that size while the camera stays attached. Call it with the
+ * attach and every heartbeat, like the attach word itself.
+ */
+void mirrpane_vcam_set_request(struct mirrpane_reader *r, uint32_t width, uint32_t height, uint32_t format);
+
+/*
  * Clears the virtual camera word when it still holds this process's attach,
  * using a compare-and-swap on the exact word so a word another process wrote
  * in between is never cleared. Ownership is identified by PID: several camera
  * instances inside one process share the word, so the DirectShow filter
  * (and the Go reference consumer) keep a process-wide attachment count and
- * call this only when the last instance in the process stops.
+ * call this only when the last instance in the process stops. Clearing the
+ * attach word also clears the request word.
  */
 void mirrpane_vcam_detach(struct mirrpane_reader *r);
 
@@ -305,7 +345,10 @@ uint64_t mirrpane_texture_epoch(const struct mirrpane_reader *r);
  * pixels or replace the shared texture meanwhile. The reader's PID is stamped
  * into the slot before the claim so the producer can take the slot back if
  * this process dies while holding it. Returns false when no picture is
- * published, the slot is busy, or the format or size is invalid.
+ * published, the slot is busy, or the format or size is invalid: RGBA needs
+ * stride == width*4 and stride*height within the slot; NV12 needs even
+ * dimensions, stride == width, the BT.709 studio colour in slot->flags and
+ * width*height*3/2 within the slot.
  */
 bool mirrpane_lock_picture(struct mirrpane_reader *r, struct mirrpane_picture *out);
 
