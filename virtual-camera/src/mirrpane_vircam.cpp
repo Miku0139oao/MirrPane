@@ -1462,13 +1462,13 @@ HRESULT STDMETHODCALLTYPE VircamPin::QueryAccept(const AM_MEDIA_TYPE* pmt)
 	VircamFormat f;
 	if (!ParseMediaType(pmt, &f))
 		return S_FALSE;
-	/* A connected pin keeps delivering the format it connected with; another
-	   format needs Disconnect + Connect. */
-	if (m_connected && !SameFormat(f, m_format))
-		return S_FALSE;
+	/* IPin::QueryAccept: S_OK means the pin accepts the type now or after a
+	   pin reconnection. A connected pin switches formats through Disconnect +
+	   Connect, which updates the worker's format; graphs that route a capture
+	   pin through the Smart Tee ask this while reconnecting the upstream pin
+	   to the type a renderer wants. */
 	return S_OK;
 }
-
 HRESULT STDMETHODCALLTYPE VircamPin::EnumMediaTypes(IEnumMediaTypes** ppEnum)
 {
 	if (!ppEnum)
@@ -1965,12 +1965,6 @@ HRESULT VircamFilter::CompleteConnect(IPin* peerPin, const VircamFormat& f)
 			return E_OUTOFMEMORY;
 		}
 		ownAlloc = true;
-		hr = input->NotifyAllocator(alloc, FALSE);
-		if (FAILED(hr)) {
-			alloc->Release();
-			input->Release();
-			return hr;
-		}
 	}
 
 	ALLOCATOR_PROPERTIES req, actual;
@@ -1993,6 +1987,19 @@ HRESULT VircamFilter::CompleteConnect(IPin* peerPin, const VircamFormat& f)
 			hr = S_OK;
 		}
 	}
+	if (FAILED(hr)) {
+		alloc->Release();
+		input->Release();
+		return hr;
+	}
+
+	/* DirectShow's allocator contract (CBaseOutputPin::DecideAllocator): tell
+	   the input pin which allocator the stream will use, even when it is the
+	   allocator the pin itself handed us. Intermediary filters rely on it: the
+	   Smart Tee that CaptureGraphBuilder2 inserts between a capture pin and a
+	   renderer records the allocator announced by NotifyAllocator, and its own
+	   output connection fails with E_POINTER when none was announced. */
+	hr = input->NotifyAllocator(alloc, FALSE);
 	if (FAILED(hr)) {
 		alloc->Release();
 		input->Release();

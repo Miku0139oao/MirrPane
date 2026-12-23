@@ -721,7 +721,9 @@ public:
 		  m_injectedAlloc(nullptr),
 		  m_probeMediaType(false),
 		  m_mediaTypeProbed(false),
-		  m_mediaTypeOk(false)
+		  m_mediaTypeOk(false),
+		  m_acceptReadOnly(false),
+		  m_ownerFilter(nullptr)
 	{
 		InitializeCriticalSection(&m_cs);
 		ZeroMemory(&m_mt, sizeof(m_mt));
@@ -834,12 +836,33 @@ public:
 		LeaveCriticalSection(&m_cs);
 		return S_OK;
 	}
-	HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override
+	{
+		if (!pmt)
+			return E_POINTER;
+		EnterCriticalSection(&m_cs);
+		if (!m_hasMt) {
+			LeaveCriticalSection(&m_cs);
+			return VFW_E_NOT_CONNECTED;
+		}
+		*pmt = m_mt;
+		pmt->pUnk = nullptr;
+		pmt->pbFormat = (BYTE*)CoTaskMemAlloc(m_mt.cbFormat);
+		if (!pmt->pbFormat) {
+			LeaveCriticalSection(&m_cs);
+			return E_OUTOFMEMORY;
+		}
+		memcpy(pmt->pbFormat, m_mt.pbFormat, m_mt.cbFormat);
+		LeaveCriticalSection(&m_cs);
+		return S_OK;
+	}
 	HRESULT STDMETHODCALLTYPE QueryPinInfo(PIN_INFO* pInfo) override
 	{
 		if (!pInfo)
 			return E_POINTER;
-		pInfo->pFilter = nullptr;
+		pInfo->pFilter = m_ownerFilter;
+		if (m_ownerFilter)
+			m_ownerFilter->AddRef();
 		pInfo->dir = PINDIR_INPUT;
 		wcsncpy_s(pInfo->achName, L"Input", _TRUNCATE);
 		return S_OK;
@@ -851,7 +874,17 @@ public:
 		*pPinDir = PINDIR_INPUT;
 		return S_OK;
 	}
-	HRESULT STDMETHODCALLTYPE QueryId(LPWSTR* Id) override { return E_NOTIMPL; }
+	HRESULT STDMETHODCALLTYPE QueryId(LPWSTR* Id) override
+	{
+		if (!Id)
+			return E_POINTER;
+		size_t n = 6; /* "Input" + NUL */
+		*Id = (LPWSTR)CoTaskMemAlloc(n * sizeof(wchar_t));
+		if (!*Id)
+			return E_OUTOFMEMORY;
+		wcscpy_s(*Id, n, L"Input");
+		return S_OK;
+	}
 	HRESULT STDMETHODCALLTYPE QueryAccept(const AM_MEDIA_TYPE* pmt) override
 	{
 		return ValidVideoType(pmt) ? S_OK : S_FALSE;
@@ -908,7 +941,7 @@ public:
 	}
 	HRESULT STDMETHODCALLTYPE NotifyAllocator(IMemAllocator* pAllocator, BOOL bReadOnly) override
 	{
-		if (!pAllocator || bReadOnly)
+		if (!pAllocator || (bReadOnly && !m_acceptReadOnly))
 			return E_INVALIDARG;
 		EnterCriticalSection(&m_cs);
 		if (m_notified)
@@ -1089,6 +1122,12 @@ public:
 		m_returnNotified = ret;
 		LeaveCriticalSection(&m_cs);
 	}
+	/* The Smart Tee announces the allocator it shares between its outputs as
+	   read-only. */
+	void SetAcceptReadOnly(bool accept) { m_acceptReadOnly = accept; }
+	/* The owning filter, reported through QueryPinInfo while the pin lives in
+	   a real filter graph. Not reference counted: the filter owns the pin. */
+	void SetOwnerFilter(IBaseFilter* owner) { m_ownerFilter = owner; }
 	void InjectAllocator(IMemAllocator* alloc)
 	{
 		if (alloc)
@@ -1132,6 +1171,8 @@ private:
 	bool m_probeMediaType;
 	bool m_mediaTypeProbed;
 	bool m_mediaTypeOk;
+	bool m_acceptReadOnly;
+	IBaseFilter* m_ownerFilter;
 	std::vector<Sample> m_samples;
 	std::vector<IMediaSample*> m_held;
 };
@@ -1909,17 +1950,31 @@ static void TestComFilter(FakeSection& section)
 	AM_MEDIA_TYPE during = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
 	CHECK_EQ_INT(cfg ? cfg->SetFormat(&during) : VFW_E_ALREADY_CONNECTED, VFW_E_ALREADY_CONNECTED);
 	FreeAmMediaTypeFields(&during);
-	/* A connected pin only accepts the format it connected with: another
-	   parseable format needs Disconnect + Connect, so QueryAccept says no. */
+	/* IPin::QueryAccept: S_OK means the type is accepted now or after a pin
+	   reconnection. A connected pin answers S_OK for every supported format
+	   (the graph reconnects through Disconnect + Connect), which is what the
+	   Smart Tee asks when it renegotiates the upstream type for a renderer. */
 	AM_MEDIA_TYPE sameFmt = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
 	CHECK_HR(pin->QueryAccept(&sameFmt));
 	FreeAmMediaTypeFields(&sameFmt);
 	AM_MEDIA_TYPE otherFmt = MakeFormat(128, 72, 333333, MEDIASUBTYPE_NV12);
-	CHECK_EQ_INT(pin->QueryAccept(&otherFmt), S_FALSE);
+	CHECK_HR(pin->QueryAccept(&otherFmt));
 	FreeAmMediaTypeFields(&otherFmt);
 	AM_MEDIA_TYPE otherSub = MakeFormat(64, 36, 333333, MEDIASUBTYPE_YUY2);
-	CHECK_EQ_INT(pin->QueryAccept(&otherSub), S_FALSE);
+	CHECK_HR(pin->QueryAccept(&otherSub));
 	FreeAmMediaTypeFields(&otherSub);
+	/* Formats the filter cannot produce are still rejected: odd dimensions,
+	   an unsupported frame interval, and RGB24 widths whose DIB stride is not
+	   4-byte aligned. */
+	AM_MEDIA_TYPE oddDims = MakeFormat(65, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_EQ_INT(pin->QueryAccept(&oddDims), S_FALSE);
+	FreeAmMediaTypeFields(&oddDims);
+	AM_MEDIA_TYPE tooFast = MakeFormat(64, 36, 50000, MEDIASUBTYPE_NV12);
+	CHECK_EQ_INT(pin->QueryAccept(&tooFast), S_FALSE);
+	FreeAmMediaTypeFields(&tooFast);
+	AM_MEDIA_TYPE rgbUnaligned = MakeFormat(66, 36, 333333, MEDIASUBTYPE_RGB24);
+	CHECK_EQ_INT(pin->QueryAccept(&rgbUnaligned), S_FALSE);
+	FreeAmMediaTypeFields(&rgbUnaligned);
 	/* A second connection is refused. */
 	FakeInputPin* second = new FakeInputPin();
 	CHECK_EQ_INT(pin->Connect(second, nullptr), VFW_E_ALREADY_CONNECTED);
@@ -2951,7 +3006,12 @@ static void TestForeignAllocator()
 	CHECK(held != nullptr);
 
 	CHECK_HR(pin->Connect(fake, nullptr));
-	CHECK(!fake->AllocatorNotified()); /* the peer's allocator was accepted */
+	/* The peer's allocator is used, but it is still announced through
+	   NotifyAllocator (CBaseOutputPin::DecideAllocator's contract). The Smart
+	   Tee that CaptureGraphBuilder2 inserts (Discord's camera path) records the
+	   allocator from NotifyAllocator and fails its output connection with
+	   E_POINTER when the upstream pin never announced one. */
+	CHECK(fake->AllocatorNotified());
 	CHECK_HR(filter->Run(10000000));
 	Sleep(80);
 	CHECK_EQ_INT(fake->SampleCount(), 0); /* pool empty: nothing delivered */
@@ -3039,6 +3099,335 @@ static void TestReconnectLargerFormat()
 	pin->Release();
 	filter->Release();
 	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+}
+
+/* Enumerator for the one-pin fake sink filter. */
+class FakePinEnum : public IEnumPins {
+public:
+	explicit FakePinEnum(IPin* pin) : m_ref(1), m_pin(pin), m_index(0) { m_pin->AddRef(); }
+	~FakePinEnum() { m_pin->Release(); }
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+	{
+		if (!ppv)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IEnumPins))) {
+			*ppv = static_cast<IEnumPins*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		LONG n = InterlockedDecrement(&m_ref);
+		if (n == 0) {
+			delete this;
+			return 0;
+		}
+		return (ULONG)n;
+	}
+	HRESULT STDMETHODCALLTYPE Next(ULONG cPins, IPin** ppPins, ULONG* pcFetched) override
+	{
+		if (!ppPins || cPins == 0)
+			return E_POINTER;
+		ULONG fetched = 0;
+		if (m_index == 0) {
+			ppPins[0] = m_pin;
+			m_pin->AddRef();
+			m_index = 1;
+			fetched = 1;
+		}
+		if (pcFetched)
+			*pcFetched = fetched;
+		return fetched == cPins ? S_OK : S_FALSE;
+	}
+	HRESULT STDMETHODCALLTYPE Skip(ULONG cPins) override
+	{
+		if (m_index + cPins > 1) {
+			m_index = 1;
+			return S_FALSE;
+		}
+		m_index += cPins;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Reset() override
+	{
+		m_index = 0;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Clone(IEnumPins** ppEnum) override
+	{
+		if (!ppEnum)
+			return E_POINTER;
+		FakePinEnum* e = new FakePinEnum(m_pin);
+		e->m_index = m_index;
+		*ppEnum = e;
+		return S_OK;
+	}
+
+private:
+	LONG m_ref;
+	IPin* m_pin;
+	ULONG m_index;
+};
+
+/* A real IBaseFilter wrapping FakeInputPin so the graph can hold the sink in
+   its filter list: IMediaControl::Run walks the graph through each pin's
+   owning filter (QueryPinInfo), and a pin that is not part of a registered
+   filter crashes the filter graph manager. */
+class FakeSinkFilter : public IBaseFilter {
+public:
+	static const CLSID& Clsid()
+	{
+		static const CLSID kClsid = {0x9f3d2c11, 0x7a54, 0x4b8e, {0x8a, 0x11, 0x5c, 0x2e, 0x77, 0x90, 0x3d, 0x42}};
+		return kClsid;
+	}
+
+	FakeSinkFilter() : m_ref(1), m_pin(new FakeInputPin()), m_graph(nullptr), m_clock(nullptr), m_state(State_Stopped)
+	{
+		m_pin->SetOwnerFilter(this);
+	}
+	~FakeSinkFilter()
+	{
+		m_pin->SetOwnerFilter(nullptr);
+		m_pin->Release();
+		if (m_clock)
+			m_clock->Release();
+	}
+
+	FakeInputPin* Pin() { return m_pin; }
+
+	HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+	{
+		if (!ppv)
+			return E_POINTER;
+		if (IsEqualIID(riid, __uuidof(IUnknown)) || IsEqualIID(riid, __uuidof(IBaseFilter)) ||
+		    IsEqualIID(riid, __uuidof(IMediaFilter)) || IsEqualIID(riid, __uuidof(IPersist))) {
+			*ppv = static_cast<IBaseFilter*>(this);
+			AddRef();
+			return S_OK;
+		}
+		*ppv = nullptr;
+		return E_NOINTERFACE;
+	}
+	ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_ref); }
+	ULONG STDMETHODCALLTYPE Release() override
+	{
+		LONG n = InterlockedDecrement(&m_ref);
+		if (n == 0) {
+			delete this;
+			return 0;
+		}
+		return (ULONG)n;
+	}
+
+	/* IPersist */
+	HRESULT STDMETHODCALLTYPE GetClassID(CLSID* pClassID) override
+	{
+		if (!pClassID)
+			return E_POINTER;
+		*pClassID = Clsid();
+		return S_OK;
+	}
+	/* IMediaFilter */
+	HRESULT STDMETHODCALLTYPE Stop() override
+	{
+		m_state = State_Stopped;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Pause() override
+	{
+		m_state = State_Paused;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE Run(REFERENCE_TIME) override
+	{
+		m_state = State_Running;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetState(DWORD, FILTER_STATE* State) override
+	{
+		if (!State)
+			return E_POINTER;
+		*State = m_state;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE SetSyncSource(IReferenceClock* pClock) override
+	{
+		if (pClock)
+			pClock->AddRef();
+		if (m_clock)
+			m_clock->Release();
+		m_clock = pClock;
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE GetSyncSource(IReferenceClock** ppClock) override
+	{
+		if (!ppClock)
+			return E_POINTER;
+		*ppClock = m_clock;
+		if (m_clock)
+			m_clock->AddRef();
+		return S_OK;
+	}
+	/* IBaseFilter */
+	HRESULT STDMETHODCALLTYPE EnumPins(IEnumPins** ppEnum) override
+	{
+		if (!ppEnum)
+			return E_POINTER;
+		*ppEnum = new FakePinEnum(m_pin);
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE FindPin(LPCWSTR Id, IPin** ppPin) override
+	{
+		if (!ppPin)
+			return E_POINTER;
+		*ppPin = nullptr;
+		if (Id && _wcsicmp(Id, L"Input") == 0) {
+			*ppPin = m_pin;
+			m_pin->AddRef();
+			return S_OK;
+		}
+		return VFW_E_NOT_FOUND;
+	}
+	HRESULT STDMETHODCALLTYPE QueryFilterInfo(FILTER_INFO* pInfo) override
+	{
+		if (!pInfo)
+			return E_POINTER;
+		wcsncpy_s(pInfo->achName, MAX_FILTER_NAME, m_name.c_str(), _TRUNCATE);
+		pInfo->pGraph = m_graph;
+		if (m_graph)
+			m_graph->AddRef();
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR pName) override
+	{
+		m_graph = pGraph;
+		m_name = pName ? pName : L"";
+		return S_OK;
+	}
+	HRESULT STDMETHODCALLTYPE QueryVendorInfo(LPWSTR*) override { return E_NOTIMPL; }
+
+private:
+	LONG m_ref;
+	FakeInputPin* m_pin;
+	IFilterGraph* m_graph;
+	IReferenceClock* m_clock;
+	std::wstring m_name;
+	FILTER_STATE m_state;
+};
+
+/* CaptureGraphBuilder2 routes a capture pin through the Smart Tee filter
+   before it reaches the renderer, which is the graph Discord builds for its
+   camera (RenderStream(PIN_CATEGORY_CAPTURE, MEDIATYPE_Video, filter, NULL,
+   SampleGrabber)). The Smart Tee records the allocator its upstream pin
+   announces through IMemInputPin::NotifyAllocator, and its own output
+   connection fails with E_POINTER when no allocator was announced. The filter
+   must therefore notify the input pin even when it streams through the pin's
+   own allocator, and the Smart Tee's Capture pin must then deliver the
+   filter's frames downstream. */
+static void TestSmartTeeCaptureGraph()
+{
+	static const CLSID kClsidSmartTee = {0xcc58e280, 0x8aa1, 0x11d1, {0xb3, 0xf1, 0x00, 0xaa, 0x00, 0x37, 0x61, 0xc5}};
+	IGraphBuilder* graph = nullptr;
+	ICaptureGraphBuilder2* builder = nullptr;
+	IBaseFilter* tee = nullptr;
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	FakeSinkFilter* sink = nullptr;
+	HRESULT hr = CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&graph));
+	CHECK_HR(hr);
+	CHECK(graph != nullptr);
+	hr = CoCreateInstance(CLSID_CaptureGraphBuilder2, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&builder));
+	CHECK_HR(hr);
+	CHECK(builder != nullptr);
+	if (!graph || !builder) {
+		if (builder)
+			builder->Release();
+		if (graph)
+			graph->Release();
+		return;
+	}
+	CHECK_HR(builder->SetFiltergraph(graph));
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		builder->Release();
+		graph->Release();
+		return;
+	}
+	AM_MEDIA_TYPE pref = MakeFormat(640, 480, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&pref));
+	FreeAmMediaTypeFields(&pref);
+	CHECK_HR(graph->AddFilter(filter, L"Capture Filter"));
+	sink = new FakeSinkFilter();
+	sink->Pin()->SetAcceptReadOnly(true); /* the Smart Tee shares its allocator read-only */
+	CHECK_HR(graph->AddFilter(sink, L"Sink"));
+	hr = CoCreateInstance(kClsidSmartTee, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tee));
+	CHECK_HR(hr);
+	CHECK(tee != nullptr);
+	if (tee) {
+		CHECK_HR(graph->AddFilter(tee, L"Smart Tee"));
+		IPin* teeIn = nullptr;
+		IPin* teeCapture = nullptr;
+		IEnumPins* ep = nullptr;
+		CHECK_HR(tee->EnumPins(&ep));
+		IPin* p = nullptr;
+		while (ep && ep->Next(1, &p, nullptr) == S_OK) {
+			PIN_DIRECTION dir;
+			p->QueryDirection(&dir);
+			PIN_INFO info;
+			ZeroMemory(&info, sizeof(info));
+			p->QueryPinInfo(&info);
+			if (info.pFilter)
+				info.pFilter->Release();
+			if (dir == PINDIR_INPUT && !teeIn) {
+				teeIn = p;
+			} else if (dir == PINDIR_OUTPUT && !teeCapture && _wcsicmp(info.achName, L"Capture") == 0) {
+				teeCapture = p;
+			} else {
+				p->Release();
+			}
+		}
+		if (ep)
+			ep->Release();
+		CHECK(teeIn != nullptr);
+		CHECK(teeCapture != nullptr);
+		if (teeIn && teeCapture) {
+			CHECK_HR(pin->Connect(teeIn, nullptr));
+			CHECK_HR(teeCapture->Connect(sink->Pin(), nullptr));
+			CHECK(sink->Pin()->AllocatorNotified());
+			IMediaControl* ctl = nullptr;
+			CHECK_HR(graph->QueryInterface(IID_PPV_ARGS(&ctl)));
+			if (ctl) {
+				CHECK_HR(ctl->Run());
+				CHECK(WaitUntil([&] { return sink->Pin()->SampleCount() >= 2; }, 2000));
+				if (sink->Pin()->SampleCount() >= 1) {
+					FakeInputPin::Sample s = sink->Pin()->SampleAt(sink->Pin()->SampleCount() - 1);
+					CHECK_EQ_INT(s.length, 640 * 480 * 3 / 2);
+				}
+				CHECK_HR(ctl->Stop());
+				ctl->Release();
+			}
+			teeCapture->Disconnect();
+			pin->Disconnect();
+		}
+		if (teeIn)
+			teeIn->Release();
+		if (teeCapture)
+			teeCapture->Release();
+		tee->Release();
+	}
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	builder->Release();
+	graph->Release();
+	sink->Release();
 	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
 }
 
@@ -3173,6 +3562,7 @@ int main()
 		TestComFilter(section);
 		TestForeignAllocator();
 		TestReconnectLargerFormat();
+		TestSmartTeeCaptureGraph();
 		TestReceiveFailure();
 		section.Close();
 	}

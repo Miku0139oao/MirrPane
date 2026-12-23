@@ -20,7 +20,7 @@ sound stays with the app's system-audio source.
 | `src/mirrpane_vircam.cpp` | COM source filter: `IBaseFilter`, output pin (`IPin`, `IAMStreamConfig`, `IKsPropertySet`), `IMemAllocator` / `IMediaSample2` allocator, `IEnumPins`, `IEnumMediaTypes`, `IClassFactory`, and the COM exports (`DllGetClassObject`, `DllCanUnloadNow`, `DllRegisterServer`, `DllUnregisterServer`) |
 | `src/vircam_format.cpp`, `.h` | Pixel conversion and scaling: RGBA/BGRA → NV12 (BT.709 studio range), YUY2 or RGB24 with aspect-preserving letterbox, plus the NV12 fast path (copy to NV12, interleave to YUY2, inverse BT.709 to RGB24) and the NV12 → RGBA inverse |
 | `src/mirrpane_vircam.def` | Export table (the DLL links no DirectShow BaseClasses) |
-| `test/test_vircam.cpp` | Self-test: format math, a full COM session against a private shared-memory section and a fake downstream pin (own and peer-owned allocators, Stop with an empty pool, reconnect with a larger format, `Receive` failure, `IMediaSample` media types), filter-graph lifetime, and `DllRegisterServer` / `DllUnregisterServer` against a scratch per-user key |
+| `test/test_vircam.cpp` | Self-test: format math, a full COM session against a private shared-memory section and a fake downstream pin (own and peer-owned allocators, Stop with an empty pool, reconnect with a larger format, `Receive` failure, `IMediaSample` media types), the real filter graph with the Smart Tee that `ICaptureGraphBuilder2` inserts, filter-graph lifetime, and `DllRegisterServer` / `DllUnregisterServer` against a scratch per-user key |
 | `build.ps1` | Builds `build\MirrPaneVirtualCamera.dll` and `build\test_vircam.exe`, then runs the self-test |
 
 ## Formats
@@ -41,6 +41,24 @@ sound stays with the app's system-audio source.
   top-down; RGB24 is bottom-up, as DirectShow renderers expect. The RGBA
   fallback path applies the same fit rectangle (`vircam_fit_rect`, mirrored by
   `obsfeed.FitRect` in Go).
+
+## Capture graph compatibility
+
+The output pin follows the DirectShow base-class contract that intermediary
+filters rely on:
+
+- `IMemInputPin::NotifyAllocator` is called for the downstream pin after the
+  allocator is configured, both when the filter creates the allocator and when
+  it streams through the allocator the downstream pin supplied.
+- `IPin::QueryAccept` answers `S_OK` for every format the filter can produce
+  (`ParseMediaType`), even while connected: a connected pin switches formats
+  through `Disconnect` + `Connect`.
+
+Graphs that route the capture pin through the Smart Tee filter, which
+`ICaptureGraphBuilder2::RenderStream` inserts before a renderer (Discord builds
+its camera this way with `SampleGrabber`), read the allocator announced by
+`NotifyAllocator` and fail to connect their output with `E_POINTER` when none
+was announced.
 
 ## Data path
 
