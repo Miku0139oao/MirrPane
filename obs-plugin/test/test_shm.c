@@ -20,7 +20,6 @@ static int failures;
 	} while (0)
 
 #define SLOT_STRIDE 0x2400000ull
-#define SECTION_SIZE (MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * SLOT_STRIDE)
 
 static LONG section_counter;
 
@@ -31,7 +30,7 @@ struct fake_section {
 	struct mirrpane_header *hdr;
 };
 
-static void fill_header(struct mirrpane_header *h)
+static void fill_header(struct mirrpane_header *h, uint64_t slot_stride)
 {
 	memset(h, 0, MIRRPANE_HEADER_BYTES);
 	h->magic = MIRRPANE_OBS_MAGIC;
@@ -40,7 +39,7 @@ static void fill_header(struct mirrpane_header *h)
 	h->slot_count = MIRRPANE_SLOT_COUNT;
 	h->slot_align = MIRRPANE_SLOT_ALIGN;
 	h->slot_data_offset = MIRRPANE_SLOT_DATA_OFFSET;
-	h->slot_stride = SLOT_STRIDE;
+	h->slot_stride = slot_stride;
 	h->audio_offset = MIRRPANE_AUDIO_OFFSET;
 	h->audio_ring_bytes = MIRRPANE_AUDIO_RING_BYTES;
 	h->audio_rate = MIRRPANE_AUDIO_RATE;
@@ -51,14 +50,15 @@ static void fill_header(struct mirrpane_header *h)
 	h->audio_epoch = 1;
 }
 
-static bool create_fake(struct fake_section *f, const wchar_t *label, bool valid_header)
+static bool create_fake_stride(struct fake_section *f, const wchar_t *label, bool valid_header, uint64_t slot_stride)
 {
 	memset(f, 0, sizeof(*f));
+	const uint64_t size = MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * slot_stride;
 	LONG n = InterlockedIncrement(&section_counter);
 	swprintf(f->name, sizeof(f->name) / sizeof(f->name[0]), L"Local\\MirrPaneOBS-selftest-%ls-%lu-%ld", label,
 		 (unsigned long)GetCurrentProcessId(), (long)n);
-	f->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(SECTION_SIZE >> 32),
-					(DWORD)SECTION_SIZE, f->name);
+	f->mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(size >> 32),
+					(DWORD)size, f->name);
 	if (!f->mapping)
 		return false;
 	if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -66,7 +66,7 @@ static bool create_fake(struct fake_section *f, const wchar_t *label, bool valid
 		f->mapping = NULL;
 		return false;
 	}
-	f->base = (uint8_t *)MapViewOfFile(f->mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)SECTION_SIZE);
+	f->base = (uint8_t *)MapViewOfFile(f->mapping, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, (SIZE_T)size);
 	if (!f->base) {
 		CloseHandle(f->mapping);
 		f->mapping = NULL;
@@ -74,12 +74,17 @@ static bool create_fake(struct fake_section *f, const wchar_t *label, bool valid
 	}
 	f->hdr = (struct mirrpane_header *)f->base;
 	if (valid_header) {
-		fill_header(f->hdr);
+		fill_header(f->hdr, slot_stride);
 	} else {
 		memset(f->hdr, 0, MIRRPANE_HEADER_BYTES);
 		f->hdr->magic = 0x1122334455667788ull;
 	}
 	return true;
+}
+
+static bool create_fake(struct fake_section *f, const wchar_t *label, bool valid_header)
+{
+	return create_fake_stride(f, label, valid_header, SLOT_STRIDE);
 }
 
 static void destroy_fake(struct fake_section *f)
@@ -102,6 +107,16 @@ static void test_layout(void)
 	CHECK(MP_OFFSETOF(struct mirrpane_header, reserved1) + 24 == 0x0D8);
 	CHECK(MP_OFFSETOF(struct mirrpane_slot, flags) == 0x0C);
 	CHECK(MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * SLOT_STRIDE == 0x6C50000ull);
+	/* The dedicated virtual-camera section's slot budget is the NV12 picture
+	   of the full capacity (0xD80000 = 13.5 MiB), aligned to SlotAlign. */
+	CHECK(MIRRPANE_VCAM_SLOT_STRIDE == 0xD80000ull);
+	CHECK(MIRRPANE_VCAM_SLOT_STRIDE % MIRRPANE_SLOT_ALIGN == 0);
+	CHECK(MIRRPANE_VCAM_SLOT_STRIDE ==
+	      (uint64_t)MIRRPANE_SLOT_CAPACITY_WIDTH * MIRRPANE_SLOT_CAPACITY_HEIGHT * 3 / 2);
+	CHECK(MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * MIRRPANE_VCAM_SLOT_STRIDE == 0x28D0000ull);
+	CHECK(wcscmp(MIRRPANE_OBS_SECTION, L"Local\\MirrPaneOBS") == 0);
+	CHECK(wcscmp(MIRRPANE_VCAM_SECTION, L"Local\\MirrPaneVCam") == 0);
+	CHECK(wcscmp(MIRRPANE_VCAM_SECTION, MIRRPANE_OBS_SECTION) != 0);
 }
 
 static void test_open(void)
@@ -161,6 +176,18 @@ static void test_open(void)
 	CHECK(f.hdr->consumer_flags == 0);
 
 	mirrpane_close(&r);
+	CHECK(r.hdr == NULL && r.base == NULL && r.mapping == NULL);
+	destroy_fake(&f);
+
+	/* The dedicated virtual-camera layout opens too and reports its NV12
+	   slot budget; a header with any other slot stride is refused. */
+	CHECK(create_fake_stride(&f, L"vcam", true, MIRRPANE_VCAM_SLOT_STRIDE));
+	CHECK(mirrpane_open_named(&r, f.name));
+	CHECK(r.slot_stride == MIRRPANE_VCAM_SLOT_STRIDE);
+	mirrpane_close(&r);
+	destroy_fake(&f);
+	CHECK(create_fake_stride(&f, L"badstride", true, 0x10000ull));
+	CHECK(!mirrpane_open_named(&r, f.name));
 	CHECK(r.hdr == NULL && r.base == NULL && r.mapping == NULL);
 	destroy_fake(&f);
 }
@@ -372,6 +399,94 @@ static void test_picture(void)
 	CHECK(nv->claim == MIRRPANE_CLAIM_FREE);
 	nv->flags = 0;
 	mirrpane_store64(&f.hdr->publish, 0);
+
+	mirrpane_close(&r);
+	destroy_fake(&f);
+}
+
+/* The dedicated virtual-camera section holds tightly packed NV12 pictures of
+   the full capacity per slot (a full 4096x2304 NV12 picture fits exactly) and
+   CPU RGBA within the same byte budget; anything past it is refused. */
+static void test_vcam_section(void)
+{
+	struct mirrpane_reader r;
+	struct mirrpane_picture pic;
+	struct fake_section f;
+	CHECK(create_fake_stride(&f, L"vcampic", true, MIRRPANE_VCAM_SLOT_STRIDE));
+	CHECK(mirrpane_open_named(&r, f.name));
+	CHECK(r.slot_stride == MIRRPANE_VCAM_SLOT_STRIDE);
+
+	struct mirrpane_slot *slot = &f.hdr->slots[0];
+	slot->width = 4096;
+	slot->height = 2304;
+	slot->stride = 4096;
+	slot->format = MIRRPANE_FORMAT_NV12;
+	slot->flags = MIRRPANE_NV12_COLOR_BT709_STUDIO;
+	slot->frame_seq = 3;
+	mirrpane_store64(&f.hdr->publish, (3ull << 2) | 0);
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.format == MIRRPANE_FORMAT_NV12 && pic.width == 4096 && pic.height == 2304 && pic.stride == 4096);
+	CHECK(pic.pixels == r.base + MIRRPANE_SLOT_DATA_OFFSET);
+	CHECK(pic.uv == pic.pixels + 4096ull * 2304);
+	mirrpane_unlock_picture(&r, &pic, false);
+
+	/* Slots 1 and 2 sit one and two VCAM strides from the data offset, so a
+	   full-capacity picture in the last slot ends at the mapping's end. */
+	struct mirrpane_slot *slot1 = &f.hdr->slots[1];
+	slot1->width = 32;
+	slot1->height = 16;
+	slot1->stride = 32 * 4;
+	slot1->format = MIRRPANE_FORMAT_RGBA;
+	slot1->flags = 0;
+	slot1->frame_seq = 4;
+	mirrpane_store64(&f.hdr->publish, (4ull << 2) | 1);
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.format == MIRRPANE_FORMAT_RGBA && pic.slot == 1 && pic.seq == 4);
+	CHECK(pic.pixels == r.base + MIRRPANE_SLOT_DATA_OFFSET + MIRRPANE_VCAM_SLOT_STRIDE);
+	memset(pic.pixels, 0x33, 32 * 4 * 16);
+	CHECK(f.base[MIRRPANE_SLOT_DATA_OFFSET + MIRRPANE_VCAM_SLOT_STRIDE + 32 * 4 * 16 - 1] == 0x33);
+	mirrpane_unlock_picture(&r, &pic, true);
+
+	struct mirrpane_slot *slot2 = &f.hdr->slots[2];
+	slot2->width = 64;
+	slot2->height = 36;
+	slot2->stride = 64;
+	slot2->format = MIRRPANE_FORMAT_NV12;
+	slot2->flags = MIRRPANE_NV12_COLOR_BT709_STUDIO;
+	slot2->frame_seq = 5;
+	mirrpane_store64(&f.hdr->publish, (5ull << 2) | 2);
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.format == MIRRPANE_FORMAT_NV12 && pic.slot == 2 && pic.seq == 5);
+	CHECK(pic.pixels == r.base + MIRRPANE_SLOT_DATA_OFFSET + 2ull * MIRRPANE_VCAM_SLOT_STRIDE);
+	CHECK(pic.uv == pic.pixels + 64ull * 36);
+	memset(pic.pixels, 0x11, 64 * 36);
+	memset(pic.uv, 0x22, 64 * 18);
+	CHECK(f.base[MIRRPANE_SLOT_DATA_OFFSET + 2 * MIRRPANE_VCAM_SLOT_STRIDE + 64 * 36 + 64 * 18 - 1] == 0x22);
+	mirrpane_unlock_picture(&r, &pic, true);
+	mirrpane_store64(&f.hdr->publish, (3ull << 2) | 0);
+
+	/* One extra luma row past the capacity no longer fits (4098 x 2304 NV12
+	   is 14,162,688 bytes > 0xD80000). */
+	slot->width = 4098;
+	slot->stride = 4098;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
+
+	/* RGBA shares the byte budget: a 1080p RGBA fallback picture fits, a
+	   2560x1440 one (14,745,600 bytes) is refused. */
+	slot->width = 1920;
+	slot->height = 1080;
+	slot->stride = 1920 * 4;
+	slot->format = MIRRPANE_FORMAT_RGBA;
+	slot->flags = 0;
+	CHECK(mirrpane_lock_picture(&r, &pic));
+	CHECK(pic.format == MIRRPANE_FORMAT_RGBA && pic.pixels == r.base + MIRRPANE_SLOT_DATA_OFFSET);
+	mirrpane_unlock_picture(&r, &pic, false);
+	slot->width = 2560;
+	slot->height = 1440;
+	slot->stride = 2560 * 4;
+	CHECK(!mirrpane_lock_picture(&r, &pic));
+	CHECK(slot->claim == MIRRPANE_CLAIM_FREE);
 
 	mirrpane_close(&r);
 	destroy_fake(&f);
@@ -623,6 +738,7 @@ int main(void)
 	test_layout();
 	test_open();
 	test_picture();
+	test_vcam_section();
 	test_vcam_request();
 	test_audio();
 	test_gpu_retry();

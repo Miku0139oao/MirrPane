@@ -10,8 +10,13 @@
 __declspec(dllexport) const uint32_t MirrPaneShmProtocol = MIRRPANE_OBS_VERSION;
 __declspec(dllexport) const uint64_t MirrPaneShmMagic = MIRRPANE_OBS_MAGIC;
 
-/* Bytes a slot needs at the protocol's capacity (4096 x 2304 x 4). */
+/* Bytes a slot needs at the protocol's capacity (4096 x 2304 x 4), and the
+   byte budget of one slot in the dedicated virtual-camera section (the tightly
+   packed NV12 picture of the same capacity). */
 #define MIRRPANE_SLOT_STRIDE_EXPECTED MIRRPANE_SLOT_CAPACITY_BYTES
+
+MP_STATIC_ASSERT(MIRRPANE_VCAM_SLOT_STRIDE == 0xD80000ull, vcam_slot_stride);
+MP_STATIC_ASSERT(MIRRPANE_VCAM_SLOT_STRIDE % MIRRPANE_SLOT_ALIGN == 0, vcam_slot_align);
 
 /* A reader this close to being lapped (half a ring of unread audio) drops the
    backlog and restarts at the producer's write position. The margin keeps the
@@ -24,9 +29,10 @@ static bool header_compatible(const struct mirrpane_header *h)
 	return h->magic == MIRRPANE_OBS_MAGIC && h->version == MIRRPANE_OBS_VERSION &&
 	       h->header_bytes == MIRRPANE_HEADER_BYTES && h->slot_count == MIRRPANE_SLOT_COUNT &&
 	       h->slot_align == MIRRPANE_SLOT_ALIGN && h->slot_data_offset == MIRRPANE_SLOT_DATA_OFFSET &&
-	       h->slot_stride == MIRRPANE_SLOT_STRIDE_EXPECTED && h->audio_offset == MIRRPANE_AUDIO_OFFSET &&
-	       h->audio_ring_bytes == MIRRPANE_AUDIO_RING_BYTES && h->audio_rate == MIRRPANE_AUDIO_RATE &&
-	       h->audio_channels == MIRRPANE_AUDIO_CHANNELS && h->audio_format == MIRRPANE_AUDIO_FORMAT_S16LE;
+	       (h->slot_stride == MIRRPANE_SLOT_STRIDE_EXPECTED || h->slot_stride == MIRRPANE_VCAM_SLOT_STRIDE) &&
+	       h->audio_offset == MIRRPANE_AUDIO_OFFSET && h->audio_ring_bytes == MIRRPANE_AUDIO_RING_BYTES &&
+	       h->audio_rate == MIRRPANE_AUDIO_RATE && h->audio_channels == MIRRPANE_AUDIO_CHANNELS &&
+	       h->audio_format == MIRRPANE_AUDIO_FORMAT_S16LE;
 }
 
 bool mirrpane_open(struct mirrpane_reader *r)

@@ -7,6 +7,15 @@
  * offset with a static assertion, so a change on either side breaks the build
  * (or the C self-test) instead of reading the wrong bytes.
  *
+ * The receiver also creates a dedicated section for the DirectShow virtual
+ * camera (MIRRPANE_VCAM_SECTION). It uses the same header, slot and word
+ * layout and the same magic and version, but each slot is sized for the
+ * tightly packed NV12 picture of the full capacity instead of RGBA, and no
+ * audio is written into it. The OBS plugin reads only the OBS section; the
+ * virtual camera opens the dedicated section when a live receiver owns it and
+ * falls back to the OBS section otherwise (an older receiver, or a section
+ * left by one that exited).
+ *
  * All timestamps are nanoseconds on the QueryPerformanceCounter clock, the
  * same clock OBS uses for os_gettime_ns().
  */
@@ -23,6 +32,19 @@ extern "C" {
 
 #define MIRRPANE_OBS_SECTION L"Local\\MirrPaneOBS"
 #define MIRRPANE_OBS_EVENT L"Local\\MirrPaneOBS.frame"
+
+/* Dedicated section the receiver creates for the DirectShow virtual camera:
+   same header and slot protocol (same magic/version), slot_count 3 and the
+   audio layout words, but every slot's byte budget is the tightly packed NV12
+   picture of the full capacity (MIRRPANE_VCAM_SLOT_STRIDE) and the receiver
+   never writes audio into it. The camera reads its requested NV12 picture
+   (or, without a valid request, a source-size NV12 or RGBA picture) from
+   here, so the OBS section stays free for the OBS plugin's GPU zero-copy
+   path while a camera is attached. */
+#define MIRRPANE_VCAM_SECTION L"Local\\MirrPaneVCam"
+#define MIRRPANE_VCAM_SLOT_STRIDE                 \
+	((uint64_t)MIRRPANE_SLOT_CAPACITY_WIDTH * \
+	 (uint64_t)MIRRPANE_SLOT_CAPACITY_HEIGHT * 3u / 2u)
 
 #define MIRRPANE_OBS_MAGIC 0x31304D4853424F4DULL /* "MOBSHM01" little endian */
 #define MIRRPANE_OBS_VERSION 1u
@@ -42,13 +64,16 @@ extern "C" {
 
 #define MIRRPANE_FORMAT_RGBA 1u
 #define MIRRPANE_FORMAT_DXGI_BGRA 2u /* DXGI shared B8G8R8A8_TYPELESS handle */
-/* Tightly packed NV12 produced at the virtual camera's requested output size
-   (already scaled and letterboxed): luma plane width*height bytes (row stride
-   width) followed by the interleaved CbCr plane, width*height/2 bytes (row
-   stride width). Width and height are even; slot->flags carries the colour
-   (MIRRPANE_NV12_COLOR_BT709_STUDIO). The producer only publishes this format
-   while the virtual camera asks for it through the request word below, so a
-   reader that does not know it simply never sees it. */
+/* Tightly packed NV12: luma plane width*height bytes (row stride width)
+   followed by the interleaved CbCr plane, width*height/2 bytes (row stride
+   width). Width and height are even; slot->flags carries the colour
+   (MIRRPANE_NV12_COLOR_BT709_STUDIO). On the OBS section the producer only
+   publishes it while the virtual camera asks for it through the request word
+   below (scaled and letterboxed to the requested output), so a reader that
+   does not know the format never sees it there. On the dedicated
+   virtual-camera section it carries either that requested picture or, while
+   no valid request is stamped, the source-size picture (even dimensions that
+   fit the slot), which the filter scales itself. */
 #define MIRRPANE_FORMAT_NV12 3u
 #define MIRRPANE_NV12_COLOR_BT709_STUDIO 1u
 
@@ -66,15 +91,24 @@ extern "C" {
 /*
  * The virtual camera filter keeps its own words in reserved1[1..3] so it never
  * shares ConsumerFlags with the OBS plugin: the plugin asks for GPU slots
- * there while the filter reads CPU pictures.
+ * there while the filter reads CPU pictures. In the dedicated virtual-camera
+ * section the plugin's words (ConsumerPID, ConsumerFlags, ConsumerNS) stay
+ * zero and reserved1[1..3] are the only consumer state; the reader's adopted
+ * counters (ConsumerAdopted/Width/Height) are updated by
+ * mirrpane_unlock_picture as on the OBS section. In the OBS section
+ * reserved1[1..3] are the legacy path of an older filter, or of a filter that
+ * started before a live receiver created the dedicated section.
  *
  * reserved1[1] = pid | flags << 32, reserved1[2] = heartbeat, and
  * reserved1[3] = request word: the output the filter negotiated so the
  * producer can pre-scale a picture for it, stamped with the low 16 bits of
  * the requesting process's pid so a request left behind by a crashed camera
  * is ignored once another process holds the attach word. A filter or producer
- * that does not know the request word leaves it zero and both sides fall back
- * to the CPU RGBA picture.
+ * that does not know the request word leaves it zero: an older producer
+ * publishes CPU RGBA at the source size, and a newer producer without a valid
+ * request publishes source-size NV12 on the dedicated section when the even
+ * decoded dimensions fit the slot and CPU RGBA at the source size otherwise
+ * (and always CPU RGBA on the OBS section, which older plugins may read).
  */
 #define MIRRPANE_VCAM_ATTACHED (1u << 0)
 
@@ -274,10 +308,13 @@ struct mirrpane_audio_chunk {
 	int16_t pcm[MIRRPANE_AUDIO_MAX_FRAMES * MIRRPANE_AUDIO_CHANNELS];
 };
 
-/* Opens the section (NULL/zeroed reader on failure). */
+/* Opens the OBS section (NULL/zeroed reader on failure). */
 bool mirrpane_open(struct mirrpane_reader *r);
 
-/* Opens a section with an explicit name; the self-test uses unique names. */
+/* Opens a section with an explicit name; the self-test uses unique names. Both
+   the OBS section's RGBA slot stride and the dedicated virtual-camera
+   section's NV12 slot stride are accepted; r->slot_stride carries the one the
+   header declares and the picture checks use it as the slot's byte budget. */
 bool mirrpane_open_named(struct mirrpane_reader *r, const wchar_t *name);
 
 /* Closes the mapping. A zeroed reader is left zeroed. */

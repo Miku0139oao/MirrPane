@@ -14,20 +14,27 @@ writes decoded frames into a named section and the plugin draws them.
   shows the picture (when both are visible the window gets the same decoded
   picture downloaded as NV12). If OBS cannot open the shared texture (for
   example a laptop with two GPUs), the decoder falls back to software, or a
-  DirectShow virtual camera is attached (it reads the CPU RGBA pictures, see
-  `virtual-camera/`), the plugin falls back to CPU pictures.
+  virtual camera still reads the OBS section (an older filter; a current
+  camera uses its own dedicated section, see Protocol), the plugin falls back
+  to CPU pictures.
 - **Audio** — 48 kHz stereo PCM records from a ring buffer in the same section
   are forwarded to `obs_source_output_audio()`, so OBS mixes and records the
   sound like any other audio source.
 
 The source is synchronous: `video_render` stamps the plugin heartbeat, adopts
-the newest published picture and draws it. The receiver publishes only while
-that heartbeat is fresh or a DirectShow virtual camera is attached (it keeps
-its own heartbeat in `Reserved1[1..2]`, see Protocol), so an OBS that is not
-showing the source costs nothing when no camera is in use (one probe picture
-per second for the UI window only). While a virtual camera is attached the
-receiver publishes CPU RGBA pictures even if the OBS source is hidden, and the
-plugin receives CPU pictures even when it asked for GPU slots.
+the newest published picture and draws it. The receiver publishes into the
+OBS section only while that heartbeat is fresh or a legacy DirectShow virtual
+camera attached to the OBS section is alive (it keeps its own heartbeat in
+`Reserved1[1..2]`, see Protocol), so an OBS that is not showing the source
+costs nothing when no camera is in use (one probe picture per second for the
+UI window only). A current virtual camera reads its own dedicated section
+(`Local\MirrPaneVCam`) and never affects the OBS section, so the plugin keeps
+GPU slots while that camera is attached. While a legacy camera is attached to
+the OBS section the receiver keeps that section on CPU RGBA pictures when the
+plugin is attached too (both then read the same CPU pictures), even if the
+plugin asked for GPU slots; without the plugin attached the section carries
+what that legacy camera asked for (scaled NV12 on a newer receiver, CPU RGBA
+on an older one).
 
 ## Installing
 
@@ -95,14 +102,32 @@ control page, a 256 KiB audio ring, and three 64 KiB-aligned picture slots.
 - The DirectShow virtual camera (`virtual-camera/src/mirrpane_vircam.cpp`)
   keeps its own words instead of sharing `ConsumerFlags`: `Reserved1[1]` holds
   the camera process's PID in the low 32 bits and its flags in the high 32 bits
-  (`MIRRPANE_VCAM_ATTACHED`, bit 0), and `Reserved1[2]` holds its heartbeat in
-  QPC nanoseconds. The receiver publishes CPU RGBA pictures while either the
-  plugin heartbeat or the camera heartbeat is fresh, and a fresh attached
-  camera heartbeat also forces CPU slots even when the plugin asked for GPU.
-  Each camera process re-stamps its PID/flags word on every frame when another
-  process replaced it; a process clears the word only when its last camera
-  instance stops, using a compare-and-swap on the exact word so a word another
-  process wrote is left untouched.
+  (`MIRRPANE_VCAM_ATTACHED`, bit 0), `Reserved1[2]` holds its heartbeat in QPC
+  nanoseconds and `Reserved1[3]` the output it requested. The receiver creates
+  a second section, `Local\MirrPaneVCam`, with the same control page, magic,
+  version and slot protocol, but each of its three slots is sized for the
+  tightly packed NV12 picture of the full capacity (`0xD80000` bytes; the OBS
+  section's slots hold RGBA capacity) and no audio is written into it. A
+  current camera attaches, heartbeats and requests there; the receiver
+  publishes only the camera's picture into that section, so the OBS section is
+  independent and the plugin keeps its GPU slots. Without a valid request word
+  the dedicated section carries the source-size NV12 picture when the decoded
+  dimensions are even and fit the slot, and CPU RGBA at the source size
+  otherwise; the filter scales either itself. The receiver still honours the
+  same words in the OBS section as the legacy path for an older filter, or for
+  a filter that started before a live receiver created the dedicated section:
+  while the OBS plugin is not attached, a newer receiver honours a request word
+  there (scaled NV12 for the camera) and publishes CPU RGBA at the source size
+  without one; an older receiver always publishes CPU RGBA there; while the
+  OBS plugin is attached too, the OBS section carries CPU RGBA for both. A new
+  filter that finds no dedicated section (an older receiver, or a dedicated
+  section whose producer is not alive while the OBS section's is) uses that
+  OBS-section path. Each camera process
+  re-stamps its PID/flags word on every frame when another process replaced
+  it; a process clears the word only when its last camera instance stops,
+  using a compare-and-swap on the exact word so a word another process wrote
+  is left untouched.
+- The OBS plugin never reads or writes the dedicated virtual-camera section.
 - A restarted receiver reuses the section and bumps `Generation`; the plugin
   resets its read state when it sees the new value. The plugin keeps the
   section alive while OBS runs, and checks the producer process so a closed
