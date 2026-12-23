@@ -55,15 +55,22 @@ function Get-NativeSourceFiles([string]$Root) {
 }
 
 function Get-NativeFingerprint([string]$Root) {
+    # Text sources are hashed with CRLF normalized to LF so the fingerprint
+    # does not depend on core.autocrlf: a clone that checks the same commit
+    # out with LF bytes gets the same fingerprint as the Windows runner.
+    # Latin-1 maps every byte 0..255 to one char and back losslessly.
+    $latin1 = [Text.Encoding]::GetEncoding(28591)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         $ms = [IO.MemoryStream]::new()
-        $prefix = [Text.Encoding]::UTF8.GetBytes("MirrPane native DLL sources v1`n")
+        $prefix = [Text.Encoding]::UTF8.GetBytes("MirrPane native DLL sources v2`n")
         $ms.Write($prefix, 0, $prefix.Length)
         foreach ($rel in (Get-NativeSourceFiles $Root)) {
             $name = [Text.Encoding]::UTF8.GetBytes("$rel`n")
             $ms.Write($name, 0, $name.Length)
-            $hash = $sha.ComputeHash([IO.File]::ReadAllBytes((Join-Path $Root $rel)))
+            $text = $latin1.GetString([IO.File]::ReadAllBytes((Join-Path $Root $rel))).Replace("`r`n", "`n")
+            $bytes = $latin1.GetBytes($text)
+            $hash = $sha.ComputeHash($bytes)
             $ms.Write($hash, 0, $hash.Length)
         }
         return ([BitConverter]::ToString($sha.ComputeHash($ms.ToArray())).Replace('-', '').ToLowerInvariant())
@@ -157,7 +164,7 @@ function Invoke-NativeFetch {
         $downloaded = $false
         for ($attempt = 1; $attempt -le 3 -and -not $downloaded; $attempt++) {
             try {
-                Invoke-WebRequest -Uri $url -OutFile $zip -Headers @{ 'User-Agent' = 'MirrPane-Native-Setup' }
+                Invoke-WebRequest -Uri $url -OutFile $zip -Headers @{ 'User-Agent' = 'MirrPane-Native-Setup' } -UseBasicParsing
                 $downloaded = $true
             }
             catch {

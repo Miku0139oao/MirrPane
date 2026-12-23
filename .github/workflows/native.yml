@@ -36,9 +36,11 @@ on:
 permissions:
   contents: write
 
-# Serialize runs: the pin commit must follow the newest published build.
+# Serialize runs per ref: the pin commit must follow the newest published
+# build, and a pull_request run must never cancel a pending main run (GitHub
+# keeps one pending run per group). Only main publishes and pins.
 concurrency:
-  group: native-dlls
+  group: native-dlls-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -110,6 +112,14 @@ jobs:
           $asset = $env:ASSET
           $sha = $env:SHA
           $repoApi = "repos/$env:GITHUB_REPOSITORY"
+          $body = @"
+          Prebuilt native DLLs for MirrPane: MirrPaneOBS.dll (OBS plugin) and MirrPaneVirtualCamera.dll (DirectShow virtual camera).
+
+          - Native source fingerprint: $env:FP (protocol v$env:PROTOCOL, magic $env:MAGIC)
+          - Source commit: $env:COMMIT
+          - Built and self-tested by .github/workflows/native.yml; published assets are immutable.
+          - Pinned by native-dlls.lock and fetched by scripts/native-dlls.ps1, which verifies the archive SHA-256, the per-file SHA256SUMS and the protocol identity.
+          "@
           $probe = & gh api "$repoApi/releases/tags/$tag" 2>&1
           $release = $null
           if ($LASTEXITCODE -eq 0) {
@@ -139,20 +149,16 @@ jobs:
               "reused=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
               exit 0
             }
-            $release = $existing
+            # A leftover draft from a failed run: point it at this commit and
+            # refresh its name/body before the new archive replaces the asset.
+            $refreshed = gh api -X PATCH "$repoApi/releases/$($existing.id)" -f "target_commitish=$env:COMMIT" -f "name=Native DLLs $tag" -f "body=$body"
+            if ($LASTEXITCODE -ne 0 -or -not $refreshed) { throw "updating draft release for $tag failed" }
+            $release = $refreshed | ConvertFrom-Json
             Write-Host "reusing draft release $($release.id) for $tag"
           } elseif (($probe | Out-String) -notmatch 'HTTP 404') {
             throw "could not query release $tag`: $probe"
           }
           if (-not $release) {
-            $body = @"
-          Prebuilt native DLLs for MirrPane: MirrPaneOBS.dll (OBS plugin) and MirrPaneVirtualCamera.dll (DirectShow virtual camera).
-
-          - Native source fingerprint: $env:FP (protocol v$env:PROTOCOL, magic $env:MAGIC)
-          - Source commit: $env:COMMIT
-          - Built and self-tested by .github/workflows/native.yml; published assets are immutable.
-          - Pinned by native-dlls.lock and fetched by scripts/native-dlls.ps1, which verifies the archive SHA-256, the per-file SHA256SUMS and the protocol identity.
-          "@
             # make_latest is a string enum: -f, not -F. Native builds must not
             # capture the repository's Latest pointer (app releases own it).
             $created = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:COMMIT" -f "name=Native DLLs $tag" -f make_latest=false -F draft=true -f "body=$body"
@@ -233,13 +239,23 @@ jobs:
           )
           $content = ($lines -join "`n") + "`n"
           $existing = if (Test-Path -LiteralPath $lockPath) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $lockPath)) } else { '' }
-          if ($existing -ceq $content) {
+          # The Windows checkout converts native-dlls.lock to CRLF; compare
+          # normalized content so an already-pinned lock is a true no-op.
+          if ($existing.Replace("`r`n", "`n") -ceq $content) {
             Write-Host "native-dlls.lock already pins $tag ($sha)"
             exit 0
           }
           [IO.File]::WriteAllText((Join-Path (Get-Location) $lockPath), $content, [Text.UTF8Encoding]::new($false))
           git add -- $lockPath
+          if ($LASTEXITCODE -ne 0) { throw "git add $lockPath failed" }
+          git diff --cached --quiet -- $lockPath
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "native-dlls.lock already pins $tag ($sha)"
+            exit 0
+          }
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -q -m "chore(native): 更新預編譯 DLL 校驗碼 $tag" -m "Co-Authored-By: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+          if ($LASTEXITCODE -ne 0) { throw "git commit of $lockPath failed" }
+          $nativePaths = @('obs-plugin/src', 'obs-plugin/include', 'virtual-camera/src', 'obs-plugin/build.ps1', 'virtual-camera/build.ps1')
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             git push origin HEAD:main
             if ($LASTEXITCODE -eq 0) {
@@ -248,8 +264,12 @@ jobs:
             }
             git fetch origin main
             if ($LASTEXITCODE -ne 0) { break }
-            $fpMain = (@(& .\scripts\native-dlls.ps1 -Fingerprint) | Select-Object -Last 1).Trim()
-            if ($fpMain -cne $fp) {
+            # Compare the fetched main tree against the commit this build came
+            # from: the working tree still holds the old pin commit, so a
+            # fingerprint computed locally would only compare it with itself.
+            $changed = @(& git diff --name-only HEAD origin/main -- @nativePaths)
+            if ($LASTEXITCODE -ne 0) { break }
+            if ($changed.Count -gt 0) {
               Write-Host "native sources on main changed while pinning; the newer run pins its own build"
               exit 0
             }

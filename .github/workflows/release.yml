@@ -152,11 +152,15 @@ jobs:
           $ver = "${{ steps.ver.outputs.version }}"
           # Prebuilt DLLs are the default; package.ps1 fetches and verifies the
           # ones pinned in native-dlls.lock. -RebuildNative builds them from
-          # source with MSVC instead.
-          $nativeArgs = @()
-          if ($env:REBUILD_NATIVE -ceq 'true') { $nativeArgs = @('-RebuildNative') }
-          .\package.ps1 -Version $ver @nativeArgs
-          .\package.ps1 -Version $ver -Lite @nativeArgs
+          # source with MSVC instead. Parameters are spelled out per branch: an
+          # array-splatted '-RebuildNative' is positional text, not a switch.
+          if ($env:REBUILD_NATIVE -ceq 'true') {
+            .\package.ps1 -Version $ver -RebuildNative
+            .\package.ps1 -Version $ver -Lite -RebuildNative
+          } else {
+            .\package.ps1 -Version $ver
+            .\package.ps1 -Version $ver -Lite
+          }
 
           # Inno Setup 6 builds the per-user installer. Chocolatey installs it
           # to Program Files (x86); build-installer.ps1 finds ISCC.exe there.

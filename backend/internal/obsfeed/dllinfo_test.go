@@ -91,15 +91,15 @@ func TestBuiltNativeDLLsExportProtocol(t *testing.T) {
 	candidates = append(candidates,
 		filepath.Join(root, "obs-plugin", "build", "MirrPaneOBS.dll"),
 		filepath.Join(root, "virtual-camera", "build", "MirrPaneVirtualCamera.dll"))
-	// Prebuilt archives extracted by scripts/native-dlls.ps1.
-	if entries, err := os.ReadDir(filepath.Join(root, "third_party", "native-dlls")); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && strings.HasPrefix(e.Name(), "runtime-") {
-				candidates = append(candidates,
-					filepath.Join(root, "third_party", "native-dlls", e.Name(), "MirrPaneOBS.dll"),
-					filepath.Join(root, "third_party", "native-dlls", e.Name(), "MirrPaneVirtualCamera.dll"))
-			}
-		}
+	// Prebuilt archive extracted by scripts/native-dlls.ps1 for the archive
+	// pinned in native-dlls.lock. Older runtime-* directories left in the
+	// cache by an earlier pin are not part of this tree's contract and are
+	// ignored (a protocol bump would otherwise fail on the stale copy).
+	if sha := pinnedNativeArchiveSHA(root); len(sha) >= 16 {
+		dir := filepath.Join(root, "third_party", "native-dlls", "runtime-"+sha[:16])
+		candidates = append(candidates,
+			filepath.Join(dir, "MirrPaneOBS.dll"),
+			filepath.Join(dir, "MirrPaneVirtualCamera.dll"))
 	}
 	checked := 0
 	seen := map[string]bool{}
@@ -125,4 +125,19 @@ func TestBuiltNativeDLLsExportProtocol(t *testing.T) {
 	if checked == 0 {
 		t.Skip("no built or fetched native DLLs found")
 	}
+}
+
+// pinnedNativeArchiveSHA returns the archive SHA-256 pinned in
+// native-dlls.lock, or "" when the lock is missing or unreadable.
+func pinnedNativeArchiveSHA(root string) string {
+	data, err := os.ReadFile(filepath.Join(root, "native-dlls.lock"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "sha256="); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
