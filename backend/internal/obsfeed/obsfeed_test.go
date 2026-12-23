@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var testSectionCounter atomic.Uint64
@@ -1094,5 +1096,187 @@ func TestFitRect(t *testing.T) {
 		if got != c.want {
 			t.Errorf("FitRect(%d,%d -> %d,%d) = %+v, want %+v", c.sw, c.sh, c.dw, c.dh, got, c.want)
 		}
+	}
+}
+
+// The production section names match what the C plugin and the DirectShow
+// filter open; the two sections are distinct.
+func TestSectionNames(t *testing.T) {
+	if DefaultName != `Local\MirrPaneOBS` || VCamName != `Local\MirrPaneVCam` {
+		t.Fatalf("section names = %q / %q, want Local\\MirrPaneOBS / Local\\MirrPaneVCam", DefaultName, VCamName)
+	}
+}
+
+// OpenConsumer accepts only the two known slot strides: the OBS section's
+// RGBA stride and the dedicated section's NV12 stride. Any other stride in the
+// header is refused instead of mapping slots at the wrong offsets.
+func TestOpenConsumerSlotStrideValidation(t *testing.T) {
+	name := fmt.Sprintf(`Local\MirrPaneOBS-badstride-%d-%d`, os.Getpid(), testSectionCounter.Add(1))
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		t.Fatalf("UTF16PtrFromString: %v", err)
+	}
+	const badStride = 0x10000
+	size := uint64(SlotDataOffset) + uint64(SlotCount)*badStride
+	mapping, err := windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE,
+		uint32(size>>32), uint32(size), namePtr)
+	if err != nil {
+		t.Skipf("shared memory unavailable: %v", err)
+	}
+	defer windows.CloseHandle(mapping)
+	base, err := windows.MapViewOfFile(mapping, windows.FILE_MAP_READ|windows.FILE_MAP_WRITE, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("MapViewOfFile: %v", err)
+	}
+	defer windows.UnmapViewOfFile(base)
+	h := (*header)(unsafe.Add(unsafe.Pointer(nil), base))
+	h.Magic = Magic
+	h.Version = Version
+	h.HeaderBytes = HeaderBytes
+	h.SlotCount = SlotCount
+	h.SlotAlign = SlotAlign
+	h.SlotDataOffset = SlotDataOffset
+	h.SlotStride = badStride
+	h.AudioOffset = AudioOffset
+	h.AudioRingBytes = AudioRingBytes
+	h.AudioRate = AudioRate
+	h.AudioChannels = AudioChannels
+	h.AudioFormat = AudioFormatS16LE
+	if c, err := OpenConsumer(name); err == nil {
+		c.Close()
+		t.Fatal("OpenConsumer accepted a section with an unknown slot stride")
+	}
+	for _, s := range []uint64{uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight)), VCamSlotStride} {
+		h.SlotStride = s
+		c, err := OpenConsumer(name)
+		if err != nil {
+			t.Fatalf("OpenConsumer with stride %#x: %v", s, err)
+		}
+		c.Close()
+	}
+}
+
+// Latest rejects a publish whose slot was rewritten after the publish word was
+// read (its frame_seq names a newer picture), and RGBA slots whose stride is
+// padded instead of tightly packed; neither leaves the slot claimed.
+func TestLatestRejectsStalePublishAndPaddedRGBAStride(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	c := openTestConsumer(t, p, clock)
+	claim, err := p.Acquire(4, 3)
+	if err != nil {
+		t.Fatalf("Acquire: %v", err)
+	}
+	for i := range claim.Pixels() {
+		claim.Pixels()[i] = byte(i + 1)
+	}
+	claim.Commit()
+	slot := &p.hdr.Slots[claim.Index()]
+	seq := atomic.LoadUint64(&p.hdr.Publish) >> 2
+
+	// The producer rewrote and republished the slot between reading the
+	// publish word and winning the claim: the frame_seq no longer matches.
+	atomic.StoreUint64(&slot.FrameSeq, seq+1)
+	if _, ok := c.Latest(); ok {
+		t.Fatal("Latest accepted a stale publish (slot rewritten)")
+	}
+	if got := atomic.LoadUint32(&slot.Claim); got != claimFree {
+		t.Fatalf("stale publish left slot claim = %d, want free", got)
+	}
+	atomic.StoreUint64(&slot.FrameSeq, seq)
+
+	// Rows are published tightly packed; a padded stride passes the old
+	// minimum-width check but is not the format's layout.
+	atomic.StoreUint32(&slot.Stride, 4*3*4)
+	if _, ok := c.Latest(); ok {
+		t.Fatal("Latest accepted a padded RGBA stride")
+	}
+	if got := atomic.LoadUint32(&slot.Claim); got != claimFree {
+		t.Fatalf("padded stride left slot claim = %d, want free", got)
+	}
+	atomic.StoreUint32(&slot.Stride, 4*4)
+	pic, ok := c.Latest()
+	if !ok || pic.Width != 4 || pic.Height != 3 || pic.Stride != 16 || pic.Seq != seq {
+		t.Fatalf("valid RGBA picture after restoring stride: ok=%v %dx%d stride=%d seq=%d", ok, pic.Width, pic.Height, pic.Stride, pic.Seq)
+	}
+}
+
+// The dedicated virtual-camera section uses the OBS protocol (same magic and
+// version) with NV12-sized slots: a full-capacity NV12 picture fits exactly,
+// RGBA shares the same byte budget, and its camera words are independent of
+// the OBS section's consumer words.
+func TestVCamSection(t *testing.T) {
+	if VCamSlotStride != 0xD80000 || VCamMappingSize() != 0x28D0000 {
+		t.Fatalf("VCamSlotStride=%#x VCamMappingSize=%#x, want 0xd80000 / 0x28d0000", VCamSlotStride, VCamMappingSize())
+	}
+	name := fmt.Sprintf(`Local\MirrPaneVCam-test-%d-%d`, os.Getpid(), testSectionCounter.Add(1))
+	p, err := NewVCamPublisher(name)
+	if err != nil {
+		t.Fatalf("NewVCamPublisher: %v", err)
+	}
+	t.Cleanup(p.Close)
+	if p.SlotStride() != uint32(VCamSlotStride) {
+		t.Fatalf("SlotStride = %#x, want %#x", p.SlotStride(), VCamSlotStride)
+	}
+	if p.hdr.Magic != Magic || p.hdr.Version != Version || p.hdr.SlotCount != SlotCount {
+		t.Fatalf("vcam header = magic %#x version %d slots %d", p.hdr.Magic, p.hdr.Version, p.hdr.SlotCount)
+	}
+
+	c, err := OpenConsumer(name)
+	if err != nil {
+		t.Fatalf("OpenConsumer: %v", err)
+	}
+	t.Cleanup(c.Close)
+
+	// A full-capacity NV12 picture fills the dedicated slot exactly.
+	claim, err := p.AcquireNV12(SlotCapacityWidth, SlotCapacityHeight)
+	if err != nil {
+		t.Fatalf("AcquireNV12 full capacity: %v", err)
+	}
+	if got, want := len(claim.Pixels()), int(VCamSlotStride); got != want {
+		t.Fatalf("full-capacity NV12 claim = %d bytes, want %d", got, want)
+	}
+	for i := range claim.Pixels() {
+		claim.Pixels()[i] = byte(i * 7)
+	}
+	claim.CommitNV12(NV12ColorBT709Studio)
+	pic, ok := c.Latest()
+	if !ok || pic.Format != FormatNV12 || pic.Color != NV12ColorBT709Studio ||
+		pic.Width != SlotCapacityWidth || pic.Height != SlotCapacityHeight || pic.Stride != SlotCapacityWidth ||
+		len(pic.Pixels) != SlotCapacityWidth*SlotCapacityHeight || len(pic.UV) != SlotCapacityWidth*SlotCapacityHeight/2 {
+		t.Fatalf("Latest full-capacity NV12: ok=%v format=%d color=%d %dx%d stride=%d (%d+%d bytes)",
+			ok, pic.Format, pic.Color, pic.Width, pic.Height, pic.Stride, len(pic.Pixels), len(pic.UV))
+	}
+	if pic.Pixels[0] != 0 || pic.Pixels[1] != 7 || pic.UV[len(pic.UV)-1] != byte((14_155_775*7)&0xff) {
+		t.Fatalf("copied NV12 payload mismatch: %d %d ... %d", pic.Pixels[0], pic.Pixels[1], pic.UV[len(pic.UV)-1])
+	}
+
+	// RGBA shares the byte budget: 1080p fits, 2560x1440 (14,745,600 bytes)
+	// is past the 0xD80000 slot and refused.
+	rgba, err := p.Acquire(1920, 1080)
+	if err != nil {
+		t.Fatalf("Acquire 1080p RGBA in vcam section: %v", err)
+	}
+	rgba.Cancel()
+	if _, err := p.Acquire(2560, 1440); err == nil {
+		t.Fatal("Acquire accepted a 2560x1440 RGBA picture past the vcam slot budget")
+	}
+
+	// The camera words live in the dedicated section only: an OBS publisher
+	// beside it reports neither a camera nor its request.
+	obs, _ := newTestPublisher(t)
+	c.AttachVirtualCamera(VCamFlagAttached)
+	t.Cleanup(c.DetachVirtualCamera)
+	c.SetVirtualCameraRequest(1280, 720, VCamFormatNV12)
+	if !p.VCamActive() {
+		t.Fatal("dedicated VCamActive is false after AttachVirtualCamera")
+	}
+	if req, ok := p.VCamRequest(); !ok || req.Width != 1280 || req.Height != 720 || req.Format != VCamFormatNV12 {
+		t.Fatalf("dedicated VCamRequest = %+v ok=%v", req, ok)
+	}
+	if obs.VCamActive() {
+		t.Fatal("OBS publisher reports the dedicated camera attached")
+	}
+	if _, ok := obs.VCamRequest(); ok {
+		t.Fatal("OBS publisher reports the dedicated camera's request")
 	}
 }

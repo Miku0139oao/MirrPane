@@ -27,6 +27,16 @@
 // The C reader in obs-plugin/mirrpane_shm.c mirrors this file's offsets and
 // rules; both sides carry static layout checks and share the tests' protocol
 // expectations.
+//
+// The receiver creates a second section under VCamName for the DirectShow
+// virtual camera. It uses the same header, slot and word layout (same magic
+// and version), but its slots are sized for the tightly packed NV12 picture of
+// the full capacity instead of RGBA and no audio is written into it. The
+// camera reads the NV12 picture it requested (or, when no valid request is
+// stamped, the source-size NV12 picture and, failing that, an RGBA picture
+// that fits the slot budget) from that section, so the OBS section stays
+// independent and the OBS plugin keeps its GPU zero-copy path while a camera
+// is attached.
 package obsfeed
 
 import (
@@ -44,6 +54,15 @@ import (
 
 // DefaultName is the section the receiver creates and the OBS plugin opens.
 const DefaultName = `Local\MirrPaneOBS`
+
+// VCamName is the section the receiver creates for the DirectShow virtual
+// camera. Same control page and slot protocol as DefaultName, but each slot's
+// byte budget is the tightly packed NV12 picture of the full capacity
+// (VCamSlotStride) and no audio is written to it. It is created alongside the
+// OBS section; a filter opens it when a live receiver owns it, and while it is
+// absent (or left by a dead receiver) the camera falls back to the legacy
+// words and pictures on the OBS section.
+const VCamName = `Local\MirrPaneVCam`
 
 // Magic identifies the mapping, so a consumer can reject a foreign section.
 const Magic uint64 = 0x31304D4853424F4D // "MOBSHM01" little endian
@@ -66,6 +85,11 @@ const (
 	// address space, not memory.
 	SlotCapacityWidth  = 4096
 	SlotCapacityHeight = 2304
+
+	// VCamSlotStride is the byte budget of one slot in the VCamName section:
+	// the tightly packed NV12 picture of the full SlotCapacityWidth x
+	// SlotCapacityHeight capacity, rounded up to SlotAlign.
+	VCamSlotStride = uint64((SlotCapacityWidth*SlotCapacityHeight*3/2+int(SlotAlign)-1)/int(SlotAlign)) * uint64(SlotAlign)
 )
 
 // Picture formats carried by a slot.
@@ -247,6 +271,11 @@ func MappingSize() uint64 {
 	return SlotDataOffset + uint64(SlotCount)*uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight))
 }
 
+// VCamMappingSize reports how many bytes the virtual-camera section needs.
+func VCamMappingSize() uint64 {
+	return SlotDataOffset + uint64(SlotCount)*VCamSlotStride
+}
+
 // EventName derives the wake-up event's name from the mapping name.
 func EventName(mapping string) string {
 	return mapping + ".frame"
@@ -333,7 +362,7 @@ type Publisher struct {
 	lastPublishNanos atomic.Int64
 }
 
-// NewPublisher creates the section (or adopts an existing one left by a
+// NewPublisher creates the OBS section (or adopts an existing one left by a
 // previous receiver while the plugin still maps it) and resets it for this
 // receiver: the previous picture is retracted, slot claims are cleared, the
 // generation and audio epoch advance and Consumer* fields are preserved.
@@ -342,7 +371,20 @@ type Publisher struct {
 // to that receiver: a second receiver running at the same time gets an error
 // instead of hijacking the section and interleaving two streams.
 func NewPublisher(name string) (*Publisher, error) {
-	slotStride := uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight))
+	return newPublisher(name, uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight)))
+}
+
+// NewVCamPublisher creates the virtual-camera section with the NV12 slot
+// layout. The rules are those of NewPublisher; the section carries no audio
+// and the virtual camera's words (Reserved1[1..3]) are its only consumer
+// state. The receiver calls it only after NewPublisher succeeded, so a
+// receiver that was refused the OBS section (another receiver owns it) does
+// not claim the camera section either.
+func NewVCamPublisher(name string) (*Publisher, error) {
+	return newPublisher(name, VCamSlotStride)
+}
+
+func newPublisher(name string, slotStride uint64) (*Publisher, error) {
 	size := SlotDataOffset + uint64(SlotCount)*slotStride
 	if size > 1<<29 {
 		return nil, fmt.Errorf("obsfeed: slots need %d bytes, too large", size)
@@ -537,11 +579,12 @@ func (p *Publisher) ConsumerActive() bool {
 	return p.now()-ns < int64(ConsumerActiveWindow)
 }
 
-// VCamActive reports whether the MirrPane DirectShow virtual camera is
-// attached and stamped a heartbeat within ConsumerActiveWindow. The camera
-// keeps its pid, flags and heartbeat in Reserved1[1..2] rather than the
-// Consumer* words, so it never competes with the OBS plugin over whether the
-// published picture is a GPU shared texture or CPU RGBA.
+// VCamActive reports whether a DirectShow virtual camera attached to this
+// section stamped a heartbeat within ConsumerActiveWindow. The Consumer*
+// words (the OBS plugin's state) are not involved: on the dedicated VCamName
+// section the camera is the only reader, and on the OBS section (filters that
+// predate it) the camera's pid, flags and heartbeat live in Reserved1[1..2]
+// so the plugin's GPU or RGBA choice is untouched.
 func (p *Publisher) VCamActive() bool {
 	if p == nil || p.hdr == nil {
 		return false
@@ -559,8 +602,9 @@ func (p *Publisher) VCamActive() bool {
 // VCamRequest reports the output the attached virtual camera asked for
 // (Reserved1[3]). ok is false when no request was stamped, the word carries
 // another request version or a pid other than the attach word's, or the size
-// or format is unusable; the producer then publishes the CPU RGBA picture as
-// before.
+// or format is unusable; the producer then publishes the source-size NV12
+// picture when the decoded dimensions are even and fit the slot, and the CPU
+// RGBA picture otherwise.
 func (p *Publisher) VCamRequest() (VCamRequest, bool) {
 	if p == nil || p.hdr == nil {
 		return VCamRequest{}, false
@@ -1135,6 +1179,10 @@ func OpenConsumer(name string) (*Consumer, error) {
 		c.Close()
 		return nil, fmt.Errorf("obsfeed: section %q has an incompatible layout", name)
 	}
+	if c.hdr.SlotStride != uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight)) && c.hdr.SlotStride != VCamSlotStride {
+		c.Close()
+		return nil, fmt.Errorf("obsfeed: section %q has an incompatible slot stride", name)
+	}
 	c.stride = c.hdr.SlotStride
 	c.slots = unsafe.Add(unsafe.Pointer(c.hdr), SlotDataOffset)
 	c.generation = atomic.LoadUint64(&c.hdr.Generation)
@@ -1327,6 +1375,12 @@ func (c *Consumer) Latest() (Picture, bool) {
 		return Picture{}, false
 	}
 	defer atomic.StoreUint32(&slot.Claim, claimFree)
+	// The producer may have rewritten and republished this slot after the
+	// publish word was read: its frame_seq then names a newer picture, so
+	// this publish is stale and the next call adopts the newer one.
+	if atomic.LoadUint64(&slot.FrameSeq) != seq {
+		return Picture{}, false
+	}
 	width, height, stride, format := int(slot.Width), int(slot.Height), int(slot.Stride), slot.Format
 	if width <= 0 || height <= 0 {
 		return Picture{}, false
@@ -1335,7 +1389,7 @@ func (c *Consumer) Latest() (Picture, bool) {
 	var pic Picture
 	switch format {
 	case FormatRGBA:
-		if stride < width*4 {
+		if stride != width*4 {
 			return Picture{}, false
 		}
 		need := uint64(stride) * uint64(height)
