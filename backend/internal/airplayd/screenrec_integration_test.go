@@ -33,7 +33,7 @@ func TestFrameSinkHandleFeedsScreenRecorder(t *testing.T) {
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
 	rec.encoderAvailable = func() bool { return false } // exercise the passthrough fallback
-	sink := newFrameSink(dec, nil, nil, rec, nil, nil)
+	sink := newFrameSink(dec, nil, nil, rec, nil, nil, nil)
 	defer sink.Close()
 
 	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {
@@ -251,7 +251,7 @@ func TestFrameSinkEncodesAirPlayMidStream(t *testing.T) {
 	}
 	rec := newScreenRecorder(discardLogger(), t.TempDir())
 	rec.tickEvery = 0
-	sink := newFrameSink(dec, nil, nil, rec, nil, nil)
+	sink := newFrameSink(dec, nil, nil, rec, nil, nil, nil)
 	defer sink.Close()
 
 	if !sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) {

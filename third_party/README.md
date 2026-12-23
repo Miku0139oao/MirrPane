@@ -104,6 +104,27 @@ The request word carries the low 16 bits of the requesting process's pid
 same pid, so a stale request from a crashed camera never steers another
 camera's output.
 
+The receiver also creates a dedicated section for the DirectShow virtual
+camera, `Local\MirrPaneVCam`, with the same control page, magic, version and
+slot protocol, but three slots sized for the tightly packed NV12 picture of
+the full 4096x2304 capacity (`0xD80000` bytes each) instead of RGBA, and no
+audio. The camera attaches, heartbeats and writes its request there, and the
+receiver publishes its requested NV12 picture there (or, without a valid
+request, the source-size NV12 picture when the even decoded dimensions fit the
+slot, otherwise CPU RGBA at the source size), so the OBS section stays
+independent and the OBS plugin keeps its GPU zero-copy path while a camera is
+attached. The receiver creates the dedicated section only after it owns the
+OBS section, so a second receiver refused the OBS section (another one is
+live, possibly an older build) does not claim the camera section either.
+This is additive and works in both directions: a filter opens the dedicated
+section when a live receiver owns it and otherwise falls back to the OBS
+section, moving over without a restart when a live receiver appears there (or
+back when the dedicated receiver exits); the receiver still honours the
+legacy camera words in the OBS section: an older receiver publishes CPU RGBA
+there, while a newer one honours a request word there while the OBS plugin is
+not attached and keeps CPU RGBA for both when it is. Neither side requires a
+version bump.
+
 The fingerprint hashes text sources with CRLF normalized to LF, so the same
 commit gets the same fingerprint whether it was checked out with
 `core.autocrlf=true` or `false`.

@@ -271,12 +271,31 @@ func Main() {
 	// The MirrPane OBS plugin reads pictures and audio from a fixed-name
 	// section. A failure (for example a second receiver already owning the
 	// name) only disables the plugin path; the UI and the live stream still
-	// work.
+	// work, and the virtual camera deliberately does not claim its dedicated
+	// section either (see below).
 	obsPub, obsErr := obsfeed.NewPublisher(obsfeed.DefaultName)
 	if obsErr != nil {
 		note("obs plugin: %v", obsErr)
 	} else {
 		defer obsPub.Close()
+	}
+
+	// The DirectShow virtual camera reads its pictures from a dedicated
+	// section (`Local\MirrPaneVCam`) so OBS keeps its GPU zero-copy path while
+	// the camera is attached. It is created only once this receiver owns the
+	// OBS section: a receiver refused the OBS section (another one is live,
+	// possibly an older build that only speaks the legacy camera words) must
+	// not take the camera section away from it or stamp camera words there.
+	// A failure only leaves filters on the legacy OBS-section path.
+	var vcamPub *obsfeed.Publisher
+	if obsErr == nil {
+		vcamPub, err = obsfeed.NewVCamPublisher(obsfeed.VCamName)
+		if err != nil {
+			vcamPub = nil
+			note("virtual camera section: %v", err)
+		} else {
+			defer vcamPub.Close()
+		}
 	}
 
 	// The port is advertised over mDNS, so clients follow whatever we bind. Port
@@ -325,7 +344,7 @@ func Main() {
 			ColorRange:     cfg.ColorRange,
 			ScaleFilter:    cfg.ScaleFilter,
 		})
-	}, pub, rec, recorder, live, obsPub)
+	}, pub, rec, recorder, live, obsPub, vcamPub)
 	go func() {
 		if err := sink.WaitDecoder(); err != nil {
 			startup("FFmpeg 載入失敗："+err.Error(), true, true)

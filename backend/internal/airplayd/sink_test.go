@@ -36,7 +36,7 @@ func TestSessionSnapshotsAreFreshAndUnique(t *testing.T) {
 		}
 	}
 	publish(27)
-	sink := newFrameSink(nil, pub, nil, nil, nil, nil)
+	sink := newFrameSink(nil, pub, nil, nil, nil, nil, nil)
 	defer sink.Close()
 	dir := t.TempDir()
 	if _, err := sink.SnapshotPNG(dir); err == nil {
@@ -115,7 +115,7 @@ func TestLandscape2KNativeReceiverPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sink := newFrameSink(dec, pub, nil, nil, nil, nil)
+	sink := newFrameSink(dec, pub, nil, nil, nil, nil, nil)
 	defer sink.Close()
 	var seq uint64
 	for i := range 12 {
@@ -206,7 +206,7 @@ func TestFrameSinkGPUZeroCopySnapshotAndConsumerFallback(t *testing.T) {
 		t.Fatalf("NewDecoder: %v", err)
 	}
 
-	sink := newFrameSink(dec, pub, nil, nil, nil, nil)
+	sink := newFrameSink(dec, pub, nil, nil, nil, nil, nil)
 	defer sink.Close()
 
 	// Advertise a GPU-capable consumer through consumer_pid and consumer_flags.
@@ -319,7 +319,7 @@ func TestFrameSinkLazyDecoder(t *testing.T) {
 	sink := newLazyFrameSink(func() (*decode.Decoder, error) {
 		<-gate
 		return decode.NewDecoder()
-	}, nil, nil, nil, nil, nil)
+	}, nil, nil, nil, nil, nil, nil)
 	defer sink.Close()
 	done := make(chan bool, 1)
 	go func() { done <- sink.Handle(&mirror.Frame{Data: fx.aus[0], Valid: true}) }()
@@ -343,7 +343,7 @@ func TestFrameSinkLazyDecoder(t *testing.T) {
 
 	bad := newLazyFrameSink(func() (*decode.Decoder, error) {
 		return nil, errors.New("no D3D11")
-	}, nil, nil, nil, nil, nil)
+	}, nil, nil, nil, nil, nil, nil)
 	defer bad.Close()
 	if err := bad.WaitDecoder(); err == nil || !strings.Contains(err.Error(), "no D3D11") {
 		t.Fatalf("WaitDecoder error = %v, want the open error", err)
@@ -356,7 +356,7 @@ func TestFrameSinkLazyDecoder(t *testing.T) {
 	late := newLazyFrameSink(func() (*decode.Decoder, error) {
 		<-lateGate
 		return decode.NewDecoder()
-	}, nil, nil, nil, nil, nil)
+	}, nil, nil, nil, nil, nil, nil)
 	late.Close()
 	close(lateGate)
 	if err := late.WaitDecoder(); err != nil {
@@ -407,7 +407,7 @@ func TestFrameSinkReleasesGPUPoolAfterStreamEnds(t *testing.T) {
 		t.Fatal("RenderFrameGPU did not create the GPU pool")
 	}
 
-	sink := newFrameSink(dec, nil, nil, nil, nil, nil)
+	sink := newFrameSink(dec, nil, nil, nil, nil, nil, nil)
 	defer sink.Close()
 
 	// Ending the stream arms the release; the pool is still there right away.

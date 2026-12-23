@@ -37,10 +37,18 @@ type frameSink struct {
 	decReady chan struct{}
 	pub      *frames.Publisher
 	obs      *obsfeed.Publisher
-	rec      *streamRecorder
-	screen   *screenRecorder
-	live     *liveOutput
-	gate     *frames.ConsumerGate
+	// vcam is the dedicated virtual-camera section (`Local\MirrPaneVCam`,
+	// nil when the receiver could not create it). The OBS section keeps the
+	// legacy virtual-camera words for older filters.
+	vcam   *obsfeed.Publisher
+	rec    *streamRecorder
+	screen *screenRecorder
+	live   *liveOutput
+	gate   *frames.ConsumerGate
+
+	// nv12Scratch holds the source-size NV12 planes when two CPU outputs need
+	// them and no UI slot is available to carry them. Protected by mu.
+	nv12Scratch []byte
 
 	frames      atomic.Uint64
 	width       atomic.Int64
@@ -122,11 +130,11 @@ type SinkStats struct {
 	RawDropped      uint64
 }
 
-func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput, obs *obsfeed.Publisher) *frameSink {
+func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput, obs, vcam *obsfeed.Publisher) *frameSink {
 	if pub != nil {
 		pub.ClearPicture()
 	}
-	return &frameSink{dec: dec, pub: pub, obs: obs, rec: rec, screen: screen, live: live, gate: frames.DefaultConsumerGate()}
+	return &frameSink{dec: dec, pub: pub, obs: obs, vcam: vcam, rec: rec, screen: screen, live: live, gate: frames.DefaultConsumerGate()}
 }
 
 // newLazyFrameSink creates a frame sink whose decoder opens in the background
@@ -134,8 +142,8 @@ func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorde
 // decoder takes about a third of a second in a fresh process and nothing needs
 // it until the first access unit arrives. open runs on its own goroutine;
 // Handle waits for it, and WaitDecoder reports its outcome to the caller.
-func newLazyFrameSink(open func() (*decode.Decoder, error), pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput, obs *obsfeed.Publisher) *frameSink {
-	s := newFrameSink(nil, pub, rec, screen, live, obs)
+func newLazyFrameSink(open func() (*decode.Decoder, error), pub *frames.Publisher, rec *streamRecorder, screen *screenRecorder, live *liveOutput, obs, vcam *obsfeed.Publisher) *frameSink {
+	s := newFrameSink(nil, pub, rec, screen, live, obs, vcam)
 	s.decReady = make(chan struct{})
 	go func() {
 		dec, err := open()
@@ -180,14 +188,19 @@ func (s *frameSink) ObsPluginActive() bool {
 }
 
 // VirtualCameraActive reports whether the MirrPane DirectShow virtual camera
-// is attached and pulling the published pictures.
+// is attached and pulling published pictures, through its dedicated section
+// or (an older filter, or one that opened before the receiver created it)
+// through the legacy OBS-section words.
 func (s *frameSink) VirtualCameraActive() bool {
 	if s == nil {
 		return false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return !s.closed && s.obs != nil && s.obs.VCamActive()
+	if s.closed {
+		return false
+	}
+	return (s.vcam != nil && s.vcam.VCamActive()) || (s.obs != nil && s.obs.VCamActive())
 }
 
 // ResetStream runs at a media ownership boundary, serialized with Handle and
@@ -212,6 +225,9 @@ func (s *frameSink) ResetStream() {
 	}
 	if s.obs != nil {
 		s.obs.ResetStream()
+	}
+	if s.vcam != nil {
+		s.vcam.ResetStream()
 	}
 	s.gate = frames.DefaultConsumerGate()
 	s.metrics = frameMetrics{}
@@ -297,6 +313,9 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	if s.obs != nil {
 		s.obs.Heartbeat()
 	}
+	if s.vcam != nil {
+		s.vcam.Heartbeat()
+	}
 
 	s.rec.Write(f.Data, f.Valid)
 	if s.screen != nil {
@@ -313,22 +332,32 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// conversion in the same call, without ever skipping the decode.
 	// The UI window, the OBS plugin and the DirectShow virtual camera are
 	// independent consumers: the picture is produced when any one is live.
+	//
+	// A camera attached to the dedicated section is a consumer of its own and
+	// never blocks the OBS section: the plugin keeps its GPU zero-copy path
+	// while the camera gets its requested NV12 picture from s.vcam. A camera
+	// still reading the OBS section (an older filter, or one that opened
+	// before the receiver created the dedicated section) is the legacy path:
+	// it shares the OBS section, so with the OBS plugin attached too the
+	// section stays on CPU RGBA for both.
 	uiLive := s.pub != nil && s.gate.Allow(s.pub.ConsumerStats())
-	vcamActive := s.obs != nil && s.obs.VCamActive()
 	pluginActive := s.obs != nil && s.obs.ConsumerActive()
-	obsLive := pluginActive || vcamActive
-	live := uiLive || obsLive
-	// When the virtual camera is the only OBS-section consumer and stamped a
-	// request word, the producer builds the picture it negotiated (scaled and
-	// letterboxed NV12) so the filter only copies or re-packs it. With the OBS
-	// plugin attached too the section keeps its RGBA/GPU picture and the
-	// camera falls back to reading RGBA. An older filter leaves the request
-	// word zero and gets RGBA as before.
-	var vcamReq obsfeed.VCamRequest
-	vcamNV12 := false
-	if vcamActive && !pluginActive {
+	legacyVCam := s.obs != nil && s.obs.VCamActive()
+	vcamLive := s.vcam != nil && s.vcam.VCamActive()
+	obsLive := pluginActive || legacyVCam
+	live := uiLive || obsLive || vcamLive
+
+	// Request words: the legacy OBS-section request is honoured while the
+	// camera is the only OBS-section consumer; the dedicated section's request
+	// is independent of the OBS plugin. Without a valid request (an older
+	// filter, or the first frame before the camera stamped its words) the
+	// legacy picture is CPU RGBA at the source size; the dedicated section's
+	// fallback is chosen once the decoded size is known.
+	var legacyReq obsfeed.VCamRequest
+	legacyNV12 := false
+	if legacyVCam && !pluginActive {
 		if req, ok := s.obs.VCamRequest(); ok {
-			vcamReq, vcamNV12 = req, true
+			legacyReq, legacyNV12 = req, true
 		}
 	}
 
@@ -356,11 +385,23 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		}
 		return false
 	}
-	if vcamNV12 && (width%2 != 0 || height%2 != 0) {
+	if legacyNV12 && (width%2 != 0 || height%2 != 0) {
 		// The NV12 scaler works on even 4:2:0 dimensions. An odd decoded
 		// picture falls back to the CPU RGBA picture, which the filter scales
 		// itself as before.
-		vcamNV12 = false
+		legacyNV12 = false
+	}
+	// Dedicated-section picture: the camera's requested output when it has a
+	// valid request, otherwise the source-size NV12 picture when the even
+	// decoded dimensions fit the slot (the filter scales a picture of another
+	// size itself), and CPU RGBA at the source size otherwise. The dedicated
+	// section is read only by filters that understand all three, so the NV12
+	// fallbacks are safe there.
+	var vcamReq obsfeed.VCamRequest
+	vcamNV12 := false
+	if vcamLive {
+		req, ok := s.vcam.VCamRequest()
+		vcamReq, vcamNV12 = vcamOutput(width, height, req, ok)
 	}
 	s.width.Store(int64(width))
 	s.height.Store(int64(height))
@@ -407,8 +448,8 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	if obsLive {
 		var c *obsfeed.Claim
 		var err error
-		if vcamNV12 {
-			c, err = s.obs.AcquireNV12(vcamReq.Width, vcamReq.Height)
+		if legacyNV12 {
+			c, err = s.obs.AcquireNV12(legacyReq.Width, legacyReq.Height)
 		} else {
 			c, err = s.obs.Acquire(width, height)
 		}
@@ -418,7 +459,22 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 			s.errRate.printf("video: obs publish: %v", err)
 		}
 	}
-	if uiClaim == nil && obsClaim == nil {
+	var vcamClaim *obsfeed.Claim
+	if vcamLive {
+		var c *obsfeed.Claim
+		var err error
+		if vcamNV12 {
+			c, err = s.vcam.AcquireNV12(vcamReq.Width, vcamReq.Height)
+		} else {
+			c, err = s.vcam.Acquire(width, height)
+		}
+		if err == nil {
+			vcamClaim = c
+		} else if !errors.Is(err, obsfeed.ErrNoSlot) {
+			s.errRate.printf("video: virtual camera publish: %v", err)
+		}
+	}
+	if uiClaim == nil && obsClaim == nil && vcamClaim == nil {
 		if uiLive {
 			s.gate.Published(false)
 		}
@@ -426,12 +482,12 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 		return false
 	}
 	// Prefer GPU-only NV12 -> shared BGRA8888 texture conversion when D3D11VA
-	// is active and the UI consumer accepts DXGI shared handles. The OBS
-	// section carries CPU pixels, so a live OBS plugin takes the readback
-	// path instead. If the GPU video processor fails or the UI reports
+	// is active and the UI consumer accepts DXGI shared handles. When another
+	// section needs a CPU picture in the same frame the CPU readback path below
+	// fills the UI slot too. If the GPU video processor fails or the UI reports
 	// cross-adapter incompatibility, fall straight through to the CPU readback
 	// on the same decoded frame.
-	if uiClaim != nil && obsClaim == nil && s.pub.ConsumerAllowsGPUShare() && s.dec.CanRenderGPU() {
+	if uiClaim != nil && obsClaim == nil && vcamClaim == nil && s.pub.ConsumerAllowsGPUShare() && s.dec.CanRenderGPU() {
 		s.cancelGPUReleaseLocked()
 		surf, gpuErr := s.dec.RenderFrameGPU(uiClaim.Index())
 		if gpuErr == nil {
@@ -448,15 +504,15 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 	// OBS plugin GPU zero-copy: the plugin accepts DXGI shared textures and
 	// D3D11VA is active, so convert NV12 straight into a shared BGRA texture
 	// the plugin samples with no CPU copy. The decoded picture stays available
-	// for the UI download below, so the plugin keeps the GPU path while the
-	// MirrPane window is visible too. The OBS ring uses its own pool range
-	// (GPURingSlots..2*GPURingSlots) so the UI ring's CPU fallbacks never
-	// release a texture this ring still advertises.
-	// The virtual camera reads CPU RGBA pictures, so while it is attached the
-	// OBS section always carries CPU RGBA (the OBS plugin falls back to the
-	// CPU path on its own when it sees an RGBA slot).
+	// for the CPU outputs below (the UI slot and the dedicated virtual camera
+	// section), so the plugin keeps the GPU path while either is live too.
+	// The OBS ring uses its own pool range (GPURingSlots..2*GPURingSlots) so
+	// the UI ring's CPU fallbacks never release a texture this ring still
+	// advertises. Only a legacy camera reading the OBS section keeps the
+	// section on CPU RGBA (the plugin falls back to the CPU path on its own
+	// when it sees an RGBA slot).
 	obsGPURendered := false
-	if obsClaim != nil && !vcamActive && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
+	if obsClaim != nil && !legacyVCam && s.obs.ConsumerStats().WantGPU && s.dec.CanRenderGPU() {
 		s.cancelGPUReleaseLocked()
 		surf, gpuErr := s.dec.RenderFrameGPU(obsGPUSlot(obsClaim.Index()))
 		if gpuErr == nil {
@@ -469,7 +525,7 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 			}
 			obsGPURendered = true
 			s.zeroCopy = true
-			if uiClaim == nil {
+			if uiClaim == nil && vcamClaim == nil {
 				s.countPicture(width, height)
 				s.refreshMode(true)
 				s.metrics.record(decodeTime, surf.Timings, s.obs.LastPublishNanos())
@@ -479,118 +535,219 @@ func (s *frameSink) Handle(f *mirror.Frame) bool {
 			s.errRate.printf("video: obs gpu zero-copy unavailable (%v); falling back to CPU readback", gpuErr)
 		}
 	}
-	// CPU readback. The UI slot carries NV12 planes, which the UI's GPU
-	// renderer converts to RGB while sampling: the download copies the
-	// decoder's planes with no colour conversion and a third less data than
-	// RGBA. A virtual camera that negotiated NV12 gets its own pre-scaled,
-	// letterboxed NV12 picture (scaled by swscale from the decoder's planes,
-	// or from the UI planes when the window is visible too). The OBS plugin's
-	// CPU path carries RGBA, converted from the same NV12 planes when both
-	// consumers are live.
+
+	// CPU readback. All CPU outputs of this picture share one download:
+	//   - the UI slot carries NV12 planes at the source size, which the UI's
+	//     GPU renderer converts to RGB while sampling (a third less data than
+	//     RGBA and no colour conversion);
+	//   - the OBS section carries RGBA (converted from the same planes) for the
+	//     plugin's CPU path, or the NV12 picture a legacy camera requested;
+	//   - the dedicated virtual-camera section carries the scaled, letterboxed
+	//     NV12 picture the camera requested (from the decoder's planes, or from
+	//     the UI planes when the window is visible too), the source-size NV12
+	//     picture when no valid request is stamped and the even decoded
+	//     dimensions fit the slot, or CPU RGBA at the source size otherwise.
 	var timings decode.DecodeTimings
 	var color yuv.Color
-	fit := obsfeed.Rect{}
-	if vcamNV12 && obsClaim != nil {
-		fit = obsfeed.FitRect(width, height, vcamReq.Width, vcamReq.Height)
-	}
-	// uiComplete marks a UI slot that was filled before the virtual camera's
-	// scaling step failed: the UI picture is still published on its own.
+
+	obsCPU := obsClaim != nil && !obsGPURendered
+	vcamCPU := vcamClaim != nil
+
+	// srcY/srcUV are the source-size NV12 planes every derived CPU output is
+	// built from: the UI slot's planes when the window is live, otherwise the
+	// sink's scratch buffer (only needed when two outputs both come from a CPU
+	// picture, for example the OBS plugin's CPU path and the dedicated camera).
+	var srcY, srcUV []byte
+	srcStride, srcUVStride := width, (width+1)&^1
 	uiComplete := false
-	switch {
-	case obsClaim != nil && vcamNV12 && uiClaim != nil:
-		timings, color, err = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
-		if err == nil {
+	var srcErr error
+	if uiClaim != nil {
+		timings, color, srcErr = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
+		if srcErr == nil {
 			uiComplete = true
-			var scaleTimings decode.DecodeTimings
-			scaleTimings, err = s.dec.ScaleNV12Planes(obsClaim.Pixels(), vcamReq.Width, vcamReq.Height,
-				fit.X, fit.Y, fit.W, fit.H, uiClaim.Pixels(), uiClaim.UV(), width, height,
-				uiClaim.Stride(), uiClaim.Stride(), color)
-			timings.ConvertNanos += scaleTimings.ConvertNanos
+			srcY, srcUV = uiClaim.Pixels(), uiClaim.UV()
+			srcStride, srcUVStride = uiClaim.Stride(), uiClaim.Stride()
 		}
-	case obsClaim != nil && vcamNV12:
-		timings, err = s.dec.ScaleNV12To(obsClaim.Pixels(), vcamReq.Width, vcamReq.Height,
-			fit.X, fit.Y, fit.W, fit.H)
-	case uiClaim != nil:
-		timings, color, err = s.dec.CopyNV12To(uiClaim.Pixels(), uiClaim.UV(), uiClaim.Stride(), uiClaim.Stride())
-	default:
-		timings, err = s.dec.CopyImageTo(obsClaim.Pixels(), obsClaim.Stride())
+	} else if obsCPU && vcamCPU {
+		yLen := width * height
+		uvLen := srcUVStride * ((height + 1) / 2)
+		need := yLen + uvLen
+		if cap(s.nv12Scratch) < need {
+			s.nv12Scratch = make([]byte, need)
+		}
+		buf := s.nv12Scratch[:need]
+		srcY, srcUV = buf[:yLen:yLen], buf[yLen:need]
+		var t decode.DecodeTimings
+		t, color, srcErr = s.dec.CopyNV12To(srcY, srcUV, width, srcUVStride)
+		timings.TransferNanos += t.TransferNanos
+		timings.ConvertNanos += t.ConvertNanos
 	}
-	if err != nil {
-		if uiComplete {
-			// The UI slot is complete and does not depend on the camera's
-			// scaler: publish it and drop only the camera's slot.
-			obsClaim.Cancel()
-			s.dec.ReleaseGPUSlot(uiClaim.Index())
-			uiClaim.CommitNV12(color)
-			s.zeroCopy = false
-			s.gate.Published(true)
-			s.countPicture(width, height)
-			s.refreshMode(true)
-			s.errRate.printf("video: convert for virtual camera: %v", err)
-			s.metrics.record(decodeTime, timings, s.pub.LastPublishNanos())
-			return true
+
+	var obsDone, vcamDone bool
+	var convErr error
+	if srcErr == nil {
+		switch {
+		case srcY != nil:
+			// Derived from source-size NV12 planes (UI slot or scratch).
+			if obsCPU {
+				if err := s.fillClaimFromPlanes(obsClaim, legacyNV12, legacyReq, &timings,
+					srcY, srcUV, width, height, srcStride, srcUVStride, color); err != nil {
+					convErr = errors.Join(convErr, fmt.Errorf("video: convert for OBS: %w", err))
+				} else {
+					obsDone = true
+				}
+			}
+			if vcamCPU {
+				if err := s.fillClaimFromPlanes(vcamClaim, vcamNV12, vcamReq, &timings,
+					srcY, srcUV, width, height, srcStride, srcUVStride, color); err != nil {
+					convErr = errors.Join(convErr, fmt.Errorf("video: convert for virtual camera: %w", err))
+				} else {
+					vcamDone = true
+				}
+			}
+		case obsCPU:
+			// A single CPU output: convert straight from the decoder.
+			if legacyNV12 {
+				fit := obsfeed.FitRect(width, height, legacyReq.Width, legacyReq.Height)
+				timings, convErr = s.dec.ScaleNV12To(obsClaim.Pixels(), legacyReq.Width, legacyReq.Height, fit.X, fit.Y, fit.W, fit.H)
+			} else {
+				timings, convErr = s.dec.CopyImageTo(obsClaim.Pixels(), obsClaim.Stride())
+			}
+			obsDone = convErr == nil
+		case vcamCPU:
+			if vcamNV12 {
+				fit := obsfeed.FitRect(width, height, vcamReq.Width, vcamReq.Height)
+				timings, convErr = s.dec.ScaleNV12To(vcamClaim.Pixels(), vcamReq.Width, vcamReq.Height, fit.X, fit.Y, fit.W, fit.H)
+			} else {
+				timings, convErr = s.dec.CopyImageTo(vcamClaim.Pixels(), vcamClaim.Stride())
+			}
+			vcamDone = convErr == nil
 		}
+	}
+
+	published := uiComplete || obsGPURendered || obsDone || vcamDone
+	if !published {
 		uiClaim.Cancel()
 		obsClaim.Cancel() // no-op when the OBS slot was already committed as GPU
+		vcamClaim.Cancel()
 		if uiLive {
 			s.gate.Published(false)
 		}
-		s.errRate.printf("video: convert: %v", err)
-		s.refreshMode(true)
-		if obsGPURendered {
-			// The OBS plugin already received this picture as a GPU slot.
-			s.countPicture(width, height)
-			return true
+		if convErr == nil {
+			convErr = srcErr
 		}
+		s.errRate.printf("video: convert: %v", convErr)
+		s.refreshMode(true)
 		return false
 	}
-	if uiClaim != nil && obsClaim != nil && !obsGPURendered && !vcamNV12 {
-		if _, convErr := s.dec.NV12ToRGBA(uiClaim.Pixels(), uiClaim.UV(), width, height,
-			uiClaim.Stride(), uiClaim.Stride(), color, obsClaim.Pixels(), obsClaim.Stride()); convErr != nil {
-			uiClaim.Cancel()
-			obsClaim.Cancel()
-			s.gate.Published(false)
-			s.errRate.printf("video: convert for OBS: %v", convErr)
-			s.refreshMode(true)
-			return false
-		}
+	if srcErr != nil {
+		s.errRate.printf("video: convert: %v", srcErr)
 	}
-	if uiClaim != nil {
+	if convErr != nil {
+		s.errRate.printf("video: convert: %v", convErr)
+	}
+
+	if uiComplete {
 		s.dec.ReleaseGPUSlot(uiClaim.Index())
 		uiClaim.CommitNV12(color)
+	} else {
+		uiClaim.Cancel()
 	}
-	if obsClaim != nil && !obsGPURendered {
-		// The CPU picture replaces whatever GPU pool texture this ring's slot
-		// index held (an OBS plugin holding the shared texture keeps its own
-		// reference). The plugin caches opened shared textures by handle, so
-		// tell it the released handles are gone once the CPU picture is out.
-		releasedGPU := s.dec.HasGPUPool()
-		if releasedGPU {
-			s.dec.ReleaseGPUSlot(obsGPUSlot(obsClaim.Index()))
-		}
-		if vcamNV12 {
-			obsClaim.CommitNV12(obsfeed.NV12ColorBT709Studio)
+	if obsCPU {
+		if obsDone {
+			// The CPU picture replaces whatever GPU pool texture this ring's
+			// slot index held (an OBS plugin holding the shared texture keeps
+			// its own reference). The plugin caches opened shared textures by
+			// handle, so tell it the released handles are gone once the CPU
+			// picture is out.
+			releasedGPU := s.dec.HasGPUPool()
+			if releasedGPU {
+				s.dec.ReleaseGPUSlot(obsGPUSlot(obsClaim.Index()))
+			}
+			if legacyNV12 {
+				obsClaim.CommitNV12(obsfeed.NV12ColorBT709Studio)
+			} else {
+				obsClaim.Commit()
+			}
+			if releasedGPU {
+				s.obs.BumpTextureEpoch()
+			}
 		} else {
-			obsClaim.Commit()
-		}
-		if releasedGPU {
-			s.obs.BumpTextureEpoch()
+			obsClaim.Cancel()
 		}
 	}
-	s.zeroCopy = false
+	if vcamClaim != nil {
+		if vcamDone {
+			if vcamNV12 {
+				vcamClaim.CommitNV12(obsfeed.NV12ColorBT709Studio)
+			} else {
+				vcamClaim.Commit()
+			}
+		} else {
+			vcamClaim.Cancel()
+		}
+	}
+	if uiComplete || obsDone || vcamDone {
+		// A CPU picture was published in this frame.
+		s.zeroCopy = false
+	}
 	if uiLive {
-		s.gate.Published(true)
+		// The probe schedule counts a produced picture; a UI slot whose copy
+		// failed (with only an OBS GPU picture published) reports none.
+		s.gate.Published(uiComplete || uiClaim == nil)
 	}
 	s.countPicture(width, height)
 	// Conversion may have triggered a hardware fallback, so report the mode
 	// only after the picture was produced.
 	s.refreshMode(true)
-	publishNanos := s.obs.LastPublishNanos()
-	if uiClaim != nil {
+	// The publish timing comes from the section whose picture was committed.
+	var publishNanos int64
+	switch {
+	case uiComplete:
 		publishNanos = s.pub.LastPublishNanos()
+	case obsGPURendered || obsDone:
+		publishNanos = s.obs.LastPublishNanos()
+	case vcamDone:
+		publishNanos = s.vcam.LastPublishNanos()
 	}
 	s.metrics.record(decodeTime, timings, publishNanos)
 	return true
+}
+
+// vcamOutput picks the dedicated-section picture for a decoded width x height
+// picture: the camera's valid request when the decoded dimensions are even
+// (the NV12 full-rect copy needs even 4:2:0 dimensions), otherwise the
+// source-size NV12 picture when the even decoded dimensions fit the NV12 slot,
+// otherwise ok=false, meaning the CPU RGBA fallback at the source size.
+func vcamOutput(width, height int, req obsfeed.VCamRequest, requested bool) (obsfeed.VCamRequest, bool) {
+	if width%2 != 0 || height%2 != 0 {
+		return obsfeed.VCamRequest{}, false
+	}
+	if requested {
+		return req, true
+	}
+	if width <= obsfeed.SlotCapacityWidth && height <= obsfeed.SlotCapacityHeight {
+		return obsfeed.VCamRequest{Width: width, Height: height, Format: obsfeed.VCamFormatNV12}, true
+	}
+	return obsfeed.VCamRequest{}, false
+}
+
+// fillClaimFromPlanes fills one OBS or virtual-camera section slot from
+// source-size NV12 planes: either the scaled, letterboxed NV12 picture the
+// camera requested (nv12, req) or CPU RGBA at the source size. timings
+// accumulates the conversion time.
+func (s *frameSink) fillClaimFromPlanes(claim *obsfeed.Claim, nv12 bool, req obsfeed.VCamRequest, timings *decode.DecodeTimings,
+	srcY, srcUV []byte, width, height, srcStride, srcUVStride int, color yuv.Color) error {
+	if nv12 {
+		fit := obsfeed.FitRect(width, height, req.Width, req.Height)
+		st, err := s.dec.ScaleNV12Planes(claim.Pixels(), req.Width, req.Height, fit.X, fit.Y, fit.W, fit.H,
+			srcY, srcUV, width, height, srcStride, srcUVStride, color)
+		timings.ConvertNanos += st.ConvertNanos
+		return err
+	}
+	st, err := s.dec.NV12ToRGBA(srcY, srcUV, width, height, srcStride, srcUVStride, color, claim.Pixels(), claim.Stride())
+	timings.ConvertNanos += st.ConvertNanos
+	return err
 }
 
 // obsGPUSlot maps an OBS section slot index to its slot in the decoder's GPU
@@ -790,6 +947,9 @@ func (s *frameSink) Close() {
 		s.obs.ClearPicture()
 		// Close dropped the decoder's GPU pool with it.
 		s.obs.BumpTextureEpoch()
+	}
+	if s.vcam != nil {
+		s.vcam.ClearPicture()
 	}
 	if s.rec != nil {
 		s.rec.Close()
