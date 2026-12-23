@@ -1,0 +1,255 @@
+name: Native DLLs
+
+# Builds and self-tests the two native components — the OBS plugin
+# (obs-plugin\MirrPaneOBS.dll) and the DirectShow virtual camera
+# (virtual-camera\MirrPaneVirtualCamera.dll) — with MSVC, packs them into
+# MirrPane-native-<fingerprint12>-win64.zip and publishes that as an immutable
+# release asset (make_latest=false). The workflow then pins the archive's
+# SHA-256 in native-dlls.lock, which package.ps1 and CI use by default; the Go
+# app's CI only needs the C/C++ toolchain when these native paths change.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'obs-plugin/src/**'
+      - 'obs-plugin/include/**'
+      - 'obs-plugin/build.ps1'
+      - 'virtual-camera/src/**'
+      - 'virtual-camera/build.ps1'
+      - 'scripts/native-dlls.ps1'
+      - '.github/workflows/native.yml'
+  pull_request:
+    paths:
+      - 'obs-plugin/src/**'
+      - 'obs-plugin/include/**'
+      - 'obs-plugin/build.ps1'
+      - 'virtual-camera/src/**'
+      - 'virtual-camera/build.ps1'
+      - 'scripts/native-dlls.ps1'
+      - '.github/workflows/native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Serialize runs: the pin commit must follow the newest published build.
+concurrency:
+  group: native-dlls
+  cancel-in-progress: false
+
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # The pin step commits onto origin/main; a full history keeps the
+          # rebase onto a moved main simple.
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Build and test the OBS plugin
+        shell: pwsh
+        run: .\obs-plugin\build.ps1
+
+      - name: Build and test the virtual camera filter
+        shell: pwsh
+        run: .\virtual-camera\build.ps1
+
+      - name: Verify the shared-memory protocol identity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CGO_ENABLED = '0'
+          Push-Location backend
+          go run ./cmd/native-dll-check ..\obs-plugin\build\MirrPaneOBS.dll ..\virtual-camera\build\MirrPaneVirtualCamera.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+
+      - name: Pack the prebuilt archive
+        id: pack
+        shell: pwsh
+        run: .\scripts\native-dlls.ps1 -Pack -GithubOutput
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MirrPane-native-${{ github.sha }}
+          path: |
+            dist/native/MirrPane-native-*-win64.zip
+            dist/native/MirrPane-native-*-win64.zip.sha256
+          retention-days: 14
+
+      - name: Publish the native DLLs release
+        id: publish
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FP: ${{ steps.pack.outputs.fingerprint }}
+          PROTOCOL: ${{ steps.pack.outputs.protocol }}
+          MAGIC: ${{ steps.pack.outputs.magic }}
+          ASSET: ${{ steps.pack.outputs.asset }}
+          SHA: ${{ steps.pack.outputs.sha256 }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $fp12 = $env:FP.Substring(0, 12)
+          $tag = "native-dlls-$fp12"
+          $asset = $env:ASSET
+          $sha = $env:SHA
+          $repoApi = "repos/$env:GITHUB_REPOSITORY"
+          $probe = & gh api "$repoApi/releases/tags/$tag" 2>&1
+          $release = $null
+          if ($LASTEXITCODE -eq 0) {
+            $existing = ($probe | Out-String) | ConvertFrom-Json
+            if (-not $existing.draft) {
+              # The fingerprint names the native sources, so a published
+              # release for it is the build of this exact source state: reuse
+              # its pinned digest instead of uploading different bytes.
+              $found = @($existing.assets | Where-Object { $_.name -ceq $asset })
+              if ($found.Count -ne 1) { throw "release $tag is already published without a single $asset" }
+              $digest = $found[0].digest
+              if (-not $digest) {
+                $dir = [IO.Directory]::CreateTempSubdirectory('MirrPane-verify').FullName
+                try {
+                  gh release download $tag --pattern $asset --dir $dir
+                  $digest = 'sha256:' + (Get-FileHash -LiteralPath (Join-Path $dir $asset)).Hash.ToLowerInvariant()
+                } finally {
+                  [IO.File]::Delete((Join-Path $dir $asset))
+                  [IO.Directory]::Delete($dir)
+                }
+              }
+              $existingSha = $digest -replace '^sha256:', ''
+              Write-Host "reusing published release $tag (sha256 $existingSha)"
+              "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              "asset=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              "sha256=$existingSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              "reused=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              exit 0
+            }
+            $release = $existing
+            Write-Host "reusing draft release $($release.id) for $tag"
+          } elseif (($probe | Out-String) -notmatch 'HTTP 404') {
+            throw "could not query release $tag`: $probe"
+          }
+          if (-not $release) {
+            $body = @"
+          Prebuilt native DLLs for MirrPane: MirrPaneOBS.dll (OBS plugin) and MirrPaneVirtualCamera.dll (DirectShow virtual camera).
+
+          - Native source fingerprint: $env:FP (protocol v$env:PROTOCOL, magic $env:MAGIC)
+          - Source commit: $env:COMMIT
+          - Built and self-tested by .github/workflows/native.yml; published assets are immutable.
+          - Pinned by native-dlls.lock and fetched by scripts/native-dlls.ps1, which verifies the archive SHA-256, the per-file SHA256SUMS and the protocol identity.
+          "@
+            # make_latest is a string enum: -f, not -F. Native builds must not
+            # capture the repository's Latest pointer (app releases own it).
+            $created = gh api -X POST "$repoApi/releases" -f "tag_name=$tag" -f "target_commitish=$env:COMMIT" -f "name=Native DLLs $tag" -f make_latest=false -F draft=true -f "body=$body"
+            if ($LASTEXITCODE -ne 0 -or -not $created) { throw "creating the draft release for $tag failed" }
+            $release = $created | ConvertFrom-Json
+            if (-not $release.draft -or $release.tag_name -cne $tag) { throw "expected an unpublished draft for $tag" }
+          }
+          $releaseApi = "$repoApi/releases/$($release.id)"
+          $assetPath = Join-Path 'dist\native' $asset
+          $shaPath = "$assetPath.sha256"
+          $expected = 'sha256:' + (Get-FileHash -LiteralPath $assetPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($expected -cne "sha256:$sha") { throw "packed archive hash does not match the pack step ($expected vs $sha)" }
+          gh release upload $tag $assetPath $shaPath --clobber
+          if ($LASTEXITCODE -ne 0) { throw "uploading $asset failed" }
+          $release = gh api $releaseApi | ConvertFrom-Json
+          $found = @($release.assets | Where-Object { $_.name -ceq $asset })
+          if ($found.Count -ne 1) { throw "expected one $asset on the draft" }
+          $digest = $found[0].digest
+          if (-not $digest) {
+            $dir = [IO.Directory]::CreateTempSubdirectory('MirrPane-verify').FullName
+            try {
+              gh release download $tag --pattern $asset --dir $dir
+              $digest = 'sha256:' + (Get-FileHash -LiteralPath (Join-Path $dir $asset)).Hash.ToLowerInvariant()
+            } finally {
+              [IO.File]::Delete((Join-Path $dir $asset))
+              [IO.Directory]::Delete($dir)
+            }
+          }
+          if ($digest -cne $expected) { throw "draft asset differs from this build: $digest vs $expected" }
+          $patched = gh api -X PATCH $releaseApi -F draft=false -f make_latest=false
+          if ($LASTEXITCODE -ne 0 -or -not $patched) { throw "publishing release $tag failed" }
+          $published = $patched | ConvertFrom-Json
+          if ($published.draft -or $published.tag_name -cne $tag) { throw "release $tag was not published" }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "asset=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "reused=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Pin the prebuilt DLLs in native-dlls.lock
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          FP: ${{ steps.pack.outputs.fingerprint }}
+          PROTOCOL: ${{ steps.pack.outputs.protocol }}
+          MAGIC: ${{ steps.pack.outputs.magic }}
+          TAG: ${{ steps.publish.outputs.tag }}
+          ASSET: ${{ steps.publish.outputs.asset }}
+          SHA: ${{ steps.publish.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $fp = $env:FP
+          $tag = $env:TAG
+          $asset = $env:ASSET
+          $sha = $env:SHA
+          $lockPath = 'native-dlls.lock'
+          git fetch origin main
+          if ($LASTEXITCODE -ne 0) { throw 'git fetch origin main failed' }
+          git checkout -q -B pin origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'could not check out origin/main' }
+          $fpMain = (@(& .\scripts\native-dlls.ps1 -Fingerprint) | Select-Object -Last 1).Trim()
+          if ($fpMain -cne $fp) {
+            Write-Host "native sources on main changed since this build (main $fpMain, built $fp); the newer run pins its own build"
+            exit 0
+          }
+          $lines = @(
+            '# Prebuilt native DLLs (MirrPaneOBS.dll and MirrPaneVirtualCamera.dll) built from'
+            '# obs-plugin/ and virtual-camera/ by .github/workflows/native.yml.'
+            '# package.ps1 uses these by default; scripts/native-dlls.ps1 verifies the archive'
+            '# SHA-256, the per-file SHA256SUMS and the shared-memory protocol identity before'
+            '# staging them. The Native DLLs workflow rewrites this file after publishing.'
+            "fingerprint=$fp"
+            "protocol=$($env:PROTOCOL)"
+            "magic=$($env:MAGIC)"
+            "tag=$tag"
+            "asset=$asset"
+            "sha256=$sha"
+          )
+          $content = ($lines -join "`n") + "`n"
+          $existing = if (Test-Path -LiteralPath $lockPath) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $lockPath)) } else { '' }
+          if ($existing -ceq $content) {
+            Write-Host "native-dlls.lock already pins $tag ($sha)"
+            exit 0
+          }
+          [IO.File]::WriteAllText((Join-Path (Get-Location) $lockPath), $content, [Text.UTF8Encoding]::new($false))
+          git add -- $lockPath
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -q -m "chore(native): 更新預編譯 DLL 校驗碼 $tag" -m "Co-Authored-By: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            git push origin HEAD:main
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "pinned $tag in native-dlls.lock"
+              exit 0
+            }
+            git fetch origin main
+            if ($LASTEXITCODE -ne 0) { break }
+            $fpMain = (@(& .\scripts\native-dlls.ps1 -Fingerprint) | Select-Object -Last 1).Trim()
+            if ($fpMain -cne $fp) {
+              Write-Host "native sources on main changed while pinning; the newer run pins its own build"
+              exit 0
+            }
+            git rebase origin/main
+            if ($LASTEXITCODE -ne 0) { git rebase --abort 2>$null; break }
+          }
+          throw "could not push native-dlls.lock to main; commit the lock block ($tag, sha256 $sha) manually"

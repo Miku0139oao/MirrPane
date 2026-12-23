@@ -69,3 +69,24 @@ shared runtime it loads is built from upstream FFmpeg under the GNU LGPL
 version 2.1 or later (`scripts/ffmpeg-runtime/build.sh`); the corresponding
 source, build scripts and asset hashes are referenced in each release's
 SOURCE.txt.
+
+# Native DLLs
+
+The OBS plugin (`obs-plugin/MirrPaneOBS.dll`) and the virtual camera
+(`virtual-camera/MirrPaneVirtualCamera.dll`) are built from this repository's
+sources by `.github/workflows/native.yml` whenever `obs-plugin/` or
+`virtual-camera/` changes. The workflow self-tests both components, packs them
+deterministically into `MirrPane-native-<fingerprint12>-win64.zip` (containing
+`BUILDINFO.txt` and `SHA256SUMS`) and publishes it as an immutable release
+asset (`make_latest=false`). The archive's SHA-256 is then pinned in
+`native-dlls.lock` at the repository root.
+
+`scripts/native-dlls.ps1` fetches the pinned archive into the gitignored cache
+`third_party/native-dlls/runtime-<sha16>/` and verifies the archive SHA-256,
+the per-file `SHA256SUMS`, and the protocol identity exported by both DLLs
+(`MirrPaneShmProtocol` / `MirrPaneShmMagic`, read from the PE export table by
+`backend/cmd/native-dll-check`, without loading the DLLs). `package.ps1` and
+the CI workflows use it by default; `package.ps1 -RebuildNative` (or
+`obs-plugin/build.ps1` + `virtual-camera/build.ps1` directly) builds from
+source with MSVC instead. The fingerprint covers the native sources and build
+scripts only, so Go-only or docs-only commits reuse the pinned package.

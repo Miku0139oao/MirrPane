@@ -241,6 +241,13 @@ func detectVircam(bundled string, user, machine vircamRoot) vircamDetection {
 		det.state = vircamBundledMissing
 		return det
 	}
+	if err := checkNativeDLL(bundled, "隨附的虛擬攝影機元件"); err != nil {
+		// A component built for another protocol could never match the section
+		// header: report it as incompatible instead of offering an install
+		// that would register a filter which silently shows nothing.
+		det.state = vircamBundledIncompatible
+		return det
+	}
 	if userState != vircamNotInstalled {
 		det.state = userState
 		return det
@@ -282,14 +289,15 @@ func installVirtualCamera(bundled string, user vircamRoot) error {
 // per-user keys are removed by the calling process afterwards, because the
 // helper may run as a different administrator account.
 func installVirtualCameraMachine(bundled string, machine vircamRoot) error {
+	// The helper runs with administrator rights on a path taken from its
+	// command line; only ever register the filter module itself. The name is
+	// checked before the file is read.
+	if !strings.EqualFold(filepath.Base(bundled), vircamModule+".dll") {
+		return fmt.Errorf("%w：%s", errVircamNotModule, filepath.Base(bundled))
+	}
 	dllPath, err := vircamBundledDLL(bundled)
 	if err != nil {
 		return err
-	}
-	// The helper runs with administrator rights on a path taken from its
-	// command line; only ever register the filter module itself.
-	if !strings.EqualFold(filepath.Base(dllPath), vircamModule+".dll") {
-		return fmt.Errorf("%w：%s", errVircamNotModule, filepath.Base(dllPath))
 	}
 	wasInstalled := vircamScopeState(bundled, machine) == vircamInstalled
 	if err := writeVirtualCameraKeys(machine, dllPath); err != nil {

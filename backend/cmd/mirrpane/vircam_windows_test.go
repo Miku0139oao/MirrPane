@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed/obsfeedtest"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows/registry"
 )
@@ -92,7 +94,7 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 		t.Fatalf("install without bundled DLL: err = %v", err)
 	}
 
-	writeTestFile(t, bundled, "vcam v1")
+	writeTestDLL(t, bundled, "vcam v1")
 	if got := detectVircamState(bundled, user, machine); got != vircamNotInstalled {
 		t.Fatalf("fresh: state = %v, want not installed", got)
 	}
@@ -182,7 +184,7 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 
 	// Updating the bundled DLL in place keeps the registration current: the
 	// InprocServer32 path is the bundled DLL itself.
-	writeTestFile(t, bundled, "vcam v2 longer")
+	writeTestDLL(t, bundled, "vcam v2 longer")
 	if got := detectVircamState(bundled, user, machine); got != vircamInstalled {
 		t.Fatalf("newer bundled DLL at the registered path: state = %v, want installed", got)
 	}
@@ -267,7 +269,7 @@ func TestVirtualCameraMachineRegistration(t *testing.T) {
 	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
-	writeTestFile(t, bundled, "vcam bytes")
+	writeTestDLL(t, bundled, "vcam bytes")
 	abs, err := filepath.Abs(bundled)
 	if err != nil {
 		t.Fatal(err)
@@ -336,7 +338,7 @@ func TestVirtualCameraMachineRegistration(t *testing.T) {
 	if det.state != vircamBundledMissing || !det.registered || !det.machineWide {
 		t.Fatalf("machine registration without bundled DLL = %+v, want bundled missing + registered + machine-wide", det)
 	}
-	writeTestFile(t, bundled, "vcam bytes")
+	writeTestDLL(t, bundled, "vcam bytes")
 
 	if err := removeVirtualCamera(machine); err != nil {
 		t.Fatalf("machine remove: %v", err)
@@ -355,7 +357,7 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
-	writeTestFile(t, bundled, "vcam v1")
+	writeTestDLL(t, bundled, "vcam v1")
 	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -377,7 +379,7 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 	// A copy with the same bytes at another path is outdated: DirectShow
 	// would load the other folder's DLL.
 	other := filepath.Join(installDir, "other", "MirrPaneVirtualCamera.dll")
-	writeTestFile(t, other, "vcam v1")
+	writeTestDLL(t, other, "vcam v1")
 	writeRegString(t, vircamCLSIDPath(user)+`\InprocServer32`, "", other)
 	if got := a.vircamStatus(); got != vircamInstalled {
 		t.Fatalf("status inside the one-second cache = %v, want cached installed", got)
@@ -400,7 +402,7 @@ func TestVirtualCameraStatusCachesByPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, bundled, "vcam v2") // same size, different bytes
+	writeTestDLL(t, bundled, "vcam v2") // same size, different bytes
 	if err := os.Chtimes(bundled, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
@@ -440,7 +442,7 @@ func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
 	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
-	writeTestFile(t, bundled, "vcam bytes")
+	writeTestDLL(t, bundled, "vcam bytes")
 	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -502,7 +504,7 @@ func vircamWaitIdle(t *testing.T, a *mirrpaneApp, drain func()) {
 func TestSettingsVirtualCameraCard(t *testing.T) {
 	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
-	writeTestFile(t, filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll"), "vcam bytes")
+	writeTestDLL(t, filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll"), "vcam bytes")
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
@@ -651,7 +653,7 @@ func TestVirtualCameraInstallFallsBackWhenElevationDeclined(t *testing.T) {
 	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
-	writeTestFile(t, bundled, "vcam bytes")
+	writeTestDLL(t, bundled, "vcam bytes")
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
@@ -898,4 +900,58 @@ func TestSnapshotUIChangedTracksVirtualCamera(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"status":"live"}`), &omitted); err != nil || omitted.VirtualCamera {
 		t.Fatalf("unmarshal without virtualCamera: %v %+v", err, omitted)
 	}
+}
+
+// A bundled filter built for another shared-memory protocol (or one that is
+// not a PE DLL at all) is reported as incompatible and refused by both the
+// per-user install and the elevated helper, instead of registering a filter
+// that could never match the section header.
+func TestVirtualCameraRejectsIncompatibleDLL(t *testing.T) {
+	user, machine := newTestVircamRoots(t)
+	installDir := t.TempDir()
+	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
+	for _, tc := range []struct {
+		name  string
+		bytes []byte
+	}{
+		{"foreign protocol", obsfeedtest.BuildDLL(obsfeed.Version+1, obsfeed.Magic, nil)},
+		{"foreign magic", obsfeedtest.BuildDLL(obsfeed.Version, obsfeed.Magic^1, nil)},
+		{"not a PE file", []byte("vcam bytes")},
+	} {
+		writeTestFileBytes(t, bundled, tc.bytes)
+		if got := detectVircamState(bundled, user, machine); got != vircamBundledIncompatible {
+			t.Fatalf("%s: state = %v, want bundled incompatible", tc.name, got)
+		}
+		if err := installVirtualCamera(bundled, user); err == nil || !strings.Contains(err.Error(), "版本不相容") {
+			t.Fatalf("%s: per-user install err = %v, want 版本不相容", tc.name, err)
+		}
+		if err := installVirtualCameraMachine(bundled, machine); err == nil || !strings.Contains(err.Error(), "版本不相容") {
+			t.Fatalf("%s: machine install err = %v, want 版本不相容", tc.name, err)
+		}
+		if vircamInstancePresent(user) || vircamInstancePresent(machine) {
+			t.Fatalf("%s: incompatible DLL wrote registration keys", tc.name)
+		}
+	}
+
+	// The settings card says why and offers no install button.
+	writeTestFileBytes(t, bundled, obsfeedtest.BuildDLL(obsfeed.Version+1, obsfeed.Magic, nil))
+	a := newMirrPaneApp(installDir, &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
+	a.vircamClassesPath = user.path
+	a.vircamMachineClassesPath = machine.path
+	a.settingsTab = 4
+	a.openSettings()
+	waiting := guardWaitingState()
+	waiting.ObsURL = "http://127.0.0.1:47821/live.flv"
+	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &waiting})
+	view := ui.NewTester(a.view, 1280, 800)
+	view.Frame()
+	if !hasExactText(view, "隨附的虛擬攝影機元件版本不相容") {
+		t.Fatalf("incompatible status missing: %v", view.Texts())
+	}
+	if _, ok := view.AccessByRole(ui.RoleButton, "安裝虛擬攝影機"); ok {
+		t.Fatalf("incompatible DLL still offered install: %v", view.Texts())
+	}
+	drain()
 }

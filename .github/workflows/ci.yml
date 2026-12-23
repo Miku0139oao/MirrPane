@@ -61,6 +61,29 @@ jobs:
         shell: pwsh
         run: .\scripts\fetch-ffmpeg.ps1 -Pinned
 
+      - name: Fetch or build the native DLLs
+        id: native
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Prebuilt DLLs pinned in native-dlls.lock are the default: the MSVC
+          # build only runs in CI when the native sources change (Native DLLs
+          # workflow). Fall back to a local source build when the lock does not
+          # cover this tree, e.g. a pull request that edits obs-plugin/ or
+          # virtual-camera/ before its prebuilt build has been published.
+          try {
+            .\scripts\native-dlls.ps1
+            "mode=prebuilt" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } catch {
+            Write-Host "pinned prebuilt native DLLs are unavailable for this tree: $($_.Exception.Message)"
+            Write-Host 'building the OBS plugin and virtual camera from source'
+            .\obs-plugin\build.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            .\virtual-camera\build.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            "mode=source" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
       - name: Build and test Go binaries
         shell: pwsh
         run: |
@@ -75,14 +98,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go vet ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Build and test the OBS plugin
-        shell: pwsh
-        run: .\obs-plugin\build.ps1
-
-      - name: Build and test the virtual camera filter
-        shell: pwsh
-        run: .\virtual-camera\build.ps1
 
       - name: Check MyGo UI with mygo vet and migrate-ui
         shell: pwsh
@@ -99,7 +114,16 @@ jobs:
 
       - name: Package portable build
         shell: pwsh
-        run: .\package.ps1 -Version "0.0.0-ci"
+        env:
+          NATIVE_MODE: ${{ steps.native.outputs.mode }}
+        run: |
+          # In prebuilt mode package.ps1 fetches and verifies the pinned DLLs
+          # itself; in source mode the DLLs were just built locally above.
+          if ($env:NATIVE_MODE -ceq 'source') {
+            .\package.ps1 -Version "0.0.0-ci" -RebuildNative
+          } else {
+            .\package.ps1 -Version "0.0.0-ci"
+          }
 
       - name: Upload CI package artifact
         uses: actions/upload-artifact@v4

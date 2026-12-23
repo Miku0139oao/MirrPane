@@ -195,7 +195,7 @@ MirrPane/
 
 <br>
 
-Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=auto`) and Windows x64 PowerShell. Both the UI and receiver compile with `CGO_ENABLED=0` — no Visual Studio C++ or MinGW needed. Packaging a release first needs the OBS plugin and the virtual camera built with `obs-plugin\build.ps1` and `virtual-camera\build.ps1` (`package.ps1` stages the prebuilt DLLs and stops with a message when either is missing); both use the MSVC x64 toolchain from Visual Studio 2022 Build Tools with the C++ workload.
+Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=auto`) and Windows x64 PowerShell. Both the UI and receiver compile with `CGO_ENABLED=0` — no Visual Studio C++ or MinGW needed. Packaging uses the prebuilt OBS plugin and virtual camera DLLs pinned in `native-dlls.lock` by default (`scripts\native-dlls.ps1` downloads them and verifies the archive SHA-256, per-file hashes and shared-memory protocol version), so no C++ toolchain is required; only when changing `obs-plugin\` or `virtual-camera\` sources do you rebuild locally with `.\package.ps1 -RebuildNative`, which uses the MSVC x64 toolchain from Visual Studio 2022 Build Tools with the C++ workload.
 
 1. **Fetch the pinned shared FFmpeg libraries** (SHA-256 verified):
 
@@ -223,14 +223,15 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
    go run ./cmd/mirrpane -install-dir "..\dist\鏡屏-$version"
    ```
 
-3. **Build the OBS plugin and the virtual camera** (needed before packaging):
+3. **Fetch or rebuild the OBS plugin and the virtual camera** (only needed when changing native sources):
 
    ```powershell
-   .\obs-plugin\build.ps1      # builds obs-plugin\build\MirrPaneOBS.dll and runs its C self-test
-   .\virtual-camera\build.ps1  # builds virtual-camera\build\MirrPaneVirtualCamera.dll and runs its C++ self-test
+   .\scripts\native-dlls.ps1    # downloads the prebuilt DLLs pinned in native-dlls.lock and verifies them (package.ps1 calls this by default)
+   .\obs-plugin\build.ps1      # builds obs-plugin\build\MirrPaneOBS.dll with MSVC and runs its C self-test
+   .\virtual-camera\build.ps1  # builds virtual-camera\build\MirrPaneVirtualCamera.dll with MSVC and runs its C++ self-test
    ```
 
-   Needs Visual Studio 2022 Build Tools (C++ workload). `package.ps1` stages the DLLs into the release archives under `obs-plugin\` and `virtual-camera\`; Settings → Recording & OBS installs them into OBS or installs the virtual camera with one click (machine-wide under `HKLM\Software\Classes` through a UAC prompt by default; the current user's `HKCU\Software\Classes` if you decline a first install).
+   Both `build.ps1` scripts need Visual Studio 2022 Build Tools (C++ workload) and remain the local manual rebuild entry points. When `obs-plugin\` or `virtual-camera\` sources change, the Native DLLs workflow (`.github\workflows\native.yml`) builds and self-tests them with MSVC, publishes an immutable `MirrPane-native-<fingerprint>-win64.zip`, and pins its checksum in `native-dlls.lock`. When loading, installing or detecting the bundled DLLs the app reads their exported shared-memory protocol identity (`MirrPaneShmProtocol` / `MirrPaneShmMagic`) and reports an explicit "incompatible version" state on a mismatch instead of silently failing. `package.ps1` stages the DLLs into the release archives under `obs-plugin\` and `virtual-camera\`; Settings → Recording & OBS installs them into OBS or installs the virtual camera with one click (machine-wide under `HKLM\Software\Classes` through a UAC prompt by default; the current user's `HKCU\Software\Classes` if you decline a first install).
 
 4. **Package the release**:
 
@@ -239,7 +240,7 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
    .\package.ps1 -Lite    # Lite portable: dist\MirrPane-<version>-win64-lite.zip
    ```
 
-   Use `-Version 0.0.0-test1` for an isolated test build. `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with Inno Setup 6 (`winget install --id JRSoftware.InnoSetup -e`).
+   Use `-Version 0.0.0-test1` for an isolated test build. `-RebuildNative` ignores the prebuilt package and rebuilds both DLLs from source with local MSVC before packaging (fails when the protocol version does not match). `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with Inno Setup 6 (`winget install --id JRSoftware.InnoSetup -e`).
 
    Packaging builds in a unique `dist\.staging` directory and never overwrites a running folder; re-packaging preserves `config\`, `logs\`, `screenshots\`, and unknown user files, backing up the previous install to `dist\.staging\previous-*`. `-SkipBuild` is accepted for backwards compatibility and still runs cached builds.
 
@@ -255,7 +256,7 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 
    Demo mode skips starting the receiver so it can run alongside a live MirrPane window.
 
-6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0`, building and self-testing the OBS plugin and virtual camera (`obs-plugin\build.ps1`, `virtual-camera\build.ps1`) first. Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary.
+6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0` using the prebuilt native DLLs pinned in `native-dlls.lock` (falling back to an MSVC source build only when they cannot be fetched), so Go-only or docs-only changes never trigger MSVC; native source changes are built, self-tested and published as a new prebuilt package by the Native DLLs workflow. Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary.
 
 7. **Releases**: pushing a `v<version>` tag (matching `VERSION`) triggers the Release workflow, which builds and publishes an official release. Test builds push a `v<version>-beta.<n>` tag instead (for example `v0.10.12-beta.1`, with `VERSION` holding the upcoming official version `0.10.12`): they publish as a GitHub Pre-release, never become Latest, and are never offered by the in-app update check. One `VERSION` can carry any number of `-beta.1`, `-beta.2`… tags without spending official version numbers.
 

@@ -5689,6 +5689,8 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 				pluginStatus, pluginCol, pluginButton = "有新版可更新", colWarn, "更新外掛"
 			case obsPluginBundledMissing:
 				pluginStatus, pluginCol, pluginButton = "此建置未隨附外掛檔", colFaint, ""
+			case obsPluginIncompatible:
+				pluginStatus, pluginCol, pluginButton = "隨附的外掛檔版本不相容", colWarn, ""
 			}
 			const pluginHint = "推薦新增「鏡屏 MirrPane（低延遲）」來源；安裝或更新前請先關閉 OBS。"
 			well(c).Row().FillWidth().MinHeight(40).Padding(4, 6, 4, 10).AlignItems(ui.Center).Gap(10).Children(func() {
@@ -5764,6 +5766,8 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 				vircamStatus, vircamDot, vircamCol, vircamAction = "有新版可更新", colWarn, colWarn, "更新虛擬攝影機"
 			case vircamBundledMissing:
 				vircamStatus, vircamDot, vircamCol, vircamAction = "此建置未隨附虛擬攝影機元件", colFaint, colMuted, ""
+			case vircamBundledIncompatible:
+				vircamStatus, vircamDot, vircamCol, vircamAction = "隨附的虛擬攝影機元件版本不相容", colWarn, colWarn, ""
 			}
 			if a.vircamBusy {
 				vircamStatus, vircamDot, vircamCol, vircamAction = "處理中…", colMuted, colMuted, ""

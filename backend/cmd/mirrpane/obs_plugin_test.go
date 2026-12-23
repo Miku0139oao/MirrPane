@@ -8,17 +8,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed/obsfeedtest"
 	"github.com/egoist/mygo/ui"
 )
 
-func writeTestFile(t *testing.T, path, content string) {
+func writeTestFileBytes(t *testing.T, path string, content []byte) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	if err := os.WriteFile(path, content, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	writeTestFileBytes(t, path, []byte(content))
+}
+
+// writeTestDLL writes a synthetic native DLL carrying the shared-memory
+// protocol identity the app checks (obsfeedtest.BuildDLL). payload varies the
+// bytes so two builds still compare unequal, like rebuilt components do.
+func writeTestDLL(t *testing.T, path, payload string) {
+	t.Helper()
+	writeTestFileBytes(t, path, obsfeedtest.BuildDLL(obsfeed.Version, obsfeed.Magic, []byte(payload)))
 }
 
 // The install copies the bundled DLL to the OBS plugins folder under
@@ -46,7 +61,7 @@ func TestOBSPluginDetectAndInstall(t *testing.T) {
 		t.Fatal("install succeeded without a bundled DLL")
 	}
 
-	writeTestFile(t, bundled, "plugin v1")
+	writeTestDLL(t, bundled, "plugin v1")
 	if got := detectOBSPluginState(bundled); got != obsPluginNotInstalled {
 		t.Fatalf("fresh: state = %v, want not installed", got)
 	}
@@ -54,14 +69,15 @@ func TestOBSPluginDetectAndInstall(t *testing.T) {
 		t.Fatalf("install: %v", err)
 	}
 	got, err := os.ReadFile(target)
-	if err != nil || string(got) != "plugin v1" {
-		t.Fatalf("installed file = %q (%v), want plugin v1", got, err)
+	want, _ := os.ReadFile(bundled)
+	if err != nil || len(want) == 0 || string(got) != string(want) {
+		t.Fatalf("installed file = %d bytes (%v), want the bundled DLL (%d bytes)", len(got), err, len(want))
 	}
 	if state := detectOBSPluginState(bundled); state != obsPluginInstalled {
 		t.Fatalf("after install: state = %v, want installed", state)
 	}
 
-	writeTestFile(t, bundled, "plugin v2 longer")
+	writeTestDLL(t, bundled, "plugin v2 longer")
 	if state := detectOBSPluginState(bundled); state != obsPluginOutdated {
 		t.Fatalf("newer bundled DLL: state = %v, want outdated", state)
 	}
@@ -88,7 +104,7 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "obs-plugin", "MirrPaneOBS.dll")
-	writeTestFile(t, bundled, "plugin bytes")
+	writeTestDLL(t, bundled, "plugin bytes")
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
@@ -124,8 +140,8 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(target); err != nil || string(got) != "plugin bytes" {
-		t.Fatalf("installed DLL = %q (%v)", got, err)
+	if got, err := os.ReadFile(target); err != nil || string(got) != string(obsfeedtest.BuildDLL(obsfeed.Version, obsfeed.Magic, []byte("plugin bytes"))) {
+		t.Fatalf("installed DLL = %d bytes (%v), want the bundled DLL", len(got), err)
 	}
 	view.Frame()
 	if !view.HasText("已安裝 OBS 外掛，重新啟動 OBS 後在來源新增「鏡屏 MirrPane（低延遲）」") {
@@ -139,7 +155,7 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 	}
 
 	// A newer bundled DLL shows as outdated.
-	writeTestFile(t, bundled, "plugin bytes v2")
+	writeTestDLL(t, bundled, "plugin bytes v2")
 	a.invalidateOBSPluginStatus()
 	view.Frame()
 	if !hasExactText(view, "有新版可更新") {
@@ -235,7 +251,7 @@ func TestInstallOBSPluginMissingBundledMessage(t *testing.T) {
 func TestInstallOBSPluginReplaceFailureMessage(t *testing.T) {
 	t.Setenv("ProgramData", t.TempDir())
 	bundled := filepath.Join(t.TempDir(), "obs-plugin", "MirrPaneOBS.dll")
-	writeTestFile(t, bundled, "plugin bytes")
+	writeTestDLL(t, bundled, "plugin bytes")
 	target, err := obsPluginInstallPath()
 	if err != nil {
 		t.Fatal(err)
@@ -264,7 +280,7 @@ func TestOBSPluginStatusCachesByMetadata(t *testing.T) {
 	t.Setenv("ProgramData", appdata)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "obs-plugin", "MirrPaneOBS.dll")
-	writeTestFile(t, bundled, "plugin v1")
+	writeTestDLL(t, bundled, "plugin v1")
 	if err := installOBSPlugin(bundled); err != nil {
 		t.Fatalf("install: %v", err)
 	}
@@ -277,7 +293,7 @@ func TestOBSPluginStatusCachesByMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	writeTestFile(t, bundled, "plugin v2") // same size, different bytes
+	writeTestDLL(t, bundled, "plugin v2") // same size, different bytes
 	if err := os.Chtimes(bundled, info.ModTime(), info.ModTime()); err != nil {
 		t.Fatal(err)
 	}
@@ -285,9 +301,41 @@ func TestOBSPluginStatusCachesByMetadata(t *testing.T) {
 	if got := a.obsPluginStatus(); got != obsPluginInstalled {
 		t.Fatalf("status after an invisible change = %v, want the cached installed", got)
 	}
-	writeTestFile(t, bundled, "plugin v3 longer")
+	writeTestDLL(t, bundled, "plugin v3 longer")
 	a.obsPluginStatusAt = time.Time{}
 	if got := a.obsPluginStatus(); got != obsPluginOutdated {
 		t.Fatalf("status after a changed DLL = %v, want outdated", got)
+	}
+}
+
+// A bundled plugin built for another shared-memory protocol (or not a PE DLL)
+// is reported as incompatible and never copied over the installed plugin.
+func TestOBSPluginRejectsIncompatibleDLL(t *testing.T) {
+	appdata := t.TempDir()
+	t.Setenv("ProgramData", appdata)
+	installDir := t.TempDir()
+	bundled := filepath.Join(installDir, "obs-plugin", "MirrPaneOBS.dll")
+	target, err := obsPluginInstallPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		bytes []byte
+	}{
+		{"foreign protocol", obsfeedtest.BuildDLL(obsfeed.Version+1, obsfeed.Magic, nil)},
+		{"foreign magic", obsfeedtest.BuildDLL(obsfeed.Version, obsfeed.Magic^1, nil)},
+		{"not a PE file", []byte("plugin bytes")},
+	} {
+		writeTestFileBytes(t, bundled, tc.bytes)
+		if got := detectOBSPluginState(bundled); got != obsPluginIncompatible {
+			t.Fatalf("%s: state = %v, want incompatible", tc.name, got)
+		}
+		if err := installOBSPlugin(bundled); err == nil || !strings.Contains(err.Error(), "版本不相容") {
+			t.Fatalf("%s: install err = %v, want 版本不相容", tc.name, err)
+		}
+		if _, err := os.Stat(target); err == nil {
+			t.Fatalf("%s: incompatible plugin was copied to %s", tc.name, target)
+		}
 	}
 }

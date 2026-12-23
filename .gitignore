@@ -12,6 +12,7 @@ backend/.run.out
 # Downloaded third-party binaries (see third_party/README.md and scripts/fetch-ffmpeg.ps1)
 third_party/ffmpeg/
 third_party/extract/
+third_party/native-dlls/
 third_party/*.zip
 
 # Local build output left by the retired desktop client

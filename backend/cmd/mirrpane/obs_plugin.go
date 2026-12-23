@@ -21,6 +21,9 @@ type obsPluginState int
 
 const (
 	obsPluginBundledMissing obsPluginState = iota
+	// obsPluginIncompatible means the bundled DLL exists but was built for
+	// another shared-memory protocol (or carries no protocol identity).
+	obsPluginIncompatible
 	obsPluginNotInstalled
 	obsPluginInstalled
 	obsPluginOutdated
@@ -46,6 +49,9 @@ func detectOBSPluginState(bundled string) obsPluginState {
 	bundledBytes, err := os.ReadFile(bundled)
 	if err != nil {
 		return obsPluginBundledMissing
+	}
+	if err := checkNativeDLL(bundled, "隨附的 OBS 外掛"); err != nil {
+		return obsPluginIncompatible
 	}
 	installed, err := obsPluginInstallPath()
 	if err != nil {
@@ -123,6 +129,9 @@ func installOBSPlugin(bundled string) error {
 	data, err := os.ReadFile(bundled)
 	if err != nil {
 		return fmt.Errorf("找不到隨附的外掛檔：%w", err)
+	}
+	if err := checkNativeDLL(bundled, "隨附的 OBS 外掛"); err != nil {
+		return err
 	}
 	target, err := obsPluginInstallPath()
 	if err != nil {

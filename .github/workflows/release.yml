@@ -10,6 +10,11 @@ on:
         description: 'Version to rebuild, for example 0.10.12 or 0.10.12-beta.1; the v<version> tag must already exist'
         required: true
         type: string
+      rebuild_native:
+        description: 'Build the OBS plugin and virtual camera from source instead of using the pinned prebuilt DLLs'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -119,6 +124,11 @@ jobs:
         shell: pwsh
         run: .\scripts\fetch-ffmpeg.ps1 -Pinned
 
+      - name: Fetch the pinned prebuilt native DLLs
+        if: ${{ !inputs.rebuild_native }}
+        shell: pwsh
+        run: .\scripts\native-dlls.ps1
+
       - name: Run tests and vet
         shell: pwsh
         run: |
@@ -133,21 +143,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
 
-      - name: Build and test the OBS plugin
-        shell: pwsh
-        run: .\obs-plugin\build.ps1
-
-      - name: Build and test the virtual camera filter
-        shell: pwsh
-        run: .\virtual-camera\build.ps1
-
       - name: Build and package release
         shell: pwsh
+        env:
+          REBUILD_NATIVE: ${{ inputs.rebuild_native }}
         run: |
           $ErrorActionPreference = 'Stop'
           $ver = "${{ steps.ver.outputs.version }}"
-          .\package.ps1 -Version $ver
-          .\package.ps1 -Version $ver -Lite
+          # Prebuilt DLLs are the default; package.ps1 fetches and verifies the
+          # ones pinned in native-dlls.lock. -RebuildNative builds them from
+          # source with MSVC instead.
+          $nativeArgs = @()
+          if ($env:REBUILD_NATIVE -ceq 'true') { $nativeArgs = @('-RebuildNative') }
+          .\package.ps1 -Version $ver @nativeArgs
+          .\package.ps1 -Version $ver -Lite @nativeArgs
 
           # Inno Setup 6 builds the per-user installer. Chocolatey installs it
           # to Program Files (x86); build-installer.ps1 finds ISCC.exe there.

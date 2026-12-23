@@ -9,7 +9,17 @@
 # The default version comes from the repository's VERSION file. An explicit
 # -Version is allowed for CI and for uniquely named test builds.
 #
-# Usage:  .\package.ps1 [-Version <version>] [-Lite] [-SkipBuild]
+# Usage:  .\package.ps1 [-Version <version>] [-Lite] [-SkipBuild] [-RebuildNative]
+#
+# The native components (obs-plugin\MirrPaneOBS.dll and
+# virtual-camera\MirrPaneVirtualCamera.dll) come from the pinned prebuilt
+# archive (native-dlls.lock, published by .github/workflows/native.yml and
+# fetched with scripts\native-dlls.ps1) by default, so packaging needs no
+# MSVC C++ toolchain and no prior native build. -RebuildNative compiles both
+# DLLs locally from obs-plugin\ and virtual-camera\ with the MSVC Build Tools
+# (running their self-tests) and stages those outputs instead. Either way the
+# DLLs' shared-memory protocol identity is checked against the Go app before
+# anything is staged.
 #
 # -Lite stages a portable build without FFmpeg's shared libraries (about 8 MB
 # instead of 10 MB); the receiver downloads the pinned, SHA-256-verified runtime
@@ -33,7 +43,8 @@
 param(
     [string]$Version = "",
     [switch]$Lite,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$RebuildNative
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,10 +69,60 @@ $uiExe = Join-Path $stage 'MirrPane.exe'
 $stageFfmpeg = Join-Path $stage 'ffmpeg'
 $stageCopying = Join-Path $stage 'COPYING'
 $stageObsPlugin = Join-Path $stage 'obs-plugin\MirrPaneOBS.dll'
-$obsPluginBuild = Join-Path $root 'obs-plugin\build\MirrPaneOBS.dll'
 $stageVircam = Join-Path $stage 'virtual-camera\MirrPaneVirtualCamera.dll'
-$vircamBuild = Join-Path $root 'virtual-camera\build\MirrPaneVirtualCamera.dll'
 $ffmpegDlls = 'avutil-61.dll', 'swresample-7.dll', 'swscale-10.dll', 'avcodec-63.dll'
+
+# Resolve the native DLLs once: the pinned prebuilt archive by default, or a
+# local MSVC build with -RebuildNative. Both are checked for the shared-memory
+# protocol identity the Go app expects before anything is staged.
+function Resolve-NativeDlls {
+    if ($RebuildNative) {
+        & (Join-Path $root 'obs-plugin\build.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'OBS plugin build failed' }
+        & (Join-Path $root 'virtual-camera\build.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'virtual camera build failed' }
+        $obs = Join-Path $root 'obs-plugin\build\MirrPaneOBS.dll'
+        $vcam = Join-Path $root 'virtual-camera\build\MirrPaneVirtualCamera.dll'
+        $info = @{ origin = 'source'; sourceCommit = ''; tag = ''; asset = '' }
+    }
+    else {
+        $nativeDir = @(& (Join-Path $root 'scripts\native-dlls.ps1') -PassThru)[-1]
+        if (-not $nativeDir -or -not (Test-Path -LiteralPath ([string]$nativeDir) -PathType Container)) {
+            throw 'scripts\native-dlls.ps1 did not report a native DLL directory'
+        }
+        $nativeDir = [string]$nativeDir
+        $obs = Join-Path $nativeDir 'MirrPaneOBS.dll'
+        $vcam = Join-Path $nativeDir 'MirrPaneVirtualCamera.dll'
+        $lock = @{}
+        foreach ($line in @(Get-Content -LiteralPath (Join-Path $root 'native-dlls.lock'))) {
+            if ($line -match '^([a-z0-9_]+)=(.+)$') { $lock[$Matches[1]] = $Matches[2].Trim() }
+        }
+        $commit = ''
+        $buildInfo = Join-Path $nativeDir 'BUILDINFO.txt'
+        if (Test-Path -LiteralPath $buildInfo -PathType Leaf) {
+            foreach ($line in @(Get-Content -LiteralPath $buildInfo)) {
+                if ($line -match '^source_commit:\s*(\S+)$') { $commit = $Matches[1] }
+            }
+        }
+        $info = @{ origin = 'prebuilt'; sourceCommit = $commit; tag = $lock['tag']; asset = $lock['asset'] }
+    }
+    $previousCGO = $env:CGO_ENABLED
+    Push-Location (Join-Path $root 'backend')
+    try {
+        $env:CGO_ENABLED = '0'
+        $out = & go run ./cmd/native-dll-check $obs $vcam 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            throw ("native DLL protocol check failed; refusing to package:`n" + (($out | Out-String).Trim()))
+        }
+    }
+    finally {
+        Pop-Location
+        $env:CGO_ENABLED = $previousCGO
+    }
+    $info.obs = $obs
+    $info.vcam = $vcam
+    return $info
+}
 
 if (-not (Test-Path -LiteralPath $distRoot)) { New-Item -ItemType Directory -Path $distRoot -Force | Out-Null }
 $lockPath = Join-Path $distRoot '.package.lock'
@@ -197,6 +258,10 @@ try {
     New-Item -ItemType Directory -Path $stage -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $stage 'logs') -Force | Out-Null
 
+    # Native components first: the pinned prebuilt DLLs (verified against
+    # native-dlls.lock and their protocol identity) or a local MSVC rebuild.
+    $native = Resolve-NativeDlls
+
     Push-Location (Join-Path $root 'backend')
     try {
         $previousCGO = $env:CGO_ENABLED
@@ -242,22 +307,14 @@ try {
     }
 
     # The MirrPane OBS plugin (shared-memory source). The settings' OBS card
-    # installs it into %ProgramData%\obs-studio\plugins with one click. Build it
-    # first with obs-plugin\build.ps1.
-    if (-not (Test-Path -LiteralPath $obsPluginBuild -PathType Leaf)) {
-        throw "missing OBS plugin build output $obsPluginBuild; run .\obs-plugin\build.ps1 first"
-    }
+    # installs it into %ProgramData%\obs-studio\plugins with one click.
     New-Item -ItemType Directory -Path (Split-Path -Parent $stageObsPlugin) -Force | Out-Null
-    Copy-Item -LiteralPath $obsPluginBuild -Destination $stageObsPlugin -Force
+    Copy-Item -LiteralPath $native.obs -Destination $stageObsPlugin -Force
 
     # The DirectShow virtual camera (shared-memory source filter). The
-    # settings' virtual camera card registers it per user; build it first with
-    # virtual-camera\build.ps1.
-    if (-not (Test-Path -LiteralPath $vircamBuild -PathType Leaf)) {
-        throw "missing virtual camera build output $vircamBuild; run .\virtual-camera\build.ps1 first"
-    }
+    # settings' virtual camera card registers it per user.
     New-Item -ItemType Directory -Path (Split-Path -Parent $stageVircam) -Force | Out-Null
-    Copy-Item -LiteralPath $vircamBuild -Destination $stageVircam -Force
+    Copy-Item -LiteralPath $native.vcam -Destination $stageVircam -Force
 
     $required = @($uiExe, $stageCopying, $stageObsPlugin, $stageVircam)
     if (-not $Lite) {
@@ -318,14 +375,28 @@ try {
     if ($ffmpegTagDate -cne $ffmpegBuildDate) {
         throw "FFmpeg releaseTag date $ffmpegTagDate does not match buildID date $ffmpegBuildDate"
     }
+    $nativeNotice = if ($native.origin -eq 'prebuilt') {
+@"
+OBS plugin obs-plugin\MirrPaneOBS.dll: built from obs-plugin\src against the OBS Studio 31.0.3
+libobs headers (GPL-2.0-or-later, see obs-plugin\include\obs and THIRD_PARTY_LICENSES.txt);
+prebuilt archive $($native.asset) ($($native.tag), source commit $($native.sourceCommit)),
+built by .github/workflows/native.yml.
+Virtual camera virtual-camera\MirrPaneVirtualCamera.dll: built from virtual-camera\src and
+obs-plugin\src\mirrpane_shm.c/.h (GPL-3.0, see LICENSE); same prebuilt archive.
+"@
+    } else {
+@"
+OBS plugin obs-plugin\MirrPaneOBS.dll: built locally from obs-plugin\src against the OBS Studio 31.0.3
+libobs headers (GPL-2.0-or-later, see obs-plugin\include\obs and THIRD_PARTY_LICENSES.txt).
+Virtual camera virtual-camera\MirrPaneVirtualCamera.dll: built locally from virtual-camera\src and
+obs-plugin\src\mirrpane_shm.c/.h (GPL-3.0, see LICENSE).
+"@
+    }
     $sourceNotice = @"
 MirrPane ${Version}: GNU GPL version 3; see LICENSE.
 Application source: https://github.com/Miku0139oao/MirrPane
 Go modules compiled into MirrPane.exe: see THIRD_PARTY_LICENSES.txt.
-OBS plugin obs-plugin\MirrPaneOBS.dll: built from obs-plugin\src against the OBS Studio 31.0.3
-libobs headers (GPL-2.0-or-later, see obs-plugin\include\obs and THIRD_PARTY_LICENSES.txt).
-Virtual camera virtual-camera\MirrPaneVirtualCamera.dll: built from virtual-camera\src and
-obs-plugin\src\mirrpane_shm.c/.h (GPL-3.0, see LICENSE).
+$($nativeNotice.TrimEnd())
 FFmpeg shared runtime: $ffmpegBuildID; GNU LGPL version 2.1 or later; see COPYING.
 Pinned binary asset: $ffmpegAsset
 Pinned runtime release: https://github.com/Miku0139oao/MirrPane/releases/tag/$ffmpegTag

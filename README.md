@@ -195,7 +195,7 @@ MirrPane/
 
 <br>
 
-需求：**Go `1.27.3+`**（`go.mod` 會透過 `GOTOOLCHAIN=auto` 自動選用）、Windows x64 PowerShell；UI 與接收器皆以 `CGO_ENABLED=0` 建置，無需 Visual Studio C++ 或 MinGW。打包發行檔前另需建置 OBS 外掛與虛擬攝影機（`obs-plugin\build.ps1`、`virtual-camera\build.ps1`），這兩步使用 MSVC x64 工具鏈，需要 Visual Studio 2022 Build Tools 的 C++ 工作負載。
+需求：**Go `1.27.3+`**（`go.mod` 會透過 `GOTOOLCHAIN=auto` 自動選用）、Windows x64 PowerShell；UI 與接收器皆以 `CGO_ENABLED=0` 建置，無需 Visual Studio C++ 或 MinGW。打包發行檔預設使用 `native-dlls.lock` 鎖定的預編譯 OBS 外掛與虛擬攝影機 DLL（由 `scripts\native-dlls.ps1` 下載並驗證 SHA-256、逐檔雜湊與共享記憶體協定版本），不需要 C++ 工具鏈；只有修改 `obs-plugin\` 或 `virtual-camera\` 原始碼時，才需以 `.\package.ps1 -RebuildNative` 本機重建，這一步使用 MSVC x64 工具鏈（Visual Studio 2022 Build Tools 的 C++ 工作負載）。
 
 1. **下載固定版 FFmpeg 共享函式庫**（自動驗證 SHA-256）：
 
@@ -223,14 +223,15 @@ MirrPane/
    go run ./cmd/mirrpane -install-dir "..\dist\鏡屏-$version"
    ```
 
-3. **建置 OBS 外掛與虛擬攝影機**（打包前需要）：
+3. **取得或本機重建 OBS 外掛與虛擬攝影機**（僅修改原生原始碼時需要）：
 
    ```powershell
-   .\obs-plugin\build.ps1      # 產生 obs-plugin\build\MirrPaneOBS.dll 並執行 C 自我測試
-   .\virtual-camera\build.ps1  # 產生 virtual-camera\build\MirrPaneVirtualCamera.dll 並執行 C++ 自我測試
+   .\scripts\native-dlls.ps1    # 下載 native-dlls.lock 鎖定的預編譯 DLL 並驗證（package.ps1 預設會自動呼叫）
+   .\obs-plugin\build.ps1      # 以 MSVC 重建 obs-plugin\build\MirrPaneOBS.dll 並執行 C 自我測試
+   .\virtual-camera\build.ps1  # 以 MSVC 重建 virtual-camera\build\MirrPaneVirtualCamera.dll 並執行 C++ 自我測試
    ```
 
-   需要 Visual Studio 2022 Build Tools（C++ 工作負載）；`package.ps1` 會把兩個 DLL 分別放進發行檔的 `obs-plugin\` 與 `virtual-camera\`，在「設定 → 錄影與 OBS」一鍵安裝到 OBS，或安裝虛擬攝影機（預設透過 UAC 寫入全系統的 `HKLM\Software\Classes`，首次安裝取消授權時改寫目前使用者的 `HKCU\Software\Classes`）。
+   兩個 `build.ps1` 需要 Visual Studio 2022 Build Tools（C++ 工作負載），同時保留作為本機手動重建入口。原生原始碼（`obs-plugin\`、`virtual-camera\`）變更時，Native DLLs workflow（`.github\workflows\native.yml`）會以 MSVC 建置、自我測試並發佈不可變的 `MirrPane-native-<fingerprint>-win64.zip`，再把校驗碼寫回 `native-dlls.lock`。程式載入、安裝或偵測隨附 DLL 時會讀取其匯出的共享記憶體協定版本（`MirrPaneShmProtocol`／`MirrPaneShmMagic`），與本程式不符會明確顯示「版本不相容」而不是默默失效。`package.ps1` 會把兩個 DLL 分別放進發行檔的 `obs-plugin\` 與 `virtual-camera\`，在「設定 → 錄影與 OBS」一鍵安裝到 OBS，或安裝虛擬攝影機（預設透過 UAC 寫入全系統的 `HKLM\Software\Classes`，首次安裝取消授權時改寫目前使用者的 `HKCU\Software\Classes`）。
 
 4. **打包發行檔**：
 
@@ -239,7 +240,7 @@ MirrPane/
    .\package.ps1 -Lite    # 精簡便攜包：dist\MirrPane-<version>-win64-lite.zip
    ```
 
-   `-Version 0.0.0-test1` 可產生獨立測試版。`installer\build-installer.ps1 -Version <version>` 會以 Inno Setup 6（`winget install --id JRSoftware.InnoSetup -e`）產生 `MirrPane-<version>-setup.exe`。
+   `-Version 0.0.0-test1` 可產生獨立測試版。`-RebuildNative` 會忽略預編譯包，改以本機 MSVC 從原始碼重建兩個 DLL 再打包（協定版本不符時直接失敗）。`installer\build-installer.ps1 -Version <version>` 會以 Inno Setup 6（`winget install --id JRSoftware.InnoSetup -e`）產生 `MirrPane-<version>-setup.exe`。
 
    打包會在獨立 `dist\.staging` 資料夾內進行，不覆寫執行中的資料夾；重新打包既有資料夾時會保留 `config\`、`logs\`、`screenshots\` 與未知使用者檔案，並備份舊安裝至 `dist\.staging\previous-*`。`-SkipBuild` 僅為相容舊命令保留，仍會執行快取建置。
 
@@ -255,7 +256,7 @@ MirrPane/
 
    Demo 模式不啟動接收器，可與執行中的鏡屏並存。
 
-6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端、建置並測試 OBS 外掛與虛擬攝影機（`obs-plugin\build.ps1`、`virtual-camera\build.ps1`）後打包；Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。
+6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端，預設使用 `native-dlls.lock` 鎖定的預編譯原生 DLL（取不到時才退回以 MSVC 從原始碼建置）後打包，因此只改 Go 或文件不會觸發 MSVC；原生原始碼變更時由 Native DLLs workflow 建置、自我測試並發佈新的預編譯包。Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。
 
 7. **發佈**：推送 `v<version>` 標籤（需與 `VERSION` 相同）會觸發 Release workflow，建置並發佈正式版。測試版改推送 `v<version>-beta.<n>` 標籤（例如 `v0.10.12-beta.1`，`VERSION` 保持下一個正式版號 `0.10.12`）：會發佈為 GitHub Pre-release，不會成為 Latest，正式版的更新提示也不會看到；同一個 `VERSION` 可連續發 `-beta.1`、`-beta.2`…，不佔用正式版版號。
 

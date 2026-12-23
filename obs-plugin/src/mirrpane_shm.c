@@ -2,6 +2,14 @@
 
 #include <string.h>
 
+/* Protocol identity exported as data symbols so the Go app can read it from
+   the PE export table without loading the DLL (backend/internal/obsfeed/
+   dllinfo.go). A component built for another protocol version is refused with
+   a clear message at install/detect time instead of silently never matching
+   the section header. Both DLLs compile this file, so both carry the symbols. */
+__declspec(dllexport) const uint32_t MirrPaneShmProtocol = MIRRPANE_OBS_VERSION;
+__declspec(dllexport) const uint64_t MirrPaneShmMagic = MIRRPANE_OBS_MAGIC;
+
 /* Bytes a slot needs at the protocol's capacity (4096 x 2304 x 4). */
 #define MIRRPANE_SLOT_STRIDE_EXPECTED MIRRPANE_SLOT_CAPACITY_BYTES
 

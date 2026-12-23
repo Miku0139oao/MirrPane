@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 )
 
 // Virtual camera states reported by the settings card. The DirectShow filter
@@ -19,6 +21,10 @@ type vircamState int
 
 const (
 	vircamBundledMissing vircamState = iota
+	// vircamBundledIncompatible means the bundled DLL exists but was built for
+	// another shared-memory protocol (or carries no protocol identity): the
+	// filter could never match the section header, so it is refused up front.
+	vircamBundledIncompatible
 	vircamNotInstalled
 	vircamInstalled
 	vircamOutdated
@@ -78,9 +84,27 @@ func (a *mirrpaneApp) vircamRoots() (user, machine vircamRoot) {
 	return vircamUserRoot(a.vircamClassesPath), vircamMachineRoot(a.vircamMachineClassesPath)
 }
 
+// checkNativeDLL verifies that a bundled native component (the OBS plugin or
+// the virtual camera filter) was built for the shared-memory protocol this
+// executable speaks. The DLLs export their protocol identity as data symbols
+// (obs-plugin/src/mirrpane_shm.c), which obsfeed.InspectDLL reads from the PE
+// export table without loading the DLL. An old component next to a new
+// executable would otherwise fail every header check and silently show nothing.
+func checkNativeDLL(path, what string) error {
+	info, err := obsfeed.InspectDLL(path)
+	if err != nil {
+		return fmt.Errorf("%s與本程式版本不相容（讀不到共享記憶體協定版本：%v）", what, err)
+	}
+	if info.Magic != obsfeed.Magic || info.Protocol != obsfeed.Version {
+		return fmt.Errorf("%s與本程式版本不相容（元件為協定 v%d，本程式需要 v%d；請重新安裝或更新鏡屏）",
+			what, info.Protocol, obsfeed.Version)
+	}
+	return nil
+}
+
 // vircamBundledDLL checks the bundled filter DLL and returns its absolute
-// path. Both the app and the elevated helper refuse to register a missing or
-// empty file.
+// path. Both the app and the elevated helper refuse to register a missing,
+// empty or protocol-incompatible file.
 func vircamBundledDLL(bundled string) (string, error) {
 	info, err := os.Stat(bundled)
 	if err != nil {
@@ -88,6 +112,9 @@ func vircamBundledDLL(bundled string) (string, error) {
 	}
 	if info.IsDir() || info.Size() == 0 {
 		return "", fmt.Errorf("隨附的虛擬攝影機檔案是空的")
+	}
+	if err := checkNativeDLL(bundled, "隨附的虛擬攝影機元件"); err != nil {
+		return "", err
 	}
 	return filepath.Abs(bundled)
 }
