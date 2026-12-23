@@ -4,11 +4,14 @@ An in-process DirectShow source filter that exposes MirrPane's mirrored picture
 as the video capture device **鏡屏 MirrPane**. Streaming apps that only accept a
 camera source (for example 抖音直播伴侶) can pick it directly, without OBS.
 
-The filter reads the same shared-memory picture the OBS plugin reads
-(`Local\MirrPaneOBS`, see [`obs-plugin/src/mirrpane_shm.h`](../obs-plugin/src/mirrpane_shm.h)),
-so pictures come straight from the receiver's decoder: no re-encoding, no FLV
-stream and no FFmpeg probing. It is video only; sound stays with the app's
-system-audio source.
+The filter reads the receiver's shared-memory pictures: its own dedicated
+section `Local\MirrPaneVCam` (created by the receiver next to the OBS
+plugin's `Local\MirrPaneOBS`, same protocol, slots sized for NV12; see
+[`obs-plugin/src/mirrpane_shm.h`](../obs-plugin/src/mirrpane_shm.h)), falling
+back to the OBS section when no live receiver owns that section (an older
+receiver, or one that exited). Pictures come straight from the receiver's
+decoder: no re-encoding, no FLV stream and no FFmpeg probing. It is video only;
+sound stays with the app's system-audio source.
 
 ## Layout
 
@@ -41,9 +44,20 @@ system-audio source.
 
 ## Data path
 
-`mirrpane_shm.c` (shared with the OBS plugin) opens `Local\MirrPaneOBS`
-(overridable with the `MIRRPANE_VIRCAM_SECTION` environment variable for
-tests). Every frame the filter:
+`mirrpane_shm.c` (shared with the OBS plugin) is the section reader; the
+section choice lives in `mirrpane_vircam.cpp`. The `MIRRPANE_VCAM_SECTION` and
+`MIRRPANE_VIRCAM_SECTION` environment variables override the two names
+(`Local\MirrPaneVCam` and `Local\MirrPaneOBS`) for tests. The filter opens the
+dedicated section when it exists and its recorded producer is alive; otherwise
+it uses the OBS section when that exists (a receiver that does not create the
+dedicated section, or a new receiver that takes over the existing OBS section),
+and retries every 250 ms while neither is available. A dedicated section left
+behind by a receiver that exited never shadows a live OBS section. While open
+the filter re-checks once a second and moves to the other section when its
+producer is alive: onto the dedicated section once a receiver that owns one is
+running (a receiver upgrade needs no restart of the camera's host process), or
+back to the OBS section if the dedicated receiver exits while a live producer
+publishes on the OBS section. Every frame the filter:
 
 1. checks the receiver's liveness (`OpenProcess`), stamps the request word
    (`Reserved1[3]`: negotiated width, height, format and the low 16 bits of
@@ -51,7 +65,7 @@ tests). Every frame the filter:
    while the attach word carries the same pid, so a request left behind by a
    crashed camera is ignored) and the virtual-camera attach word and
    heartbeat (`mirrpane_vcam_attach` on the first frame or a new receiver
-   generation, `mirrpane_vcam_heartbeat` afterwards);
+   generation, `mirrpane_vcam_heartbeat` afterwards) in the section it reads;
 2. locks the newest CPU picture through the shared-memory slot claim
    (`mirrpane_lock_picture`); a DXGI shared-texture (BGRA) slot is released
    without rendering and shown as black;
@@ -61,13 +75,18 @@ tests). Every frame the filter:
    and releases the slot claim). Two formats can arrive:
    - **NV12** (`MIRRPANE_FORMAT_NV12`, BT.709 studio range in `slot->flags`):
      the producer already scaled and letterboxed the picture to the requested
-     output size, so the filter only copies it (NV12), interleaves luma and
-     chroma (YUY2) or converts it back to bottom-up RGB (RGB24) with
+     output size, so the filter copies it (NV12), interleaves luma and chroma
+     (YUY2) or converts it back to bottom-up RGB (RGB24) with
      `vircam_render_nv12` — no scaling and no colour-matrix work for NV12/YUY2.
-     An NV12 picture of another size (a second camera instance requested a
-     different format) goes through `vircam_nv12_to_rgba` and the RGBA scaler.
-   - **RGBA** (an older receiver, or the OBS plugin attached alongside):
-     `vircam_render` scales and letterboxes it as before.
+     On the dedicated section the same format also carries the source-size
+     picture while no valid request is stamped (even decoded dimensions that
+     fit the slot), and an NV12 picture of another size (that case, or a second
+     camera instance that requested a different format) goes through
+     `vircam_nv12_to_rgba` and the RGBA scaler.
+   - **RGBA** (an older receiver; the first frame before a valid request is
+     stamped; an odd decoded size, or a source too large for the NV12 slot, on
+     the dedicated section; the OBS section while the OBS plugin is attached
+     too): `vircam_render` scales and letterboxes it as before.
 4. copies the internal frame into the output sample in `DeliverFrame`. A
    missing picture (no mirroring, receiver offline, receiver dead) is shown as
    black.
@@ -80,15 +99,24 @@ word when another camera process (or a detach) replaced it, so several apps
 can open the camera and any one stopping never leaves the others detached;
 detach uses a compare-and-swap on the exact word and leaves a word another
 process wrote untouched (it also clears the request word when it clears the
-attach word). Instances in the same process share a process-wide attachment
-count, so the word is cleared only when the last of them stops. The receiver
-treats the camera as attached while the heartbeat is fresh (2 s window); when
-the camera is the only consumer on the section it publishes the requested NV12
-picture, and while the OBS plugin is attached too it switches to CPU RGBA
-frames so the plugin's GPU zero-copy path and the camera do not compete for
-the same textures. An older receiver ignores the request word and publishes
-RGBA, which this filter still renders. The filter detaches on Stop and in its
-destructor.
+attach word). Instances in the same process are counted per section (OBS
+section and dedicated section separately), so a section's word is cleared only
+when the last instance attached to that section stops or migrates away, and a
+migration from the OBS section leaves another instance still reading it
+attached. The receiver treats a camera as attached while the heartbeat is
+fresh (2 s window). A camera on the dedicated section is independent of the
+OBS section: the receiver publishes its requested NV12 picture into the
+dedicated section (or, without a valid request, the source-size NV12 picture
+when the even decoded dimensions fit the slot and CPU RGBA otherwise), so the
+OBS plugin keeps its GPU zero-copy path while it is attached. A camera on the
+OBS section is the legacy path: an older receiver ignores the request word and
+publishes CPU RGBA at the source size; a newer receiver honours the request
+word there while the OBS plugin is not attached (NV12 scaled and letterboxed
+for the camera), and while the OBS plugin is attached too the OBS section
+carries CPU RGBA for both consumers. The filter detaches on Stop, Disconnect
+and in its destructor. On the dedicated section an RGBA fallback picture
+larger than the slot budget (an odd decoded picture over about 3.5 MP) is not
+published and the camera shows black.
 
 Frame pacing follows the graph clock (`IReferenceClock` when the graph
 provides one, QPC otherwise): targets are `runStart + n × frameDuration`, long

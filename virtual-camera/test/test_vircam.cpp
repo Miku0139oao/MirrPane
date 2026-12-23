@@ -6,8 +6,8 @@
  * caps, connecting to a fake input pin, the Pause preroll sample, Run frame
  * pacing and timestamps, picking up a new shared-memory picture, the attach
  * and heartbeat words in the shared header, Stop and resume, and Disconnect.
- * It uses a section of its own (MIRRPANE_VIRCAM_SECTION), so a running
- * MirrPane on this machine is never touched.
+ * It uses sections of its own (MIRRPANE_VIRCAM_SECTION / MIRRPANE_VCAM_SECTION),
+ * so a running MirrPane on this machine is never touched.
  */
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1476,13 +1476,13 @@ public:
 	FakeSection() : m_mapping(nullptr), m_view(nullptr), m_seq(0) {}
 	~FakeSection() { Close(); }
 
-	bool Create()
+	bool Create(uint64_t slot_stride = 0x2400000ull)
 	{
 		wchar_t name[128];
 		swprintf_s(name, L"Local\\MirrPaneVircamTest-%lu-%llu", GetCurrentProcessId(),
 		           (unsigned long long)InterlockedIncrement(&g_sectionCounter));
 		m_name = name;
-		const ULONGLONG size = 0x50000ull + 0x2400000ull; /* header + one slot */
+		const ULONGLONG size = 0x50000ull + slot_stride; /* header + one slot */
 		m_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
 		                               (DWORD)(size >> 32), (DWORD)(size & 0xFFFFFFFF), name);
 		if (!m_mapping)
@@ -1501,7 +1501,7 @@ public:
 		h->slot_count = MIRRPANE_SLOT_COUNT;
 		h->slot_align = MIRRPANE_SLOT_ALIGN;
 		h->slot_data_offset = MIRRPANE_SLOT_DATA_OFFSET;
-		h->slot_stride = 0x2400000ull;
+		h->slot_stride = slot_stride;
 		h->audio_offset = MIRRPANE_AUDIO_OFFSET;
 		h->audio_ring_bytes = MIRRPANE_AUDIO_RING_BYTES;
 		h->audio_rate = MIRRPANE_AUDIO_RATE;
@@ -1509,13 +1509,35 @@ public:
 		h->audio_format = MIRRPANE_AUDIO_FORMAT_S16LE;
 		h->producer_pid = (uint32_t)GetCurrentProcessId();
 		h->generation = 7;
-		SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", name);
 		return true;
 	}
+
+	/* Points the filter's section names at this fake: UseLegacy makes it the
+	   OBS-section name (the other name points at a nonexistent section),
+	   UseDedicated makes it the dedicated virtual-camera section name. Neither
+	   ever lets the filter open a real section of a running receiver. */
+	void UseLegacy()
+	{
+		std::wstring missing = m_name + L"-missing";
+		SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", m_name.c_str());
+		SetEnvironmentVariableW(L"MIRRPANE_VCAM_SECTION", missing.c_str());
+	}
+
+	void UseDedicated()
+	{
+		std::wstring missing = m_name + L"-missing";
+		SetEnvironmentVariableW(L"MIRRPANE_VCAM_SECTION", m_name.c_str());
+		SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", missing.c_str());
+	}
+
+	/* Makes this section the dedicated name while the legacy name stays as it
+	   is (the upgrade test creates the dedicated section mid-stream). */
+	void SetDedicatedEnv() { SetEnvironmentVariableW(L"MIRRPANE_VCAM_SECTION", m_name.c_str()); }
 
 	void Close()
 	{
 		SetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", nullptr);
+		SetEnvironmentVariableW(L"MIRRPANE_VCAM_SECTION", nullptr);
 		if (m_view) {
 			UnmapViewOfFile(m_view);
 			m_view = nullptr;
@@ -1527,6 +1549,11 @@ public:
 	}
 
 	struct mirrpane_header* Header() { return (struct mirrpane_header*)m_view; }
+
+	/* Changes the recorded producer pid: a pid of a process that does not
+	   exist makes the section look like one left behind by a receiver that
+	   exited. */
+	void SetProducerPID(uint32_t pid) { Header()->producer_pid = pid; }
 
 	void PublishSolid(uint8_t r, uint8_t g, uint8_t b, int width, int height)
 	{
@@ -2360,6 +2387,489 @@ static void TestNv12FastPath(FakeSection& section)
 	}
 }
 
+/* The dedicated virtual-camera section: when the receiver creates it the
+   filter reads and stamps its words there (attach, heartbeat, request word)
+   and renders the producer's pre-scaled NV12 picture unchanged; the OBS
+   section and its legacy words are not used. */
+static void TestDedicatedSection()
+{
+	FakeSection section;
+	if (!section.Create(MIRRPANE_VCAM_SLOT_STRIDE)) {
+		CHECK(false);
+		return;
+	}
+	section.UseDedicated();
+	struct mirrpane_header* hdr = section.Header();
+	const int w = 64, h = 36;
+	const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		section.Close();
+		return;
+	}
+	AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&fmt));
+	FreeAmMediaTypeFields(&fmt);
+	FakeInputPin* fake = new FakeInputPin();
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK_HR(filter->Run(10000000));
+	CHECK(WaitUntil(
+		[&] {
+			return InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0) ==
+			           (LONG64)(((uint64_t)MIRRPANE_VCAM_ATTACHED << 32) | (uint32_t)GetCurrentProcessId()) &&
+			       InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+			           (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId());
+		},
+		2000));
+	CHECK(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[2], 0, 0) != 0);
+	/* The OBS plugin's own consumer words stay untouched. */
+	CHECK(InterlockedCompareExchange64((volatile LONG64*)&hdr->consumer_flags, 0, 0) == 0);
+
+	std::vector<uint8_t> nv((size_t)w * h * 3 / 2);
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++)
+			nv[(size_t)y * w + x] = (uint8_t)(y * 2 + x);
+	for (size_t i = (size_t)w * h; i < nv.size(); i++)
+		nv[i] = (uint8_t)(0x80 + (i & 7));
+	section.PublishNV12(nv.data(), w, h);
+	bool got = WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 4 ? n - 4 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data == nv)
+					return true;
+			}
+			return false;
+		},
+		2000);
+	CHECK(got);
+
+	CHECK_HR(filter->Stop());
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+	CHECK_HR(pin->Disconnect());
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	section.Close();
+}
+
+/* A filter that started while only the OBS section existed (an older
+   receiver) reads the legacy section. Once the receiver creates the dedicated
+   section, the filter's upgrade probe switches over without restarting this
+   process: the legacy words are cleared and the dedicated section carries the
+   camera's words and pictures. */
+static void TestUpgradeToDedicatedSection()
+{
+	FakeSection legacy;
+	if (!legacy.Create()) {
+		CHECK(false);
+		return;
+	}
+	legacy.UseLegacy();
+	struct mirrpane_header* lhdr = legacy.Header();
+	const int w = 64, h = 36;
+	const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		legacy.Close();
+		return;
+	}
+	AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&fmt));
+	FreeAmMediaTypeFields(&fmt);
+	FakeInputPin* fake = new FakeInputPin();
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK_HR(filter->Run(10000000));
+	/* Legacy path: the words are stamped in the OBS section and an RGBA
+	   picture published there is rendered. */
+	CHECK(WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED &&
+			       InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+			           (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId());
+		},
+		2000));
+	legacy.PublishSolid(255, 0, 0, 4, 4); /* red source picture */
+	bool sawRed = WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 63)
+					return true;
+			}
+			return false;
+		},
+		2000);
+	CHECK(sawRed);
+
+	/* The receiver now provides the dedicated section: the filter's probe (1 s
+	   throttle) moves the camera over and clears the legacy words. */
+	FakeSection dedicated;
+	if (!dedicated.Create(MIRRPANE_VCAM_SLOT_STRIDE)) {
+		CHECK(false);
+		CHECK_HR(filter->Stop());
+		cfg->Release();
+		pin->Release();
+		filter->Release();
+		fake->Release();
+		legacy.Close();
+		return;
+	}
+	dedicated.SetDedicatedEnv();
+	struct mirrpane_header* dhdr = dedicated.Header();
+	bool moved = WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED &&
+			       InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+			           (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId()) &&
+			       InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0) == 0 &&
+			       InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) == 0;
+		},
+		4000);
+	CHECK(moved);
+	CHECK(InterlockedCompareExchange64((volatile LONG64*)&dhdr->consumer_flags, 0, 0) == 0);
+
+	/* A picture published in the dedicated section reaches the camera; the
+	   legacy section is no longer read. */
+	dedicated.PublishSolid(0, 0, 255, 4, 4); /* blue source picture */
+	bool sawBlue = WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 32)
+					return true;
+			}
+			return false;
+		},
+		2000);
+	CHECK(sawBlue);
+
+	CHECK_HR(filter->Stop());
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0), 0);
+	CHECK_HR(pin->Disconnect());
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	dedicated.Close();
+	legacy.Close();
+}
+
+/* A pid no process uses, so the shm producer liveness check treats a section
+   as left behind by a receiver that exited. */
+static const uint32_t kDeadPid = 0x7FFFFFF0u;
+
+/* Both sections present at startup: the dedicated section is preferred while
+   its producer is alive, the OBS section's legacy words are never stamped and
+   pictures published in the OBS section are not read. */
+static void TestDedicatedPreferredOverLegacy()
+{
+	FakeSection legacy;
+	FakeSection dedicated;
+	if (!legacy.Create() || !dedicated.Create(MIRRPANE_VCAM_SLOT_STRIDE)) {
+		CHECK(false);
+		legacy.Close();
+		dedicated.Close();
+		return;
+	}
+	legacy.UseLegacy();
+	dedicated.SetDedicatedEnv();
+	struct mirrpane_header* lhdr = legacy.Header();
+	struct mirrpane_header* dhdr = dedicated.Header();
+	const int w = 64, h = 36;
+	const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		legacy.Close();
+		dedicated.Close();
+		return;
+	}
+	AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&fmt));
+	FreeAmMediaTypeFields(&fmt);
+	FakeInputPin* fake = new FakeInputPin();
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK_HR(filter->Run(10000000));
+	CHECK(WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED &&
+			       InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) ==
+			           (LONG64)mirrpane_vcam_request_word(w, h, MIRRPANE_VCAM_FORMAT_NV12, GetCurrentProcessId());
+		},
+		2000));
+	/* The live legacy section is ignored: its words stay zero. */
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[2], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+
+	legacy.PublishSolid(255, 0, 0, 4, 4);     /* red: must not be read */
+	dedicated.PublishSolid(0, 0, 255, 4, 4);  /* blue: must be read */
+	bool sawBlue = WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 32)
+					return true;
+			}
+			return false;
+		},
+		2000);
+	CHECK(sawBlue);
+	bool sawRed = false;
+	for (size_t i = 0; i < fake->SampleCount(); i++) {
+		FakeInputPin::Sample s = fake->SampleAt(i);
+		if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 63)
+			sawRed = true;
+	}
+	CHECK(!sawRed);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[2], 0, 0), 0);
+
+	CHECK_HR(filter->Stop());
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0), 0);
+	CHECK_HR(pin->Disconnect());
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	legacy.Close();
+	dedicated.Close();
+}
+
+/* Producer liveness drives the section choice in both directions: a dedicated
+   section left by a receiver that exited does not shadow a live OBS section
+   (an older receiver), and when the dedicated receiver exits the filter moves
+   to a live OBS section; when a live receiver takes over the dedicated
+   section again, the filter moves back. */
+static void TestProducerLivenessFallback()
+{
+	FakeSection legacy;
+	FakeSection dedicated;
+	if (!legacy.Create() || !dedicated.Create(MIRRPANE_VCAM_SLOT_STRIDE)) {
+		CHECK(false);
+		legacy.Close();
+		dedicated.Close();
+		return;
+	}
+	legacy.UseLegacy();
+	dedicated.SetProducerPID(kDeadPid);
+	dedicated.SetDedicatedEnv();
+	struct mirrpane_header* lhdr = legacy.Header();
+	struct mirrpane_header* dhdr = dedicated.Header();
+	const int w = 64, h = 36;
+	const int frameBytes = vircam_frame_bytes(w, h, VIRCAM_NV12);
+
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		legacy.Close();
+		dedicated.Close();
+		return;
+	}
+	AM_MEDIA_TYPE fmt = MakeFormat(w, h, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&fmt));
+	FreeAmMediaTypeFields(&fmt);
+	FakeInputPin* fake = new FakeInputPin();
+	CHECK_HR(pin->Connect(fake, nullptr));
+	CHECK_HR(filter->Run(10000000));
+
+	/* Startup: the dead dedicated section is skipped for the live OBS one. */
+	CHECK(WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED;
+		},
+		2000));
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0), 0);
+	legacy.PublishSolid(255, 0, 0, 4, 4); /* red */
+	CHECK(WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 63)
+					return true;
+			}
+			return false;
+		},
+		2000));
+
+	/* A receiver adopts the dedicated section: the probe moves back to it. */
+	dedicated.SetProducerPID(GetCurrentProcessId());
+	bool moved = WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED &&
+			       InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0) == 0 &&
+			       InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) == 0;
+		},
+		4000);
+	CHECK(moved);
+	dedicated.PublishSolid(0, 0, 255, 4, 4); /* blue */
+	CHECK(WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 32)
+					return true;
+			}
+			return false;
+		},
+		2000));
+
+	/* The dedicated receiver exits while the OBS producer is live: the filter
+	   falls back to the OBS section instead of showing black. */
+	dedicated.SetProducerPID(kDeadPid);
+	bool fellBack = WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED &&
+			       InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0) == 0 &&
+			       InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) == 0;
+		},
+		4000);
+	CHECK(fellBack);
+	legacy.PublishSolid(0, 255, 0, 4, 4); /* green */
+	CHECK(WaitUntil(
+		[&] {
+			size_t n = fake->SampleCount();
+			for (size_t i = n > 8 ? n - 8 : 0; i < n; i++) {
+				FakeInputPin::Sample s = fake->SampleAt(i);
+				if (!s.preroll && (int)s.length == frameBytes && s.data[18 * w + 32] == 172)
+					return true;
+			}
+			return false;
+		},
+		2000));
+
+	CHECK_HR(filter->Stop());
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&lhdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&dhdr->reserved1[1], 0, 0), 0);
+	CHECK_HR(pin->Disconnect());
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	legacy.Close();
+	dedicated.Close();
+}
+
+/* Two filter instances attached to the same section: the instance that stops
+   first must not clear the attach or request word while the other instance
+   is still reading, and the last one stopping clears both. The second
+   instance runs at 1 fps so its worker cannot re-stamp a wrongly cleared word
+   during the check. */
+static void TestTwoInstancesShareAttachWord()
+{
+	FakeSection legacy;
+	if (!legacy.Create()) {
+		CHECK(false);
+		return;
+	}
+	legacy.UseLegacy();
+	struct mirrpane_header* hdr = legacy.Header();
+
+	IBaseFilter* filterA = nullptr;
+	IPin* pinA = nullptr;
+	IAMStreamConfig* cfgA = nullptr;
+	IBaseFilter* filterB = nullptr;
+	IPin* pinB = nullptr;
+	IAMStreamConfig* cfgB = nullptr;
+	if (!NewVircamFilter(&filterA, &pinA, &cfgA) || !NewVircamFilter(&filterB, &pinB, &cfgB)) {
+		CHECK(false);
+		if (cfgA) cfgA->Release();
+		if (pinA) pinA->Release();
+		if (filterA) filterA->Release();
+		if (cfgB) cfgB->Release();
+		if (pinB) pinB->Release();
+		if (filterB) filterB->Release();
+		legacy.Close();
+		return;
+	}
+	AM_MEDIA_TYPE fmtA = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfgA->SetFormat(&fmtA));
+	FreeAmMediaTypeFields(&fmtA);
+	AM_MEDIA_TYPE fmtB = MakeFormat(64, 36, 10000000, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfgB->SetFormat(&fmtB));
+	FreeAmMediaTypeFields(&fmtB);
+
+	FakeInputPin* fakeA = new FakeInputPin();
+	FakeInputPin* fakeB = new FakeInputPin();
+	CHECK_HR(pinA->Connect(fakeA, nullptr));
+	CHECK_HR(filterA->Run(10000000));
+	CHECK(WaitUntil(
+		[&] {
+			uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
+			return (uint32_t)word == (uint32_t)GetCurrentProcessId() && (uint32_t)(word >> 32) == MIRRPANE_VCAM_ATTACHED;
+		},
+		2000));
+	CHECK_HR(pinB->Connect(fakeB, nullptr));
+	CHECK_HR(filterB->Run(20000000));
+	CHECK(WaitUntil([&] { return fakeB->SampleCount() >= 1; }, 2000));
+
+	/* A stops: B is still attached, so both words stay. */
+	CHECK_HR(filterA->Stop());
+	uint64_t word = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
+	CHECK_EQ_INT((uint32_t)word, (uint32_t)GetCurrentProcessId());
+	CHECK_EQ_INT((uint32_t)(word >> 32) & MIRRPANE_VCAM_ATTACHED, MIRRPANE_VCAM_ATTACHED);
+	CHECK(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) != 0);
+	Sleep(60);
+	word = InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0);
+	CHECK_EQ_INT((uint32_t)word, (uint32_t)GetCurrentProcessId());
+	CHECK(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0) != 0);
+
+	/* B stops: the last instance clears both words. */
+	CHECK_HR(filterB->Stop());
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[1], 0, 0), 0);
+	CHECK_EQ_INT(InterlockedCompareExchange64((volatile LONG64*)&hdr->reserved1[MIRRPANE_VCAM_REQUEST_WORD], 0, 0), 0);
+
+	CHECK_HR(pinA->Disconnect());
+	CHECK_HR(pinB->Disconnect());
+	cfgA->Release();
+	pinA->Release();
+	filterA->Release();
+	fakeA->Release();
+	cfgB->Release();
+	pinB->Release();
+	filterB->Release();
+	fakeB->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+	legacy.Close();
+}
+
 /* JoinFilterGraph must not AddRef the graph: the graph owns its filters, so a
    filter-held reference forms a cycle that leaks both. QueryFilterInfo still
    hands the caller its own reference. */
@@ -2659,6 +3169,7 @@ int main()
 		printf("FAIL cannot create fake shared section\n");
 		g_failures++;
 	} else {
+		section.UseLegacy();
 		TestComFilter(section);
 		TestForeignAllocator();
 		TestReconnectLargerFormat();
@@ -2671,10 +3182,16 @@ int main()
 			printf("FAIL cannot create fake shared section for the NV12 test\n");
 			g_failures++;
 		} else {
+			nvSection.UseLegacy();
 			TestNv12FastPath(nvSection);
 			nvSection.Close();
 		}
 	}
+	TestDedicatedSection();
+	TestUpgradeToDedicatedSection();
+	TestDedicatedPreferredOverLegacy();
+	TestProducerLivenessFallback();
+	TestTwoInstancesShareAttachWord();
 	if (SUCCEEDED(co))
 		CoUninitialize();
 

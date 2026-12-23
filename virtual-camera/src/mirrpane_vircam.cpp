@@ -6,11 +6,17 @@
  * MirrPane" video input device, so any DirectShow application (for example
  * 抖音直播伴侶, Zoom or a browser) can select it as its camera without OBS.
  *
- * The filter reads the CPU RGBA pictures the receiver publishes into the
- * OBS plugin's shared-memory section. It attaches with its own words in
- * Reserved1[1..2] (see mirrpane_shm.h), so it never competes with the OBS
- * plugin over the ConsumerFlags word: while the camera is attached the
- * receiver publishes CPU RGBA into the section for both consumers.
+ * The filter reads pictures the receiver publishes into shared memory. It
+ * prefers the dedicated virtual-camera section (`Local\MirrPaneVCam`), where
+ * the receiver writes the NV12 picture negotiated for this camera and the OBS
+ * plugin keeps the OBS section to itself (including its GPU zero-copy path).
+ * While no live receiver owns that section (an older receiver, or a section
+ * left by one that exited) the filter falls back to the OBS section, where
+ * older receivers published CPU RGBA and newer ones honour its request word
+ * while the OBS plugin is not rendering. It attaches with its own words in
+ * Reserved1[1..3] (see mirrpane_shm.h), never touching the OBS plugin's
+ * Consumer* words. The filter watches the other section once per second and
+ * moves to it when a live receiver appears there.
  *
  * DllRegisterServer registers for the current user under
  * HKCU\Software\Classes so regsvr32 needs no elevation. The MirrPane settings
@@ -53,11 +59,25 @@ static const wchar_t kCategoryKey[] =
 
 static HINSTANCE g_hinst = nullptr;
 static volatile LONG g_cServerLocks = 0;
-/* Filter instances in this process that currently hold the virtual camera
-   attach word. Several apps (or several graphs in one app) may open the
-   camera; the word is only cleared when the last instance in this process
-   stops, so one instance stopping never detaches the others. */
-static volatile LONG g_vcamAttachments = 0;
+/* Filter instances in this process that currently hold the attach word of
+   one section. Several apps (or several graphs in one app) may open the
+   camera; a section's word is only cleared when the last instance attached to
+   that section stops or migrates away, so one instance stopping (or moving
+   from the OBS section to the dedicated one) never detaches the others. */
+static volatile LONG g_vcamAttachLegacy = 0;
+static volatile LONG g_vcamAttachDedicated = 0;
+
+static void vcam_attach_count(bool onDedicated)
+{
+	InterlockedIncrement(onDedicated ? &g_vcamAttachDedicated : &g_vcamAttachLegacy);
+}
+
+static void vcam_detach_count(struct mirrpane_reader* r, bool onDedicated)
+{
+	LONG left = InterlockedDecrement(onDedicated ? &g_vcamAttachDedicated : &g_vcamAttachLegacy);
+	if (left <= 0)
+		mirrpane_vcam_detach(r);
+}
 
 /* ---------------------------------------------------------------------- */
 /* Caps and media types                                                    */
@@ -1007,6 +1027,7 @@ private:
 	HRESULT EnsureWorker();
 	REFERENCE_TIME NowRef();
 	bool EnsureReaderOpen();
+	void MaybeSwitchSection();
 	void UpdateFrame();
 	HRESULT DeliverFrame(bool preroll, REFERENCE_TIME start, REFERENCE_TIME end);
 
@@ -1035,9 +1056,13 @@ private:
 	int m_outH;
 	enum vircam_format m_outFmt;
 
-	/* Streaming reader and frame cache; owned by the worker thread. */
+	/* Streaming reader and frame cache; owned by the worker thread.
+	   m_readerOnDedicated tells which section m_reader maps: the dedicated
+	   virtual-camera section or the fallback OBS section. */
 	struct mirrpane_reader m_reader;
 	bool m_readerOpen;
+	bool m_readerOnDedicated;
+	ULONGLONG m_lastSwitchTry;
 	bool m_attached;
 	uint64_t m_attachedGen;
 	bool m_aliveChecked;
@@ -1629,6 +1654,8 @@ VircamFilter::VircamFilter()
 	  m_outH(0),
 	  m_outFmt(VIRCAM_NV12),
 	  m_readerOpen(false),
+	  m_readerOnDedicated(false),
+	  m_lastSwitchTry(0),
 	  m_attached(false),
 	  m_attachedGen(0),
 	  m_aliveChecked(false),
@@ -2043,24 +2070,62 @@ static bool ProcessAlive(uint32_t pid)
 	return wait == WAIT_TIMEOUT;
 }
 
+/* Sections the filter reads: the receiver's dedicated virtual-camera section
+   first, then the OBS section (the legacy path for a receiver that does not
+   create the dedicated one). The MIRRPANE_VCAM_SECTION / MIRRPANE_VIRCAM_SECTION
+   environment variables override the names for the self-test, so it never
+   touches a running receiver's sections. */
+static void reader_section_names(wchar_t *dedicated, size_t dedicated_cap, wchar_t *legacy, size_t legacy_cap)
+{
+	DWORD n = GetEnvironmentVariableW(L"MIRRPANE_VCAM_SECTION", dedicated, (DWORD)dedicated_cap);
+	if (n == 0 || n >= dedicated_cap)
+		wcscpy_s(dedicated, dedicated_cap, MIRRPANE_VCAM_SECTION);
+	n = GetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", legacy, (DWORD)legacy_cap);
+	if (n == 0 || n >= legacy_cap)
+		wcscpy_s(legacy, legacy_cap, MIRRPANE_OBS_SECTION);
+}
+
 bool VircamFilter::EnsureReaderOpen()
 {
-	if (m_readerOpen)
+	if (m_readerOpen) {
+		MaybeSwitchSection();
 		return true;
+	}
 	ULONGLONG tick = GetTickCount64();
 	if (m_lastOpenTry != 0 && tick - m_lastOpenTry < 250)
 		return false;
 	m_lastOpenTry = tick ? tick : 1;
 
-	wchar_t name[260];
-	DWORD n = GetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", name, 260);
-	bool ok;
-	if (n > 0 && n < 260)
-		ok = mirrpane_open_named(&m_reader, name);
-	else
-		ok = mirrpane_open(&m_reader);
+	wchar_t dedicated[260];
+	wchar_t legacy[260];
+	reader_section_names(dedicated, 260, legacy, 260);
+	struct mirrpane_reader next;
+	bool ok = mirrpane_open_named(&next, dedicated);
+	bool onDedicated = ok;
+	if (ok && !ProcessAlive(mirrpane_producer_pid(&next))) {
+		/* The dedicated section is left over from a receiver that exited. A
+		   receiver that does not create it (an older build) may be publishing
+		   in the OBS section instead, so prefer that when it exists. Without
+		   it, keep the dedicated mapping: a new receiver adopts the existing
+		   section and the liveness poll in UpdateFrame sees it. */
+		struct mirrpane_reader legacyReader;
+		if (mirrpane_open_named(&legacyReader, legacy)) {
+			mirrpane_close(&next);
+			next = legacyReader;
+			onDedicated = false;
+		}
+	} else if (!ok) {
+		/* No dedicated section: an older receiver (or one that could not
+		   create it) publishes for the camera in the OBS section, whose
+		   legacy camera words the filter uses as before. */
+		ok = mirrpane_open_named(&next, legacy);
+		onDedicated = false;
+	}
 	m_readerOpen = ok;
 	if (ok) {
+		m_reader = next;
+		m_readerOnDedicated = onDedicated;
+		m_lastSwitchTry = 0;
 		m_attached = false;
 		m_attachedGen = 0;
 		m_aliveChecked = false;
@@ -2068,6 +2133,52 @@ bool VircamFilter::EnsureReaderOpen()
 		m_frameSeq = 0;
 	}
 	return ok;
+}
+
+/* Keeps the reader on a section with a live producer. On the OBS section it
+   switches to the dedicated section once a live receiver owns one (a
+   restarted or upgraded receiver). On the dedicated section, if that
+   receiver exits, it falls back to a live OBS section (an older receiver).
+   While the current section's producer is alive on the dedicated section
+   nothing else is tried; a dead section without a live alternative stays
+   mapped, so a receiver that adopts it is noticed by the liveness poll. */
+void VircamFilter::MaybeSwitchSection()
+{
+	ULONGLONG tick = GetTickCount64();
+	if (m_lastSwitchTry != 0 && tick - m_lastSwitchTry < 1000)
+		return;
+	m_lastSwitchTry = tick ? tick : 1;
+
+	if (m_readerOnDedicated && ProcessAlive(mirrpane_producer_pid(&m_reader)))
+		return;
+
+	wchar_t dedicated[260];
+	wchar_t legacy[260];
+	reader_section_names(dedicated, 260, legacy, 260);
+	bool targetDedicated = !m_readerOnDedicated;
+	struct mirrpane_reader next;
+	if (!mirrpane_open_named(&next, targetDedicated ? dedicated : legacy))
+		return;
+	if (!ProcessAlive(mirrpane_producer_pid(&next))) {
+		mirrpane_close(&next);
+		return;
+	}
+	/* Leave the old section: this instance stops counting as a camera there.
+	   The detached word is cleared only when the last instance attached to
+	   that section has migrated, and another instance still on it re-stamps
+	   its words on its next frame. */
+	if (m_attached) {
+		m_attached = false;
+		vcam_detach_count(&m_reader, m_readerOnDedicated);
+	}
+	mirrpane_close(&m_reader);
+	m_reader = next;
+	m_readerOnDedicated = targetDedicated;
+	m_attached = false;
+	m_attachedGen = 0;
+	m_aliveChecked = false;
+	m_haveFrame = false;
+	m_frameSeq = 0;
 }
 
 void VircamFilter::UpdateFrame()
@@ -2085,20 +2196,23 @@ void VircamFilter::UpdateFrame()
 		m_producerAlive = ProcessAlive(mirrpane_producer_pid(&m_reader));
 	}
 
-	/* Ask the producer for the picture at the negotiated size and format: a
+	/* Ask the receiver for the picture at the negotiated size and format: a
 	   tightly packed NV12 frame already scaled and letterboxed for us, which
-	   the NV12 path below copies (or re-packs) with no scaling. Producers
-	   that do not know the request word ignore it and publish CPU RGBA. */
+	   the NV12 path below copies (or re-packs) with no scaling. The words are
+	   stamped in whichever section the reader opened: the dedicated
+	   virtual-camera section when the receiver provides it, else the OBS
+	   section (legacy). Producers that do not know the request word ignore it
+	   and publish CPU RGBA. */
 	mirrpane_vcam_set_request(&m_reader, (uint32_t)m_outW, (uint32_t)m_outH, (uint32_t)m_outFmt);
 
 	uint64_t nowNs = QpcNowNs(m_qpcFreq);
 	uint64_t gen = mirrpane_generation(&m_reader);
 	if (!m_attached || gen != m_attachedGen) {
 		if (!m_attached) {
-			/* First attach of this reader: count this filter instance so the
-			   attach word is cleared only when the last instance in this
-			   process stops. */
-			InterlockedIncrement(&g_vcamAttachments);
+			/* First attach of this reader to this section: count this filter
+			   instance so the attach word is cleared only when the last
+			   instance attached to the same section stops or migrates. */
+			vcam_attach_count(m_readerOnDedicated);
 			m_attached = true;
 		}
 		mirrpane_vcam_attach(&m_reader, MIRRPANE_VCAM_ATTACHED, nowNs);
@@ -2244,6 +2358,8 @@ void VircamFilter::Worker()
 {
 	timeBeginPeriod(1);
 	m_readerOpen = false;
+	m_readerOnDedicated = false;
+	m_lastSwitchTry = 0;
 	m_attached = false;
 	m_attachedGen = 0;
 	m_aliveChecked = false;
@@ -2348,10 +2464,10 @@ void VircamFilter::Worker()
 	if (m_readerOpen) {
 		if (m_attached) {
 			m_attached = false;
-			/* Clear the attach word only when the last filter instance in
-			   this process stops; the others keep heartbeating it. */
-			if (InterlockedDecrement(&g_vcamAttachments) == 0)
-				mirrpane_vcam_detach(&m_reader);
+			/* Clear the attach word only when the last filter instance
+			   attached to this section stops; the others keep heartbeating
+			   it. */
+			vcam_detach_count(&m_reader, m_readerOnDedicated);
 		}
 		mirrpane_close(&m_reader);
 		m_readerOpen = false;
