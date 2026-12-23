@@ -13,3 +13,8 @@ backend/internal/ffmpeg/pinned-files.sha256 text eol=lf
 # The OBS plugin is a small C shim plus vendored libobs headers; keep it out
 # of GitHub's language statistics so the repo reads as a Go project.
 obs-plugin/** linguist-vendored
+
+# The virtual camera is first-party C++, but it is a small component next to
+# the Go app; keep it out of GitHub's language statistics as well so the repo
+# still reads as a Go project.
+virtual-camera/** linguist-detectable=false
