@@ -1,10 +1,12 @@
 package main
 
 import (
-	"net/http"
-	"net/http/httptest"
+	"bytes"
+	"encoding/json"
 	"sync"
 	"testing"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 )
 
 // A burst of pointer moves queued while a request is in flight reaches the
@@ -16,11 +18,13 @@ func TestAndroidInputCoalescesQueuedMoves(t *testing.T) {
 	first := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		events, err := decodeTestAndroidInputs(r.Body)
+	handler := func(method string, params json.RawMessage) (any, error) {
+		if method != "android.input" {
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+		}
+		events, err := decodeTestAndroidInputs(bytes.NewReader(params))
 		if err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
+			return nil, airplayrpc.BadRequest("bad request")
 		}
 		for _, in := range events {
 			if in.Action == "down" {
@@ -31,12 +35,10 @@ func TestAndroidInputCoalescesQueuedMoves(t *testing.T) {
 			got = append(got, in)
 			mu.Unlock()
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
+		return map[string]bool{"ok": true}, nil
+	}
 
-	a := androidRecordingApp(t, srv, false, false)
+	a := androidRecordingApp(t, handler, false, false)
 	a.forwardInput(AndroidInput{Kind: "touch", Action: "down", X: 1, Y: 1})
 	<-first
 	for i := 0; i < 10; i++ {

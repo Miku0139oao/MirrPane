@@ -8,7 +8,7 @@ import (
 )
 
 // syncReplayEnabled tells the receiver whether to maintain the instant-replay
-// ring buffer. Best effort; called when the API becomes ready and on toggle.
+// ring buffer. Best effort; called when the receiver becomes ready and on toggle.
 func (a *mirrpaneApp) syncReplayEnabled() {
 	if a.demo || a.closed.Load() {
 		return

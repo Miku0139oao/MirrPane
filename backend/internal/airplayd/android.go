@@ -69,7 +69,7 @@ type androidManager struct {
 	// displayOff reports that the phone panel is blanked while the session
 	// stays live ("熄屏操控").
 	displayOff bool
-	// push state of a file push in flight (POST /api/android/push): one push
+	// push state of a file push in flight (android.push): one push
 	// runs at a time, and the progress is cleared when it returns.
 	pushing     bool
 	pushTotal   int
@@ -77,7 +77,7 @@ type androidManager struct {
 	pushCurrent string
 }
 
-// apiAndroid is the Android half of /api/state.
+// apiAndroid is the Android half of state.
 type apiAndroid struct {
 	Phase  string `json:"phase"`
 	Reason string `json:"reason,omitempty"`
@@ -179,7 +179,7 @@ func (m *androidManager) Pair(ctx context.Context, address, code string) (string
 }
 
 // Connect starts a session and returns immediately; the UI follows the phase
-// through /api/state. Devices reach Connect only after a successful list.
+// through state. Devices reach Connect only after a successful list.
 func (m *androidManager) Connect(serial string, opt scrcpy.Options) error {
 	if err := validAndroidSerial(serial); err != nil {
 		return err
@@ -613,7 +613,7 @@ func androidInstallError(err error) string {
 // are stored under a numbered name ("photo (2).jpg") and reported in Renamed.
 // An error is returned only when another push is already running, there is no
 // live session, or adb is unavailable. While a push runs, its progress is
-// reported in /api/state (apiAndroid.PushTotal/PushDone/PushCurrent).
+// reported in state (apiAndroid.PushTotal/PushDone/PushCurrent).
 func (m *androidManager) PushFiles(ctx context.Context, paths []string) (androidPushResult, error) {
 	res := androidPushResult{Pushed: []string{}, Failed: []androidPushFailure{}}
 	m.mu.Lock()
@@ -859,7 +859,7 @@ func (m *androidManager) clear(gen uint64) {
 
 // finish drops the session bookkeeping once the session owned by gen has been
 // closed. keepError preserves the androidError phase and errMsg that fail
-// recorded so the next /api/state poll reports a stream that ended on its
+// recorded so the next state poll reports a stream that ended on its
 // own; Stop already moved to a newer generation and is ignored.
 func (m *androidManager) finish(gen uint64, keepError bool) {
 	m.mu.Lock()
@@ -889,7 +889,7 @@ func (m *androidManager) Stop() {
 	cancel := m.cancel
 	sess := m.sess
 	done := m.runDone
-	// An idle manager owns nothing: /api/android/disconnect and the AirPlay
+	// An idle manager owns nothing: android.disconnect and the AirPlay
 	// preemption both call Stop unconditionally, and resetting the shared sink
 	// (or stopping a recording) then would tear down the live AirPlay stream.
 	active := m.phase != androidIdle || cancel != nil || sess != nil
@@ -917,7 +917,7 @@ func (m *androidManager) Stop() {
 	}
 	// End an Android-owned recording before the sink reset below, so it gets
 	// the reason instead of the generic ResetStream stop. Only an Android
-	// recording ends here: an idle /api/android/disconnect or an AirPlay
+	// recording ends here: an idle android.disconnect or an AirPlay
 	// session taking the display must not stop an AirPlay recording.
 	if m.rec != nil {
 		m.rec.StopSource(recordSourceAndroid, "Android 鏡像已結束")
@@ -956,7 +956,7 @@ func (m *androidManager) Active() bool {
 	return m.phase == androidConnecting || m.phase == androidLive
 }
 
-// Status is the manager's state as /api/state reports it.
+// Status is the manager's state as state reports it.
 func (m *androidManager) Status() apiAndroid {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1012,8 +1012,8 @@ func (m *androidManager) SetDisplayPower(on bool) error {
 // or as an ordered batch; the controller serialises them onto the scrcpy
 // control socket.
 
-// maxAndroidInputBatch caps the events one POST /api/android/input batch may
-// carry, so a runaway UI batch cannot hold the API handler or the control
+// maxAndroidInputBatch caps the events one android.input batch may
+// carry, so a runaway UI batch cannot hold the control handler or the
 // socket indefinitely.
 const maxAndroidInputBatch = 64
 

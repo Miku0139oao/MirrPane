@@ -1103,40 +1103,34 @@ func TestLiveOutputHTTP(t *testing.T) {
 	}
 }
 
-// /api/state reports the live stream's URL and consumer count for the UI.
+// The control state reports the live stream's URL and consumer count for the
+// UI.
 func TestLiveOutputReportedInAPIState(t *testing.T) {
 	live, _ := newTestLiveOutput(t)
 	live.SetURL("http://127.0.0.1:47821/live.flv")
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	query := func(h http.Handler) apiState {
+	query := func(api *controlAPI) apiState {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-		req.Host = "127.0.0.1:54321"
-		req.RemoteAddr = "127.0.0.1:54321"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("state status = %d", rec.Code)
-		}
+		raw := mustControl(t, api, "state", nil)
 		var body apiState
-		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		if err := json.Unmarshal(raw, &body); err != nil {
 			t.Fatalf("decode state: %v", err)
 		}
 		return body
 	}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil, nil)
-	if body := query(h); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 0 {
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil, nil)
+	if body := query(api); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 0 {
 		t.Fatalf("live fields with no consumer = url %q clients %d, want the URL and 0", body.ObsURL, body.ObsClients)
 	}
 	live.SetSource(recordSourceAndroid, false, true)
 	sub, _ := live.addSub()
 	defer live.removeSub(sub)
-	if body := query(h); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 1 {
+	if body := query(api); body.ObsURL != "http://127.0.0.1:47821/live.flv" || body.ObsClients != 1 {
 		t.Fatalf("live fields with one consumer = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
 	// Without a live output the fields are omitted.
-	noLive := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, nil)
+	noLive := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, nil)
 	if body := query(noLive); body.ObsURL != "" || body.ObsClients != 0 {
 		t.Fatalf("live fields without a live output = url %q clients %d", body.ObsURL, body.ObsClients)
 	}
@@ -1191,14 +1185,10 @@ func TestLiveOutputSRTSubscriberNotCountedAsOBSClient(t *testing.T) {
 	}
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil, nil)
-	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	req.Host, req.RemoteAddr = "127.0.0.1:54321", "127.0.0.1:54321"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, live, nil, nil)
 	var body apiState
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-		t.Fatalf("decode state: %v (%s)", err, rec.Body.String())
+	if err := json.Unmarshal(mustControl(t, api, "state", nil), &body); err != nil {
+		t.Fatalf("decode state: %v", err)
 	}
 	if body.ObsClients != 1 {
 		t.Fatalf("ObsClients = %d, want 1 (the SRT relay is not an OBS client)", body.ObsClients)

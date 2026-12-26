@@ -11,7 +11,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/trust"
 )
 
-// runtimeState is what the UI asks for over the local API. It lives beside the
+// runtimeState is what the UI asks for over the control channel. It lives beside the
 // receiver rather than inside it because the numbers come from three places —
 // the protocol state machine, the mirror stream and the frame sink — and the UI
 // wants one answer.
@@ -122,7 +122,7 @@ type apiState struct {
 	AudioControlRTPDrops uint64 `json:"audioControlRtpDrops"`
 
 	// nowPlaying is the track the owning sender announced for an audio stream.
-	// The picture itself is served by /api/artwork, keyed by ArtworkID, so the
+	// The picture itself is served by the artwork method, keyed by ArtworkID, so the
 	// polled state stays small.
 	NowPlaying *apiNowPlaying `json:"nowPlaying,omitempty"`
 

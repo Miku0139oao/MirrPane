@@ -161,7 +161,7 @@ func main() {
 	}
 	if !*demoFlag {
 		// Launch the sidecar before UI runtime/window initialization so its
-		// boot (FFmpeg check, mDNS, HTTP API) overlaps window creation.
+		// boot (FFmpeg check, mDNS, the stdio control surface) overlaps window creation.
 		app.sidecar.Start()
 	}
 

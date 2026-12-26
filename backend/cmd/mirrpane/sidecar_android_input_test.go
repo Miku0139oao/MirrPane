@@ -1,37 +1,28 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 )
 
-// AndroidInputBatch posts the batch as {"events":[...]} to /api/android/input
-// with the bearer token, and the serialized event objects keep the exact JSON
+// AndroidInputBatch sends the batch as {"events":[...]} params to the
+// android.input method, and the serialized event objects keep the exact JSON
 // keys of the single-event format.
 func TestSidecarAndroidInputBatchSendsEventsArray(t *testing.T) {
 	var mu sync.Mutex
-	var method, path, ctype, auth string
+	var method string
 	var body []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		method, path = r.Method, r.URL.Path
-		ctype, auth, body = r.Header.Get("Content-Type"), r.Header.Get("Authorization"), raw
-		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
-
 	s := NewSidecar(t.TempDir(), nil)
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.token = sidecarTestToken
-	s.mu.Unlock()
+	attachFakeReceiver(t, s, func(m string, params json.RawMessage) (any, error) {
+		mu.Lock()
+		method, body = m, append([]byte(nil), params...)
+		mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	})
 
 	events := []AndroidInput{
 		{Kind: "touch", Action: "down", X: 10, Y: 20, Pressure: 0.5, Buttons: 1},
@@ -44,44 +35,33 @@ func TestSidecarAndroidInputBatchSendsEventsArray(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if method != http.MethodPost || path != "/api/android/input" {
-		t.Fatalf("request = %s %s, want POST /api/android/input", method, path)
-	}
-	if auth != "Bearer "+sidecarTestToken {
-		t.Fatalf("Authorization = %q, want bearer token", auth)
-	}
-	if ctype != "application/json" {
-		t.Fatalf("Content-Type = %q, want application/json", ctype)
+	if method != "android.input" {
+		t.Fatalf("method = %q, want android.input", method)
 	}
 	want := `{"events":[` +
 		`{"kind":"touch","action":"down","x":10,"y":20,"pressure":0.5,"buttons":1},` +
 		`{"kind":"touch","action":"move","x":11,"y":21},` +
 		`{"kind":"touch","action":"up","x":11,"y":21}]}`
 	if string(body) != want {
-		t.Fatalf("batch body = %s\nwant          %s", body, want)
+		t.Fatalf("batch params = %s\nwant          %s", body, want)
 	}
 }
 
 // The single-event method keeps sending one bare event object, not a batch
-// wrapper, so older receivers stay compatible.
+// wrapper, so the receiver's single-event format stays compatible.
 func TestSidecarAndroidInputSingleStaysUnwrapped(t *testing.T) {
 	var body []byte
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ = io.ReadAll(r.Body)
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
-
 	s := NewSidecar(t.TempDir(), nil)
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		body = append([]byte(nil), params...)
+		return map[string]bool{"ok": true}, nil
+	})
 
 	if err := s.AndroidInput(AndroidInput{Kind: "back"}); err != nil {
 		t.Fatalf("AndroidInput: %v", err)
 	}
 	if want := `{"kind":"back"}`; string(body) != want {
-		t.Fatalf("single body = %s, want %s", body, want)
+		t.Fatalf("single params = %s, want %s", body, want)
 	}
 }
 
@@ -89,27 +69,22 @@ func TestSidecarAndroidInputSingleStaysUnwrapped(t *testing.T) {
 // message; a sidecar with no receiver returns ErrNotRunning.
 func TestSidecarAndroidInputBatchErrors(t *testing.T) {
 	cases := []struct {
-		name   string
-		status int
-		msg    string
+		name string
+		code string
+		msg  string
 	}{
-		{"controller refused", http.StatusConflict, "沒有進行中的 Android 工作階段"},
-		{"invalid batch", http.StatusBadRequest, "invalid request: 'events' must not be empty"},
+		{"controller refused", airplayrpc.CodeConflict, "沒有進行中的 Android 工作階段"},
+		{"invalid batch", airplayrpc.CodeBadRequest, "invalid request: 'events' must not be empty"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/api/android/input" || r.Method != http.MethodPost {
-					http.NotFound(w, r)
-					return
-				}
-				http.Error(w, tc.msg, tc.status)
-			}))
-			defer srv.Close()
 			s := NewSidecar(t.TempDir(), nil)
-			s.mu.Lock()
-			s.baseURL = srv.URL
-			s.mu.Unlock()
+			attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+				if method != "android.input" {
+					return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+				}
+				return nil, airplayrpc.Errorf(tc.code, "%s", tc.msg)
+			})
 
 			err := s.AndroidInputBatch([]AndroidInput{{Kind: "home"}})
 			if err == nil || err.Error() != tc.msg {

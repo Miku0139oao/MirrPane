@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"io"
 	"log"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
@@ -302,51 +301,39 @@ func TestSinkResetEndsRecording(t *testing.T) {
 	}
 }
 
-func TestRecordAPIEndpoints(t *testing.T) {
+func TestRecordControlMethods(t *testing.T) {
 	state := newRuntimeState()
 	rec := newScreenRecorder(log.New(io.Discard, "", 0), t.TempDir())
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, rec, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", nil, rec, nil, nil, nil)
 
-	do := func(method, path string) (int, string) {
-		req := httptest.NewRequest(method, path, nil)
-		req.Host = "127.0.0.1:54321"
-		req.RemoteAddr = "127.0.0.1:1234"
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		return rr.Code, rr.Body.String()
+	call := func(method string, params any) (json.RawMessage, error) {
+		return controlCall(t, api, method, params)
 	}
 	getState := func() apiState {
 		t.Helper()
-		code, body := do(http.MethodGet, "/api/state")
-		if code != http.StatusOK {
-			t.Fatalf("GET /api/state = %d %s", code, body)
-		}
+		body := mustControl(t, api, "state", nil)
 		var st apiState
-		if err := json.Unmarshal([]byte(body), &st); err != nil {
+		if err := json.Unmarshal(body, &st); err != nil {
 			t.Fatal(err)
 		}
 		return st
 	}
 
 	// No live source: refuse rather than arm a recording that cannot start.
-	if code, _ := do(http.MethodPost, "/api/record/start"); code != http.StatusConflict {
-		t.Fatalf("start while idle = %d, want 409", code)
-	}
+	_, err := call("record.start", nil)
+	wantControlError(t, err, airplayrpc.CodeConflict, "")
 	if st := getState(); st.Recording == nil || st.Recording.Active || st.Recording.Seq != 0 {
 		t.Fatalf("idle recording state = %+v", st.Recording)
 	}
 
 	state.set(receiver.StatusLive, "mirroring")
-	code, body := do(http.MethodPost, "/api/record/start")
-	if code != http.StatusOK {
-		t.Fatalf("start while live = %d %s", code, body)
-	}
+	body := mustControl(t, api, "record.start", nil)
 	var started struct {
 		Path string `json:"path"`
 	}
-	if err := json.Unmarshal([]byte(body), &started); err != nil || started.Path == "" {
+	if err := json.Unmarshal(body, &started); err != nil || started.Path == "" {
 		t.Fatalf("start response = %q (%v)", body, err)
 	}
 	if filepath.Ext(started.Path) != ".mp4" {
@@ -359,40 +346,24 @@ func TestRecordAPIEndpoints(t *testing.T) {
 
 	// Stopping with no samples finishes with an explanation instead of an
 	// empty file, and the state keeps the finished record for the UI.
-	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
-		t.Fatalf("stop = %d %s", code, body)
+	if out := mustControl(t, api, "record.stop", nil); strings.TrimSpace(string(out)) != `{"ok":true}` {
+		t.Fatalf("stop = %s", out)
 	}
 	st = getState()
 	if st.Recording == nil || st.Recording.Active || st.Recording.Seq != 1 || st.Recording.Note == "" || st.Recording.Path != "" {
 		t.Fatalf("finished recording state = %+v", st.Recording)
 	}
-	if code, _ := do(http.MethodPost, "/api/record/stop"); code != http.StatusConflict {
-		t.Fatalf("second stop = %d, want 409", code)
-	}
-	if code, _ := do(http.MethodGet, "/api/record/start"); code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET start = %d, want 405", code)
-	}
+	_, err = call("record.stop", nil)
+	wantControlError(t, err, airplayrpc.CodeConflict, "")
 
-	doBody := func(path, body string) (int, string) {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
-		req.Host = "127.0.0.1:54321"
-		req.RemoteAddr = "127.0.0.1:1234"
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		return rr.Code, rr.Body.String()
-	}
-
-	// A folder chosen in the settings arrives in the request body and moves
+	// A folder chosen in the settings arrives in the request params and moves
 	// the recording there, creating the folder when needed.
 	chosen := filepath.Join(t.TempDir(), "chosen", "clips")
-	code, body = doBody("/api/record/start", `{"dir":`+jsonString(chosen)+`}`)
-	if code != http.StatusOK {
-		t.Fatalf("start in chosen folder = %d %s", code, body)
-	}
+	body = mustControl(t, api, "record.start", `{"dir":`+jsonString(chosen)+`}`)
 	var chosenStart struct {
 		Path string `json:"path"`
 	}
-	if err := json.Unmarshal([]byte(body), &chosenStart); err != nil {
+	if err := json.Unmarshal(body, &chosenStart); err != nil {
 		t.Fatal(err)
 	}
 	if filepath.Dir(chosenStart.Path) != chosen {
@@ -401,99 +372,72 @@ func TestRecordAPIEndpoints(t *testing.T) {
 	if fi, err := os.Stat(chosen); err != nil || !fi.IsDir() {
 		t.Fatalf("chosen recordings folder was not created: %v", err)
 	}
-	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
-		t.Fatalf("stop chosen-folder recording = %d %s", code, body)
-	}
+	mustControl(t, api, "record.stop", nil)
 
-	// The format arrives in the same body: "mkv" keeps the lossless Matroska
+	// The format arrives in the same params: "mkv" keeps the lossless Matroska
 	// capture and is matched case-insensitively; an unknown format is refused
 	// before anything is armed.
-	code, body = doBody("/api/record/start", `{"format":"MKV"}`)
-	if code != http.StatusOK {
-		t.Fatalf("start with mkv = %d %s", code, body)
-	}
+	body = mustControl(t, api, "record.start", `{"format":"MKV"}`)
 	var mkvStart struct {
 		Path string `json:"path"`
 	}
-	if err := json.Unmarshal([]byte(body), &mkvStart); err != nil || filepath.Ext(mkvStart.Path) != ".mkv" {
+	if err := json.Unmarshal(body, &mkvStart); err != nil || filepath.Ext(mkvStart.Path) != ".mkv" {
 		t.Fatalf("mkv start response = %q (%v), want an .mkv path", body, err)
 	}
-	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
-		t.Fatalf("stop mkv recording = %d %s", code, body)
-	}
-	if code, body := doBody("/api/record/start", `{"format":"avi"}`); code != http.StatusConflict || !strings.Contains(body, "未知的錄影格式") {
-		t.Fatalf("start with unknown format = %d %s, want 409 naming the format rule", code, body)
-	}
+	mustControl(t, api, "record.stop", nil)
+	_, err = call("record.start", `{"format":"avi"}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "未知的錄影格式")
 	if st := getState(); st.Recording == nil || st.Recording.Active {
 		t.Fatalf("refused format left a recording armed: %+v", st.Recording)
 	}
 
-	// The quality level travels in the same body; an unknown level is refused.
-	if code, body := doBody("/api/record/start", `{"format":"mkv","quality":"small"}`); code != http.StatusOK {
-		t.Fatalf("start with small quality = %d %s", code, body)
-	}
-	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
-		t.Fatalf("stop small-quality recording = %d %s", code, body)
-	}
-	if code, body := doBody("/api/record/start", `{"quality":"ultra"}`); code != http.StatusConflict || !strings.Contains(body, "未知的錄影品質") {
-		t.Fatalf("start with unknown quality = %d %s, want 409 naming the quality rule", code, body)
-	}
+	// The quality level travels in the same params; an unknown level is refused.
+	mustControl(t, api, "record.start", `{"format":"mkv","quality":"small"}`)
+	mustControl(t, api, "record.stop", nil)
+	_, err = call("record.start", `{"quality":"ultra"}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "未知的錄影品質")
 	if st := getState(); st.Recording == nil || st.Recording.Active {
 		t.Fatalf("refused quality left a recording armed: %+v", st.Recording)
 	}
 
 	// The settings page reports the quality level it will ask for before any
 	// stream starts; the recorder stores it for the warm encoder. An empty
-	// value means the default high, and an unknown level is a 400.
-	if code, body := doBody("/api/record/quality", `{"quality":"small"}`); code != http.StatusOK || strings.TrimSpace(body) != `{"ok":true}` {
-		t.Fatalf("POST /api/record/quality small = %d %s", code, body)
+	// value means the default high, and an unknown level is a bad request.
+	if out := mustControl(t, api, "record.quality", `{"quality":"small"}`); strings.TrimSpace(string(out)) != `{"ok":true}` {
+		t.Fatalf("record.quality small = %s", out)
 	}
 	if rec.warmQualityPref != recordQualitySmall {
 		t.Fatalf("stored quality preference = %q, want small", rec.warmQualityPref)
 	}
-	if code, body := doBody("/api/record/quality", `{}`); code != http.StatusOK {
-		t.Fatalf("POST /api/record/quality {} = %d %s, want 200 (high)", code, body)
-	}
+	mustControl(t, api, "record.quality", `{}`)
 	if rec.warmQualityPref != "" {
 		t.Fatalf("empty quality stored %q, want the default high", rec.warmQualityPref)
 	}
-	if code, body := doBody("/api/record/quality", `{"quality":"ultra"}`); code != http.StatusBadRequest || !strings.Contains(body, "未知的錄影品質") {
-		t.Fatalf("POST /api/record/quality ultra = %d %s, want 400", code, body)
-	}
-	if code, body := doBody("/api/record/quality", `not json`); code != http.StatusBadRequest {
-		t.Fatalf("POST /api/record/quality bad body = %d %s, want 400", code, body)
-	}
-	if code, _ := do(http.MethodGet, "/api/record/quality"); code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET /api/record/quality = %d, want 405", code)
-	}
+	_, err = call("record.quality", `{"quality":"ultra"}`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "未知的錄影品質")
+	_, err = call("record.quality", `not json`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "")
 
 	// The file name template arrives as "name"; its extension follows the
 	// format and placeholders expand from the live source.
-	code, body = doBody("/api/record/start", `{"format":"mkv","name":"clip-{source}-{format}.mkv"}`)
-	if code != http.StatusOK {
-		t.Fatalf("start with name template = %d %s", code, body)
-	}
+	body = mustControl(t, api, "record.start", `{"format":"mkv","name":"clip-{source}-{format}.mkv"}`)
 	var namedStart struct {
 		Path string `json:"path"`
 	}
-	if err := json.Unmarshal([]byte(body), &namedStart); err != nil {
+	if err := json.Unmarshal(body, &namedStart); err != nil {
 		t.Fatal(err)
 	}
 	if filepath.Base(namedStart.Path) != "clip-airplay-mkv.mkv" {
 		t.Fatalf("named recording = %q, want clip-airplay-mkv.mkv", namedStart.Path)
 	}
-	if code, body := do(http.MethodPost, "/api/record/stop"); code != http.StatusOK {
-		t.Fatalf("stop named recording = %d %s", code, body)
-	}
+	mustControl(t, api, "record.stop", nil)
 
-	// A malformed body is a bad request, and a relative folder is refused by
+	// Malformed params are a bad request, and a relative folder is refused by
 	// the recorder without leaving a recording armed.
-	if code, body := doBody("/api/record/start", `{"dir":`); code != http.StatusBadRequest {
-		t.Fatalf("start with malformed body = %d %s, want 400", code, body)
-	}
-	if code, body := doBody("/api/record/start", `{"dir":"relative\\clips"}`); code != http.StatusConflict || !strings.Contains(body, "絕對路徑") {
-		t.Fatalf("start with relative folder = %d %s, want 409 naming the absolute-path rule", code, body)
-	}
+	_, err = call("record.start", `{"dir":`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "")
+	_, err = call("record.start", `{"dir":"relative\\clips"}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "絕對路徑")
 	if st := getState(); st.Recording == nil || st.Recording.Active {
 		t.Fatalf("refused start left a recording armed: %+v", st.Recording)
 	}
@@ -1112,7 +1056,7 @@ func TestScreenRecorderPreopensEncoderForMidStreamRecording(t *testing.T) {
 }
 
 // The warm encoder is pre-opened at the quality level the UI reported through
-// SetQuality (POST /api/record/quality), so a recording armed mid-stream
+// SetQuality (the record.quality control method), so a recording armed mid-stream
 // adopts it instead of discarding it and opening a second encoder at another
 // target. Changing the level closes a warm encoder of the old target and
 // re-arms the pre-open; the preference outlives recordings and stream resets.

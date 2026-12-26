@@ -2,9 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -18,14 +17,10 @@ import (
 func TestTickForAdaptsIntervalToPhase(t *testing.T) {
 	var status atomic.Value
 	status.Store(`{"status":"connecting"}`)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(status.Load().(string)))
-	}))
-	defer srv.Close()
 	s := NewSidecar(t.TempDir(), nil)
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		return json.RawMessage(status.Load().(string)), nil
+	})
 
 	delay, live := s.tickFor(t.Context(), 0)
 	if live || delay != pollIntervalConnecting {
@@ -55,22 +50,17 @@ func TestPollLoopWakesOnPublishedFrame(t *testing.T) {
 
 	var live atomic.Bool
 	var requests atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if live.Load() {
-			_, _ = w.Write([]byte(`{"status":"live"}`))
-		} else {
-			_, _ = w.Write([]byte(`{"status":"idle"}`))
-		}
-	}))
-	defer srv.Close()
 
 	col := &snapshots{}
 	s := NewSidecar(t.TempDir(), col.add)
 	s.mapping = name
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		requests.Add(1)
+		if live.Load() {
+			return rawResult(`{"status":"live"}`), nil
+		}
+		return rawResult(`{"status":"idle"}`), nil
+	})
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

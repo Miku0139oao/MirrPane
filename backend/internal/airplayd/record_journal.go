@@ -104,7 +104,7 @@ type recordRecoveryJob struct {
 
 // recoverOrphans scans the journal directory for recordings a previous process
 // left behind and publishes or schedules their recovery. It runs once when the
-// recorder is constructed (before any API listener exists) and is safe to call
+// recorder is constructed (before the control surface exists) and is safe to call
 // again.
 func (r *screenRecorder) recoverOrphans() {
 	if r == nil || r.dir == "" {
@@ -258,7 +258,7 @@ func (r *screenRecorder) recoverConversions(jobs []recordRecoveryJob) {
 }
 
 // publishRecovered reports a recovered recording through the same state the
-// API exposes for finished recordings, advancing Seq so the UI announces it.
+// state exposes for finished recordings, advancing Seq so the UI announces it.
 func (r *screenRecorder) publishRecovered(path string, bytes uint64, elapsedMs int64, note string) {
 	r.mu.Lock()
 	r.recordSavedLocked(path, bytes, elapsedMs, note)

@@ -1,13 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -56,35 +57,31 @@ func (l *androidInputLog) list() []AndroidInput {
 	return append([]AndroidInput(nil), l.inputs...)
 }
 
-// recordingAndroidServer answers the Android input API and records what
+// recordingAndroidHandler answers the android.input method and records what
 // reached it.
-func recordingAndroidServer(t *testing.T) (*httptest.Server, *androidInputLog) {
+func recordingAndroidHandler(t *testing.T) (func(method string, params json.RawMessage) (any, error), *androidInputLog) {
 	t.Helper()
 	log := &androidInputLog{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/android/input" {
-			http.NotFound(w, r)
-			return
+	handler := func(method string, params json.RawMessage) (any, error) {
+		if method != "android.input" {
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
 		}
-		events, err := decodeTestAndroidInputs(r.Body)
+		events, err := decodeTestAndroidInputs(bytes.NewReader(params))
 		if err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
+			return nil, airplayrpc.BadRequest("bad request")
 		}
 		for _, in := range events {
 			log.add(in)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	t.Cleanup(srv.Close)
-	return srv, log
+		return map[string]bool{"ok": true}, nil
+	}
+	return handler, log
 }
 
 // androidRecordingApp is a non-demo app in a live Android session whose
-// sidecar talks to srv. There is no receiver process; skip the audio-sync
-// preference hand-off so the background pref writer never talks to the stub.
-func androidRecordingApp(t *testing.T, srv *httptest.Server, audio, displayOff bool) *mirrpaneApp {
+// sidecar talks to handler. There is no receiver process; skip the audio-sync
+// preference hand-off so the background pref writer never talks to the fake.
+func androidRecordingApp(t *testing.T, handler func(method string, params json.RawMessage) (any, error), audio, displayOff bool) *mirrpaneApp {
 	t.Helper()
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
@@ -100,9 +97,7 @@ func androidRecordingApp(t *testing.T, srv *httptest.Server, audio, displayOff b
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
 	a.prefs.BarHideSeconds = 0
 	a.barVisible = true
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
+	useFakeReceiver(a.sidecar, newFakeReceiver(t, handler))
 	return a
 }
 
@@ -278,9 +273,9 @@ func TestAudioOnlyIgnoresPictureShortcuts(t *testing.T) {
 // or 更多 popover by clicking the picture closes the menu without sending a
 // touch tap to the Android phone behind it.
 func TestDismissPopoverClickDoesNotTouchAndroid(t *testing.T) {
-	srv, log := recordingAndroidServer(t)
+	handler, log := recordingAndroidHandler(t)
 
-	a := androidRecordingApp(t, srv, true, false)
+	a := androidRecordingApp(t, handler, true, false)
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
 	disp, ok := view.AccessByRole(ui.RoleMenuButton, "畫面調整")
@@ -313,7 +308,7 @@ func TestDismissPopoverClickDoesNotTouchAndroid(t *testing.T) {
 
 	// The More popover in the narrow Android capsule: the same click must not
 	// reach the phone either.
-	narrow := androidRecordingApp(t, srv, false, true)
+	narrow := androidRecordingApp(t, handler, false, true)
 	view2 := ui.NewTester(narrow.view, 900, 540)
 	view2.Frame()
 	more, ok := view2.AccessByRole(ui.RoleMenuButton, "更多")
@@ -1028,7 +1023,7 @@ func TestCopyAllCopiesWholeLogTail(t *testing.T) {
 
 // queueTestUI models Window.Update: workers post callbacks, and only the
 // goroutine building the Tester applies them. This avoids racing headless
-// app state against HTTP completion or retry timers.
+// app state against RPC completion or retry timers.
 func queueTestUI(a *mirrpaneApp) func() {
 	var mu sync.Mutex
 	var pending []func()
@@ -1065,39 +1060,35 @@ func TestArtworkRetryRecoversAndIsBounded(t *testing.T) {
 	}
 	validPNG := []byte(buf.String())
 
-	newApp := func(t *testing.T, handler http.HandlerFunc) (*mirrpaneApp, func()) {
+	newApp := func(t *testing.T, handler func(method string, params json.RawMessage) (any, error)) (*mirrpaneApp, func()) {
 		t.Helper()
-		srv := httptest.NewServer(handler)
-		t.Cleanup(srv.Close)
 		a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 		t.Cleanup(a.shutdown)
 		drain := queueTestUI(a)
 		a.artworkRetryDelay = retryDelay
 		a.audioSynced = true
-		a.sidecar.mu.Lock()
-		a.sidecar.baseURL = srv.URL
-		a.sidecar.mu.Unlock()
+		useFakeReceiver(a.sidecar, newFakeReceiver(t, handler))
 		return a, drain
 	}
 
 	// First answer fails, the retry succeeds.
 	var mu sync.Mutex
 	requests := 0
-	a, drain := newApp(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/artwork" {
-			http.NotFound(w, r)
-			return
+	a, drain := newApp(t, func(method string, params json.RawMessage) (any, error) {
+		if method != "artwork" {
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
 		}
 		mu.Lock()
 		requests++
 		n := requests
 		mu.Unlock()
 		if n == 1 {
-			http.Error(w, "boom", http.StatusInternalServerError)
-			return
+			return nil, airplayrpc.Internal("boom")
 		}
-		w.Header().Set("Content-Type", "image/png")
-		_, _ = w.Write(validPNG)
+		return map[string]string{
+			"data": base64.StdEncoding.EncodeToString(validPNG),
+			"mime": "image/png",
+		}, nil
 	})
 	st := guardLiveState()
 	st.NowPlaying = &NowPlayingState{Title: "Track", ArtworkID: "cover-1"}
@@ -1114,15 +1105,14 @@ func TestArtworkRetryRecoversAndIsBounded(t *testing.T) {
 
 	// A cover that always fails is tried artworkMaxAttempts times and dropped.
 	requests = 0
-	a2, drain2 := newApp(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/artwork" {
-			http.NotFound(w, r)
-			return
+	a2, drain2 := newApp(t, func(method string, params json.RawMessage) (any, error) {
+		if method != "artwork" {
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
 		}
 		mu.Lock()
 		requests++
 		mu.Unlock()
-		http.Error(w, "boom", http.StatusInternalServerError)
+		return nil, airplayrpc.Internal("boom")
 	})
 	st2 := guardLiveState()
 	st2.NowPlaying = &NowPlayingState{Title: "Track", ArtworkID: "cover-2"}
@@ -1179,22 +1169,22 @@ func TestUpdateOfferAndDestructiveConfirm(t *testing.T) {
 		return LoadUIPrefs(dir).SkippedUpdate == "0.9.0"
 	})
 
-	// (2) Trust reset, approve and reject hit the receiver's pairing API.
+	// (2) Trust reset, approve and reject hit the receiver's trust methods.
 	type call struct {
-		path string
-		fp   string
+		method string
+		fp     string
 	}
 	calls := make(chan call, 8)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := func(method string, params json.RawMessage) (any, error) {
 		var body struct {
 			Fingerprint string `json:"fingerprint"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		calls <- call{r.URL.Path, body.Fingerprint}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	t.Cleanup(srv.Close)
+		if len(params) > 0 {
+			_ = json.Unmarshal(params, &body)
+		}
+		calls <- call{method, body.Fingerprint}
+		return map[string]bool{"ok": true}, nil
+	}
 	waitCall := func(what string) call {
 		t.Helper()
 		select {
@@ -1211,9 +1201,7 @@ func TestUpdateOfferAndDestructiveConfirm(t *testing.T) {
 	t.Cleanup(a2.shutdown)
 	drain2 := queueTestUI(a2)
 	a2.audioSynced = true
-	a2.sidecar.mu.Lock()
-	a2.sidecar.baseURL = srv.URL
-	a2.sidecar.mu.Unlock()
+	useFakeReceiver(a2.sidecar, newFakeReceiver(t, handler))
 	a2.applySnapshot(Snapshot{Phase: PhaseWaiting})
 	a2.openSettings()
 	view2 := ui.NewTester(a2.view, 1280, 800)
@@ -1228,8 +1216,8 @@ func TestUpdateOfferAndDestructiveConfirm(t *testing.T) {
 	if err := view2.Click("確認清除"); err != nil {
 		t.Fatal(err)
 	}
-	if c := waitCall("the trust reset request"); c.path != "/api/pairing/trust/reset" {
-		t.Fatalf("trust reset hit %q", c.path)
+	if c := waitCall("the trust reset request"); c.method != "trust.reset" {
+		t.Fatalf("trust reset called %q", c.method)
 	}
 	waitFor(t, "the trust reset confirmation toast", func() bool {
 		drain2()
@@ -1255,7 +1243,7 @@ func TestUpdateOfferAndDestructiveConfirm(t *testing.T) {
 	if err := view2.Click("拒絕"); err != nil {
 		t.Fatal(err)
 	}
-	if c := waitCall("the reject request"); c.path != "/api/pairing/trust/reject" || c.fp != pst.PendingSender.Fingerprint {
+	if c := waitCall("the reject request"); c.method != "trust.reject" || c.fp != pst.PendingSender.Fingerprint {
 		t.Fatalf("reject request = %+v", c)
 	}
 	waitFor(t, "the reject confirmation toast", func() bool {
@@ -1266,7 +1254,7 @@ func TestUpdateOfferAndDestructiveConfirm(t *testing.T) {
 	if err := view2.Click("允許連線"); err != nil {
 		t.Fatal(err)
 	}
-	if c := waitCall("the approve request"); c.path != "/api/pairing/trust/approve" || c.fp != pst.PendingSender.Fingerprint {
+	if c := waitCall("the approve request"); c.method != "trust.approve" || c.fp != pst.PendingSender.Fingerprint {
 		t.Fatalf("approve request = %+v", c)
 	}
 	waitFor(t, "the approve confirmation toast", func() bool {
@@ -1457,8 +1445,8 @@ func TestShortcutsReferenceAndGlobalShortcuts(t *testing.T) {
 // navigation keys reach the phone while the bar is unfocused, double-click
 // does not leave fullscreen (it would tap the phone twice) and F11 still does.
 func TestAndroidKeyboardForwardingAndDoubleClick(t *testing.T) {
-	srv, log := recordingAndroidServer(t)
-	a := androidRecordingApp(t, srv, true, false)
+	handler, log := recordingAndroidHandler(t)
+	a := androidRecordingApp(t, handler, true, false)
 	view := ui.NewTester(a.view, 1280, 800)
 	view.Frame()
 

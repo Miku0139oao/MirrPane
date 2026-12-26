@@ -132,12 +132,12 @@ Regular users can skip this section; expand below for architecture, CLI flags, l
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/mirrpane-architecture-dark.svg">
-  <img src="assets/mirrpane-architecture-light.svg" alt="MirrPane system architecture: the iPhone reaches the MirrPane.exe receiver process (--airplayd) over RTSP control and a TCP mirror stream; decoded pictures reach the MyGo UI process of the same executable through shared memory, audio arrives as UDP RTP and plays through waveOut, and the UI talks to the receiver over a loopback HTTP API" width="100%">
+  <img src="assets/mirrpane-architecture-light.svg" alt="MirrPane system architecture: the iPhone reaches the MirrPane.exe receiver process (--airplayd) over RTSP control and a TCP mirror stream; decoded pictures reach the MyGo UI process of the same executable through shared memory, audio arrives as UDP RTP and plays through waveOut, and the UI talks to the receiver over stdio JSON-RPC on the child's stdin/stdout pipes" width="100%">
 </picture>
 
 - **One executable, two processes**: Both the MyGo UI and the AirPlay receiver live in the same `MirrPane.exe` (`CGO_ENABLED=0`). On launch the UI self-re-executes with `--airplayd` to run the receiver child, which exits alongside the UI.
 - **Shared-memory frame pipeline**: FFmpeg DLLs are bound at runtime via `purego`. Decoded RGBA frames are converted straight into `Local\MirrPaneFrames-<pid>` (a three-slot mailbox with event wake-ups; manual `--airplayd` runs default to `Local\MirrPaneFrames`). Minimizing or idling past one second pauses download, conversion, and publishing while keeping reference decoding and a 1 Hz probe frame alive.
-- **Audio & live telemetry**: AAC-ELD audio plays via Windows `winmm waveOut`, with a ring buffer that gently catches up after Wi-Fi bursts. `/api/state` exposes fps, mean/p95 timings for decode/download/conversion/publish, adoption progress, and audio buffer metrics.
+- **Audio & live telemetry**: AAC-ELD audio plays via Windows `winmm waveOut`, with a ring buffer that gently catches up after Wi-Fi bursts. The receiver's `state` reply (fetched over stdio JSON-RPC) exposes fps, mean/p95 timings for decode/download/conversion/publish, adoption progress, and audio buffer metrics.
 - **Recording & OBS output**: Pure-Go Matroska (MKV) and MP4 muxers write headers immediately and flush clusters as they close. OBS output streams HTTP-FLV over loopback to one or more clients (slow clients drop and restart from a keyframe) without interfering with recording.
 - **Android**: Embeds the pinned [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1 (Apache-2.0) and communicates over the system's `adb`.
 
@@ -276,7 +276,6 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 | `-name` | `"鏡屏"` | Receiver name used when creating the config for the first time |
 | `-data` | `config` beside the exe | Directory for `config.json` and pairing keys |
 | `-port` | `0` (prefers `7000`) | AirPlay control port (`0` tries `7000` first, then picks any free port) |
-| `-api-port` | `0` (auto) | Local HTTP API port used by the UI |
 | `-live-port` | `47821` | Local HTTP-FLV port for OBS output (`0` picks a free one; falls back automatically if occupied) |
 | `-width` | `0` | Virtual display width (`0` reads `config.json`) |
 | `-height` | `0` | Virtual display height (`0` reads `config.json`) |
@@ -335,7 +334,7 @@ A static `ffmpeg.exe` alone does not supply the required DLLs. Supported DLL ver
 
 - **Pairing & trust list**: Verifies sender pairing public keys and trusts new paired devices on first use in `config\trusted_senders.json` ([implementation](backend/internal/trust/store.go)). Enable manual approval in Settings (or `"requireApproval": true` in `config.json`) to confirm each new device; clear trusted devices anytime.
 - **Key protection**: Windows DPAPI protects the receiver's pairing key seed, and file permissions restrict access to config and trust files.
-- **Loopback isolation**: The management API listens on loopback and checks `Host` and `Origin`; OBS HTTP-FLV output binds `127.0.0.1` and rejects non-local requests.
+- **Private control channel**: the UI controls the receiver over the child process's stdin/stdout pipes (newline-delimited JSON-RPC) with no network port, so only the parent UI holding the pipes can control the receiver; OBS HTTP-FLV output binds `127.0.0.1` and rejects non-local requests.
 - **Android & updates**: Android sessions talk only to the selected device via local `adb`, validating serials and wireless addresses. Update checks read only public GitHub release metadata, upload nothing local, and can be disabled.
 - **Portable footprint**: Portable builds keep settings, preferences, and keys inside the app folder. The exceptions are MyGo's shader cache under `%LOCALAPPDATA%\MyGo\ShaderCache`, the OBS plugin DLL written to `%ProgramData%\obs-studio\plugins\MirrPaneOBS\` when you press 安裝 OBS 外掛, and the DirectShow registration written when you press 安裝虛擬攝影機 (machine-wide under `HKLM\Software\Classes`, which needs administrator rights; the current user's `HKCU\Software\Classes` if you decline a first install). Enabling Launch at sign-in writes a single HKCU Run entry for the current user.
 

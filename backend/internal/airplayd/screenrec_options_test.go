@@ -2,8 +2,6 @@ package airplayd
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -16,17 +14,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/record"
 )
 
-func postRecordBody(t *testing.T, h http.Handler, body string) (int, string) {
-	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/record/start", strings.NewReader(body))
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	return rr.Code, rr.Body.String()
-}
-
-// {"audioOnly": true} in POST /api/record/start records only the soundtrack of
+// {"audioOnly": true} in record.start records only the soundtrack of
 // a live video session: the video access units are ignored, the audio track is
 // written alone (MKV or converted MP4), and the finished state reports it
 // through the usual Path/Seq fields.
@@ -38,16 +26,13 @@ func TestRecordStartAudioOnlyOption(t *testing.T) {
 		state.set(receiver.StatusLive, "mirroring")
 		info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 		cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-		h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, r, nil, nil, nil)
+		api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", nil, r, nil, nil, nil)
 
-		code, body := postRecordBody(t, h, `{"audioOnly":true,"format":"mkv"}`)
-		if code != http.StatusOK {
-			t.Fatalf("start audioOnly mkv = %d %s", code, body)
-		}
+		body := mustControl(t, api, "record.start", `{"audioOnly":true,"format":"mkv"}`)
 		var resp struct {
 			Path string `json:"path"`
 		}
-		if err := json.Unmarshal([]byte(body), &resp); err != nil || resp.Path == "" {
+		if err := json.Unmarshal(body, &resp); err != nil || resp.Path == "" {
 			t.Fatalf("start response = %q (%v)", body, err)
 		}
 		if !r.audioOnly || !r.withAudio || r.encode {
@@ -90,15 +75,12 @@ func TestRecordStartAudioOnlyOption(t *testing.T) {
 			}
 			return record.Stats{Bytes: 1024, DurationMs: 80, Blocks: 4}, nil
 		}
-		h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, r, nil, nil, nil)
-		code, body := postRecordBody(t, h, `{"audioOnly":true}`)
-		if code != http.StatusOK {
-			t.Fatalf("start audioOnly mp4 = %d %s", code, body)
-		}
+		api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", nil, r, nil, nil, nil)
+		body := mustControl(t, api, "record.start", `{"audioOnly":true}`)
 		var resp struct {
 			Path string `json:"path"`
 		}
-		if err := json.Unmarshal([]byte(body), &resp); err != nil || !strings.HasSuffix(resp.Path, ".mp4") {
+		if err := json.Unmarshal(body, &resp); err != nil || !strings.HasSuffix(resp.Path, ".mp4") {
 			t.Fatalf("start response = %q (%v), want an .mp4 path", body, err)
 		}
 		pcm := make([]int16, 1920)
@@ -262,29 +244,21 @@ func TestRecordStartForceEncodeOption(t *testing.T) {
 		}
 	})
 
-	t.Run("api passes forceEncode and quality through", func(t *testing.T) {
+	t.Run("control method passes forceEncode and quality through", func(t *testing.T) {
 		r, _ := newTestRecorder(t)
 		r.encoderAvailable = func() bool { return true }
 		state := newRuntimeState()
 		state.set(receiver.StatusLive, "mirroring")
 		info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 		cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-		h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", nil, r, nil, nil, nil)
-		code, body := postRecordBody(t, h, `{"forceEncode":true,"quality":"small","format":"mkv"}`)
-		if code != http.StatusOK {
-			t.Fatalf("start forceEncode via API = %d %s", code, body)
-		}
+		api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", nil, r, nil, nil, nil)
+		mustControl(t, api, "record.start", `{"forceEncode":true,"quality":"small","format":"mkv"}`)
 		if !r.encode || r.quality != 50 || r.format != recordFormatMKV {
-			t.Fatalf("API forceEncode options: encode=%v quality=%d format=%q", r.encode, r.quality, r.format)
+			t.Fatalf("record.start forceEncode options: encode=%v quality=%d format=%q", r.encode, r.quality, r.format)
 		}
 		// Empty recording stop reports the usual explanation.
-		req := httptest.NewRequest(http.MethodPost, "/api/record/stop", nil)
-		req.Host = "127.0.0.1:54321"
-		req.RemoteAddr = "127.0.0.1:1234"
-		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, req)
-		if rr.Code != http.StatusOK {
-			t.Fatalf("stop = %d %s", rr.Code, rr.Body.String())
+		if out := mustControl(t, api, "record.stop", nil); strings.TrimSpace(string(out)) != `{"ok":true}` {
+			t.Fatalf("stop = %s", out)
 		}
 		if st := r.Status(); st.Active || st.Seq != 1 || st.Note == "" {
 			t.Fatalf("status after empty forceEncode recording = %+v", st)

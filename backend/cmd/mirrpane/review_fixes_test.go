@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"image"
 	"os"
 	"path/filepath"
@@ -113,7 +114,7 @@ func TestProvisioningProgressExtendsStartupDeadline(t *testing.T) {
 	s.mu.Lock()
 	s.lastProgress = time.Now().Add(-12 * time.Minute)
 	s.mu.Unlock()
-	s.handleStartupLine(1, `{"event":"ffmpeg_setup","message":"下載 FFmpeg 60%","done":false}`)
+	s.handleEvent(1, "ffmpeg_setup", json.RawMessage(`{"message":"下載 FFmpeg 60%","done":false}`))
 	s.mu.Lock()
 	fresh := time.Since(s.lastProgress)
 	s.mu.Unlock()
@@ -176,7 +177,7 @@ func TestDuplicateInstanceFailureSurfacesOnce(t *testing.T) {
 	s.mu.Unlock()
 
 	const msg = "此資料夾正由另一個 MirrPane 接收器使用，請關閉該視窗後再試"
-	s.handleStartupLine(2, `{"event":"ffmpeg_setup","message":"`+msg+`","done":true,"failed":true}`)
+	s.handleEvent(2, "ffmpeg_setup", json.RawMessage(`{"message":"`+msg+`","done":true,"failed":true}`))
 	if col.count() != 1 {
 		t.Fatalf("duplicate-instance failure emitted %d snapshots", col.count())
 	}
@@ -198,8 +199,8 @@ func TestDuplicateInstanceFailureSurfacesOnce(t *testing.T) {
 	s3.mu.Lock()
 	s3.gen = 4
 	s3.mu.Unlock()
-	s3.handleStartupLine(4, `{"event":"ffmpeg_setup","message":"此資料夾已被使用","failed":true}`)
-	s3.handleStartupLine(4, `{"event":"ffmpeg_setup","message":"清理中"}`)
+	s3.handleEvent(4, "ffmpeg_setup", json.RawMessage(`{"message":"此資料夾已被使用","failed":true}`))
+	s3.handleEvent(4, "ffmpeg_setup", json.RawMessage(`{"message":"清理中"}`))
 	if s3col.count() != 1 {
 		t.Fatalf("progress after failure replaced the failure: %v", s3col.list)
 	}
@@ -210,7 +211,7 @@ func TestDuplicateInstanceFailureSurfacesOnce(t *testing.T) {
 	s2.mu.Lock()
 	s2.gen = 3
 	s2.mu.Unlock()
-	s2.handleStartupLine(3, `{"event":"ffmpeg_setup","failed":true}`)
+	s2.handleEvent(3, "ffmpeg_setup", json.RawMessage(`{"failed":true}`))
 	last2, _ := col2.last()
 	if col2.count() != 1 || last2.Error != "接收器無法啟動" {
 		t.Fatalf("silent startup failure was not reported: %+v (%d)", last2, col2.count())

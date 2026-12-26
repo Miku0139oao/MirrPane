@@ -4,7 +4,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// writeAndroidInput drains forwarded input onto the receiver's API. Pointer
+// writeAndroidInput drains forwarded input onto the receiver's control channel. Pointer
 // moves are coalesced to the newest queued position, so a burst (a UI stall or
 // a high-rate mouse) reaches the device at once instead of sending every
 // intermediate point over HTTP; down, up, key, scroll and other non-move

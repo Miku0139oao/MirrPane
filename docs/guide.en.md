@@ -405,10 +405,10 @@ Single-letter shortcuts do not fire while a text field has focus.
 | AirPlay audio (RTP) | UDP random port (assigned by the OS at each start) | iPhone/iPad → PC | Same |
 | mDNS / Bonjour advertisement | UDP 5353 (multicast) | Both ways on the LAN | Allow `MirrPane.exe` and UDP 5353 (private networks); `adb mdns services` for Android wireless debugging discovers phones the same way |
 | OBS live output | TCP 47821 (default; a free port is picked automatically when taken), bound to `127.0.0.1` only | Local OBS → local | No inbound rule needed (loopback only) |
-| Local management API | TCP random port, bound to `127.0.0.1` only | MirrPane UI → receiver | No inbound rule needed (loopback only) |
+| UI ↔ receiver control | No network (child stdin/stdout pipes, JSON-RPC) | MirrPane UI → receiver | No port opened; no firewall rule needed |
 | Android (USB / wireless) | Local `adb` (its server listens on `127.0.0.1` only, default port 5037) creates a `127.0.0.1` TCP forward with `adb forward` | Local → phone | No inbound rule needed; USB needs no network, and wireless debugging connects outbound from the PC to the phone's pairing/connect ports |
 
-AirPlay's video and audio ports are assigned by the OS at each start, so the simplest reliable approach is to **allow `MirrPane.exe` on private networks** rather than opening a single port. The OBS output and management API bind `127.0.0.1` only, never appear on the LAN, and need no firewall rules.
+AirPlay's video and audio ports are assigned by the OS at each start, so the simplest reliable approach is to **allow `MirrPane.exe` on private networks** rather than opening a single port. The OBS output binds `127.0.0.1` only, and the UI/receiver control channel runs over stdio pipes and opens no network port, so neither appears on the LAN or needs firewall rules.
 
 #### Windows Defender Firewall
 
@@ -425,7 +425,7 @@ AirPlay's video and audio ports are assigned by the OS at each start, so the sim
 
 - With a VPN on (especially TUN mode or a full-tunnel route), mDNS multicast and phone-to-PC connections can be routed into the VPN tunnel and stop working. MirrPane prefers Ethernet/Wi-Fi LAN interfaces with an IPv4 gateway and skips TUN adapters and reserved ranges, but OS-level routing can still get in the way.
 - When using a VPN, exclude the LAN subnet (for example `192.168.x.0/24`) from it (split tunnelling), or disable the VPN temporarily to test. Some VPNs block LAN multicast; allow LAN access in the VPN client.
-- The OBS output and local API use `127.0.0.1` only and are not affected by a VPN.
+- The OBS output uses `127.0.0.1` only and the control channel is local pipes, so neither is affected by a VPN.
 
 #### Wi-Fi AP isolation and guest networks
 
@@ -534,7 +534,7 @@ In Git Bash or another POSIX shell you can also run `sha256sum -c MirrPane-<vers
 
 - The receiver verifies the phone's pairing public key. Paired devices are trusted on first use and recorded in `config\trusted_senders.json`; enable manual approval, list trusted devices with names and last connection times, or remove one device in Settings.
 - Windows protects the pairing key seed and any SRT passphrase with DPAPI; file permissions restrict the configuration and trust list. SRT output can additionally be encrypted with its own passphrase.
-- The local management API listens on `127.0.0.1` only, rejects any cross-origin (`Origin`) and non-same-origin fetch requests, and uses a random per-launch bearer token; only the current user's UI and local programs can access it.
+- The control channel between the UI and the receiver runs over the child's stdin/stdout pipes (newline-delimited JSON-RPC) with no local or network port; only the parent MirrPane UI process holding the pipes can control the receiver.
 - Android clipboard sync respects Windows clipboard exclusion formats (content marked sensitive by password managers is not synced to the phone) and bounds text size in both directions; it can be turned off in Settings or the Android dialog.
 - An Android session talks only to the selected device through the local `adb`; input events go nowhere else, and device serials and wireless addresses (including IPv6) are validated.
 - Enabling Launch at sign-in writes a single startup entry named `MirrPane` under the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` and removes it when disabled; pressing 安裝虛擬攝影機 writes only the virtual camera entries (machine-wide under `HKLM\Software\Classes`, which needs administrator rights; the current user's `HKCU\Software\Classes` if you decline a first install), and 移除 deletes them; no other setting writes the registry.

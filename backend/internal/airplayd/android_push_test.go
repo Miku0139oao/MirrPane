@@ -8,8 +8,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/adb"
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 	"github.com/Miku0139oao/MirrPane/backend/internal/scrcpy"
@@ -71,21 +70,11 @@ func pushTestSession(t *testing.T) (*androidManager, chan string) {
 	return am, scanned
 }
 
-func pushAPIRequest(t *testing.T, h http.Handler, method, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(method, "/api/android/push", strings.NewReader(body))
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
-}
-
 func TestAndroidPushAPIPushesFilesAndScans(t *testing.T) {
 	am, scanned := pushTestSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
 
 	dir := t.TempDir()
 	write := func(name string) string {
@@ -124,9 +113,9 @@ func TestAndroidPushAPIPushesFilesAndScans(t *testing.T) {
 	t.Cleanup(func() { adbPushMany = oldMany })
 
 	body, _ := json.Marshal(map[string]any{"paths": []string{goodA, bad, sub, missing, goodB}})
-	rec := pushAPIRequest(t, h, http.MethodPost, string(body))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("push = %d: %s", rec.Code, rec.Body.String())
+	raw, err := controlCall(t, api, "android.push", string(body))
+	if err != nil {
+		t.Fatalf("push: %v", err)
 	}
 	if len(batches) != 1 || !slices.Equal(batches[0], []string{goodA, bad, goodB}) {
 		t.Fatalf("batch pushes = %v, want one batch of the three valid files", batches)
@@ -139,8 +128,8 @@ func TestAndroidPushAPIPushesFilesAndScans(t *testing.T) {
 			Error string `json:"error"`
 		} `json:"failed"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("decode response: %v (%s)", err, rec.Body.String())
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, raw)
 	}
 	if !resp.OK || len(resp.Pushed) != 2 || resp.Pushed[0] != "photo.jpg" || resp.Pushed[1] != "note.txt" {
 		t.Fatalf("pushed = %v, want photo.jpg and note.txt", resp.Pushed)
@@ -184,42 +173,35 @@ func TestAndroidPushAPIRejectsBadRequests(t *testing.T) {
 
 	// No session: a valid request is a conflict, not a crash.
 	idle := newAndroidManager(log.New(io.Discard, "", 0), nil, newRuntimeState(), nil, nil, nil, nil)
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", idle, nil, nil, nil, nil)
-	if rec := pushAPIRequest(t, h, http.MethodPost, `{"paths":["C:\\a.txt"]}`); rec.Code != http.StatusConflict {
-		t.Fatalf("push without a session = %d, want 409: %s", rec.Code, rec.Body.String())
-	}
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", idle, nil, nil, nil, nil)
+	_, err := controlCall(t, api, "android.push", `{"paths":["C:\\a.txt"]}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "")
 
 	am, _ := pushTestSession(t)
-	h = apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
-	if rec := pushAPIRequest(t, h, http.MethodGet, ``); rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET push = %d, want 405", rec.Code)
-	}
-	if rec := pushAPIRequest(t, h, http.MethodPost, `{"paths":[]}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("empty paths = %d, want 400", rec.Code)
-	}
-	if rec := pushAPIRequest(t, h, http.MethodPost, `{"paths":["a"],"extra":1}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("unknown field = %d, want 400", rec.Code)
-	}
-	if rec := pushAPIRequest(t, h, http.MethodPost, `not json`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("bad json = %d, want 400", rec.Code)
-	}
+	api = newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
+	_, err = controlCall(t, api, "android.push", `{"paths":[]}`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "missing 'paths'")
+	_, err = controlCall(t, api, "android.push", `{"paths":["a"],"extra":1}`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "invalid request")
+	_, err = controlCall(t, api, "android.push", `not json`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "invalid request")
 	paths := make([]string, maxAndroidPushFiles+1)
 	for i := range paths {
 		paths[i] = `C:\x.txt`
 	}
 	over, _ := json.Marshal(map[string]any{"paths": paths})
-	if rec := pushAPIRequest(t, h, http.MethodPost, string(over)); rec.Code != http.StatusBadRequest {
-		t.Fatalf("too many paths = %d, want 400", rec.Code)
-	}
+	_, err = controlCall(t, api, "android.push", string(over))
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "一次最多傳送")
 }
 
 // Several valid files travel in one batched adb push; while it runs the push
-// progress is reported in /api/state and a second push is refused with 409.
+// progress is reported by the state method and a second push is refused as a
+// conflict.
 func TestAndroidPushBatchesFilesAndReportsProgress(t *testing.T) {
 	am, scanned := pushTestSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
 
 	dir := t.TempDir()
 	write := func(name string) string {
@@ -276,20 +258,16 @@ func TestAndroidPushBatchesFilesAndReportsProgress(t *testing.T) {
 	if st.PushTotal != 3 || st.PushDone != 0 || st.PushCurrent != "3 個檔案" {
 		t.Fatalf("progress while the batch runs = total %d done %d current %q, want 3/0/3 個檔案", st.PushTotal, st.PushDone, st.PushCurrent)
 	}
-	stateReq := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	stateReq.Host, stateReq.RemoteAddr = "127.0.0.1:54321", "127.0.0.1:1234"
-	stateRec := httptest.NewRecorder()
-	h.ServeHTTP(stateRec, stateReq)
-	if !strings.Contains(stateRec.Body.String(), `"pushTotal":3`) || !strings.Contains(stateRec.Body.String(), `"pushCurrent":"3 個檔案"`) {
-		t.Fatalf("/api/state lacks the push progress: %s", stateRec.Body.String())
+	stateRaw := mustControl(t, api, "state", nil)
+	if !strings.Contains(string(stateRaw), `"pushTotal":3`) || !strings.Contains(string(stateRaw), `"pushCurrent":"3 個檔案"`) {
+		t.Fatalf("state lacks the push progress: %s", stateRaw)
 	}
 
-	// A second push while one is running is refused with a 409 and a message
-	// the UI can show.
+	// A second push while one is running is refused as a conflict with a
+	// message the UI can show.
 	body, _ := json.Marshal(map[string]any{"paths": []string{a}})
-	if rec := pushAPIRequest(t, h, http.MethodPost, string(body)); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "正在傳送檔案") {
-		t.Fatalf("concurrent push = %d %q, want 409 naming the running push", rec.Code, rec.Body.String())
-	}
+	_, err := controlCall(t, api, "android.push", string(body))
+	wantControlError(t, err, airplayrpc.CodeConflict, "正在傳送檔案")
 
 	close(release)
 	out := <-done

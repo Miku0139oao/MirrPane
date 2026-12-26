@@ -5,35 +5,24 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 )
 
-// androidBatchHandler wires the Android API around a pipe-backed live session
-// whose control messages the test can read back in order.
-func androidBatchHandler(t *testing.T) (*androidManager, chan []byte, http.Handler) {
+// androidBatchAPI wires the Android control methods around a pipe-backed live
+// session whose control messages the test can read back in order.
+func androidBatchAPI(t *testing.T) (*androidManager, chan []byte, *controlAPI) {
 	t.Helper()
 	am, msgs := pipeAndroidSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
-	return am, msgs, h
-}
-
-func postAndroidInput(t *testing.T, h http.Handler, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, "/api/android/input", strings.NewReader(body))
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
+	return am, msgs, api
 }
 
 func homeKeyMessages() [][]byte {
@@ -45,14 +34,14 @@ func homeKeyMessages() [][]byte {
 
 // A batch request applies its events strictly in the order given, each one
 // reaching the scrcpy control socket exactly as a single request would.
-func TestAndroidInputBatchEndpointAppliesEventsInOrder(t *testing.T) {
-	_, msgs, h := androidBatchHandler(t)
-	rec := postAndroidInput(t, h, `{"events":[{"kind":"home"},{"kind":"text","text":"hi"},{"kind":"back"}]}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("batch = %d: %s", rec.Code, rec.Body.String())
+func TestAndroidInputBatchMethodAppliesEventsInOrder(t *testing.T) {
+	_, msgs, api := androidBatchAPI(t)
+	raw, err := controlCall(t, api, "android.input", `{"events":[{"kind":"home"},{"kind":"text","text":"hi"},{"kind":"back"}]}`)
+	if err != nil {
+		t.Fatalf("batch: %v", err)
 	}
-	if body := rec.Body.String(); body != `{"ok":true}` {
-		t.Fatalf("batch response = %q, want {\"ok\":true}", body)
+	if got := strings.TrimSpace(string(raw)); got != `{"ok":true}` {
+		t.Fatalf("batch response = %q, want {\"ok\":true}", got)
 	}
 	want := append(homeKeyMessages(),
 		[]byte{0x01, 0, 0, 0, 2, 'h', 'i'}, // inject-text "hi"
@@ -72,38 +61,38 @@ func TestAndroidInputBatchEndpointAppliesEventsInOrder(t *testing.T) {
 }
 
 // The original single-event body format keeps working unchanged: one
-// androidInput object at the top level, unknown fields still 400, and a
-// controller error still 409 with the manager's own message.
+// androidInput object at the top level, unknown fields still bad_request, and
+// a controller error still conflict with the manager's own message.
 func TestAndroidInputSingleEventFormatBackwardCompatible(t *testing.T) {
-	_, msgs, h := androidBatchHandler(t)
+	_, msgs, api := androidBatchAPI(t)
 
-	rec := postAndroidInput(t, h, `{"kind":"text","text":"hi"}`)
-	if rec.Code != http.StatusOK || rec.Body.String() != `{"ok":true}` {
-		t.Fatalf("single event = %d %q", rec.Code, rec.Body.String())
+	raw, err := controlCall(t, api, "android.input", `{"kind":"text","text":"hi"}`)
+	if err != nil {
+		t.Fatalf("single event: %v", err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != `{"ok":true}` {
+		t.Fatalf("single event response = %q, want {\"ok\":true}", got)
 	}
 	if got, want := recvControl(t, msgs), []byte{0x01, 0, 0, 0, 2, 'h', 'i'}; !bytes.Equal(got, want) {
 		t.Fatalf("single text message = %x, want %x", got, want)
 	}
 
-	if rec := postAndroidInput(t, h, `{"kind":"back","bogus":1}`); rec.Code != http.StatusBadRequest {
-		t.Fatalf("single event with unknown field = %d %s, want 400", rec.Code, rec.Body.String())
-	}
-	if rec := postAndroidInput(t, h, `{"kind":"nope"}`); rec.Code != http.StatusConflict ||
-		!strings.Contains(rec.Body.String(), "未知的輸入類型") {
-		t.Fatalf("single unknown kind = %d %s, want 409 with the controller error", rec.Code, rec.Body.String())
-	}
+	_, err = controlCall(t, api, "android.input", `{"kind":"back","bogus":1}`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "invalid request")
+	_, err = controlCall(t, api, "android.input", `{"kind":"nope"}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "未知的輸入類型")
 }
 
-// Malformed, empty, mixed and oversized batches are rejected with 400 before
-// any event reaches the session.
+// Malformed, empty, mixed and oversized batches are rejected with bad_request
+// before any event reaches the session.
 func TestAndroidInputBatchRejectsInvalidRequests(t *testing.T) {
-	_, msgs, h := androidBatchHandler(t)
+	_, msgs, api := androidBatchAPI(t)
 
 	tooMany := make([]string, maxAndroidInputBatch+1)
 	for i := range tooMany {
 		tooMany[i] = `{"kind":"home"}`
 	}
-	hugeText := strings.Repeat("a", maxAndroidInputBody+16)
+	hugeText := strings.Repeat("a", maxAndroidInputParams+16)
 
 	cases := []struct {
 		name string
@@ -124,13 +113,8 @@ func TestAndroidInputBatchRejectsInvalidRequests(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			rec := postAndroidInput(t, h, tc.body)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("status = %d %s, want 400", rec.Code, rec.Body.String())
-			}
-			if !strings.Contains(rec.Body.String(), tc.want) {
-				t.Fatalf("body = %q, want it to contain %q", rec.Body.String(), tc.want)
-			}
+			_, err := controlCall(t, api, "android.input", tc.body)
+			wantControlError(t, err, airplayrpc.CodeBadRequest, tc.want)
 		})
 	}
 
@@ -147,23 +131,24 @@ func TestAndroidInputBatchRejectsInvalidRequests(t *testing.T) {
 	for i := range maxBatch {
 		maxBatch[i] = `{"kind":"paste","text":""}`
 	}
-	rec := postAndroidInput(t, h, `{"events":[`+strings.Join(maxBatch, ",")+`]}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("exactly %d events = %d %s, want 200", maxAndroidInputBatch, rec.Code, rec.Body.String())
+	raw, err := controlCall(t, api, "android.input", `{"events":[`+strings.Join(maxBatch, ",")+`]}`)
+	if err != nil {
+		t.Fatalf("exactly %d events: %v", maxAndroidInputBatch, err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != `{"ok":true}` {
+		t.Fatalf("exactly %d events response = %q, want {\"ok\":true}", maxAndroidInputBatch, got)
 	}
 }
 
 // A batch stops at the first event the controller rejects: earlier events stay
-// applied, later ones never run, and the 409 names the failing position and
-// keeps the controller's error text.
+// applied, later ones never run, and the conflict names the failing position
+// and keeps the controller's error text.
 func TestAndroidInputBatchStopsAtFirstControllerError(t *testing.T) {
-	_, msgs, h := androidBatchHandler(t)
-	rec := postAndroidInput(t, h, `{"events":[{"kind":"home"},{"kind":"touch","action":"warp"},{"kind":"home"}]}`)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("batch with failing event = %d %s, want 409", rec.Code, rec.Body.String())
-	}
-	if body := rec.Body.String(); !strings.Contains(body, "第 2 個輸入事件失敗") || !strings.Contains(body, "未知的觸控動作") {
-		t.Fatalf("error body = %q, want failing index and controller error", body)
+	_, msgs, api := androidBatchAPI(t)
+	_, err := controlCall(t, api, "android.input", `{"events":[{"kind":"home"},{"kind":"touch","action":"warp"},{"kind":"home"}]}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "第 2 個輸入事件失敗")
+	if !strings.Contains(err.Error(), "未知的觸控動作") {
+		t.Fatalf("error = %q, want the controller error", err)
 	}
 	for i, w := range homeKeyMessages() {
 		if got := recvControl(t, msgs); !bytes.Equal(got, w) {
@@ -179,17 +164,15 @@ func TestAndroidInputBatchStopsAtFirstControllerError(t *testing.T) {
 }
 
 // A batch needs a live session just like a single event; the first event
-// reports that instead of the handler inventing its own error.
+// reports that instead of the method inventing its own error.
 func TestAndroidInputBatchNeedsLiveSession(t *testing.T) {
 	am := newAndroidManager(nil, nil, newRuntimeState(), nil, nil, nil, nil)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
 
-	rec := postAndroidInput(t, h, `{"events":[{"kind":"home"}]}`)
-	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "沒有進行中的 Android 工作階段") {
-		t.Fatalf("batch without session = %d %q, want 409 session error", rec.Code, rec.Body.String())
-	}
+	_, err := controlCall(t, api, "android.input", `{"events":[{"kind":"home"}]}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "沒有進行中的 Android 工作階段")
 	if err := am.InputBatch([]androidInput{{Kind: "home"}}); err == nil || !strings.Contains(err.Error(), "第 1 個輸入事件失敗") {
 		t.Fatalf("InputBatch without session = %v, want first-event error", err)
 	}
@@ -211,10 +194,13 @@ func TestAndroidInputBatchJSONRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, msgs, h := androidBatchHandler(t)
-	rec := postAndroidInput(t, h, string(body))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("round-trip batch = %d %s", rec.Code, rec.Body.String())
+	_, msgs, api := androidBatchAPI(t)
+	raw, err := controlCall(t, api, "android.input", string(body))
+	if err != nil {
+		t.Fatalf("round-trip batch: %v", err)
+	}
+	if got := strings.TrimSpace(string(raw)); got != `{"ok":true}` {
+		t.Fatalf("round-trip batch response = %q, want {\"ok\":true}", got)
 	}
 	// The round-tripped fields reach the wire: keycode, repeat and meta are
 	// big-endian after the type and action bytes.

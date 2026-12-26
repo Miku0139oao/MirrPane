@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,11 +17,12 @@ import (
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/airplayd"
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/framefeed"
 )
 
 // Phase represents the UI state machine derived from the sidecar lifecycle and
-// /api/state responses.
+// state responses.
 type Phase int
 
 const (
@@ -55,7 +53,7 @@ func (p Phase) String() string {
 	}
 }
 
-// PendingSender matches receiver.PendingSender returned inside /api/state.
+// PendingSender matches receiver.PendingSender returned inside the state result.
 type PendingSender struct {
 	Fingerprint string `json:"fingerprint"`
 	Remote      string `json:"remote"`
@@ -64,7 +62,7 @@ type PendingSender struct {
 	Model       string `json:"model,omitempty"`
 }
 
-// ReceiverState matches apiState in backend/cmd/airplayd/state.go.
+// ReceiverState matches apiState in backend/internal/airplayd/state.go.
 type ReceiverState struct {
 	Status          string  `json:"status"`
 	Reason          string  `json:"reason"`
@@ -178,7 +176,7 @@ type ReceiverState struct {
 	BroadcastInterface string   `json:"broadcastInterface"`
 
 	// NowPlaying is the track an audio sender announced. The picture itself is
-	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
+	// fetched with the artwork method, keyed by NowPlaying.ArtworkID.
 	NowPlaying *NowPlayingState `json:"nowPlaying,omitempty"`
 }
 
@@ -291,64 +289,10 @@ type Snapshot struct {
 	Runtime bool
 }
 
-// startupEvent is one line of the child's machine-readable startup protocol.
-// ffmpeg_setup reports first-run provisioning; api_ready names the localhost
-// API port the receiver actually bound and carries the per-launch bearer token
-// that every subsequent request must present. The token is never logged.
-type startupEvent struct {
-	Event   string `json:"event"`
-	Message string `json:"message"`
-	Done    bool   `json:"done"`
-	Failed  bool   `json:"failed"`
-	Port    int    `json:"port"`
-	Token   string `json:"token,omitempty"`
-}
-
-// withLaunchTokenEnv appends the per-launch bearer token to a child process
-// environment, copying the base slice so a shared os.Environ array is never
-// mutated. An empty token leaves the environment untouched.
-func withLaunchTokenEnv(env []string, token string) []string {
-	if token == "" {
-		return env
-	}
-	if env == nil {
-		env = os.Environ()
-	}
-	out := append([]string(nil), env...)
-	return append(out, airplayd.APITokenEnv+"="+token)
-}
-
-// mintAPIToken mints the per-launch bearer token the sidecar hands to its
-// receiver child. It returns "" if the system random source fails; the
-// receiver then mints its own and announces it in api_ready.
-func mintAPIToken() string {
-	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(raw)
-}
-
-// validAPIToken accepts only the base64url shape the receiver generates, so a
-// malformed or oversized line cannot inject header bytes.
-func validAPIToken(token string) string {
-	if len(token) < 16 || len(token) > 256 {
-		return ""
-	}
-	for i := 0; i < len(token); i++ {
-		c := token[i]
-		switch {
-		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
-		default:
-			return ""
-		}
-	}
-	return token
-}
-
 // Sidecar owns the receiver child process — this same executable re-executed
-// with airplayd.SelfExecArg — and communicates with it over its localhost HTTP
-// API.
+// with airplayd.SelfExecArg — and controls it over the child's stdin/stdout
+// pipes with newline-delimited JSON RPC (internal/airplayrpc). Nothing listens
+// on the network for control; only this process holds the pipe handles.
 type Sidecar struct {
 	installDir string
 	// mapping is the shared-memory section name handed to the child with -shm.
@@ -374,12 +318,11 @@ type Sidecar struct {
 	stdoutDone chan struct{}
 	cancel     context.CancelFunc
 	launchCtx  context.Context
-	baseURL    string
-	// token is the per-launch bearer token from api_ready. It lives only in
-	// memory, is cleared on launch/stop/exit and is never logged.
-	token        string
-	pollClient   *http.Client
-	postClient   *http.Client
+	// rpc is the control channel to the current launch; ready reports whether
+	// the receiver announced its control surface (the ready event). Both are
+	// cleared on stop/exit and never outlive the launch.
+	rpc          *airplayrpc.Client
+	ready        bool
 	lastProgress time.Time
 	// launchAt bounds the whole startup, so steady provisioning progress cannot
 	// keep the UI waiting past the backend's own setup cap.
@@ -403,8 +346,6 @@ func NewSidecar(installDir string, onSnapshot func(Snapshot)) *Sidecar {
 	return &Sidecar{
 		installDir: installDir,
 		onSnapshot: onSnapshot,
-		pollClient: &http.Client{Timeout: 700 * time.Millisecond},
-		postClient: &http.Client{Timeout: 2 * time.Second},
 	}
 }
 
@@ -440,7 +381,7 @@ func (s *Sidecar) emitFor(gen uint64, snap Snapshot) {
 	}
 }
 
-// Start launches the receiver child and starts polling /api/state: every
+// Start launches the receiver child and starts polling the state method: every
 // 350ms while idle or live, every 50ms while a connection is in progress, and
 // immediately when the receiver publishes a frame or the UI triggers a poll.
 func (s *Sidecar) Start() {
@@ -468,14 +409,16 @@ func (s *Sidecar) startLocked() {
 		return
 	}
 
-	// The child binds its loopback API on an ephemeral port and announces it
-	// with api_ready; the UI never polls a port it guessed for itself. The
-	// bearer token is minted here per launch and handed to the child through
-	// its environment; a token announced in api_ready replaces it if different.
-	launchToken := mintAPIToken()
+	// The control channel is the child's own stdin/stdout: requests travel on
+	// stdin and responses plus startup events on stdout. The UI learns the
+	// receiver is ready from the ready event before sending any request.
 	cmd := newSidecarCmd(exePath, s.installDir, sidecarArgs(s.installDir, s.mapping))
-	cmd.Env = withLaunchTokenEnv(cmd.Env, launchToken)
 
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		s.startFailure(gen, fmt.Sprintf("無法建立輸入管線：%v", err))
+		return
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法建立輸出管線：%v", err))
@@ -487,12 +430,6 @@ func (s *Sidecar) startLocked() {
 		return
 	}
 
-	// Store the launch token before the child can announce another one, so a
-	// late stdout line from a receiver that mints its own token is not
-	// overwritten by this one after the fact.
-	s.mu.Lock()
-	s.token = launchToken
-	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法啟動接收器：%v", err))
 		return
@@ -505,6 +442,10 @@ func (s *Sidecar) startLocked() {
 	stderrDone := make(chan struct{})
 	trigger := make(chan struct{}, 1)
 
+	client := airplayrpc.NewClient(stdin, stdout, func(event string, data json.RawMessage) {
+		s.handleEvent(gen, event, data)
+	})
+
 	s.mu.Lock()
 	s.cmd = cmd
 	s.waitDone = waitDone
@@ -512,10 +453,8 @@ func (s *Sidecar) startLocked() {
 	s.stdoutDone = stdoutDone
 	s.cancel = cancel
 	s.launchCtx = ctx
-	s.baseURL = ""
-	if s.token == "" {
-		s.token = launchToken
-	}
+	s.rpc = client
+	s.ready = false
 	s.lastProgress = time.Now()
 	s.launchAt = s.lastProgress
 	s.everReached = false
@@ -533,8 +472,10 @@ func (s *Sidecar) startLocked() {
 	}()
 
 	go func() {
+		// The client's reader ends when the child's stdout closes (exit) or
+		// the client is closed; that is when the stdout pipe is drained.
 		defer close(stdoutDone)
-		s.readStartupStdout(gen, stdout)
+		<-client.Done()
 	}()
 
 	go func() {
@@ -636,14 +577,12 @@ func sidecarExecutable(installDir string) (string, error) {
 
 // sidecarArgs builds the child command line. The first argument re-executes
 // this same executable in receiver mode; the rest are the receiver's own
-// flags. The API port is left to the child (0) and learned from its api_ready
-// line, so there is no window where the UI probes a port another process can
-// take before the receiver binds. -shm is only passed when the UI names a
-// mapping, so an empty mapping keeps the receiver's own default.
+// flags. Control travels over the child's stdin/stdout pipes, so no port is
+// involved. -shm is only passed when the UI names a mapping, so an empty
+// mapping keeps the receiver's own default.
 func sidecarArgs(installDir, mapping string) []string {
 	args := []string{
 		airplayd.SelfExecArg,
-		"-api-port", "0",
 		"-data", filepath.Join(installDir, "config"),
 		"-log", filepath.Join(installDir, "logs", "airplayd.log"),
 		"-parent-pid", strconv.Itoa(os.Getpid()),
@@ -663,22 +602,12 @@ var newSidecarCmd = func(exePath, dir string, args []string) *exec.Cmd {
 	return cmd
 }
 
-func (s *Sidecar) readStartupStdout(gen uint64, r io.Reader) {
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		s.handleStartupLine(gen, scanner.Text())
-	}
-}
-
-// handleStdoutLine processes a startup line for the current launch.
-func (s *Sidecar) handleStdoutLine(line string) {
-	s.mu.Lock()
-	gen := s.gen
-	s.mu.Unlock()
-	s.handleStartupLine(gen, line)
-}
-
-func (s *Sidecar) handleStartupLine(gen uint64, line string) {
+// handleEvent processes one control-channel event from the current launch.
+// ffmpeg_setup reports first-run provisioning progress or failure; ready
+// announces that the receiver's control surface is published and requests may
+// be sent. The callback runs on the client's reader goroutine and must not
+// block.
+func (s *Sidecar) handleEvent(gen uint64, event string, data json.RawMessage) {
 	s.mu.Lock()
 	if s.stopped || s.closed || s.gen != gen {
 		s.mu.Unlock()
@@ -686,13 +615,16 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 	}
 	s.mu.Unlock()
 
-	var ev startupEvent
-	if err := json.Unmarshal([]byte(line), &ev); err != nil {
-		return
-	}
-
-	switch ev.Event {
+	switch event {
 	case "ffmpeg_setup":
+		var ev struct {
+			Message string `json:"message"`
+			Done    bool   `json:"done"`
+			Failed  bool   `json:"failed"`
+		}
+		if err := json.Unmarshal(data, &ev); err != nil {
+			return
+		}
 		message := ev.Message
 		if message == "" {
 			if !ev.Failed {
@@ -708,9 +640,10 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 			s.mu.Unlock()
 			return
 		}
-		// The decoder opens in the background after the API has answered, so
+		// The decoder opens in the background after the receiver is ready, so
 		// a failure can still arrive then; it is reported as a runtime failure
-		// with its message. Progress lines after the API answered are ignored.
+		// with its message. Progress lines after the receiver answered are
+		// ignored.
 		ever := s.everReached
 		if ever && !ev.Failed {
 			s.mu.Unlock()
@@ -744,22 +677,13 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 		}
 		signalPoll(trigger)
 
-	case "api_ready":
+	case "ready":
 		s.mu.Lock()
-		if s.stopped || s.closed || s.gen != gen || s.everReached {
+		if s.stopped || s.closed || s.gen != gen || s.everReached || s.ready {
 			s.mu.Unlock()
 			return
 		}
-		// The port the child bound is the only address worth polling; there is
-		// no earlier, guessed endpoint that another process could occupy.
-		if ev.Port > 0 && ev.Port <= 65535 {
-			s.baseURL = fmt.Sprintf("http://127.0.0.1:%d", ev.Port)
-		}
-		// Keep an already stored token if a duplicate line omits it; only a
-		// well-formed value replaces it.
-		if token := validAPIToken(ev.Token); token != "" {
-			s.token = token
-		}
+		s.ready = true
 		trigger := s.pollTrigger
 		s.mu.Unlock()
 		signalPoll(trigger)
@@ -776,7 +700,7 @@ func signalPoll(ch chan<- struct{}) {
 	}
 }
 
-// Poll intervals for /api/state. The live interval keeps idle CPU low; while
+// Poll intervals for the state method. The live interval keeps idle CPU low; while
 // the receiver reports a connection in progress the poll runs faster so the
 // switch to the live screen is not delayed by a full interval.
 const (
@@ -901,47 +825,23 @@ func (s *Sidecar) tick(ctx context.Context) {
 func (s *Sidecar) tickFor(ctx context.Context, gen uint64) (time.Duration, bool) {
 	s.mu.Lock()
 	live := !s.stopped && !s.closed && s.gen == gen
-	baseURL := s.baseURL
-	token := s.token
+	client := s.rpc
+	ready := s.ready
 	s.mu.Unlock()
 	if !live {
 		return pollInterval, false
 	}
-	if baseURL == "" {
-		// The child has not announced its API yet. Keep the startup deadline
-		// running instead of polling a port we do not know.
+	if client == nil || !ready {
+		// The child has not announced its control surface yet. Keep the startup
+		// deadline running instead of sending requests before it exists.
 		s.handlePollError(gen)
 		return pollInterval, false
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/state", nil)
-	if err != nil {
-		return pollInterval, false
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := s.pollClient.Do(req)
-	if err != nil {
-		s.handlePollError(gen)
-		return pollInterval, false
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		s.handlePollError(gen)
-		return pollInterval, false
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		s.handlePollError(gen)
-		return pollInterval, false
-	}
-
 	state := defaultReceiverState()
-	if err := json.Unmarshal(body, &state); err != nil {
+	if err := client.Call(reqCtx, "state", nil, &state); err != nil {
 		s.handlePollError(gen)
 		return pollInterval, false
 	}
@@ -976,36 +876,31 @@ func (s *Sidecar) tickFor(ctx context.Context, gen uint64) (time.Duration, bool)
 // off the UI thread.
 func (s *Sidecar) FetchArtwork() ([]byte, error) {
 	s.mu.Lock()
-	base := s.baseURL
-	token := s.token
+	client := s.rpc
+	ready := s.ready
 	stopped := s.stopped || s.closed
 	s.mu.Unlock()
-	if base == "" || stopped {
+	if client == nil || !ready || stopped {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/artwork", nil)
-	if err != nil {
+	var resp struct {
+		Data string `json:"data"`
+		Mime string `json:"mime"`
+	}
+	if err := client.Call(ctx, "artwork", nil, &resp); err != nil {
 		return nil, err
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := s.pollClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
+	if resp.Data == "" {
 		return nil, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("artwork: status %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	data, err := base64.StdEncoding.DecodeString(resp.Data)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("artwork: %w", err)
+	}
+	if len(data) > 4<<20 {
+		return nil, errors.New("artwork: response too large")
 	}
 	return data, nil
 }
@@ -1047,7 +942,7 @@ func (s *Sidecar) handlePollError(gen uint64) {
 }
 
 // handleExit turns a child exit into the right UI state. A process that dies
-// before the API ever answered is a startup failure; one that dies after the
+// before the receiver ever answered is a startup failure; one that dies after the
 // first successful poll is an unexpected exit, and it must be surfaced rather
 // than leaving the UI on a stale "live" picture. An exit Stop asked for is
 // ignored.
@@ -1069,13 +964,17 @@ func (s *Sidecar) handleExit(gen uint64, waitErr error) {
 	// already moved on drops it instead of showing it over the new run.
 	s.gen++
 	deadGen := s.gen
-	s.baseURL = ""
-	s.token = ""
+	client := s.rpc
+	s.rpc = nil
+	s.ready = false
 	cancel := s.cancel
 	s.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if client != nil {
+		client.Close()
 	}
 	if !report {
 		return
@@ -1114,73 +1013,32 @@ func phaseFromStatus(status string) Phase {
 	}
 }
 
-func (s *Sidecar) postJSON(path string, payload any, out any) error {
-	return s.requestJSON(http.MethodPost, path, payload, out, 2*time.Second)
-}
-
-// ErrNotRunning is returned by Sidecar API calls while no receiver process is
+// ErrNotRunning is returned by Sidecar control calls while no receiver process is
 // serving requests: it is still starting, stopped or failed. Callers that
 // apply settings optimistically (the audio resync once the receiver answers)
 // ignore it instead of showing an error.
 var ErrNotRunning = errors.New("sidecar is not running")
 
-func (s *Sidecar) requestJSON(method, path string, payload any, out any, timeout time.Duration) error {
+// call sends one control method to the current launch and decodes its result
+// into out. It returns ErrNotRunning while no receiver is ready.
+func (s *Sidecar) call(method string, params any, out any, timeout time.Duration) error {
 	s.mu.Lock()
-	if s.stopped || s.closed || s.baseURL == "" {
+	if s.stopped || s.closed || !s.ready || s.rpc == nil {
 		s.mu.Unlock()
 		return ErrNotRunning
 	}
 	gen := s.gen
-	baseURL := s.baseURL
-	token := s.token
+	client := s.rpc
 	launchCtx := s.launchCtx
 	s.mu.Unlock()
-
-	var body io.Reader
-	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return err
-		}
-		body = bytes.NewReader(data)
-	}
 
 	if launchCtx == nil {
 		launchCtx = context.Background()
 	}
 	ctx, cancel := context.WithTimeout(launchCtx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, body)
-	if err != nil {
+	if err := client.Call(ctx, method, params, out); err != nil {
 		return err
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if payload != nil || method == http.MethodPost {
-		req.Header.Set("Content-Type", "application/json")
-	}
-
-	client := s.postClient
-	if timeout > 2*time.Second {
-		client = &http.Client{Timeout: timeout + 2*time.Second}
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return err
-	}
-	if resp.StatusCode != http.StatusOK {
-		msg := strings.TrimSpace(string(respBytes))
-		if msg == "" {
-			msg = resp.Status
-		}
-		return errors.New(msg)
 	}
 
 	// A restart between sending and reading means the answer may describe a
@@ -1191,18 +1049,17 @@ func (s *Sidecar) requestJSON(method, path string, payload any, out any, timeout
 	if !current {
 		return errors.New("接收器已重新啟動")
 	}
-
-	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
-		if err := json.Unmarshal(respBytes, out); err != nil {
-			return err
-		}
-	}
 	return nil
+}
+
+// postJSON sends one state-changing method with the short default timeout.
+func (s *Sidecar) postJSON(method string, payload any, out any) error {
+	return s.call(method, payload, out, 2*time.Second)
 }
 
 // Disconnect drops the active mirroring session and returns to waiting.
 func (s *Sidecar) Disconnect() error {
-	err := s.postJSON("/api/disconnect", nil, nil)
+	err := s.postJSON("disconnect", nil, nil)
 	s.triggerPoll()
 	return err
 }
@@ -1214,7 +1071,7 @@ func (s *Sidecar) AndroidDevices() ([]AndroidDevice, error) {
 		Devices []AndroidDevice `json:"devices"`
 		Error   string          `json:"error"`
 	}
-	if err := s.requestJSON(http.MethodGet, "/api/android/devices", nil, &resp, 12*time.Second); err != nil {
+	if err := s.call("android.devices", nil, &resp, 12*time.Second); err != nil {
 		return nil, err
 	}
 	if resp.Error != "" {
@@ -1228,7 +1085,7 @@ func (s *Sidecar) AndroidDevices() ([]AndroidDevice, error) {
 // awake for the session (the user's 連線期間保持手機清醒 setting);
 // clipboardSync turns on two-way clipboard sync for the session.
 func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int, keepActive, clipboardSync bool) error {
-	err := s.requestJSON(http.MethodPost, "/api/android/connect", map[string]any{
+	err := s.call("android.connect", map[string]any{
 		"serial": serial, "maxSize": maxSize, "maxFps": maxFPS, "bitRate": bitRate,
 		"keepActive": keepActive, "clipboardSync": clipboardSync,
 	}, nil, 6*time.Second)
@@ -1263,7 +1120,7 @@ type AndroidPushFailure struct {
 // can take a while for large files, so the timeout is generous.
 func (s *Sidecar) AndroidPushFiles(paths []string) (AndroidPushResult, error) {
 	var res AndroidPushResult
-	err := s.requestJSON(http.MethodPost, "/api/android/push", map[string]any{"paths": paths}, &res, 10*time.Minute)
+	err := s.call("android.push", map[string]any{"paths": paths}, &res, 10*time.Minute)
 	s.triggerPoll()
 	return res, err
 }
@@ -1276,7 +1133,7 @@ func (s *Sidecar) AndroidPair(address, code string) (string, error) {
 	var resp struct {
 		GUID string `json:"guid"`
 	}
-	err := s.requestJSON(http.MethodPost, "/api/android/pair", map[string]any{
+	err := s.call("android.pair", map[string]any{
 		"address": address, "code": code,
 	}, &resp, 25*time.Second)
 	s.triggerPoll()
@@ -1291,7 +1148,7 @@ func (s *Sidecar) AndroidMdns() ([]AndroidMdnsService, error) {
 		Services []AndroidMdnsService `json:"services"`
 		Error    string               `json:"error"`
 	}
-	err := s.requestJSON(http.MethodGet, "/api/android/mdns", nil, &resp, 12*time.Second)
+	err := s.call("android.mdns", nil, &resp, 12*time.Second)
 	s.triggerPoll()
 	if err != nil {
 		return nil, err
@@ -1304,7 +1161,7 @@ func (s *Sidecar) AndroidMdns() ([]AndroidMdnsService, error) {
 
 // AndroidWireless connects to a device already paired over TCP.
 func (s *Sidecar) AndroidWireless(address string) error {
-	err := s.requestJSON(http.MethodPost, "/api/android/wireless", map[string]any{
+	err := s.call("android.wireless", map[string]any{
 		"address": address,
 	}, nil, 20*time.Second)
 	s.triggerPoll()
@@ -1313,7 +1170,7 @@ func (s *Sidecar) AndroidWireless(address string) error {
 
 // AndroidInput forwards one pointer, key or navigation message.
 func (s *Sidecar) AndroidInput(in AndroidInput) error {
-	return s.requestJSON(http.MethodPost, "/api/android/input", in, nil, 4*time.Second)
+	return s.call("android.input", in, nil, 4*time.Second)
 }
 
 // AndroidInputBatch forwards an ordered batch of pointer, key or navigation
@@ -1321,21 +1178,21 @@ func (s *Sidecar) AndroidInput(in AndroidInput) error {
 // order and stops at the first event the device controller rejects, returning
 // that error; events applied before it stay applied.
 func (s *Sidecar) AndroidInputBatch(events []AndroidInput) error {
-	return s.requestJSON(http.MethodPost, "/api/android/input", map[string]any{"events": events}, nil, 4*time.Second)
+	return s.call("android.input", map[string]any{"events": events}, nil, 4*time.Second)
 }
 
 // AndroidDisplayPower blanks or restores the phone panel while the session
 // keeps mirroring and accepting input. The resulting state arrives through
 // the polled AndroidState.DisplayOff.
 func (s *Sidecar) AndroidDisplayPower(on bool) error {
-	err := s.requestJSON(http.MethodPost, "/api/android/display", map[string]any{"on": on}, nil, 5*time.Second)
+	err := s.call("android.display", map[string]any{"on": on}, nil, 5*time.Second)
 	s.triggerPoll()
 	return err
 }
 
 // AndroidDisconnect ends the Android session without touching AirPlay.
 func (s *Sidecar) AndroidDisconnect() error {
-	err := s.requestJSON(http.MethodPost, "/api/android/disconnect", nil, nil, 4*time.Second)
+	err := s.call("android.disconnect", nil, nil, 4*time.Second)
 	s.triggerPoll()
 	return err
 }
@@ -1352,7 +1209,7 @@ func (s *Sidecar) SetAudio(muted *bool, volume *float64) error {
 	if len(payload) == 0 {
 		return nil
 	}
-	err := s.postJSON("/api/audio", payload, nil)
+	err := s.postJSON("audio.set", payload, nil)
 	s.triggerPoll()
 	return err
 }
@@ -1369,7 +1226,7 @@ type AudioDeviceList struct {
 // AudioDevices lists the receiver's playback devices and selection.
 func (s *Sidecar) AudioDevices() (AudioDeviceList, error) {
 	var resp AudioDeviceList
-	if err := s.requestJSON(http.MethodGet, "/api/audio/devices", nil, &resp, 4*time.Second); err != nil {
+	if err := s.call("audio.devices", nil, &resp, 4*time.Second); err != nil {
 		return resp, err
 	}
 	return resp, nil
@@ -1380,14 +1237,14 @@ func (s *Sidecar) AudioDevices() (AudioDeviceList, error) {
 // saves it to config.json and returns its updated view.
 func (s *Sidecar) SetAudioDevice(name string) (AudioDeviceList, error) {
 	var resp AudioDeviceList
-	if err := s.postJSON("/api/audio/device", map[string]string{"name": name}, &resp); err != nil {
+	if err := s.postJSON("audio.device", map[string]string{"name": name}, &resp); err != nil {
 		return resp, err
 	}
 	s.triggerPoll()
 	return resp, nil
 }
 
-// SRTState is the receiver's SRT output state as POST /api/srt reports it.
+// SRTState is the receiver's SRT output state as the srt.set method reports it.
 type SRTState struct {
 	Enabled     bool   `json:"enabled"`
 	Port        int    `json:"port"`
@@ -1420,7 +1277,7 @@ func (s *Sidecar) SetSRTOptions(enabled bool, passphrase *string, maxClients *in
 		payload["bindAddress"] = *bindAddress
 	}
 	var resp SRTState
-	if err := s.requestJSON(http.MethodPost, "/api/srt", payload, &resp, 10*time.Second); err != nil {
+	if err := s.call("srt.set", payload, &resp, 10*time.Second); err != nil {
 		return resp, err
 	}
 	s.triggerPoll()
@@ -1432,7 +1289,7 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 	var resp struct {
 		Path string `json:"path"`
 	}
-	if err := s.postJSON("/api/snapshot", nil, &resp); err != nil {
+	if err := s.postJSON("snapshot", nil, &resp); err != nil {
 		return "", err
 	}
 	if resp.Path == "" {
@@ -1441,7 +1298,7 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 	return resp.Path, nil
 }
 
-// RecordStartOptions is the body of POST /api/record/start. AudioOnly records
+// RecordStartOptions are the params of the record.start method. AudioOnly records
 // only the soundtrack of a video session (an audio-only MP4 or MKV);
 // ForceEncode re-encodes the pictures at Quality even for a source that could
 // be copied through unchanged ("always use recording quality").
@@ -1467,7 +1324,7 @@ func (s *Sidecar) StartRecording(dir, format, quality, name string) (string, err
 }
 
 // StartRecordingWithOptions is StartRecording with the audio-only and
-// force-encode options of POST /api/record/start.
+// force-encode options of record.start.
 func (s *Sidecar) StartRecordingWithOptions(opt RecordStartOptions) (string, error) {
 	var resp struct {
 		Path string `json:"path"`
@@ -1495,7 +1352,7 @@ func (s *Sidecar) StartRecordingWithOptions(opt RecordStartOptions) (string, err
 	if len(payload) > 0 {
 		body = payload
 	}
-	err := s.requestJSON(http.MethodPost, "/api/record/start", body, &resp, 5*time.Second)
+	err := s.call("record.start", body, &resp, 5*time.Second)
 	s.triggerPoll()
 	if err != nil {
 		return "", err
@@ -1508,10 +1365,10 @@ func (s *Sidecar) StartRecordingWithOptions(opt RecordStartOptions) (string, err
 
 // SetRecordQuality tells the receiver the configured recording quality so its
 // warm H.264 encoder is pre-opened at that quality; a mid-stream AirPlay
-// recording then adopts it instead of opening a new encoder. /api/record/start
+// recording then adopts it instead of opening a new encoder. record.start
 // still carries the quality and remains authoritative for the recording.
 func (s *Sidecar) SetRecordQuality(quality string) error {
-	return s.postJSON("/api/record/quality", map[string]string{"quality": quality}, nil)
+	return s.postJSON("record.quality", map[string]string{"quality": quality}, nil)
 }
 
 // StopRecording ends the active recording. The receiver finalizes the file
@@ -1523,12 +1380,12 @@ func (s *Sidecar) StopRecording() error {
 // stopRecording is StopRecording with an explicit timeout, for callers that
 // cannot wait long (window teardown, receiver restart).
 func (s *Sidecar) stopRecording(timeout time.Duration) error {
-	err := s.requestJSON(http.MethodPost, "/api/record/stop", nil, nil, timeout)
+	err := s.call("record.stop", nil, nil, timeout)
 	s.triggerPoll()
 	return err
 }
 
-// ReplaySaveOptions is the body of POST /api/replay/save. Seconds is the
+// ReplaySaveOptions are the params of the replay.save method. Seconds is the
 // window to keep (1..60; 0 uses the receiver default of 30). Dir is the
 // destination folder (empty uses the receiver's recordings folder; when set it
 // must be an absolute path). Format is "mp4" (the default) or "mkv". Quality
@@ -1543,7 +1400,7 @@ type ReplaySaveOptions struct {
 	Name    string `json:"name,omitempty"`
 }
 
-// ReplaySaveResult is the answer of POST /api/replay/save. Path is the final
+// ReplaySaveResult is the answer of replay.save. Path is the final
 // playable file: the MP4 normally, or the complete Matroska file when an MP4
 // conversion failed (then Format is "mkv" and Note explains why). Format is
 // the container actually produced, DurationSeconds the saved clip length and
@@ -1556,7 +1413,7 @@ type ReplaySaveResult struct {
 	Note            string  `json:"note,omitempty"`
 }
 
-// replaySaveTimeout bounds POST /api/replay/save. A 60 s clip is written to
+// replaySaveTimeout bounds replay.save. A 60 s clip is written to
 // Matroska and, for MP4, remuxed with its PCM soundtrack encoded to AAC, which
 // takes a couple of seconds on a normal machine; the margin covers a slow disk.
 const replaySaveTimeout = 60 * time.Second
@@ -1567,7 +1424,7 @@ const replaySaveTimeout = 60 * time.Second
 // history for the requested window, or another save is already running.
 func (s *Sidecar) SaveReplay(opt ReplaySaveOptions) (ReplaySaveResult, error) {
 	var res ReplaySaveResult
-	err := s.requestJSON(http.MethodPost, "/api/replay/save", opt, &res, replaySaveTimeout)
+	err := s.call("replay.save", opt, &res, replaySaveTimeout)
 	s.triggerPoll()
 	if err != nil {
 		return ReplaySaveResult{}, err
@@ -1582,17 +1439,17 @@ func (s *Sidecar) SaveReplay(opt ReplaySaveOptions) (ReplaySaveResult, error) {
 // Disabling drops the buffer and stops the AirPlay re-encode path, so no
 // encoding cost is paid while replay is off.
 func (s *Sidecar) SetReplayEnabled(enabled bool) error {
-	err := s.postJSON("/api/replay/enable", map[string]bool{"enabled": enabled}, nil)
+	err := s.postJSON("replay.enable", map[string]bool{"enabled": enabled}, nil)
 	s.triggerPoll()
 	return err
 }
 
-// RecordingResult reads the receiver's recording state from /api/state. The
+// RecordingResult reads the receiver's recording state from the state method. The
 // caller uses it right after StopRecording, before the receiver is restarted
 // or killed, to learn which file was saved.
 func (s *Sidecar) RecordingResult() (*RecordingState, error) {
 	var st ReceiverState
-	if err := s.requestJSON(http.MethodGet, "/api/state", nil, &st, 2*time.Second); err != nil {
+	if err := s.call("state", nil, &st, 2*time.Second); err != nil {
 		return nil, err
 	}
 	return st.Recording, nil
@@ -1632,26 +1489,26 @@ func (s *Sidecar) waitRecordingSettled(timeout time.Duration, stop func() bool) 
 
 // ApproveSender approves a verified pending sender by fingerprint.
 func (s *Sidecar) ApproveSender(fingerprint string) error {
-	err := s.postJSON("/api/pairing/trust/approve", map[string]string{"fingerprint": fingerprint}, nil)
+	err := s.postJSON("trust.approve", map[string]string{"fingerprint": fingerprint}, nil)
 	s.triggerPoll()
 	return err
 }
 
 // RejectSender rejects a verified pending sender by fingerprint.
 func (s *Sidecar) RejectSender(fingerprint string) error {
-	err := s.postJSON("/api/pairing/trust/reject", map[string]string{"fingerprint": fingerprint}, nil)
+	err := s.postJSON("trust.reject", map[string]string{"fingerprint": fingerprint}, nil)
 	s.triggerPoll()
 	return err
 }
 
 // ResetTrustedSenders clears all remembered trusted senders.
 func (s *Sidecar) ResetTrustedSenders() error {
-	err := s.postJSON("/api/pairing/trust/reset", nil, nil)
+	err := s.postJSON("trust.reset", nil, nil)
 	s.triggerPoll()
 	return err
 }
 
-// TrustedSender is one enrolled device as GET /api/pairing/trust reports it.
+// TrustedSender is one enrolled device as the trust.list method reports it.
 // Label and Model come from the device and are display-only; Fingerprint is
 // the trust identity.
 type TrustedSender struct {
@@ -1669,7 +1526,7 @@ func (s *Sidecar) TrustedSenders() ([]TrustedSender, error) {
 	var resp struct {
 		Senders []TrustedSender `json:"senders"`
 	}
-	if err := s.requestJSON(http.MethodGet, "/api/pairing/trust", nil, &resp, 4*time.Second); err != nil {
+	if err := s.call("trust.list", nil, &resp, 4*time.Second); err != nil {
 		return nil, err
 	}
 	if resp.Senders == nil {
@@ -1681,7 +1538,7 @@ func (s *Sidecar) TrustedSenders() ([]TrustedSender, error) {
 // RevokeTrustedSender forgets one trusted device. If that device is currently
 // mirroring, the receiver ends its session as well.
 func (s *Sidecar) RevokeTrustedSender(fingerprint string) error {
-	err := s.postJSON("/api/pairing/trust/revoke", map[string]string{"fingerprint": fingerprint}, nil)
+	err := s.postJSON("trust.revoke", map[string]string{"fingerprint": fingerprint}, nil)
 	s.triggerPoll()
 	return err
 }
@@ -1799,8 +1656,8 @@ func (s *Sidecar) stopLocked() {
 	s.mu.Lock()
 	s.stopped = true
 	s.gen++
-	baseURL := s.baseURL
-	token := s.token
+	client := s.rpc
+	ready := s.ready
 	cancel := s.cancel
 	cmd := s.cmd
 	waitDone := s.waitDone
@@ -1812,25 +1669,26 @@ func (s *Sidecar) stopLocked() {
 	s.waitDone = nil
 	s.pollDone = nil
 	s.stdoutDone = nil
-	s.baseURL = ""
-	s.token = ""
+	s.rpc = nil
+	s.ready = false
 	s.pollTrigger = nil
 	s.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
-	s.pollClient.CloseIdleConnections()
-	s.postClient.CloseIdleConnections()
 
 	if cmd != nil && cmd.Process != nil {
 		// Ask the receiver to quit gracefully first: it sends its mDNS
 		// goodbye (so iPhones drop the old entry) and finalizes a recording
 		// before exiting. A receiver that does not answer in time is killed.
-		if baseURL != "" && requestQuit(baseURL, token) {
+		if client != nil && ready && requestQuit(client) {
 			waitClosed(waitDone, time.Now().Add(time.Second))
 		}
 		_ = cmd.Process.Kill()
+	}
+	if client != nil {
+		client.Close()
 	}
 
 	// Join the launch's goroutines so their callbacks cannot outlive the stop.
@@ -1842,28 +1700,17 @@ func (s *Sidecar) stopLocked() {
 	waitClosed(stdoutDone, deadline)
 }
 
-// requestQuit asks the receiver to shut down gracefully through its
-// loopback-only quit endpoint (mDNS goodbye, final recording flush). It
-// presents the launch's bearer token and reports whether the receiver
-// accepted the request; the caller then waits a moment for the process to exit
-// before falling back to killing it.
-func requestQuit(baseURL, token string) bool {
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/quit", nil)
-	if err != nil {
+// requestQuit asks the receiver to shut down gracefully over the control
+// channel (mDNS goodbye, final recording flush). It reports whether the
+// receiver accepted the request; the caller then waits a moment for the
+// process to exit before falling back to killing it.
+func requestQuit(client *airplayrpc.Client) bool {
+	if client == nil {
 		return false
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	return client.Call(ctx, "quit", nil, nil) == nil
 }
 
 func waitClosed(ch chan struct{}, deadline time.Time) {

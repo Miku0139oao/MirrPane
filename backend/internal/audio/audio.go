@@ -67,7 +67,7 @@ type audioDecoder interface {
 }
 
 // diagCounters are the socket-level audio counters. They are read without the
-// receiver lock (atomics), so /api/state never waits behind decoding.
+// receiver lock (atomics), so state never waits behind decoding.
 type diagCounters struct {
 	dataRx          atomic.Uint64
 	controlRx       atomic.Uint64
@@ -165,7 +165,7 @@ type Receiver struct {
 	debug bool
 	// diag counts every datagram each socket carried and why the data path
 	// rejected it, so "nothing arrived" can be told apart from "arrived and
-	// was dropped" from /api/state alone.
+	// was dropped" from state alone.
 	diag diagCounters
 
 	// decMu serializes packet processing and all decoder calls/replacement.

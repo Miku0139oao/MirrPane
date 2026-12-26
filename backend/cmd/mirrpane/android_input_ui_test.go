@@ -1,16 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"image"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -103,21 +103,21 @@ func TestAndroidRightReleaseKeepsThePress(t *testing.T) {
 func TestAndroidScrollReachesReceiver(t *testing.T) {
 	var mu sync.Mutex
 	var got []AndroidInput
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		events, err := decodeTestAndroidInputs(r.Body)
+	handler := func(method string, params json.RawMessage) (any, error) {
+		if method != "android.input" {
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+		}
+		events, err := decodeTestAndroidInputs(bytes.NewReader(params))
 		if err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
+			return nil, airplayrpc.BadRequest("bad request")
 		}
 		mu.Lock()
 		got = append(got, events...)
 		mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
+		return map[string]bool{"ok": true}, nil
+	}
 
-	a := androidRecordingApp(t, srv, false, false)
+	a := androidRecordingApp(t, handler, false, false)
 	view := ui.NewTester(a.view, 900, 540)
 	view.Frame()
 	view.Scroll(450, 300, 0, -120)
@@ -408,10 +408,10 @@ func TestAndroidMidStreamFailureSurfacesError(t *testing.T) {
 }
 
 // androidToggleTestApp returns a non-demo app showing a live Android session
-// whose sidecar talks to srv. There is no receiver here; skip the audio-sync
-// preference hand-off so the background pref writer never talks to the stub
-// server.
-func androidToggleTestApp(t *testing.T, srv *httptest.Server) *mirrpaneApp {
+// whose sidecar talks to the fake receiver on handler. There is no receiver
+// process here; skip the audio-sync preference hand-off so the background
+// pref writer never talks to the fake receiver.
+func androidToggleTestApp(t *testing.T, handler func(method string, params json.RawMessage) (any, error)) *mirrpaneApp {
 	t.Helper()
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
@@ -424,40 +424,37 @@ func androidToggleTestApp(t *testing.T, srv *httptest.Server) *mirrpaneApp {
 	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
 		Width: 1080, Height: 2400, Audio: true}
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
+	useFakeReceiver(a.sidecar, newFakeReceiver(t, handler))
 	return a
 }
 
-// displayPowerServer decodes each /api/android/display request's on flag into
-// requests and lets respond decide the answer, so tests can stall or fail
-// individual requests.
-func displayPowerServer(t *testing.T, requests chan<- bool, respond func(n int, w http.ResponseWriter)) *httptest.Server {
+// displayPowerReceiver answers the android.display method, decodes each
+// request's on flag into requests and lets respond decide the answer (a nil
+// error answers {"ok":true}), so tests can stall or fail individual requests.
+func displayPowerReceiver(t *testing.T, requests chan<- bool, respond func(n int) error) func(method string, params json.RawMessage) (any, error) {
 	t.Helper()
 	var mu sync.Mutex
 	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/android/display" {
-			http.NotFound(w, r)
-			return
+	return func(method string, params json.RawMessage) (any, error) {
+		if method != "android.display" {
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
 		}
 		var body struct {
 			On *bool `json:"on"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.On == nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
+		if err := json.Unmarshal(params, &body); err != nil || body.On == nil {
+			return nil, airplayrpc.BadRequest("bad request")
 		}
 		requests <- *body.On
 		mu.Lock()
 		calls++
 		n := calls
 		mu.Unlock()
-		respond(n, w)
-	}))
-	t.Cleanup(srv.Close)
-	return srv
+		if err := respond(n); err != nil {
+			return nil, err
+		}
+		return map[string]bool{"ok": true}, nil
+	}
 }
 
 // Two rapid 熄屏 presses must alternate instead of both targeting the stale
@@ -466,14 +463,14 @@ func TestAndroidDisplayToggleRapidPressesAlternate(t *testing.T) {
 	requests := make(chan bool, 4)
 	firstArrived := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	srv := displayPowerServer(t, requests, func(n int, w http.ResponseWriter) {
+	handler := displayPowerReceiver(t, requests, func(n int) error {
 		if n == 1 {
 			close(firstArrived)
 			<-releaseFirst
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		return nil
 	})
-	a := androidToggleTestApp(t, srv)
+	a := androidToggleTestApp(t, handler)
 
 	// Panel on (displayOff false): the first press asks to blank it.
 	a.toggleAndroidDisplay()
@@ -514,16 +511,15 @@ func TestAndroidDisplayToggleFailureContinuesQueuedPress(t *testing.T) {
 	requests := make(chan bool, 4)
 	firstArrived := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	srv := displayPowerServer(t, requests, func(n int, w http.ResponseWriter) {
+	handler := displayPowerReceiver(t, requests, func(n int) error {
 		if n == 1 {
 			close(firstArrived)
 			<-releaseFirst
-			http.Error(w, "control write failed", http.StatusInternalServerError)
-			return
+			return airplayrpc.Internal("control write failed")
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		return nil
 	})
-	a := androidToggleTestApp(t, srv)
+	a := androidToggleTestApp(t, handler)
 
 	// Panel on: press 1 asks to blank it (on=false).
 	a.toggleAndroidDisplay()
@@ -571,16 +567,15 @@ func TestAndroidDisplayToggleFailureAppliesLatestPress(t *testing.T) {
 	requests := make(chan bool, 4)
 	firstArrived := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	srv := displayPowerServer(t, requests, func(n int, w http.ResponseWriter) {
+	handler := displayPowerReceiver(t, requests, func(n int) error {
 		if n == 1 {
 			close(firstArrived)
 			<-releaseFirst
-			http.Error(w, "control write failed", http.StatusInternalServerError)
-			return
+			return airplayrpc.Internal("control write failed")
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		return nil
 	})
-	a := androidToggleTestApp(t, srv)
+	a := androidToggleTestApp(t, handler)
 
 	a.toggleAndroidDisplay()
 	<-firstArrived

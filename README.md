@@ -132,12 +132,12 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/mirrpane-architecture-dark.svg">
-  <img src="assets/mirrpane-architecture-light.svg" alt="鏡屏 MirrPane 系統架構圖：iPhone 經 RTSP 控制與 TCP 鏡像串流進入 MirrPane.exe 的接收器行程（--airplayd），解碼後經共享記憶體交給同一個執行檔的 MyGo UI 行程，音訊則由 UDP RTP 接收後以 waveOut 播放；UI 與接收器另以本機 HTTP API 溝通" width="100%">
+  <img src="assets/mirrpane-architecture-light.svg" alt="鏡屏 MirrPane 系統架構圖：iPhone 經 RTSP 控制與 TCP 鏡像串流進入 MirrPane.exe 的接收器行程（--airplayd），解碼後經共享記憶體交給同一個執行檔的 MyGo UI 行程，音訊則由 UDP RTP 接收後以 waveOut 播放；UI 與接收器另以 stdio JSON-RPC（子行程的標準輸入／輸出管線）溝通" width="100%">
 </picture>
 
 - **單一執行檔、兩個行程**：桌面介面（MyGo）與 AirPlay 接收器皆在同一個 `MirrPane.exe`（`CGO_ENABLED=0`）。UI 啟動時以 `--airplayd` 自我重新執行（self re-exec）啟動接收器子行程，接收器會隨 UI 結束而退出。
 - **共享記憶體影格管線**：後端透過 `purego` 動態綁定 FFmpeg DLL，解碼後的 RGBA 影格直接寫入 `Local\MirrPaneFrames-<pid>`（3-slot mailbox + 事件喚醒，手動執行 `--airplayd` 時預設 `Local\MirrPaneFrames`）。最小化或閒置超過一秒時暫停下載、轉換與發佈（保留參考幀解碼與 1 Hz 探測幀）。
-- **低延遲音訊與量測**：AAC-ELD 音訊經 Windows `winmm waveOut` 播放，環形緩衝會在高水位時平滑追上目標延遲；`/api/state` 提供 fps、解碼／GPU 下載／色彩轉換／發佈的均值與 p95、採用進度與音訊緩衝指標。
+- **低延遲音訊與量測**：AAC-ELD 音訊經 Windows `winmm waveOut` 播放，環形緩衝會在高水位時平滑追上目標延遲；接收器的 `state` 狀態（經 stdio JSON-RPC 取得）提供 fps、解碼／GPU 下載／色彩轉換／發佈的均值與 p95、採用進度與音訊緩衝指標。
 - **錄影與 OBS 串流**：純 Go Matroska（MKV）／MP4 封裝器，標頭立即寫出、叢集即時落盤；OBS 輸出以本機 HTTP-FLV 提供，可支援多個用戶端，慢用戶端會自動斷開重連關鍵影格，與螢幕錄影互不干擾。
 - **Android 支援**：內嵌固定版 [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1（Apache-2.0），透過系統 `adb` 通訊。
 
@@ -276,7 +276,6 @@ MirrPane/
 | `-name` | `"鏡屏"` | 設定檔首次建立時使用的 AirPlay 接收器名稱；之後以儲存的名稱為準 |
 | `-data` | 執行檔旁的 `config` | 設定檔（`config.json`）與配對金鑰資料夾 |
 | `-port` | `0`（優先 `7000`） | AirPlay 控制埠；`0` 時優先使用 `7000`，否則自動挑選 |
-| `-api-port` | `0`（自動挑選） | 提供給 UI 溝通的本機 HTTP API 埠 |
 | `-live-port` | `47821` | OBS 本機 HTTP-FLV 輸出埠（`0` 時自動挑選；預設埠被占用時亦會自動改用空閒埠） |
 | `-width` | `0` | 虛擬顯示器寬度（`0` 時讀取 `config.json`） |
 | `-height` | `0` | 虛擬顯示器高度（`0` 時讀取 `config.json`） |
@@ -335,7 +334,7 @@ MirrPane/
 
 - **配對與信任名單**：接收器核對傳送端配對公鑰，新裝置預設首次使用即信任並存於 `config\trusted_senders.json`（[實作](backend/internal/trust/store.go)）。可在設定開啟「首次連線需人工核准」（或 `config.json` 設 `"requireApproval": true`），亦可隨時清除信任裝置。
 - **金鑰保護**：Windows 以 DPAPI 保護接收器配對金鑰種子，並以檔案權限限制設定與信任名單存取。
-- **本機服務防護**：管理 API 僅監聽 loopback 並檢查 `Host` 與 `Origin`；OBS 的 HTTP-FLV 串流僅監聽 `127.0.0.1` 並拒絕非本機請求。
+- **本機服務防護**：UI 與接收器的控制通道走父子行程間的 stdin/stdout 管線（換行分隔 JSON-RPC），不開任何網路埠，只有持有管線的 UI 能控制接收器；OBS 的 HTTP-FLV 串流僅監聽 `127.0.0.1` 並拒絕非本機請求。
 - **Android 與更新**：Android 只透過本機 `adb` 與所選裝置通訊，並驗證序號與無線位址格式；自動檢查更新只讀取 GitHub 公開版本資訊，不上傳任何本機資料，可隨時關閉。
 - **便攜與快取**：便攜版設定、偏好與金鑰皆留在程式資料夾；例外是 MyGo 於首次啟動建立在 `%LOCALAPPDATA%\MyGo\ShaderCache` 的著色器快取、按「安裝 OBS 外掛」時寫入 `%ProgramData%\obs-studio\plugins\MirrPaneOBS\` 的外掛 DLL、按「安裝虛擬攝影機」時寫入的 DirectShow 登錄（全系統 `HKLM\Software\Classes`，需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）；若開啟「開機時自動啟動」，會寫入目前使用者（HKCU）的 Run 項目。
 

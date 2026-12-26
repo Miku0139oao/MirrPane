@@ -1,11 +1,12 @@
 package main
 
 import (
-	"net/http"
-	"net/http/httptest"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 )
 
 // refreshAndroidDevices asks the receiver for adb devices and mDNS discovery
@@ -13,7 +14,7 @@ import (
 // adding up.
 func TestRefreshAndroidDevicesRunsBothQueriesConcurrently(t *testing.T) {
 	var inFlight, peak atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := func(method string, params json.RawMessage) (any, error) {
 		n := inFlight.Add(1)
 		for {
 			p := peak.Load()
@@ -23,23 +24,19 @@ func TestRefreshAndroidDevicesRunsBothQueriesConcurrently(t *testing.T) {
 		}
 		time.Sleep(150 * time.Millisecond)
 		inFlight.Add(-1)
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/android/devices":
-			_, _ = w.Write([]byte(`{"devices":[{"serial":"SER1","state":"device","model":"Pixel"}]}`))
-		case "/api/android/mdns":
-			_, _ = w.Write([]byte(`{"services":[{"name":"adb-1","type":"_adb-tls-pairing._tcp","address":"192.168.1.50:40001"}]}`))
+		switch method {
+		case "android.devices":
+			return rawResult(`{"devices":[{"serial":"SER1","state":"device","model":"Pixel"}]}`), nil
+		case "android.mdns":
+			return rawResult(`{"services":[{"name":"adb-1","type":"_adb-tls-pairing._tcp","address":"192.168.1.50:40001"}]}`), nil
 		default:
-			http.NotFound(w, r)
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
 		}
-	}))
-	defer srv.Close()
+	}
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
+	useFakeReceiver(a.sidecar, newFakeReceiver(t, handler))
 
 	start := time.Now()
 	a.refreshAndroidDevices()

@@ -46,7 +46,7 @@ import (
 //     megabytes) and the tap falls back to the passthrough ring, whose opening
 //     keyframe still serves windows that start at the session's beginning.
 //     When no hardware encoder is available, or replay is disabled (for
-//     example through POST /api/replay/enable), no encoding runs at all.
+//     example through replay.enable), no encoding runs at all.
 //
 // Memory is bounded twice: by the retention window (the configured maximum
 // span plus one keyframe of slack) and by a payload byte cap. Samples are
@@ -93,7 +93,7 @@ const (
 	replayAudioBytesPerMs = 48000 / 1000 * 2 * 2
 )
 
-// Errors returned by the replay API. They wrap sentinels so the HTTP layer can
+// Errors returned by the replay API. They wrap sentinels so the control layer can
 // pick a status code without string matching.
 var (
 	errReplayInvalidInput = errors.New("即時重播選項無效")
@@ -104,7 +104,7 @@ var (
 	errReplayUnavailable  = errors.New("即時重播不可用")
 )
 
-// replaySaveOptions are the POST /api/replay/save options, already decoded.
+// replaySaveOptions are the replay.save options, already decoded.
 type replaySaveOptions struct {
 	Seconds int
 	Dir     string
@@ -113,7 +113,7 @@ type replaySaveOptions struct {
 	Name    string
 }
 
-// replaySaveResult is the POST /api/replay/save response. Path is always the
+// replaySaveResult is the replay.save response. Path is always the
 // final playable file; Format is what was actually produced (an MP4 whose
 // conversion failed falls back to the Matroska file with a Note).
 type replaySaveResult struct {
@@ -124,7 +124,7 @@ type replaySaveResult struct {
 	Note            string  `json:"note,omitempty"`
 }
 
-// replayStatus is the replay half of /api/state.
+// replayStatus is the replay half of state.
 type replayStatus struct {
 	Enabled         bool
 	Available       bool
@@ -1118,7 +1118,7 @@ func (t *replayTap) setQualityPref(name string) {
 	}
 }
 
-// Status reports the replay readiness for /api/state.
+// Status reports the replay readiness for state.
 func (t *replayTap) Status() replayStatus {
 	if t == nil {
 		return replayStatus{}
@@ -1191,7 +1191,7 @@ func (r *screenRecorder) SetReplayKeyframeRequester(fn func()) {
 	r.replay.mu.Unlock()
 }
 
-// ReplayStatus reports replay readiness for /api/state.
+// ReplayStatus reports replay readiness for state.
 func (r *screenRecorder) ReplayStatus() replayStatus {
 	if r == nil || r.replay == nil {
 		return replayStatus{}

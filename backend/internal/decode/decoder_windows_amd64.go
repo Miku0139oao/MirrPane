@@ -333,7 +333,7 @@ func (d *Decoder) RenderFrameGPU(slotIndex int) (GPUSurface, error) {
 
 // ReadbackSlotGPU reads back the specified GPU shared slot texture (or the most
 // recently rendered GPU slot when slotIndex < 0) into a CPU RGBA Image for
-// on-demand screenshots (/api/snapshot).
+// on-demand screenshots (the snapshot method).
 func (d *Decoder) ReadbackSlotGPU(slotIndex int) (Image, error) {
 	if d.gpu == nil {
 		return Image{}, errors.New("decode: no active GPU surface pool")

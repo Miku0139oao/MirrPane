@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/audioout"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
@@ -163,7 +164,6 @@ func Main() {
 		name     = flag.String("name", "鏡屏", "receiver name shown on iPhone/iPad")
 		dataDir  = flag.String("data", "", "folder for settings and keys (default: config beside the executable)")
 		port     = flag.Int("port", 0, "control port (0 prefers 7000, else any free)")
-		apiPort  = flag.Int("api-port", 0, "localhost API port for the UI (0 picks a free one)")
 		livePort = flag.Int("live-port", defaultLivePort, "localhost port for the OBS live stream (0 picks a free one)")
 		width    = flag.Int("width", 0, "virtual display width (0 uses config.json)")
 		height   = flag.Int("height", 0, "virtual display height (0 uses config.json)")
@@ -185,9 +185,31 @@ func Main() {
 		os.Exit(runSelfCheckCLI(os.Stdout, os.Stderr, SelfCheckOptions{}, *selfCheckJSON, *selfCheckLog))
 	}
 
+	// The UI controls the receiver over the child's stdin/stdout pipes with
+	// newline-delimited JSON RPC (internal/airplayrpc). The server starts
+	// before any startup message so every stdout line — ffmpeg_setup progress,
+	// the ready event and method responses — shares one writer. The control
+	// surface is published once the receiver components exist; requests that
+	// arrive earlier are answered as unavailable, and the UI waits for ready.
+	var control atomic.Pointer[controlAPI]
+	rpc := airplayrpc.NewServer(os.Stdin, os.Stdout, func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		api := control.Load()
+		if api == nil {
+			return nil, airplayrpc.Unavailable("接收器仍在啟動")
+		}
+		return api.Handle(ctx, method, params)
+	})
+	rpcCtx, cancelRPC := context.WithCancel(context.Background())
+	defer cancelRPC()
+	rpcDone := make(chan struct{})
+	go func() {
+		defer close(rpcDone)
+		_ = rpc.Serve(rpcCtx)
+	}()
+
 	parentGone, err := watchParent(*parent)
 	if err != nil {
-		startup(err.Error(), true, true)
+		startup(rpc, err.Error(), true, true)
 		os.Exit(1)
 	}
 	dataFolder := *dataDir
@@ -196,7 +218,7 @@ func Main() {
 	}
 	owner, err := config.LockReceiver(dataFolder)
 	if err != nil {
-		startup(err.Error(), true, true)
+		startup(rpc, err.Error(), true, true)
 		os.Exit(1)
 	}
 	defer owner.Close()
@@ -231,14 +253,15 @@ func Main() {
 
 	ip := protocol.LocalIPv4()
 	if ip == "" && !chatty {
-		// Logging is off, but an unusable network is worth saying out loud.
-		fmt.Println("error: no usable LAN interface")
+		// Logging is off, but an unusable network is worth saying out loud:
+		// report it as a failed startup event so the UI shows the cause.
+		startup(rpc, "no usable LAN interface", true, true)
 		os.Exit(2)
 	}
 
 	cfg, err := config.Load(dataFolder, *name)
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 	// A pinned broadcast interface replaces the automatically selected LAN
 	// address in the startup facts and the SRT URL. mDNS resolves the same
@@ -252,15 +275,15 @@ func Main() {
 	}
 	seed, err := cfg.Seed()
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 	keys, err := pairing.KeysFromSeed(seed)
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 	trusted, err := trust.Open(dataFolder, keys.PublicKey())
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 
 	info := protocol.NewDeviceInfo(cfg.Name, cfg.DeviceID)
@@ -273,7 +296,7 @@ func Main() {
 	if *record != "" {
 		rec, err = newStreamRecorder(*record)
 		if err != nil {
-			fatalStartup(err.Error())
+			fatalStartup(rpc, err.Error())
 		}
 	}
 
@@ -285,7 +308,7 @@ func Main() {
 	// a name that already exists.
 	pub, err := frames.NewPublisher(*shmName, display.Width, display.Height)
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 
 	// The MirrPane OBS plugin reads pictures and audio from a fixed-name
@@ -322,18 +345,18 @@ func Main() {
 	// 7000 is the AirPlay convention; any free port works when it is taken.
 	controlPort, err := listenControl(*port)
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 	defer controlPort.Close()
 	port = &controlPort.port
 
 	srv := rtsp.New(info, display)
 
-	// The UI reads setup progress from stdout before the local API is ready.
-	startup("正在偵測 FFmpeg…", false, false)
+	// The UI reads setup progress from stdout before the control surface is ready.
+	startup(rpc, "正在偵測 FFmpeg…", false, false)
 	executable, err := os.Executable()
 	if err != nil {
-		startup(err.Error(), true, true)
+		startup(rpc, err.Error(), true, true)
 		os.Exit(1)
 	}
 	// The downloader enforces a 30s idle timeout per read and retries resumable
@@ -351,7 +374,7 @@ func Main() {
 		}()
 	}
 	runtimeDir, setupErr := decode.PrepareRuntime(setupContext, filepath.Join(filepath.Dir(executable), "ffmpeg"), func(message string) {
-		startup(message, false, false)
+		startup(rpc, message, false, false)
 	})
 	cancelSetup()
 	if setupErr != nil {
@@ -360,16 +383,16 @@ func Main() {
 			return
 		default:
 		}
-		startup("FFmpeg 初始化失敗："+setupErr.Error(), true, true)
+		startup(rpc, "FFmpeg 初始化失敗："+setupErr.Error(), true, true)
 		os.Exit(1)
 	}
 	note("ffmpeg: runtime %s", runtimeDir)
-	startup("正在初始化解碼引擎與 AirPlay 廣播…", true, false)
+	startup(rpc, "正在初始化解碼引擎與 AirPlay 廣播…", true, false)
 
 	// The decoder opens in the background: creating the D3D11 device takes
-	// about a third of a second in a fresh process, and the API listener and
+	// about a third of a second in a fresh process, and the control surface and
 	// mDNS advertising do not need it. The first access unit waits for it in
-	// frameSink.Handle; a failed open is reported once the API is up.
+	// frameSink.Handle; a failed open is reported once the receiver is ready.
 	recorder := newScreenRecorder(log.Default(), filepath.Join(filepath.Dir(dataFolder), "recordings"))
 	// Instant replay is on by default in the shipped receiver; the ring only
 	// buffers while a live session exists, and the AirPlay re-encode path uses
@@ -387,7 +410,7 @@ func Main() {
 	}, pub, rec, recorder, live, obsPub, vcamPub)
 	go func() {
 		if err := sink.WaitDecoder(); err != nil {
-			startup("FFmpeg 載入失敗："+err.Error(), true, true)
+			startup(rpc, "FFmpeg 載入失敗："+err.Error(), true, true)
 			note("error: %v", err)
 			os.Exit(1)
 		}
@@ -422,7 +445,7 @@ func Main() {
 	}
 	recv, err := receiver.New(info, keys, trusted, log.Default(), wiring.events(), cfg.RequireApproval)
 	if err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 	// Deferred last-first: the receiver stops the producers, then the sink waits
 	// for any frame still in flight before freeing what it touches.
@@ -442,43 +465,30 @@ func Main() {
 	adv := mdns.NewWithInterface(cfg.Name, *port, info, cfg.BroadcastInterface)
 	srv.TXTRecord = adv.TXTRecord
 	if err := srv.Serve(controlPort.ln); err != nil {
-		fatalStartup(err.Error())
+		fatalStartup(rpc, err.Error())
 	}
 	defer srv.Close()
 	note("control: %s", srv.Addr())
 
-	// The native UI connects over loopback. The API comes up before mDNS
+	// The control surface lives on stdin/stdout, so it is ready before mDNS
 	// advertising: registering the DNS-SD services takes a few hundred
 	// milliseconds and the UI must not wait for it to show the waiting screen.
-	apiLn, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", *apiPort))
-	if err != nil {
-		fatalStartup(err.Error())
-	}
 	shotsDir := filepath.Join(filepath.Dir(dataFolder), "screenshots")
 	// The SRT output pulls the live stream from the loopback FLV listener, so
 	// it reads live.URL() lazily: the URL is set once that listener is up.
 	srtOut := newSRTOutput(log.Default(), live.URL)
 	defer srtOut.Close()
-	// POST /api/quit signals this channel; Main then runs the same shutdown
-	// path as a stop signal (mDNS goodbye, recording finalized, receiver and
-	// sink closed) and exits 0.
+	// The quit control method signals this channel; Main then runs the same
+	// shutdown path as a stop signal (mDNS goodbye, recording finalized,
+	// receiver and sink closed) and exits 0.
 	quit := make(chan struct{}, 1)
-	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, quit, dataFolder, withMDNSStatus(adv.Status)),
-		ReadHeaderTimeout: 10 * time.Second,
+	control.Store(newControlAPI(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, quit, withConfigDir(dataFolder), withMDNSStatus(adv.Status)))
+	// Machine-readable handshake for the UI: the control methods are published
+	// and the UI may start sending requests.
+	if err := rpc.Emit("ready", nil); err != nil {
+		log.Printf("control: ready: %v", err)
 	}
-	go func() {
-		if err := api.Serve(apiLn); err != nil && err != http.ErrServerClosed {
-			log.Printf("api: %v", err)
-		}
-	}()
-	defer api.Close()
-	note("api: %s", apiLn.Addr().String())
-	// Machine-readable handshake for the UI: the port the API actually bound
-	// and the per-launch bearer token. The UI polls it and no longer has to
-	// trust the port it probed before the child started. Older UIs ignore
-	// unknown events/fields, so this stays additive.
-	_ = json.NewEncoder(os.Stdout).Encode(APIReadyEvent(apiLn.Addr().(*net.TCPAddr).Port))
+	note("control: stdio")
 
 	// The advertised name is the stored one, not the flag default: -name only
 	// seeds config.json on first run. Advertising the flag meant a renamed
@@ -505,7 +515,7 @@ func Main() {
 	}
 
 	// The native-quality live stream for OBS: a dedicated loopback listener
-	// with a stable preferred port, announced in /api/state so the UI can
+	// with a stable preferred port, announced in state so the UI can
 	// show the URL. A taken preferred port falls back to any free one.
 	if liveLn, liveErr := listenLive(*livePort); liveErr != nil {
 		log.Printf("live: %v", liveErr)
@@ -534,10 +544,18 @@ func Main() {
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	// A supervised receiver also stops when the UI closes its end of the
+	// stdin pipe (the control channel): the parent died or closed it, so the
+	// same graceful shutdown runs (mDNS goodbye, recording finalized).
+	var controlGone <-chan struct{}
+	if *parent > 0 {
+		controlGone = rpcDone
+	}
 	select {
 	case <-stop:
 	case <-quit:
 	case <-parentGone:
+	case <-controlGone:
 	}
 	note("stopped")
 }
@@ -545,23 +563,27 @@ func Main() {
 // fatalStartup reports a fatal startup error to the log and to the UI, then
 // exits. Going through startup() lets the UI show the cause instead of a bare
 // exit code (the cause used to sit only in the log file).
-func fatalStartup(message string) {
+func fatalStartup(rpc *airplayrpc.Server, message string) {
 	note("error: %s", message)
-	startup(message, true, true)
+	startup(rpc, message, true, true)
 	os.Exit(1)
 }
 
-func startup(message string, done, failed bool) {
+// startup reports one provisioning progress or failure step to the UI as an
+// ffmpeg_setup event on the stdio control channel.
+func startup(rpc *airplayrpc.Server, message string, done, failed bool) {
 	note("startup: %s", message)
-	_ = json.NewEncoder(os.Stdout).Encode(struct {
-		Event   string `json:"event"`
+	if rpc == nil {
+		return
+	}
+	_ = rpc.Emit("ffmpeg_setup", struct {
 		Message string `json:"message"`
 		Done    bool   `json:"done"`
 		Failed  bool   `json:"failed"`
-	}{"ffmpeg_setup", message, done, failed})
+	}{message, done, failed})
 }
 
-// Overrides apply to this process only. The API and advertisement share the
+// Overrides apply to this process only. The control state and advertisement share the
 // same effective values while config.json keeps the user's saved settings.
 func effectiveDisplay(cfg *config.Config, width, height, fps int) rtsp.Display {
 	if width > 0 {

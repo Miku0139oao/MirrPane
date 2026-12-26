@@ -1,11 +1,8 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
-	"io"
-	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 )
 
 // snapshots collects what the app would have shown.
@@ -98,8 +97,11 @@ func TestSidecarArgsPassMappingAndLogPath(t *testing.T) {
 	if strings.Contains(joined, "-shm") {
 		t.Fatalf("empty mapping must not add -shm: %v", plain)
 	}
-	if !strings.Contains(joined, "-api-port\x000") {
-		t.Fatalf("the child must pick its own API port: %v", plain)
+	if strings.Contains(joined, "-api-port") {
+		t.Fatalf("the removed HTTP control port flag must not be passed: %v", plain)
+	}
+	if !strings.Contains(joined, "-parent-pid") {
+		t.Fatalf("the child must learn its parent pid: %v", plain)
 	}
 	if !strings.Contains(joined, filepath.Join(dir, "logs", "airplayd.log")) {
 		t.Fatalf("log path missing: %v", plain)
@@ -139,31 +141,31 @@ func TestEmitDropsStaleGenerations(t *testing.T) {
 	}
 }
 
-func TestStartupLineGenerationAndAPIRecord(t *testing.T) {
+func TestReadyAndSetupEventGeneration(t *testing.T) {
 	col := &snapshots{}
 	s := NewSidecar(t.TempDir(), col.add)
 	s.mu.Lock()
 	s.gen = 7
 	s.mu.Unlock()
 
-	// A line from a previous launch must not move the current launch.
-	s.handleStartupLine(6, `{"event":"api_ready","port":45678}`)
+	// An event from a previous launch must not move the current launch.
+	s.handleEvent(6, "ready", nil)
 	s.mu.Lock()
-	baseURL := s.baseURL
+	ready := s.ready
 	s.mu.Unlock()
-	if baseURL != "" {
-		t.Fatalf("stale api_ready changed baseURL to %q", baseURL)
+	if ready {
+		t.Fatal("stale ready event marked the sidecar ready")
 	}
 
-	s.handleStartupLine(7, `{"event":"api_ready","port":45678}`)
+	s.handleEvent(7, "ready", nil)
 	s.mu.Lock()
-	baseURL = s.baseURL
+	ready = s.ready
 	s.mu.Unlock()
-	if baseURL != "http://127.0.0.1:45678" {
-		t.Fatalf("baseURL = %q, want api_ready port", baseURL)
+	if !ready {
+		t.Fatal("ready event did not mark the sidecar ready")
 	}
 
-	s.handleStartupLine(6, `{"event":"ffmpeg_setup","message":"舊的失敗","failed":true}`)
+	s.handleEvent(6, "ffmpeg_setup", json.RawMessage(`{"message":"舊的失敗","failed":true}`))
 	s.mu.Lock()
 	startupErr := s.startupError
 	s.mu.Unlock()
@@ -171,8 +173,9 @@ func TestStartupLineGenerationAndAPIRecord(t *testing.T) {
 		t.Fatalf("stale ffmpeg_setup set startup error %q", startupErr)
 	}
 
-	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"FFmpeg 初始化失敗","failed":true}`)
-	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"FFmpeg 初始化失敗","failed":true}`)
+	fail := json.RawMessage(`{"message":"FFmpeg 初始化失敗","failed":true}`)
+	s.handleEvent(7, "ffmpeg_setup", fail)
+	s.handleEvent(7, "ffmpeg_setup", fail)
 	if col.count() != 1 {
 		t.Fatalf("failure reported %d times, want exactly once", col.count())
 	}
@@ -182,10 +185,10 @@ func TestStartupLineGenerationAndAPIRecord(t *testing.T) {
 	}
 }
 
-// The decoder opens in the background after the API has answered, so a
+// The decoder opens in the background after the receiver is ready, so a
 // failure can still arrive then; it is reported once as a runtime failure with
 // its message, while late progress lines stay ignored.
-func TestLateStartupFailureAfterAPIRecord(t *testing.T) {
+func TestLateStartupFailureAfterReady(t *testing.T) {
 	col := &snapshots{}
 	s := NewSidecar(t.TempDir(), col.add)
 	s.mu.Lock()
@@ -193,12 +196,13 @@ func TestLateStartupFailureAfterAPIRecord(t *testing.T) {
 	s.everReached = true
 	s.mu.Unlock()
 
-	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"清理中"}`)
+	s.handleEvent(7, "ffmpeg_setup", json.RawMessage(`{"message":"清理中"}`))
 	if col.count() != 0 {
-		t.Fatalf("progress line after api_ready emitted a snapshot")
+		t.Fatalf("progress line after ready emitted a snapshot")
 	}
-	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"FFmpeg 載入失敗：缺符號","done":true,"failed":true}`)
-	s.handleStartupLine(7, `{"event":"ffmpeg_setup","message":"FFmpeg 載入失敗：缺符號","done":true,"failed":true}`)
+	fail := json.RawMessage(`{"message":"FFmpeg 載入失敗：缺符號","done":true,"failed":true}`)
+	s.handleEvent(7, "ffmpeg_setup", fail)
+	s.handleEvent(7, "ffmpeg_setup", fail)
 	if col.count() != 1 {
 		t.Fatalf("late failure reported %d times, want exactly once", col.count())
 	}
@@ -292,20 +296,15 @@ func TestConcurrentLifecycleIsSerialized(t *testing.T) {
 
 func TestPostJSONRejectsSupersededLaunch(t *testing.T) {
 	var s *Sidecar
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newFakeReceiver(t, func(method string, params json.RawMessage) (any, error) {
 		// The launch is replaced while the response is in flight.
 		s.mu.Lock()
 		s.gen++
 		s.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
-
+		return map[string]bool{"ok": true}, nil
+	})
 	s = NewSidecar(t.TempDir(), nil)
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+	useFakeReceiver(s, client)
 
 	if err := s.Disconnect(); err == nil || !strings.Contains(err.Error(), "重新啟動") {
 		t.Fatalf("Disconnect err = %v, want superseded-launch error", err)
@@ -314,20 +313,16 @@ func TestPostJSONRejectsSupersededLaunch(t *testing.T) {
 
 func TestTickDropsStateFromSupersededLaunch(t *testing.T) {
 	var s *Sidecar
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	client := newFakeReceiver(t, func(method string, params json.RawMessage) (any, error) {
 		s.mu.Lock()
 		s.gen++
 		s.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"idle","name":"stale"}`))
-	}))
-	defer srv.Close()
+		return rawResult(`{"status":"idle","name":"stale"}`), nil
+	})
 
 	col := &snapshots{}
 	s = NewSidecar(t.TempDir(), col.add)
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+	useFakeReceiver(s, client)
 
 	s.tickFor(t.Context(), 0)
 	if col.count() != 0 {
@@ -338,15 +333,12 @@ func TestTickDropsStateFromSupersededLaunch(t *testing.T) {
 func TestSuccessfulPollReArmsExitReporting(t *testing.T) {
 	col := &snapshots{}
 	s := NewSidecar(t.TempDir(), col.add)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"idle","name":"ok"}`))
-	}))
-	defer srv.Close()
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		return rawResult(`{"status":"idle","name":"ok"}`), nil
+	})
 
 	s.mu.Lock()
-	s.baseURL = srv.URL
-	// An earlier startup-timeout failure was shown, then the API came up.
+	// An earlier startup-timeout failure was shown, then the receiver came up.
 	s.failureReported = true
 	s.mu.Unlock()
 
@@ -423,24 +415,22 @@ func TestStartupTimeoutReportedOnceWithoutAPI(t *testing.T) {
 		t.Fatalf("timeout re-announced: %d snapshots", col.count())
 	}
 
-	// The backend resuming late must still be able to hand over its address.
-	s.handleStartupLine(3, `{"event":"api_ready","port":45679}`)
+	// The backend resuming late must still be able to announce readiness.
+	s.handleEvent(3, "ready", nil)
 	s.mu.Lock()
-	baseURL := s.baseURL
+	ready := s.ready
 	s.mu.Unlock()
-	if baseURL != "http://127.0.0.1:45679" {
-		t.Fatalf("late api_ready ignored: baseURL = %q", baseURL)
+	if !ready {
+		t.Fatal("late ready event ignored")
 	}
 }
 
 func TestUnresponsiveReceiverRecoversAfterFirstSuccessfulPoll(t *testing.T) {
 	col := &snapshots{}
 	s := NewSidecar(t.TempDir(), col.add)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"live"}`))
-	}))
-	defer srv.Close()
-	s.baseURL = srv.URL
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		return rawResult(`{"status":"live"}`), nil
+	})
 	s.tick(t.Context())
 	s.handlePollError(s.gen)
 	if col.count() != 1 {
@@ -464,10 +454,10 @@ func TestUnresponsiveReceiverRecoversAfterFirstSuccessfulPoll(t *testing.T) {
 	}
 }
 
-// TestFakeSidecarChild is the fake receiver process: it binds its API on an
-// ephemeral loopback port, announces it with api_ready, serves /api/state, and
-// exits with code 7 when the test drops an "exit" file next to the install
-// dir. It is skipped unless a test spawned it as the sidecar child.
+// TestFakeSidecarChild is the fake receiver process: it speaks the stdio
+// control protocol (ready event, state, record.stop), and exits with code 7
+// when the test drops an "exit" file next to the install dir. It is skipped
+// unless a test spawned it as the sidecar child.
 func TestFakeSidecarChild(t *testing.T) {
 	if os.Getenv("MIRRPANE_FAKE_SIDECAR") != "1" {
 		t.Skip("helper process; spawned by the sidecar lifecycle tests")
@@ -476,17 +466,12 @@ func TestFakeSidecarChild(t *testing.T) {
 	if dir == "" {
 		os.Exit(9)
 	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		os.Exit(8)
-	}
-	port := ln.Addr().(*net.TCPAddr).Port
 	// A "recording" file in dir makes the fake receiver report an active
-	// recording that /api/record/stop finishes; the finished record stays in
-	// /api/state, as the real receiver keeps it. A "convert" file reports a
-	// finished MP4 recording whose background conversion is still running; once
-	// the file is removed the conversion is done and /api/state reports the
-	// converted .mp4 with the next Seq.
+	// recording that record.stop finishes; the finished record stays in state,
+	// as the real receiver keeps it. A "convert" file reports a finished MP4
+	// recording whose background conversion is still running; once the file is
+	// removed the conversion is done and state reports the converted .mp4 with
+	// the next Seq.
 	recPath := filepath.Join(dir, "recordings", "MirrPane-fake.mkv")
 	mp4Path := filepath.Join(dir, "recordings", "MirrPane-fake.mp4")
 	recordingOn := func() bool {
@@ -501,66 +486,60 @@ func TestFakeSidecarChild(t *testing.T) {
 	recStopped := false
 	recSeq := uint64(0)
 	convSeen, convDone := false, false
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
-		recMu.Lock()
-		converting := convertingOn()
-		if converting {
-			convSeen = true
-		} else if convSeen && !convDone {
-			convDone = true
-			recSeq++
-		}
-		active := recordingOn() && !recStopped
-		seq := recSeq
-		done := convDone
-		recMu.Unlock()
-		var rec map[string]any
-		switch {
-		case converting:
-			rec = map[string]any{"converting": true, "path": mp4Path, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
-		case active:
-			rec = map[string]any{"active": true, "path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
-		case done:
-			rec = map[string]any{"path": mp4Path, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
-		case seq > 0:
-			rec = map[string]any{"path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
-		default:
-			rec = map[string]any{}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "idle", "name": "fake", "ip": "127.0.0.1", "port": 7000,
-			"targetWidth": 1920, "targetHeight": 1080, "maxFps": 60, "decoderMode": "auto",
-			"colorRange": "auto", "scaleFilter": "fast", "audioBuffer": "balanced", "volume": 1,
-			"recording": rec,
-		})
-	})
-	mux.HandleFunc("/api/record/stop", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		recMu.Lock()
-		was := recordingOn() && !recStopped
-		if was {
-			recStopped = true
-			recSeq++
-		}
-		recMu.Unlock()
-		if !was {
-			http.Error(w, "目前沒有在錄影", http.StatusConflict)
-			return
-		}
-		_, _ = io.WriteString(w, `{"ok":true}`)
-	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
 
-	_ = json.NewEncoder(os.Stdout).Encode(struct {
-		Event string `json:"event"`
-		Port  int    `json:"port"`
-	}{"api_ready", port})
+	handler := func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "state":
+			recMu.Lock()
+			converting := convertingOn()
+			if converting {
+				convSeen = true
+			} else if convSeen && !convDone {
+				convDone = true
+				recSeq++
+			}
+			active := recordingOn() && !recStopped
+			seq := recSeq
+			done := convDone
+			recMu.Unlock()
+			var rec map[string]any
+			switch {
+			case converting:
+				rec = map[string]any{"converting": true, "path": mp4Path, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+			case active:
+				rec = map[string]any{"active": true, "path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+			case done:
+				rec = map[string]any{"path": mp4Path, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+			case seq > 0:
+				rec = map[string]any{"path": recPath, "elapsedMs": 5000, "bytes": 2048, "seq": seq}
+			default:
+				rec = map[string]any{}
+			}
+			return map[string]any{
+				"status": "idle", "name": "fake", "ip": "127.0.0.1", "port": 7000,
+				"targetWidth": 1920, "targetHeight": 1080, "maxFps": 60, "decoderMode": "auto",
+				"colorRange": "auto", "scaleFilter": "fast", "audioBuffer": "balanced", "volume": 1,
+				"recording": rec,
+			}, nil
+		case "record.stop":
+			recMu.Lock()
+			was := recordingOn() && !recStopped
+			if was {
+				recStopped = true
+				recSeq++
+			}
+			recMu.Unlock()
+			if !was {
+				return nil, airplayrpc.Conflict("目前沒有在錄影")
+			}
+			return map[string]bool{"ok": true}, nil
+		default:
+			return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+		}
+	}
+	srv := airplayrpc.NewServer(os.Stdin, os.Stdout, handler)
+	_ = srv.Emit("ready", nil)
+	go func() { _ = srv.Serve(context.Background()) }()
 
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "exit")); err == nil {

@@ -13,7 +13,7 @@ import (
 
 // syncRecordQuality tells the receiver the configured recording quality so
 // its warm H.264 encoder is pre-opened at that quality; best effort, since
-// /api/record/start still carries the quality. UI thread only.
+// record.start still carries the quality. UI thread only.
 func (a *mirrpaneApp) syncRecordQuality() {
 	if a.demo || a.closed.Load() {
 		return

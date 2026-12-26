@@ -2,9 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +11,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 )
 
@@ -192,42 +190,32 @@ func TestSettingsRecordNameTemplateRow(t *testing.T) {
 // custom file name template with the folder, format and quality, and leaves
 // "name" out when the default template is in use.
 func TestToggleRecordingPassesNameTemplate(t *testing.T) {
-	type call struct{ method, path, body string }
-	var mu sync.Mutex
-	var calls []call
 	recPath := filepath.Join(t.TempDir(), "recordings", "clip-airplay-20261222.mp4")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
-		mu.Unlock()
-		if r.URL.Path == "/api/record/start" {
-			resp, _ := json.Marshal(map[string]string{"path": recPath})
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(resp)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
 	for _, tc := range []struct {
-		name, pref, wantBody string
+		name, pref, wantParams string
 	}{
 		{"default", "", `{"dir":"D:\\rec","format":"mp4","quality":"high"}`},
 		{"default text", recname.Default, `{"dir":"D:\\rec","format":"mp4","quality":"high"}`},
 		{"custom", "clip-{source}-{date}", `{"dir":"D:\\rec","format":"mp4","name":"clip-{source}-{date}","quality":"high"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a := androidToggleTestApp(t, srv)
+			type call struct{ method, params string }
+			var mu sync.Mutex
+			var calls []call
+			a := recordingToggleTestApp(t, func(method string, params json.RawMessage) (any, error) {
+				mu.Lock()
+				calls = append(calls, call{method, string(params)})
+				mu.Unlock()
+				if method == "record.start" {
+					return map[string]string{"path": recPath}, nil
+				}
+				return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+			})
 			drain := queueTestUI(a)
 			a.prefs.RecordFormat = "mp4"
 			a.prefs.RecordQuality = "high"
 			a.prefs.RecordDir = `D:\rec`
 			a.prefs.RecordNameTemplate = tc.pref
-			mu.Lock()
-			calls = nil
-			mu.Unlock()
 			a.toggleRecording()
 			waitFor(t, "the start recording request", func() bool {
 				drain()
@@ -238,8 +226,8 @@ func TestToggleRecordingPassesNameTemplate(t *testing.T) {
 			mu.Lock()
 			got := calls[0]
 			mu.Unlock()
-			if got.method != http.MethodPost || got.path != "/api/record/start" || got.body != tc.wantBody {
-				t.Fatalf("record start call = %+v, want POST /api/record/start %s", got, tc.wantBody)
+			if got.method != "record.start" || got.params != tc.wantParams {
+				t.Fatalf("record start call = %+v, want record.start %s", got, tc.wantParams)
 			}
 		})
 	}

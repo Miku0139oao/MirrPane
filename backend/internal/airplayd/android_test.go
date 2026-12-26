@@ -9,20 +9,19 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
 	"github.com/Miku0139oao/MirrPane/backend/internal/scrcpy"
 )
 
-// An Android session owns the display while AirPlay is idle: /api/state
+// An Android session owns the display while AirPlay is idle: the state method
 // reports the phone as the live source so the UI needs no second state model.
 func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 	state := newRuntimeState()
@@ -34,18 +33,10 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("state = %d %s", rec.Code, rec.Body.String())
-	}
 	var body apiState
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(mustControl(t, api, "state", nil), &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.Source != "android" || body.Status != "live" || body.Sender != "Pixel 9" ||
@@ -58,13 +49,8 @@ func TestAndroidLiveStateOverridesIdleAPI(t *testing.T) {
 
 	// An AirPlay session outranks the Android object.
 	state.set(receiver.StatusLive, "")
-	rec = httptest.NewRecorder()
-	req = httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	h.ServeHTTP(rec, req)
 	body = apiState{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(mustControl(t, api, "state", nil), &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.Source != "" || body.Sender == "Pixel 9" {
@@ -86,18 +72,10 @@ func TestAndroidLiveStateSurvivesAirPlayProbe(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("state = %d %s", rec.Code, rec.Body.String())
-	}
 	var body apiState
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(mustControl(t, api, "state", nil), &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.Source != "android" || body.Status != "live" || body.Sender != "Pixel 9" ||
@@ -118,7 +96,7 @@ func TestAndroidConnectRefusedWhileAirPlayLive(t *testing.T) {
 	}
 }
 
-func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
+func TestAndroidDisplayOffStateAndMethod(t *testing.T) {
 	state := newRuntimeState()
 	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)
 	am.phase = androidLive
@@ -127,15 +105,11 @@ func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, state, nil, nil, nil, "", am, nil, nil, nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	raw := mustControl(t, api, "state", nil)
 	var body apiState
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.Android == nil || !body.Android.DisplayOff {
@@ -143,40 +117,18 @@ func TestAndroidDisplayOffStateAndEndpoint(t *testing.T) {
 	}
 	// Pin the wire name itself: a renamed tag would round-trip green through
 	// apiState but break the sidecar, which decodes the literal key.
-	if !strings.Contains(rec.Body.String(), `"displayOff":true`) {
-		t.Fatalf("/api/state does not carry displayOff:true: %s", rec.Body.String())
+	if !strings.Contains(string(raw), `"displayOff":true`) {
+		t.Fatalf("state does not carry displayOff:true: %s", raw)
 	}
 
 	// Without a live scrcpy session the receiver refuses the toggle instead
 	// of pretending the panel changed.
-	req = httptest.NewRequest(http.MethodPost, "/api/android/display", strings.NewReader(`{"on":false}`))
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("display toggle without a session = %d, want 409: %s", rec.Code, rec.Body.String())
-	}
+	_, err := controlCall(t, api, "android.display", `{"on":false}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "")
 
 	// The field is required, so a malformed body cannot blank the panel.
-	req = httptest.NewRequest(http.MethodPost, "/api/android/display", strings.NewReader(`{}`))
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("display toggle without 'on' = %d, want 400: %s", rec.Code, rec.Body.String())
-	}
-
-	// Wrong verb: the guard answers 405 and never touches the panel.
-	req = httptest.NewRequest(http.MethodGet, "/api/android/display", nil)
-	req.Host = "127.0.0.1:54321"
-	req.RemoteAddr = "127.0.0.1:1234"
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET display = %d, want 405", rec.Code)
-	}
+	_, err = controlCall(t, api, "android.display", `{}`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "missing 'on'")
 }
 
 // pipeAndroidSession builds a live-looking manager around a real session over
@@ -278,27 +230,17 @@ func recvControl(t *testing.T, msgs <-chan []byte) []byte {
 	}
 }
 
-// The display endpoint must forward the requested polarity, put the right
+// The display method must forward the requested polarity, put the right
 // bytes on the control socket, and report the resulting state. The demo-mode
 // UI test never reaches any of this.
 func TestAndroidDisplayToggleAppliesPolarityAndState(t *testing.T) {
 	am, msgs := pipeAndroidSession(t)
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60}
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", am, nil, nil, nil, nil)
 
-	post := func(body string) *httptest.ResponseRecorder {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/android/display", strings.NewReader(body))
-		req.Host = "127.0.0.1:54321"
-		req.RemoteAddr = "127.0.0.1:1234"
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
-	}
-
-	if rec := post(`{"on":false}`); rec.Code != http.StatusOK {
-		t.Fatalf("display off = %d: %s", rec.Code, rec.Body.String())
+	if _, err := controlCall(t, api, "android.display", `{"on":false}`); err != nil {
+		t.Fatalf("display off: %v", err)
 	}
 	if msg := recvControl(t, msgs); !bytes.Equal(msg, []byte{0x0a, 0x00}) {
 		t.Fatalf("display off wrote %x, want 0a00", msg)
@@ -307,8 +249,8 @@ func TestAndroidDisplayToggleAppliesPolarityAndState(t *testing.T) {
 		t.Fatalf("display off did not reach the reported state: %+v", st)
 	}
 
-	if rec := post(`{"on":true}`); rec.Code != http.StatusOK {
-		t.Fatalf("display on = %d: %s", rec.Code, rec.Body.String())
+	if _, err := controlCall(t, api, "android.display", `{"on":true}`); err != nil {
+		t.Fatalf("display on: %v", err)
 	}
 	if msg := recvControl(t, msgs); !bytes.Equal(msg, []byte{0x0a, 0x01}) {
 		t.Fatalf("display on wrote %x, want 0a01", msg)
@@ -673,7 +615,7 @@ func TestPCM16LEConversion(t *testing.T) {
 }
 
 // A stream that ends on its own must leave phase=error and errMsg in place so
-// /api/state reports the failure; Stop moves the generation on and clears it.
+// the state method reports the failure; Stop moves the generation on and clears it.
 func TestAndroidNaturalEndKeepsErrorPhase(t *testing.T) {
 	state := newRuntimeState()
 	am := newAndroidManager(log.New(io.Discard, "", 0), nil, state, nil, nil, nil, nil)

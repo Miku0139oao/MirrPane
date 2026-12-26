@@ -2,9 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -136,24 +134,7 @@ func TestSettingsRecordFormatRow(t *testing.T) {
 // TestToggleRecordingPassesFormat guards that the toolbar toggle sends the
 // chosen format (MP4 when unset) with the folder to the receiver.
 func TestToggleRecordingPassesFormat(t *testing.T) {
-	type call struct{ method, path, body string }
-	var mu sync.Mutex
-	var calls []call
 	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261222-120000.mp4")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
-		mu.Unlock()
-		if r.URL.Path == "/api/record/start" {
-			resp, _ := json.Marshal(map[string]string{"path": recPath})
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(resp)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
 
 	for _, tc := range []struct{ pref, want string }{
 		{"", "mp4"},
@@ -161,14 +142,22 @@ func TestToggleRecordingPassesFormat(t *testing.T) {
 		{"mkv", "mkv"},
 	} {
 		t.Run("pref="+tc.pref, func(t *testing.T) {
-			a := androidToggleTestApp(t, srv)
+			type call struct{ method, params string }
+			var mu sync.Mutex
+			var calls []call
+			a := recordingToggleTestApp(t, func(method string, params json.RawMessage) (any, error) {
+				mu.Lock()
+				calls = append(calls, call{method, string(params)})
+				mu.Unlock()
+				if method == "record.start" {
+					return map[string]string{"path": recPath}, nil
+				}
+				return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+			})
 			drain := queueTestUI(a)
 			a.prefs.RecordFormat = tc.pref
 			dir := filepath.Join(t.TempDir(), "clips")
 			a.prefs.RecordDir = dir
-			mu.Lock()
-			calls = nil
-			mu.Unlock()
 			a.toggleRecording()
 			waitFor(t, "the start recording request", func() bool {
 				drain()
@@ -180,8 +169,8 @@ func TestToggleRecordingPassesFormat(t *testing.T) {
 			got := calls[0]
 			mu.Unlock()
 			wantBody, _ := json.Marshal(map[string]string{"dir": dir, "format": tc.want, "quality": "high"})
-			if got.method != http.MethodPost || got.path != "/api/record/start" || got.body != string(wantBody) {
-				t.Fatalf("record start call = %+v, want POST /api/record/start %s", got, wantBody)
+			if got.method != "record.start" || got.params != string(wantBody) {
+				t.Fatalf("record start call = %+v, want record.start %s", got, wantBody)
 			}
 		})
 	}
@@ -305,24 +294,7 @@ func TestSettingsRecordQualityRow(t *testing.T) {
 // TestToggleRecordingPassesQuality guards that the toolbar toggle sends the
 // chosen quality (high when unset or invalid) with folder and format.
 func TestToggleRecordingPassesQuality(t *testing.T) {
-	type call struct{ method, path, body string }
-	var mu sync.Mutex
-	var calls []call
 	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261222-120000.mp4")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
-		mu.Unlock()
-		if r.URL.Path == "/api/record/start" {
-			resp, _ := json.Marshal(map[string]string{"path": recPath})
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(resp)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
 
 	for _, tc := range []struct{ pref, want string }{
 		{"", "high"},
@@ -332,15 +304,23 @@ func TestToggleRecordingPassesQuality(t *testing.T) {
 		{"invalid", "high"},
 	} {
 		t.Run("pref="+tc.pref, func(t *testing.T) {
-			a := androidToggleTestApp(t, srv)
+			type call struct{ method, params string }
+			var mu sync.Mutex
+			var calls []call
+			a := recordingToggleTestApp(t, func(method string, params json.RawMessage) (any, error) {
+				mu.Lock()
+				calls = append(calls, call{method, string(params)})
+				mu.Unlock()
+				if method == "record.start" {
+					return map[string]string{"path": recPath}, nil
+				}
+				return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+			})
 			drain := queueTestUI(a)
 			a.prefs.RecordFormat = "mp4"
 			a.prefs.RecordQuality = tc.pref
 			dir := filepath.Join(t.TempDir(), "clips")
 			a.prefs.RecordDir = dir
-			mu.Lock()
-			calls = nil
-			mu.Unlock()
 			a.toggleRecording()
 			waitFor(t, "the start recording request", func() bool {
 				drain()
@@ -352,8 +332,8 @@ func TestToggleRecordingPassesQuality(t *testing.T) {
 			got := calls[0]
 			mu.Unlock()
 			wantBody, _ := json.Marshal(map[string]string{"dir": dir, "format": "mp4", "quality": tc.want})
-			if got.method != http.MethodPost || got.path != "/api/record/start" || got.body != string(wantBody) {
-				t.Fatalf("record start call = %+v, want POST /api/record/start %s", got, wantBody)
+			if got.method != "record.start" || got.params != string(wantBody) {
+				t.Fatalf("record start call = %+v, want record.start %s", got, wantBody)
 			}
 		})
 	}
@@ -442,12 +422,10 @@ func TestConvertingStateToastBadgeAndToolbar(t *testing.T) {
 // receiver.
 func TestToggleRecordingRefusesWhileConverting(t *testing.T) {
 	var contacted atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	a := recordingToggleTestApp(t, func(method string, params json.RawMessage) (any, error) {
 		contacted.Store(true)
-		http.Error(w, "unexpected", http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-	a := androidToggleTestApp(t, srv)
+		return nil, airplayrpc.Internal("unexpected")
+	})
 	a.prefs.RecordFormat = "mp4"
 	mp4Path := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261222-120000.mp4")
 	a.applySnapshot(recordSnap(*a.snap.State, &RecordingState{Converting: true, Path: mp4Path, ElapsedMs: 5000, Bytes: 2048}))
@@ -492,11 +470,11 @@ func TestRestartReceiverWaitsForMP4Conversion(t *testing.T) {
 	t.Cleanup(a.shutdown)
 	drain := queueTestUI(a)
 	a.sidecar.Start()
-	waitFor(t, "the fake receiver API", func() bool {
+	waitFor(t, "the fake receiver ready event", func() bool {
 		drain()
 		a.sidecar.mu.Lock()
 		defer a.sidecar.mu.Unlock()
-		return a.sidecar.baseURL != ""
+		return a.sidecar.rpc != nil && a.sidecar.ready
 	})
 	if !a.restartReceiver(nil, "已套用設定") {
 		t.Fatal("restartReceiver refused to start")
@@ -558,11 +536,11 @@ func TestRestartReceiverStuckMP4ConversionKeepsMKV(t *testing.T) {
 	t.Cleanup(a.shutdown)
 	drain := queueTestUI(a)
 	a.sidecar.Start()
-	waitFor(t, "the fake receiver API", func() bool {
+	waitFor(t, "the fake receiver ready event", func() bool {
 		drain()
 		a.sidecar.mu.Lock()
 		defer a.sidecar.mu.Unlock()
-		return a.sidecar.baseURL != ""
+		return a.sidecar.rpc != nil && a.sidecar.ready
 	})
 	if !a.restartReceiver(nil, "已套用設定") {
 		t.Fatal("restartReceiver refused to start")
@@ -612,37 +590,29 @@ func TestShutdownRemovesPartialMP4WhenConversionUnfinished(t *testing.T) {
 	}
 	var mu sync.Mutex
 	stops, states := 0, 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/api/record/stop":
-			mu.Lock()
-			stops++
-			mu.Unlock()
-			_, _ = io.WriteString(w, `{"ok":true}`)
-		case "/api/state":
-			mu.Lock()
-			states++
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			resp, _ := json.Marshal(map[string]any{
-				"status":    "idle",
-				"recording": map[string]any{"converting": true, "path": mp4, "elapsedMs": 5000, "bytes": 2048},
-			})
-			_, _ = w.Write(resp)
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	a.audioSynced = true
 	st := defaultReceiverState()
 	st.Status = "live"
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
+	attachFakeReceiver(t, a.sidecar, func(method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "record.stop":
+			mu.Lock()
+			stops++
+			mu.Unlock()
+			return map[string]bool{"ok": true}, nil
+		case "state":
+			mu.Lock()
+			states++
+			mu.Unlock()
+			return map[string]any{
+				"status":    "idle",
+				"recording": map[string]any{"converting": true, "path": mp4, "elapsedMs": 5000, "bytes": 2048},
+			}, nil
+		}
+		return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+	})
 	start := time.Now()
 	a.shutdown()
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {

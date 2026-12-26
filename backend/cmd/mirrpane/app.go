@@ -42,7 +42,7 @@ type mirrpaneApp struct {
 	darkMode bool
 
 	// nowArtwork is the cover picture an audio sender announced, loaded from
-	// the receiver API when NowPlaying.ArtworkID changes. UI-thread only.
+	// the receiver when NowPlaying.ArtworkID changes. UI-thread only.
 	nowArtwork         ui.ImageSource
 	nowArtworkID       string
 	nowArtworkLoad     string

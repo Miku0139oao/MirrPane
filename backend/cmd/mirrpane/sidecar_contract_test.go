@@ -34,7 +34,7 @@ func jsonKeysOf(t reflect.Type) []string {
 	return keys
 }
 
-// The sidecar decodes /api/state into ReceiverState. If airplayd adds a JSON
+// The sidecar decodes the state method result into ReceiverState. If airplayd adds a JSON
 // key without adding it here, the UI silently loses data; this test fails as
 // soon as the two contracts diverge.
 func TestReceiverStateMatchesAPIStateContract(t *testing.T) {

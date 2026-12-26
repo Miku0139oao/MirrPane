@@ -2,10 +2,9 @@ package airplayd
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/decode"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
@@ -926,100 +926,69 @@ func TestReplayResetOnSessionEndAndSourceSwitch(t *testing.T) {
 	}
 }
 
-// ---------- API tests ----------
+// ---------- control method tests ----------
 
-func newReplayTestAPI(rec *screenRecorder) http.Handler {
+func newReplayTestAPI(rec *screenRecorder) *controlAPI {
 	info := protocol.NewDeviceInfo("鏡屏", "AA:BB:CC:DD:EE:FF")
 	cfg := &config.Config{
 		Name: "鏡屏", Width: 1920, Height: 1080, MaxFPS: 60,
 		DecoderMode: "auto", ColorRange: "auto", ScaleFilter: "fast", AudioBuffer: "balanced",
 	}
-	return apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, rec, nil, nil, nil)
+	return newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, rec, nil, nil, nil)
 }
 
-func replayAPIRequest(h http.Handler, method, path, body string) *httptest.ResponseRecorder {
-	var req *http.Request
-	if body == "" {
-		req = httptest.NewRequest(method, path, nil)
-	} else {
-		req = httptest.NewRequest(method, path, strings.NewReader(body))
-	}
-	req.Host = "127.0.0.1:7000"
-	req.RemoteAddr = "127.0.0.1:12345"
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	rr := httptest.NewRecorder()
-	h.ServeHTTP(rr, req)
-	return rr
-}
-
-func TestReplayAPISaveValidationAndErrors(t *testing.T) {
-	// Invalid JSON and trailing data are 400.
+func TestReplaySaveValidationAndErrors(t *testing.T) {
+	// Invalid JSON and trailing data are bad requests.
 	fresh, _ := newReplayTestRecorder(t)
 	fresh.SetReplayEnabled(true)
-	h := newReplayTestAPI(fresh)
-	if rr := replayAPIRequest(h, http.MethodPost, "/api/replay/save", `{"seconds":`); rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid request") {
-		t.Fatalf("invalid JSON = %d %q", rr.Code, rr.Body.String())
-	}
-	if rr := replayAPIRequest(h, http.MethodPost, "/api/replay/save", `{"seconds":5} {"seconds":6}`); rr.Code != http.StatusBadRequest {
-		t.Fatalf("trailing JSON = %d %q", rr.Code, rr.Body.String())
-	}
-	if rr := replayAPIRequest(h, http.MethodGet, "/api/replay/save", ""); rr.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET save = %d, want 405", rr.Code)
-	}
-	// Invalid options are 400.
-	for _, body := range []string{
+	api := newReplayTestAPI(fresh)
+	_, err := controlCall(t, api, "replay.save", `{"seconds":`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "invalid request")
+	_, err = controlCall(t, api, "replay.save", `{"seconds":5} {"seconds":6}`)
+	wantControlError(t, err, airplayrpc.CodeBadRequest, "")
+
+	// Invalid options are bad requests.
+	for _, params := range []string{
 		`{"seconds":-1}`,
 		`{"seconds":61}`,
 		`{"seconds":5,"format":"webm"}`,
 		`{"seconds":5,"quality":"ultra"}`,
 		`{"seconds":5,"dir":"relative\\dir"}`,
 	} {
-		rr := replayAPIRequest(h, http.MethodPost, "/api/replay/save", body)
-		if rr.Code != http.StatusBadRequest {
-			t.Fatalf("body %s = %d %q, want 400", body, rr.Code, rr.Body.String())
-		}
+		_, err := controlCall(t, api, "replay.save", params)
+		wantControlError(t, err, airplayrpc.CodeBadRequest, "")
 	}
-	// No live stream (even with empty body / defaults) is 409.
-	for _, body := range []string{"", "{}"} {
-		rr := replayAPIRequest(h, http.MethodPost, "/api/replay/save", body)
-		if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "沒有進行中的鏡像") {
-			t.Fatalf("no live stream body %q = %d %q, want 409 no-stream", body, rr.Code, rr.Body.String())
-		}
+	// No live stream (even with omitted params / defaults) is a conflict.
+	for _, params := range []any{nil, "{}"} {
+		_, err := controlCall(t, api, "replay.save", params)
+		wantControlError(t, err, airplayrpc.CodeConflict, "沒有進行中的鏡像")
 	}
 
-	// Live but insufficient history is 409 with a clear message.
+	// Live but insufficient history is a conflict with a clear message.
 	r, _ := newReplayTestRecorder(t)
 	r.SetReplayEnabled(true)
 	r.SetSource(recordSourceAndroid)
 	fx := loadRecordFixture(t)
 	r.WriteVideo(fx.aus[0], true)
-	h2 := newReplayTestAPI(r)
-	rr := replayAPIRequest(h2, http.MethodPost, "/api/replay/save", `{"seconds":30,"dir":`+jsonString(t.TempDir())+`,"format":"mkv"}`)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "緩衝資料不足") {
-		t.Fatalf("insufficient = %d %q, want 409 insufficient", rr.Code, rr.Body.String())
-	}
+	liveAPI := newReplayTestAPI(r)
+	_, err = controlCall(t, liveAPI, "replay.save", `{"seconds":30,"dir":`+jsonString(t.TempDir())+`,"format":"mkv"}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "緩衝資料不足")
 
-	// Disabled replay refuses with 409.
+	// Disabled replay refuses with a conflict.
 	r.SetReplayEnabled(false)
-	if rr := replayAPIRequest(h2, http.MethodPost, "/api/replay/save", `{"seconds":5}`); rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "停用") {
-		t.Fatalf("disabled = %d %q, want 409 disabled", rr.Code, rr.Body.String())
-	}
+	_, err = controlCall(t, liveAPI, "replay.save", `{"seconds":5}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "停用")
 }
 
-func TestReplayAPISaveSuccessAndState(t *testing.T) {
+func TestReplaySaveSuccessAndState(t *testing.T) {
 	r, _, _ := setupAndroidReplayRecorder(t)
-	h := newReplayTestAPI(r)
+	api := newReplayTestAPI(r)
 	dir := t.TempDir()
-	body := `{"seconds":1,"format":"mkv","quality":"high","name":"api-clip","dir":` + jsonString(dir) + `}`
-	rr := replayAPIRequest(h, http.MethodPost, "/api/replay/save", body)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("save = %d %q", rr.Code, rr.Body.String())
-	}
+	params := `{"seconds":1,"format":"mkv","quality":"high","name":"api-clip","dir":` + jsonString(dir) + `}`
+	body := mustControl(t, api, "replay.save", params)
 	var res replaySaveResult
-	if err := json.Unmarshal(rr.Body.Bytes(), &res); err != nil {
-		t.Fatalf("response JSON: %v (%s)", err, rr.Body.String())
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("response JSON: %v (%s)", err, body)
 	}
 	if res.Path != filepath.Join(dir, "api-clip.mkv") || res.Format != recordFormatMKV {
 		t.Fatalf("response = %+v", res)
@@ -1028,13 +997,10 @@ func TestReplayAPISaveSuccessAndState(t *testing.T) {
 		t.Fatalf("saved file missing: %v", err)
 	}
 
-	// /api/state reports the replay readiness fields.
-	st := replayAPIRequest(h, http.MethodGet, "/api/state", "")
-	if st.Code != http.StatusOK {
-		t.Fatalf("state = %d", st.Code)
-	}
+	// state reports the replay readiness fields.
+	st := mustControl(t, api, "state", nil)
 	var m map[string]any
-	if err := json.Unmarshal(st.Body.Bytes(), &m); err != nil {
+	if err := json.Unmarshal(st, &m); err != nil {
 		t.Fatal(err)
 	}
 	if m["replayEnabled"] != true || m["replayAvailable"] != true || m["replaySaving"] != false {
@@ -1044,30 +1010,29 @@ func TestReplayAPISaveSuccessAndState(t *testing.T) {
 		t.Fatalf("state replayBufferedSeconds = %v, want ~1.5", m["replayBufferedSeconds"])
 	}
 
-	// POST /api/replay/enable toggles buffering and is reflected in state.
-	if rr := replayAPIRequest(h, http.MethodPost, "/api/replay/enable", `{"enabled":false}`); rr.Code != http.StatusOK {
-		t.Fatalf("disable = %d %q", rr.Code, rr.Body.String())
+	// replay.enable toggles buffering and is reflected in state.
+	if out := mustControl(t, api, "replay.enable", `{"enabled":false}`); strings.TrimSpace(string(out)) != `{"ok":true,"enabled":false}` {
+		t.Fatalf("disable = %s", out)
 	}
-	st = replayAPIRequest(h, http.MethodGet, "/api/state", "")
-	if err := json.Unmarshal(st.Body.Bytes(), &m); err != nil {
+	st = mustControl(t, api, "state", nil)
+	if err := json.Unmarshal(st, &m); err != nil {
 		t.Fatal(err)
 	}
 	if m["replayEnabled"] != false || m["replayAvailable"] != false {
 		t.Fatalf("state after disable = %v/%v", m["replayEnabled"], m["replayAvailable"])
 	}
-	if rr := replayAPIRequest(h, http.MethodPost, "/api/replay/enable", `{"enabled":true}`); rr.Code != http.StatusOK {
-		t.Fatalf("enable = %d", rr.Code)
+	if out := mustControl(t, api, "replay.enable", `{"enabled":true}`); strings.TrimSpace(string(out)) != `{"ok":true,"enabled":true}` {
+		t.Fatalf("enable = %s", out)
 	}
 	for _, bad := range []string{`{}`, `{"enabled":"yes"}`, `{"enabled":true,"extra":1}`} {
-		if rr := replayAPIRequest(h, http.MethodPost, "/api/replay/enable", bad); rr.Code != http.StatusBadRequest {
-			t.Fatalf("enable %s = %d, want 400", bad, rr.Code)
-		}
+		_, err := controlCall(t, api, "replay.enable", bad)
+		wantControlError(t, err, airplayrpc.CodeBadRequest, "")
 	}
 }
 
-func TestReplayAPIRejectsConcurrentSave(t *testing.T) {
+func TestReplaySaveRejectsConcurrentSave(t *testing.T) {
 	r, _, _ := newAndroidReplayRecorderForConcurrency(t)
-	h := newReplayTestAPI(r)
+	api := newReplayTestAPI(r)
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
@@ -1077,10 +1042,11 @@ func TestReplayAPIRejectsConcurrentSave(t *testing.T) {
 		return record.Stats{}, errors.New("blocked test conversion")
 	}
 	dir := t.TempDir()
-	first := make(chan *httptest.ResponseRecorder, 1)
+	firstParams := `{"seconds":1,"format":"mp4","dir":` + jsonString(dir) + `}`
+	first := make(chan error, 1)
 	go func() {
-		first <- replayAPIRequest(h, http.MethodPost, "/api/replay/save",
-			`{"seconds":1,"format":"mp4","dir":`+jsonString(dir)+`}`)
+		_, err := api.Handle(context.Background(), "replay.save", json.RawMessage(firstParams))
+		first <- err
 	}()
 	select {
 	case <-started:
@@ -1088,16 +1054,13 @@ func TestReplayAPIRejectsConcurrentSave(t *testing.T) {
 		t.Fatal("first save never reached conversion")
 	}
 
-	// While the first save is converting, a second request is refused with 409.
-	rr := replayAPIRequest(h, http.MethodPost, "/api/replay/save",
-		`{"seconds":1,"format":"mkv","dir":`+jsonString(dir)+`}`)
-	if rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "正在儲存") {
-		t.Fatalf("concurrent save = %d %q, want 409 busy", rr.Code, rr.Body.String())
-	}
-	// /api/state shows Saving while the first save is in flight.
-	st := replayAPIRequest(h, http.MethodGet, "/api/state", "")
+	// While the first save is converting, a second request is refused as a conflict.
+	_, err := controlCall(t, api, "replay.save", `{"seconds":1,"format":"mkv","dir":`+jsonString(dir)+`}`)
+	wantControlError(t, err, airplayrpc.CodeConflict, "正在儲存")
+	// state shows Saving while the first save is in flight.
+	st := mustControl(t, api, "state", nil)
 	var m map[string]any
-	if err := json.Unmarshal(st.Body.Bytes(), &m); err != nil {
+	if err := json.Unmarshal(st, &m); err != nil {
 		t.Fatal(err)
 	}
 	if m["replaySaving"] != true {
@@ -1105,19 +1068,15 @@ func TestReplayAPIRejectsConcurrentSave(t *testing.T) {
 	}
 	close(release)
 	select {
-	case rec := <-first:
-		if rec.Code != http.StatusOK {
-			t.Fatalf("first save = %d %q", rec.Code, rec.Body.String())
+	case err := <-first:
+		if err != nil {
+			t.Fatalf("first save: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("first save did not finish after release")
 	}
 	// After the save settles a new request is accepted again.
-	rr = replayAPIRequest(h, http.MethodPost, "/api/replay/save",
-		`{"seconds":1,"format":"mkv","dir":`+jsonString(t.TempDir())+`}`)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("save after first finished = %d %q", rr.Code, rr.Body.String())
-	}
+	mustControl(t, api, "replay.save", `{"seconds":1,"format":"mkv","dir":`+jsonString(t.TempDir())+`}`)
 }
 
 // newAndroidReplayRecorderForConcurrency builds a recorder with enough

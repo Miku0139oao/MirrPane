@@ -2,9 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -33,6 +31,28 @@ func recordTestBase() ReceiverState {
 	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
 		Width: 1080, Height: 2400, Audio: true}
 	return st
+}
+
+// recordingToggleTestApp returns a non-demo app showing a live Android session
+// whose sidecar talks to the fake receiver on handler. There is no receiver
+// process here; the audio-sync preference hand-off is skipped so the
+// background pref writer never talks to the fake receiver.
+func recordingToggleTestApp(t *testing.T, handler fakeHandler) *mirrpaneApp {
+	t.Helper()
+	client := newFakeReceiver(t, handler)
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
+	t.Cleanup(a.shutdown)
+	a.audioSynced = true
+	st := defaultReceiverState()
+	st.Status = "live"
+	st.Source = "android"
+	st.Sender = "Pixel 9"
+	st.Width, st.Height = 1080, 2400
+	st.Android = &AndroidState{Phase: "live", Serial: "emulator-5554", Device: "Pixel 9",
+		Width: 1080, Height: 2400, Audio: true}
+	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
+	useFakeReceiver(a.sidecar, client)
+	return a
 }
 
 // The elapsed clock inside a recording rebuilds the window once per second,
@@ -441,29 +461,25 @@ func TestFormatRecordClockAndBytes(t *testing.T) {
 	}
 }
 
-// The sidecar's recording calls use POST on the receiver's record endpoints
+// The sidecar's recording calls use the record.start and record.stop methods
 // and surface receiver refusals as errors.
 func TestSidecarRecordRequests(t *testing.T) {
-	type call struct{ method, path, body string }
+	type call struct{ method, params string }
 	var mu sync.Mutex
 	var calls []call
-	status := http.StatusOK
+	conflict := false
 	reply := `{"path":"C:\\rec\\MirrPane-20261221-120000.mkv"}`
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+	s := NewSidecar(t.TempDir(), nil)
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
 		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
-		code, reply := status, reply
+		calls = append(calls, call{method, string(params)})
+		fail, body := conflict, reply
 		mu.Unlock()
-		w.WriteHeader(code)
-		_, _ = w.Write([]byte(reply))
-	}))
-	defer srv.Close()
-
-	s := &Sidecar{}
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+		if fail {
+			return nil, airplayrpc.Conflict("%s", body)
+		}
+		return json.RawMessage(body), nil
+	})
 
 	path, err := s.StartRecording("", "", "", "")
 	if err != nil {
@@ -475,7 +491,7 @@ func TestSidecarRecordRequests(t *testing.T) {
 	if err := s.StopRecording(); err != nil {
 		t.Fatalf("StopRecording: %v", err)
 	}
-	// A folder chosen in the settings travels in the JSON body.
+	// A folder chosen in the settings travels in the method params.
 	if _, err := s.StartRecording(`D:\rec`, "", "", ""); err != nil {
 		t.Fatalf("StartRecording with folder: %v", err)
 	}
@@ -499,13 +515,13 @@ func TestSidecarRecordRequests(t *testing.T) {
 
 	// A receiver refusal reaches the caller as the receiver's message.
 	mu.Lock()
-	status, reply = http.StatusConflict, "目前沒有在錄影"
+	conflict, reply = true, "目前沒有在錄影"
 	mu.Unlock()
 	if err := s.StopRecording(); err == nil || !strings.Contains(err.Error(), "目前沒有在錄影") {
 		t.Fatalf("StopRecording conflict error = %v", err)
 	}
 	mu.Lock()
-	status, reply = http.StatusOK, `{}`
+	conflict, reply = false, `{}`
 	mu.Unlock()
 	if _, err := s.StartRecording("", "", "", ""); err == nil {
 		t.Fatal("StartRecording accepted a response without a path")
@@ -517,16 +533,16 @@ func TestSidecarRecordRequests(t *testing.T) {
 		t.Fatalf("sidecar made %d record calls, want 10: %+v", len(calls), calls)
 	}
 	for i, want := range []call{
-		{http.MethodPost, "/api/record/start", ""},
-		{http.MethodPost, "/api/record/stop", ""},
-		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec"}`},
-		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mkv"}`},
-		{http.MethodPost, "/api/record/start", `{"format":"mp4"}`},
-		{http.MethodPost, "/api/record/start", `{"quality":"standard"}`},
-		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mp4","quality":"small"}`},
-		{http.MethodPost, "/api/record/start", `{"dir":"D:\\rec","format":"mp4","name":"clip-{date}","quality":"small"}`},
-		{http.MethodPost, "/api/record/stop", ""},
-		{http.MethodPost, "/api/record/start", ""},
+		{"record.start", ""},
+		{"record.stop", ""},
+		{"record.start", `{"dir":"D:\\rec"}`},
+		{"record.start", `{"dir":"D:\\rec","format":"mkv"}`},
+		{"record.start", `{"format":"mp4"}`},
+		{"record.start", `{"quality":"standard"}`},
+		{"record.start", `{"dir":"D:\\rec","format":"mp4","quality":"small"}`},
+		{"record.start", `{"dir":"D:\\rec","format":"mp4","name":"clip-{date}","quality":"small"}`},
+		{"record.stop", ""},
+		{"record.start", ""},
 	} {
 		if calls[i] != want {
 			t.Fatalf("record call %d = %+v, want %+v", i, calls[i], want)
@@ -538,30 +554,22 @@ func TestSidecarRecordRequests(t *testing.T) {
 // announces the saved file name, and once the receiver reports the recording
 // active the button switches to StopRecording.
 func TestRecordToolbarCallsSidecar(t *testing.T) {
-	type call struct{ method, path, body string }
+	type call struct{ method, params string }
 	var mu sync.Mutex
 	var calls []call
 	recPath := filepath.Join(t.TempDir(), "recordings", "MirrPane-20261221-120000.mkv")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+	a := recordingToggleTestApp(t, func(method string, params json.RawMessage) (any, error) {
 		mu.Lock()
-		calls = append(calls, call{r.Method, r.URL.Path, string(body)})
+		calls = append(calls, call{method, string(params)})
 		mu.Unlock()
-		switch r.URL.Path {
-		case "/api/record/start":
-			resp, _ := json.Marshal(map[string]string{"path": recPath})
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(resp)
-		case "/api/record/stop":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		default:
-			http.NotFound(w, r)
+		switch method {
+		case "record.start":
+			return map[string]string{"path": recPath}, nil
+		case "record.stop":
+			return map[string]bool{"ok": true}, nil
 		}
-	}))
-	defer srv.Close()
-
-	a := androidToggleTestApp(t, srv)
+		return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+	})
 	a.barVisible = true
 	a.prefs.BarHideSeconds = 0
 	chosenDir := filepath.Join(t.TempDir(), "我的錄影")
@@ -621,11 +629,11 @@ func TestRecordToolbarCallsSidecar(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	wantBody, _ := json.Marshal(map[string]string{"dir": chosenDir, "format": "mp4", "quality": "high"})
-	if calls[0] != (call{http.MethodPost, "/api/record/start", string(wantBody)}) {
-		t.Fatalf("first record call = %+v, want POST /api/record/start with dir+format+quality %s", calls[0], wantBody)
+	if calls[0] != (call{"record.start", string(wantBody)}) {
+		t.Fatalf("first record call = %+v, want record.start with dir+format+quality %s", calls[0], wantBody)
 	}
-	if calls[1] != (call{http.MethodPost, "/api/record/stop", ""}) {
-		t.Fatalf("second record call = %+v, want POST /api/record/stop", calls[1])
+	if calls[1] != (call{"record.stop", ""}) {
+		t.Fatalf("second record call = %+v, want record.stop", calls[1])
 	}
 }
 
@@ -677,11 +685,11 @@ func TestRestartReceiverFinalizesRecordingFirst(t *testing.T) {
 	t.Cleanup(a.shutdown)
 	drain := queueTestUI(a)
 	a.sidecar.Start()
-	waitFor(t, "the fake receiver API", func() bool {
+	waitFor(t, "the fake receiver ready event", func() bool {
 		drain()
 		a.sidecar.mu.Lock()
 		defer a.sidecar.mu.Unlock()
-		return a.sidecar.baseURL != ""
+		return a.sidecar.rpc != nil && a.sidecar.ready
 	})
 	if !a.restartReceiver(nil, "已套用設定") {
 		t.Fatal("restartReceiver refused to start")
@@ -714,11 +722,11 @@ func TestRestartReceiverWithoutRecordingKeepsMessage(t *testing.T) {
 	t.Cleanup(a.shutdown)
 	drain := queueTestUI(a)
 	a.sidecar.Start()
-	waitFor(t, "the fake receiver API", func() bool {
+	waitFor(t, "the fake receiver ready event", func() bool {
 		drain()
 		a.sidecar.mu.Lock()
 		defer a.sidecar.mu.Unlock()
-		return a.sidecar.baseURL != ""
+		return a.sidecar.rpc != nil && a.sidecar.ready
 	})
 	if !a.restartReceiver(nil, "已套用設定") {
 		t.Fatal("restartReceiver refused to start")
@@ -741,26 +749,20 @@ func TestRestartReceiverWithoutRecordingKeepsMessage(t *testing.T) {
 func TestShutdownFinalizesRecordingBeforeSnapshot(t *testing.T) {
 	var mu sync.Mutex
 	stops := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/record/stop" && r.Method == http.MethodPost {
-			mu.Lock()
-			stops++
-			mu.Unlock()
-			_, _ = io.WriteString(w, `{"ok":true}`)
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	a.audioSynced = true
 	st := defaultReceiverState()
 	st.Status = "live"
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &st}) // no Recording yet
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
+	attachFakeReceiver(t, a.sidecar, func(method string, params json.RawMessage) (any, error) {
+		if method == "record.stop" {
+			mu.Lock()
+			stops++
+			mu.Unlock()
+			return map[string]bool{"ok": true}, nil
+		}
+		return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+	})
 	a.shutdown()
 
 	mu.Lock()

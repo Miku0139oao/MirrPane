@@ -76,7 +76,7 @@ const (
 // when the source sends nothing.
 const recordTickInterval = 500 * time.Millisecond
 
-// apiRecording is the recording half of /api/state. While a recording runs,
+// apiRecording is the recording half of state. While a recording runs,
 // Path, ElapsedMs and Bytes describe the open file. After it ends they
 // describe the file that was saved, Note explains anything short of a clean
 // save, and Seq counts finished recordings so the UI announces each ending

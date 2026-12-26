@@ -92,20 +92,12 @@ type SelfCheckOptions struct {
 // settings, so the UI can also call it while the receiver is running and
 // encode the result as JSON.
 //
-// UI wiring (api.go is owned elsewhere): the main thread can add
-//
-//	mux.HandleFunc("/api/self-check", func(w http.ResponseWriter, r *http.Request) {
-//		if r.Method != http.MethodGet {
-//			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-//			return
-//		}
-//		w.Header().Set("Content-Type", "application/json")
-//		_ = json.NewEncoder(w).Encode(airplayd.SelfCheck(airplayd.SelfCheckOptions{InstallDir: installDir}))
-//	})
-//
-// where installDir is the UI's -install-dir value (empty lets the helper use
-// its executable's folder). The receiver's apiHandler can also expose
-// mdns.Advertiser.Status() on the same localhost API (see mdns.Status).
+// The UI may also call SelfCheck directly (the receiver's control surface in
+// control.go runs over stdio JSON-RPC, so a future self.check method can
+// expose it to the UI process if needed), with InstallDir set to the UI's
+// -install-dir value (empty lets the helper use its executable's folder). The
+// mdns.Advertiser.Status() snapshot already feeds the state method's mDNS
+// fields (see mdns.Status).
 func SelfCheck(opts SelfCheckOptions) SelfCheckReport {
 	return runSelfCheck(realSelfCheckDeps(), opts)
 }

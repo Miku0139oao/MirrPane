@@ -89,8 +89,8 @@ These numbers come from the 2026-12-23 performance/experience series of Go bench
 | Mirror frame delivery | No per-frame socket read-deadline reset; the common path takes the lock once | The deadline is cleared once when a connection commits; frame accounting and state update under one lock |
 | FFmpeg runtime verification | Each DLL hashed once per startup (was twice) | The executable's own directory and its `ffmpeg` subdirectory are checked first; a complete runtime skips the cache directory |
 | Android multi-file push | Several files in one `adb push` | The batch falls back to one push per file only on failure, keeping per-file errors; the UI shows the count and current file |
-| Recording started mid-stream (quality setting) | The pre-opened encoder uses the configured recording quality | Quality changes reach the receiver immediately (`POST /api/record/quality`), so a mid-stream recording adopts the warm encoder at the right target |
-| Receiver shutdown | Graceful close instead of killing the child process | `POST /api/quit` answers first, then runs the shutdown path: mDNS goodbye and recording finalisation |
+| Recording started mid-stream (quality setting) | The pre-opened encoder uses the configured recording quality | Quality changes reach the receiver immediately (the `record.quality` method), so a mid-stream recording adopts the warm encoder at the right target |
+| Receiver shutdown | Graceful close instead of killing the child process | The `quit` method answers first, then runs the shutdown path: mDNS goodbye and recording finalisation |
 
 ## Encoder and frame pipeline (v0.10.3 change notes)
 
@@ -138,7 +138,7 @@ Notes:
 ## Observing performance yourself
 
 - Press `I` while mirroring to open the performance HUD: current fps, decode latency (average / p95), audio buffer and dropped frames.
-- The receiver's `/api/state` exposes fps, mean/p95 timings for decode / GPU download / colour conversion / publish, adoption progress and audio buffer metrics; OBS connection status is shown under Settings → Recording & OBS → OBS output.
+- The receiver's `state` reply exposes fps, mean/p95 timings for decode / GPU download / colour conversion / publish, adoption progress and audio buffer metrics; OBS connection status is shown under Settings → Recording & OBS → OBS output.
 
 ---
 

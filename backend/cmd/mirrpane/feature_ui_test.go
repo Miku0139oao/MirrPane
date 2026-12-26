@@ -3,12 +3,11 @@ package main
 import (
 	"encoding/json"
 	"image"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -41,41 +40,39 @@ func TestAudioDeviceHelpers(t *testing.T) {
 }
 
 // The audio tab fetches the receiver's playback devices, shows the current
-// selection, and switching a device posts it to the receiver and follows the
+// selection, and switching a device sends it to the receiver and follows the
 // receiver's answer.
 func TestAudioDeviceSelectorLoadsAndSwitches(t *testing.T) {
 	var mu sync.Mutex
 	devices := []string{"喇叭 (Realtek)", "耳機"}
 	selected := ""
 	var posted []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
+	useFakeReceiver(a.sidecar, newFakeReceiver(t, func(method string, params json.RawMessage) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/api/audio/devices":
-			_ = json.NewEncoder(w).Encode(AudioDeviceList{Selected: selected, Devices: devices, Default: devices[0]})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/audio/device":
+		switch method {
+		case "audio.devices":
+			return AudioDeviceList{Selected: selected, Devices: devices, Default: devices[0]}, nil
+		case "audio.device":
 			var body struct {
 				Name string `json:"name"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			if err := json.Unmarshal(params, &body); err != nil {
+				return nil, airplayrpc.BadRequest("invalid audio.device params: %v", err)
+			}
 			posted = append(posted, body.Name)
 			selected = body.Name
-			_ = json.NewEncoder(w).Encode(AudioDeviceList{Selected: selected, Devices: devices, Default: devices[0]})
+			return AudioDeviceList{Selected: selected, Devices: devices, Default: devices[0]}, nil
 		default:
-			// Other control endpoints (volume sync, poll triggers) succeed
+			// Other control methods (volume sync, poll triggers) succeed
 			// quietly.
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			return map[string]bool{"ok": true}, nil
 		}
 	}))
-	t.Cleanup(srv.Close)
-
-	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
 	drain := queueTestUI(a)
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
 	st := guardWaitingState()
 	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &st})
 	a.openSettings()

@@ -59,7 +59,7 @@ type frameSink struct {
 	zeroCopy    bool // most recently published picture, protected by mu
 	decoderUsed bool
 
-	// metrics is the rolling pipeline telemetry exposed by /api/state. It is
+	// metrics is the rolling pipeline telemetry exposed by state. It is
 	// updated by Handle and read by Stats, so both take s.mu.
 	metrics frameMetrics
 
@@ -138,7 +138,7 @@ func newFrameSink(dec *decode.Decoder, pub *frames.Publisher, rec *streamRecorde
 }
 
 // newLazyFrameSink creates a frame sink whose decoder opens in the background
-// while the API listener and mDNS advertising come up: creating the D3D11VA
+// while the control surface and mDNS advertising come up: creating the D3D11VA
 // decoder takes about a third of a second in a fresh process and nothing needs
 // it until the first access unit arrives. open runs on its own goroutine;
 // Handle waits for it, and WaitDecoder reports its outcome to the caller.
@@ -791,7 +791,7 @@ func (s *frameSink) countPicture(width, height int) {
 		width, height, mode, width*height*3/2)
 }
 
-// refreshMode publishes the decoder mode for /api/state. Before the first
+// refreshMode publishes the decoder mode for state. Before the first
 // decoded picture it stays empty; afterwards it follows fallbacks immediately.
 func (s *frameSink) refreshMode(decoded bool) {
 	if !decoded && !s.haveMode.Load() {

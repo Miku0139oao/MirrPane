@@ -3,8 +3,6 @@ package airplayd
 import (
 	"bytes"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
@@ -28,13 +26,10 @@ func TestParentMonitorRejectsInvalidOrMissingParent(t *testing.T) {
 func TestEffectiveDisplayMatchesAPI(t *testing.T) {
 	cfg := &config.Config{Width: 1280, Height: 720, MaxFPS: 30}
 	display := effectiveDisplay(cfg, 2560, 1178, 60)
-	handler := apiHandler(protocol.NewDeviceInfo("Test", "00:00:00:00:00:01"), 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, nil)
-	request := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8888/api/state", nil)
-	request.RemoteAddr = "127.0.0.1:55555"
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, request)
+	api := newControlAPI(protocol.NewDeviceInfo("Test", "00:00:00:00:00:01"), 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, nil, nil)
+	body := mustControl(t, api, "state", nil)
 	var state apiState
-	if err := json.Unmarshal(response.Body.Bytes(), &state); err != nil {
+	if err := json.Unmarshal(body, &state); err != nil {
 		t.Fatal(err)
 	}
 	if state.TargetWidth != 2560 || state.TargetHeight != 1178 || state.MaxFPS != 60 ||

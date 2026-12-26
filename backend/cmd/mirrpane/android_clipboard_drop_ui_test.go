@@ -2,8 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 
@@ -76,24 +74,21 @@ func TestSettingsClipboardSyncSwitchPersists(t *testing.T) {
 func TestConnectAndroidCarriesClipboardSyncPref(t *testing.T) {
 	var mu sync.Mutex
 	var conn map[string]any
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/android/connect" {
+	handler := func(method string, params json.RawMessage) (any, error) {
+		if method == "android.connect" {
 			var body map[string]any
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.Unmarshal(params, &body)
 			mu.Lock()
 			conn = body
 			mu.Unlock()
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	t.Cleanup(srv.Close)
+		return map[string]bool{"ok": true}, nil
+	}
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
 	a.audioSynced = true
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
+	useFakeReceiver(a.sidecar, newFakeReceiver(t, handler))
 	next := a.prefs
 	next.AndroidClipboardSync = false
 	next.AndroidKeepAwake = true
@@ -112,28 +107,26 @@ func TestConnectAndroidCarriesClipboardSyncPref(t *testing.T) {
 	}
 }
 
-// dropTestServer answers the Android push API and records the dropped paths.
-func dropTestServer(t *testing.T, reply string) (*httptest.Server, func() [][]string) {
+// dropTestReceiver answers the Android push method and records the dropped
+// paths.
+func dropTestReceiver(t *testing.T, reply string) (func(method string, params json.RawMessage) (any, error), func() [][]string) {
 	t.Helper()
 	var mu sync.Mutex
 	var pushes [][]string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/android/push" && r.Method == http.MethodPost {
+	handler := func(method string, params json.RawMessage) (any, error) {
+		if method == "android.push" {
 			var body struct {
 				Paths []string `json:"paths"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			_ = json.Unmarshal(params, &body)
 			mu.Lock()
 			pushes = append(pushes, body.Paths)
 			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(reply))
-			return
+			return rawResult(reply), nil
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	t.Cleanup(srv.Close)
-	return srv, func() [][]string {
+		return map[string]bool{"ok": true}, nil
+	}
+	return handler, func() [][]string {
 		mu.Lock()
 		defer mu.Unlock()
 		out := make([][]string, len(pushes))
@@ -142,11 +135,12 @@ func dropTestServer(t *testing.T, reply string) (*httptest.Server, func() [][]st
 	}
 }
 
-// Dropping files on the live Android picture sends them to the receiver's push
-// API and reports the outcome on the toast; dragging over shows the hint.
+// Dropping files on the live Android picture sends them to the receiver's
+// android.push method and reports the outcome on the toast; dragging over
+// shows the hint.
 func TestAndroidDropFilesPushesThroughSidecar(t *testing.T) {
-	srv, pushes := dropTestServer(t, `{"ok":true,"pushed":["a.txt","b.txt"],"failed":[]}`)
-	a := androidRecordingApp(t, srv, false, false)
+	handler, pushes := dropTestReceiver(t, `{"ok":true,"pushed":["a.txt","b.txt"],"failed":[]}`)
+	a := androidRecordingApp(t, handler, false, false)
 	drain := queueTestUI(a)
 	view := ui.NewTester(a.view, 900, 540)
 	view.Frame()
@@ -209,7 +203,7 @@ func TestAndroidPushToastMessages(t *testing.T) {
 // The AirPlay live screen takes no file drops, and demo mode answers on the
 // toast instead of calling a receiver.
 func TestDropFilesOnlyOnAndroidScreen(t *testing.T) {
-	srv, pushes := dropTestServer(t, `{"ok":true,"pushed":["a.txt"],"failed":[]}`)
+	handler, pushes := dropTestReceiver(t, `{"ok":true,"pushed":["a.txt"],"failed":[]}`)
 
 	// AirPlay live (non-demo): dropping files is not taken and nothing is sent.
 	airplay := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
@@ -218,9 +212,7 @@ func TestDropFilesOnlyOnAndroidScreen(t *testing.T) {
 	st := guardLiveState()
 	airplay.applySnapshot(Snapshot{Phase: PhaseLive, State: &st})
 	airplay.prefs.BarHideSeconds = 0
-	airplay.sidecar.mu.Lock()
-	airplay.sidecar.baseURL = srv.URL
-	airplay.sidecar.mu.Unlock()
+	useFakeReceiver(airplay.sidecar, newFakeReceiver(t, handler))
 	view := ui.NewTester(airplay.view, 900, 540)
 	view.Frame()
 	if view.DropFiles(450, 270, `C:\tmp\a.txt`) {

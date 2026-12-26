@@ -69,7 +69,7 @@ type liveOutput struct {
 
 	mu sync.Mutex
 
-	// url is the localhost FLV endpoint, announced in /api/state.
+	// url is the localhost FLV endpoint, announced in state.
 	url string
 
 	// Stream ownership, set by SetSource at media boundaries.
@@ -297,7 +297,7 @@ type liveSubscriber struct {
 	encoded bool
 	// srt marks the connection opened by the SRT relay (?consumer=srt): it
 	// holds the tap and the encoders like any other subscriber, but Clients
-	// and /api/state count it as an SRT caller, not as an OBS client.
+	// and state count it as an SRT caller, not as an OBS client.
 	srt bool
 	// burstTS is the tap's millisecond timeline when the consumer received its
 	// first keyframe and burstFrames counts the pictures sent to it since. The
@@ -1598,7 +1598,7 @@ func (o *liveOutput) addSub() (*liveSubscriber, bool) {
 
 // addSubTagged registers one HTTP consumer. srt marks the connection opened
 // by the SRT relay (?consumer=srt): it is a subscriber like any other for the
-// tap, but Clients and /api/state do not count it as an OBS client.
+// tap, but Clients and state do not count it as an OBS client.
 func (o *liveOutput) addSubTagged(srt bool) (*liveSubscriber, bool) {
 	o.mu.Lock()
 	if o.closed {
@@ -1814,7 +1814,7 @@ func listenLive(port int) (net.Listener, error) {
 // nor a Sec-Fetch-Site header.
 func liveLoopbackOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isAllowedAPIHost(r.Host) {
+		if !isLoopbackLiveHost(r.Host) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -1823,7 +1823,7 @@ func liveLoopbackOnly(next http.Handler) http.Handler {
 			return
 		}
 		if origins := r.Header.Values("Origin"); len(origins) > 0 {
-			if len(origins) > 1 || !isAllowedAPIOrigin(origins[0]) {
+			if len(origins) > 1 || !isLoopbackLiveOrigin(origins[0]) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}

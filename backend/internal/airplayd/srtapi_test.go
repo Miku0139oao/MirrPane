@@ -2,25 +2,15 @@ package airplayd
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 )
-
-// srtLocalReq builds a loopback API request that passes the handler's host
-// and origin checks.
-func srtLocalReq(method, target, body string) *http.Request {
-	req := httptest.NewRequest(method, target, strings.NewReader(body))
-	req.Host = "127.0.0.1:7000"
-	req.RemoteAddr = "127.0.0.1:54321"
-	return req
-}
 
 func TestSRTAPITogglesAndPersists(t *testing.T) {
 	dir := t.TempDir()
@@ -31,22 +21,22 @@ func TestSRTAPITogglesAndPersists(t *testing.T) {
 	out := newSRTOutput(nil, func() string { return "" })
 	t.Cleanup(out.Close)
 	info := protocol.NewDeviceInfo("鏡屏", "00:00:00:00:00:01")
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, dir)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, withConfigDir(dir))
 
-	post := func(body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, srtLocalReq(http.MethodPost, "/api/srt", body))
-		return rec
+	set := func(params string) srtState {
+		t.Helper()
+		raw, err := controlCall(t, api, "srt.set", params)
+		if err != nil {
+			t.Fatalf("srt.set %s: %v", params, err)
+		}
+		var st srtState
+		if err := json.Unmarshal(raw, &st); err != nil {
+			t.Fatalf("decode srt.set response: %v (%s)", err, raw)
+		}
+		return st
 	}
 
-	rec := post(`{"enabled":true}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("enable: status %d: %s", rec.Code, rec.Body.String())
-	}
-	var st srtState
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("decode enable response: %v (%s)", err, rec.Body.String())
-	}
+	st := set(`{"enabled":true}`)
 	if !st.Enabled || st.Port <= 0 {
 		t.Fatalf("enable response = %+v, want enabled with a bound port", st)
 	}
@@ -62,25 +52,17 @@ func TestSRTAPITogglesAndPersists(t *testing.T) {
 		t.Fatalf("persisted srtPort = %d, want %d", reloaded.SRTPort, st.Port)
 	}
 
-	// /api/state reports the running output.
-	stateRec := httptest.NewRecorder()
-	h.ServeHTTP(stateRec, srtLocalReq(http.MethodGet, "/api/state", ""))
-	var body map[string]any
-	if err := json.Unmarshal(stateRec.Body.Bytes(), &body); err != nil {
+	// The state method reports the running output.
+	stateRaw := mustControl(t, api, "state", nil)
+	var stateBody map[string]any
+	if err := json.Unmarshal(stateRaw, &stateBody); err != nil {
 		t.Fatalf("decode state: %v", err)
 	}
-	if int(body["srtPort"].(float64)) != st.Port {
-		t.Fatalf("state srtPort = %v, want %d", body["srtPort"], st.Port)
+	if int(stateBody["srtPort"].(float64)) != st.Port {
+		t.Fatalf("state srtPort = %v, want %d", stateBody["srtPort"], st.Port)
 	}
 
-	rec = post(`{"enabled":false}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("disable: status %d: %s", rec.Code, rec.Body.String())
-	}
-	st = srtState{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("decode disable response: %v", err)
-	}
+	st = set(`{"enabled":false}`)
 	if st.Enabled || st.Port != 0 || cfg.SRTPort != 0 {
 		t.Fatalf("disable left state %+v, cfg.SRTPort=%d", st, cfg.SRTPort)
 	}
@@ -98,34 +80,26 @@ func TestSRTAPIRejectsBadRequests(t *testing.T) {
 	out := newSRTOutput(nil, func() string { return "" })
 	t.Cleanup(out.Close)
 	info := protocol.NewDeviceInfo("鏡屏", "00:00:00:00:00:01")
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, t.TempDir())
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, withConfigDir(t.TempDir()))
 
 	for _, tc := range []struct {
-		method, body string
-		want         int
+		name   string
+		params any
+		want   string
 	}{
-		{http.MethodGet, "", http.StatusMethodNotAllowed},
-		{http.MethodPost, `{}`, http.StatusBadRequest},
-		{http.MethodPost, `{"enabled":true,"extra":1}`, http.StatusBadRequest},
-		{http.MethodPost, `nope`, http.StatusBadRequest},
+		{"missing enabled", `{}`, "missing 'enabled'"},
+		{"unknown field", `{"enabled":true,"extra":1}`, "invalid request"},
+		{"malformed params", `nope`, "invalid request"},
+		{"omitted params", nil, "missing 'enabled'"},
 	} {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, srtLocalReq(tc.method, "/api/srt", tc.body))
-		if rec.Code != tc.want {
-			t.Fatalf("%s %q: status %d, want %d (%s)", tc.method, tc.body, rec.Code, tc.want, rec.Body.String())
-		}
+		_, err := controlCall(t, api, "srt.set", tc.params)
+		wantControlError(t, err, airplayrpc.CodeBadRequest, tc.want)
 	}
 
 	// Without a config directory the toggle cannot persist and says so.
-	noDir := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil)
-	rec := httptest.NewRecorder()
-	noDirReq := httptest.NewRequest(http.MethodPost, "/api/srt", strings.NewReader(`{"enabled":true}`))
-	noDirReq.Host = "127.0.0.1:7000"
-	noDirReq.RemoteAddr = "127.0.0.1:54321"
-	noDir.ServeHTTP(rec, noDirReq)
-	if rec.Code != http.StatusInternalServerError {
-		t.Fatalf("enable without a config dir: status %d, want 500", rec.Code)
-	}
+	noDir := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil)
+	_, err := controlCall(t, noDir, "srt.set", `{"enabled":true}`)
+	wantControlError(t, err, airplayrpc.CodeInternal, "save config")
 	if port, _, _ := out.Status(); port != 0 {
 		// The start happened before the failed save; stop it so the test
 		// leaves nothing running.
@@ -159,8 +133,8 @@ func itoa(n int) string {
 	return string(b)
 }
 
-// POST /api/srt accepts a passphrase, caller limit and bind address, persists
-// them (the passphrase protected at rest) and never echoes the passphrase back.
+// srt.set accepts a passphrase, caller limit and bind address, persists them
+// (the passphrase protected at rest) and never echoes the passphrase back.
 func TestSRTAPIStoresOptionsAndHidesPassphrase(t *testing.T) {
 	dir := t.TempDir()
 	cfg, err := config.Load(dir, "鏡屏")
@@ -170,24 +144,19 @@ func TestSRTAPIStoresOptionsAndHidesPassphrase(t *testing.T) {
 	out := newSRTOutput(nil, func() string { return "" })
 	t.Cleanup(out.Close)
 	info := protocol.NewDeviceInfo("鏡屏", "00:00:00:00:00:01")
-	h := apiHandler(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, dir)
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, withConfigDir(dir))
 
-	post := func(body string) *httptest.ResponseRecorder {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, srtLocalReq(http.MethodPost, "/api/srt", body))
-		return rec
-	}
 	const pass = "correct horse battery staple"
-	rec := post(`{"enabled":true,"passphrase":"` + pass + `","maxClients":3,"bindAddress":"127.0.0.1"}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("enable with options: %d: %s", rec.Code, rec.Body.String())
+	body, err := controlCall(t, api, "srt.set", `{"enabled":true,"passphrase":"`+pass+`","maxClients":3,"bindAddress":"127.0.0.1"}`)
+	if err != nil {
+		t.Fatalf("enable with options: %v", err)
 	}
-	if strings.Contains(rec.Body.String(), pass) {
-		t.Fatalf("response leaked the passphrase: %s", rec.Body.String())
+	if strings.Contains(string(body), pass) {
+		t.Fatalf("response leaked the passphrase: %s", body)
 	}
 	var st srtState
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
-		t.Fatalf("decode response: %v (%s)", err, rec.Body.String())
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, body)
 	}
 	if !st.Enabled || !st.Encrypted || st.MaxClients != 3 || st.Port <= 0 {
 		t.Fatalf("response = %+v, want enabled encrypted with maxClients 3", st)
@@ -218,12 +187,12 @@ func TestSRTAPIStoresOptionsAndHidesPassphrase(t *testing.T) {
 	}
 
 	// Clearing the passphrase keeps the output running unencrypted.
-	rec = post(`{"enabled":true,"passphrase":""}`)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("clear passphrase: %d: %s", rec.Code, rec.Body.String())
+	body, err = controlCall(t, api, "srt.set", `{"enabled":true,"passphrase":""}`)
+	if err != nil {
+		t.Fatalf("clear passphrase: %v", err)
 	}
 	st = srtState{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatal(err)
 	}
 	if !st.Enabled || st.Encrypted {
@@ -234,17 +203,15 @@ func TestSRTAPIStoresOptionsAndHidesPassphrase(t *testing.T) {
 	}
 
 	// Invalid options are rejected without changing the saved configuration.
-	for _, body := range []string{
+	for _, params := range []string{
 		`{"enabled":true,"passphrase":"short"}`,
 		`{"enabled":true,"maxClients":-1}`,
 		`{"enabled":true,"maxClients":65}`,
 		`{"enabled":true,"bindAddress":"not-an-ip"}`,
 		`{"enabled":true,"bindAddress":"fe80::1%eth0"}`,
 	} {
-		rec = post(body)
-		if rec.Code != http.StatusBadRequest {
-			t.Fatalf("%s: status %d, want 400 (%s)", body, rec.Code, rec.Body.String())
-		}
+		_, err := controlCall(t, api, "srt.set", params)
+		wantControlError(t, err, airplayrpc.CodeBadRequest, "")
 	}
 	if cfg.SRTMaxClients != 3 || cfg.SRTBindAddress != "127.0.0.1" {
 		t.Fatalf("rejected request changed config: %+v", cfg)

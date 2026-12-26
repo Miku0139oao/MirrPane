@@ -2,15 +2,14 @@ package main
 
 import (
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 )
 
 func TestUIPrefsDefaultsClampsAndPersistence(t *testing.T) {
@@ -114,9 +113,11 @@ func TestSidecarStdoutParsingAndAPIHelpers(t *testing.T) {
 		mu.Unlock()
 	})
 
-	s.handleStdoutLine(`not json`)
-	s.handleStdoutLine(`{"event":"ffmpeg_setup","message":"下載中","done":false,"failed":false}`)
-	s.handleStdoutLine(`{"event":"ffmpeg_setup","message":"初始化完成","done":true,"failed":false}`)
+	// Startup progress arrives as ffmpeg_setup events from the receiver child;
+	// a malformed payload is ignored.
+	s.handleEvent(0, "ffmpeg_setup", json.RawMessage(`not json`))
+	s.handleEvent(0, "ffmpeg_setup", json.RawMessage(`{"message":"下載中","done":false,"failed":false}`))
+	s.handleEvent(0, "ffmpeg_setup", json.RawMessage(`{"message":"初始化完成","done":true,"failed":false}`))
 
 	mu.Lock()
 	if len(snaps) != 2 || snaps[0].Phase != PhaseBooting || snaps[1].Message != "初始化完成" {
@@ -124,40 +125,33 @@ func TestSidecarStdoutParsingAndAPIHelpers(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Spin up mock sidecar HTTP server.
+	// Attach a fake receiver answering the control methods.
 	var lastAction string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/state":
-			_, _ = w.Write([]byte(`{"status":"idle","name":"測試機","ip":"192.168.1.10","port":7000,"targetWidth":1920,"targetHeight":1080,"maxFps":60,"decoderMode":"auto","version":"220.68"}`))
-		case "/api/disconnect":
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		switch method {
+		case "state":
+			return rawResult(`{"status":"idle","name":"測試機","ip":"192.168.1.10","port":7000,"targetWidth":1920,"targetHeight":1080,"maxFps":60,"decoderMode":"auto","version":"220.68"}`), nil
+		case "disconnect":
 			lastAction = "disconnect"
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/audio":
+			return map[string]bool{"ok": true}, nil
+		case "audio.set":
 			lastAction = "audio"
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/snapshot":
+			return map[string]bool{"ok": true}, nil
+		case "snapshot":
 			lastAction = "snapshot"
-			_, _ = w.Write([]byte(`{"path":"C:\\shots\\MirrPane-1.png"}`))
-		case "/api/pairing/trust/approve":
+			return rawResult(`{"path":"C:\\shots\\MirrPane-1.png"}`), nil
+		case "trust.approve":
 			lastAction = "approve"
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/pairing/trust/reject":
+			return map[string]bool{"ok": true}, nil
+		case "trust.reject":
 			lastAction = "reject"
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		case "/api/pairing/trust/reset":
+			return map[string]bool{"ok": true}, nil
+		case "trust.reset":
 			lastAction = "reset"
-			_, _ = w.Write([]byte(`{"ok":true}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
+			return map[string]bool{"ok": true}, nil
 		}
-	}))
-	defer srv.Close()
-
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+		return nil, airplayrpc.Errorf(airplayrpc.CodeMethodNotFound, "unknown method %q", method)
+	})
 
 	s.tick(t.Context())
 	mu.Lock()
@@ -365,22 +359,16 @@ func TestEarlySidecarSnapshotsBufferedUntilAttach(t *testing.T) {
 // AndroidDisplayPower must carry the target panel state: these JSON keys are
 // the app's only contract with the receiver's Android options.
 func TestSidecarAndroidOptionsWireContract(t *testing.T) {
-	type call struct{ path, body string }
+	type call struct{ method, params string }
 	var mu sync.Mutex
 	var calls []call
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		mu.Lock()
-		calls = append(calls, call{r.URL.Path, string(body)})
-		mu.Unlock()
-		_, _ = w.Write([]byte(`{"ok":true}`))
-	}))
-	defer srv.Close()
-
 	s := &Sidecar{}
-	s.mu.Lock()
-	s.baseURL = srv.URL
-	s.mu.Unlock()
+	attachFakeReceiver(t, s, func(method string, params json.RawMessage) (any, error) {
+		mu.Lock()
+		calls = append(calls, call{method, string(params)})
+		mu.Unlock()
+		return map[string]bool{"ok": true}, nil
+	})
 
 	if err := s.AndroidConnect("R58M12345", 0, 0, 0, true, false); err != nil {
 		t.Fatalf("AndroidConnect: %v", err)
@@ -394,17 +382,17 @@ func TestSidecarAndroidOptionsWireContract(t *testing.T) {
 	bodies := map[string]map[string]any{}
 	for _, c := range calls {
 		var m map[string]any
-		if err := json.Unmarshal([]byte(c.body), &m); err != nil {
-			t.Fatalf("body of %s is not JSON: %v", c.path, err)
+		if err := json.Unmarshal([]byte(c.params), &m); err != nil {
+			t.Fatalf("params of %s is not JSON: %v", c.method, err)
 		}
-		bodies[c.path] = m
+		bodies[c.method] = m
 	}
-	conn := bodies["/api/android/connect"]
+	conn := bodies["android.connect"]
 	if conn == nil || conn["keepActive"] != true || conn["serial"] != "R58M12345" || conn["clipboardSync"] != false {
-		t.Fatalf("AndroidConnect body = %v, want serial, keepActive:true and clipboardSync:false", conn)
+		t.Fatalf("AndroidConnect params = %v, want serial, keepActive:true and clipboardSync:false", conn)
 	}
-	disp := bodies["/api/android/display"]
+	disp := bodies["android.display"]
 	if disp == nil || disp["on"] != false {
-		t.Fatalf("AndroidDisplayPower body = %v, want on:false", disp)
+		t.Fatalf("AndroidDisplayPower params = %v, want on:false", disp)
 	}
 }

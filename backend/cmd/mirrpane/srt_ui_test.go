@@ -2,45 +2,40 @@ package main
 
 import (
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayrpc"
 	"github.com/egoist/mygo/ui"
 )
 
 // The SRT card in the Recording & OBS tab shows the receiver's SRT state and
-// its switch posts the new choice to the receiver.
+// its switch sends the new choice to the receiver.
 func TestSRTSettingsTogglesThroughSidecar(t *testing.T) {
 	var mu sync.Mutex
 	var posted []bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
+	useFakeReceiver(a.sidecar, newFakeReceiver(t, func(method string, params json.RawMessage) (any, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if r.Method == http.MethodPost && r.URL.Path == "/api/srt" {
+		if method == "srt.set" {
 			var body struct {
 				Enabled bool `json:"enabled"`
 			}
-			_ = json.NewDecoder(r.Body).Decode(&body)
+			if err := json.Unmarshal(params, &body); err != nil {
+				return nil, airplayrpc.BadRequest("invalid srt.set params: %v", err)
+			}
 			posted = append(posted, body.Enabled)
 			if body.Enabled {
-				_ = json.NewEncoder(w).Encode(SRTState{Enabled: true, Port: 47822, URL: "srt://192.168.1.20:47822"})
-			} else {
-				_ = json.NewEncoder(w).Encode(SRTState{})
+				return SRTState{Enabled: true, Port: 47822, URL: "srt://192.168.1.20:47822"}, nil
 			}
-			return
+			return SRTState{}, nil
 		}
-		_, _ = w.Write([]byte(`{"ok":true}`))
+		return map[string]bool{"ok": true}, nil
 	}))
-	t.Cleanup(srv.Close)
-
-	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
 	drain := queueTestUI(a)
-	a.sidecar.mu.Lock()
-	a.sidecar.baseURL = srv.URL
-	a.sidecar.mu.Unlock()
 	st := guardWaitingState()
 	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &st})
 	a.openSettings()

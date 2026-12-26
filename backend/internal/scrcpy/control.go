@@ -316,7 +316,7 @@ func (c *Controller) Rotate() error {
 // scrcpy would not send another frame on its own.
 //
 // The wait for the write slot and the write itself are bounded by
-// panelWriteTimeout: /api/record/start calls this before answering, and a
+// panelWriteTimeout: record.start calls this before answering, and a
 // wedged control socket must not hold the handler (or the armed recording)
 // forever.
 func (c *Controller) RequestKeyframe() error {
