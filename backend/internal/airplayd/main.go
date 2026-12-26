@@ -176,7 +176,8 @@ func Main() {
 	)
 	flag.Parse()
 
-	if err := watchParent(*parent); err != nil {
+	parentGone, err := watchParent(*parent)
+	if err != nil {
 		startup(err.Error(), true, true)
 		os.Exit(1)
 	}
@@ -317,13 +318,29 @@ func Main() {
 		os.Exit(1)
 	}
 	// The downloader enforces a 30s idle timeout per read and retries resumable
-	// ranges, so the outer cap only bounds the whole provisioning step.
+	// ranges, so the outer cap only bounds the whole provisioning step. A parent
+	// exit cancels provisioning too, so a dying UI cannot leave a receiver
+	// downloading FFmpeg for half an hour.
 	setupContext, cancelSetup := context.WithTimeout(context.Background(), 30*time.Minute)
+	if parentGone != nil {
+		go func() {
+			select {
+			case <-parentGone:
+				cancelSetup()
+			case <-setupContext.Done():
+			}
+		}()
+	}
 	runtimeDir, setupErr := decode.PrepareRuntime(setupContext, filepath.Join(filepath.Dir(executable), "ffmpeg"), func(message string) {
 		startup(message, false, false)
 	})
 	cancelSetup()
 	if setupErr != nil {
+		select {
+		case <-parentGone:
+			return
+		default:
+		}
 		startup("FFmpeg 初始化失敗："+setupErr.Error(), true, true)
 		os.Exit(1)
 	}
@@ -431,13 +448,11 @@ func Main() {
 	}()
 	defer api.Close()
 	note("api: %s", apiLn.Addr().String())
-	// Machine-readable handshake for the UI: the port the API actually bound.
-	// The UI polls it and no longer has to trust the port it probed before the
-	// child started. Older UIs ignore unknown events, so this stays additive.
-	_ = json.NewEncoder(os.Stdout).Encode(struct {
-		Event string `json:"event"`
-		Port  int    `json:"port"`
-	}{"api_ready", apiLn.Addr().(*net.TCPAddr).Port})
+	// Machine-readable handshake for the UI: the port the API actually bound
+	// and the per-launch bearer token. The UI polls it and no longer has to
+	// trust the port it probed before the child started. Older UIs ignore
+	// unknown events/fields, so this stays additive.
+	_ = json.NewEncoder(os.Stdout).Encode(APIReadyEvent(apiLn.Addr().(*net.TCPAddr).Port))
 
 	// The advertised name is the stored one, not the flag default: -name only
 	// seeds config.json on first run. Advertising the flag meant a renamed
@@ -496,6 +511,7 @@ func Main() {
 	select {
 	case <-stop:
 	case <-quit:
+	case <-parentGone:
 	}
 	note("stopped")
 }

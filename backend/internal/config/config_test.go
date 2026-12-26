@@ -267,3 +267,133 @@ func TestInvalidKeySeedFailsClosed(t *testing.T) {
 		t.Fatal("empty Config.Seed() succeeded, want error")
 	}
 }
+
+// The SRT passphrase round-trips as plaintext in memory while the file on disk
+// never contains it: DPAPI on Windows, a "b64:" marker elsewhere.
+func TestSRTPassphraseRoundTripProtectedAtRest(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	const pass = "correct horse battery staple"
+	cfg.SRTPassphrase = pass
+	cfg.SRTMaxClients = 4
+	cfg.SRTBindAddress = "192.168.1.20"
+	if err := cfg.Save(dir); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(pass)) {
+		t.Fatalf("config.json stores the SRT passphrase in plaintext:\n%s", raw)
+	}
+	if !bytes.Contains(raw, []byte("192.168.1.20")) {
+		t.Fatalf("config.json lost the bind address:\n%s", raw)
+	}
+	if dpapiProtectAtRest && !bytes.Contains(raw, []byte(dpapiPrefix)) {
+		t.Fatalf("Windows config.json does not mark the passphrase dpapi-protected:\n%s", raw)
+	}
+	if !dpapiProtectAtRest && !bytes.Contains(raw, []byte(srtBase64Prefix)) {
+		t.Fatalf("config.json does not mark the passphrase base64-encoded:\n%s", raw)
+	}
+	loaded, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if loaded.SRTPassphrase != pass {
+		t.Fatalf("SRTPassphrase round-trip = %q, want %q", loaded.SRTPassphrase, pass)
+	}
+	if loaded.SRTMaxClients != 4 || loaded.SRTBindAddress != "192.168.1.20" {
+		t.Fatalf("SRT options round-trip = max %d bind %q", loaded.SRTMaxClients, loaded.SRTBindAddress)
+	}
+	// Clearing the passphrase removes it from the file.
+	loaded.SRTPassphrase = ""
+	if err := loaded.Save(dir); err != nil {
+		t.Fatalf("Save cleared: %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("srtPassphrase")) {
+		t.Fatalf("cleared passphrase is still persisted:\n%s", raw)
+	}
+	again, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("reload cleared: %v", err)
+	}
+	if again.SRTPassphrase != "" {
+		t.Fatalf("cleared passphrase reloaded as %q", again.SRTPassphrase)
+	}
+}
+
+// Invalid SRT options normalize safely instead of breaking Load.
+func TestSRTOptionsNormalization(t *testing.T) {
+	bad := `{"name":"Srt","srtPassphrase":"short","srtMaxClients":9999,"srtBindAddress":"not an ip"}`
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.SRTPassphrase != "" {
+		t.Fatalf("too-short passphrase kept: %q", cfg.SRTPassphrase)
+	}
+	if cfg.SRTMaxClients != maxSRTClients {
+		t.Fatalf("SRTMaxClients = %d, want clamp to %d", cfg.SRTMaxClients, maxSRTClients)
+	}
+	if cfg.SRTBindAddress != "" {
+		t.Fatalf("invalid bind address kept: %q", cfg.SRTBindAddress)
+	}
+
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"  192.168.1.20  ", "192.168.1.20"},
+		{"::1", "::1"},
+		{"fe80::1%eth0", ""}, // zone-scoped addresses are rejected
+		{"2001:0db8::0001", "2001:db8::1"},
+		{"", ""},
+	} {
+		c := &Config{SRTBindAddress: tc.in}
+		if err := c.fill("鏡屏"); err != nil {
+			t.Fatalf("fill(%q): %v", tc.in, err)
+		}
+		if c.SRTBindAddress != tc.want {
+			t.Fatalf("bind address %q normalized to %q, want %q", tc.in, c.SRTBindAddress, tc.want)
+		}
+	}
+	neg := &Config{SRTMaxClients: -3}
+	if err := neg.fill("鏡屏"); err != nil {
+		t.Fatalf("fill negative max clients: %v", err)
+	}
+	if neg.SRTMaxClients != 0 {
+		t.Fatalf("negative SRTMaxClients = %d, want 0", neg.SRTMaxClients)
+	}
+
+	// A hand-written plaintext passphrase is accepted and re-saved protected.
+	dir = t.TempDir()
+	plain := `{"name":"Srt","srtPassphrase":"plaintext-passphrase"}`
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(plain), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load plaintext: %v", err)
+	}
+	if loaded.SRTPassphrase != "plaintext-passphrase" {
+		t.Fatalf("plaintext passphrase = %q", loaded.SRTPassphrase)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, FileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("plaintext-passphrase")) {
+		t.Fatalf("plaintext passphrase was not re-saved protected:\n%s", raw)
+	}
+}

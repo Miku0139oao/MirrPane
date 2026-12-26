@@ -214,6 +214,7 @@ var icons = struct {
 	hide                                            *ui.SVG
 	help                                            *ui.SVG
 	system                                          *ui.SVG
+	keyboard                                        *ui.SVG
 }{
 	volume:     svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.2 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M17.8 6.6a8 8 0 0 1 0 10.8"/>`),
 	mute:       svgIcon(`<path d="M4 9.5h3.2L11.5 6v12L7.2 14.5H4z"/><path d="M15.5 9.7l4.6 4.6M20.1 9.7l-4.6 4.6"/>`),
@@ -254,7 +255,8 @@ var icons = struct {
 	hide: svgIcon(`<path d="M3.5 12s3.2-6 8.5-6 8.5 6 8.5 6-3.2 6-8.5 6-8.5-6-8.5-6z"/><circle cx="12" cy="12" r="2.7"/><path d="M4.4 4.4l15.2 15.2"/>`),
 	help: svgIcon(`<circle cx="12" cy="12" r="9"/><path d="M9.6 9.4a2.6 2.6 0 0 1 4.9.9c0 1.7-2.5 2.2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.9" fill="currentColor" stroke="none"/>`),
 	// A window with a taskbar strip and a notification dot: the 系統 tab.
-	system: svgIcon(`<rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><path d="M3.5 15.2h17"/><circle cx="7" cy="17.4" r="0.8" fill="currentColor" stroke="none"/>`),
+	system:   svgIcon(`<rect x="3.5" y="4.5" width="17" height="15" rx="2.6"/><path d="M3.5 15.2h17"/><circle cx="7" cy="17.4" r="0.8" fill="currentColor" stroke="none"/>`),
+	keyboard: svgIcon(`<rect x="2.5" y="6" width="19" height="12" rx="2.4"/><path d="M6 9.5h1M9.5 9.5h1M13 9.5h1M16.5 9.5h1M6 12.5h1M9.5 12.5h1M13 12.5h1M16.5 12.5h1M7.5 15.5h9"/>`),
 }
 
 // ---------- shared building blocks ----------
@@ -619,8 +621,13 @@ func segmentedControl(c *ui.Context, key any, selected *int, labels ...string) u
 
 // idleChrome is the top-right window-control cluster shared by all idle screens.
 func (a *mirrpaneApp) idleChrome(c *ui.Context) {
-	ui.Row(c).Absolute().Top(16).Right(18).Padding(4).Gap(4).Radius(radiusControl).
-		Background(colSurfaceSolid).Border(1, colHairline).ZIndex(80).Children(func() {
+	row := ui.Row(c).Absolute().Top(16).Right(18).Padding(4).Gap(4).Radius(radiusControl).
+		Background(colSurfaceSolid).Border(1, colHairline).ZIndex(80)
+	// Handle Escape before a focus tooltip's overlay shortcut can consume it.
+	if row.Shortcut(0, ui.KeyEscape) {
+		a.handleEscapeShortcut(c)
+	}
+	row.Children(func() {
 		if iconButton(c, "chrome-pin", icons.pin, pinLabel(a.alwaysOnTop), a.alwaysOnTop, false).KeyShortcuts(ui.Ctrl, ui.KeyT).Clicked() {
 			a.toggleAlwaysOnTop()
 		}

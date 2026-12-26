@@ -1,9 +1,11 @@
 package airplayd
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"sync"
+	"time"
 )
 
 // receiverLog starts a new log at a line boundary when the current one fills.
@@ -15,6 +17,17 @@ type receiverLog struct {
 }
 
 func openReceiverLog(path string, limit int64) (*receiverLog, error) {
+	// Keep the previous run's log as .1 so a crash or failed startup survives
+	// the retry that starts the next receiver. A rename failure falls through
+	// to truncating the existing file instead of preventing startup.
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+		rotated := path + ".1"
+		if err := os.Remove(rotated); err == nil || os.IsNotExist(err) {
+			if err := os.Rename(path, rotated); err != nil {
+				_ = os.Rename(path, fmt.Sprintf("%s.%d", path, time.Now().Unix()))
+			}
+		}
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return nil, err

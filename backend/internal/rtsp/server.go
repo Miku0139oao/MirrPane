@@ -28,7 +28,23 @@ import (
 // serverVersion is advertised in the Server header and the /info plist.
 const serverVersion = protocol.SourceVersion
 
-const maxControlConnections = 64
+const (
+	// maxControlConnections is the listener-wide cap.
+	maxControlConnections = 64
+	// maxConnectionsPerIP bounds one peer (an IPv4 address or an IPv6 /64) so
+	// a single LAN device cannot take over the listener.
+	maxConnectionsPerIP = 8
+	// maxPendingPerIP bounds connections from one peer that have not yet sent
+	// a complete request. A sender opens one or two; four leaves room for
+	// probing and a retry.
+	maxPendingPerIP = 4
+)
+
+// connAdmission is the quota bookkeeping for one admitted socket.
+type connAdmission struct {
+	key     string
+	pending bool
+}
 
 // Server answers the AirPlay control endpoints that iPhones and iPads call when
 // they discover and connect to a receiver.
@@ -78,7 +94,7 @@ type Server struct {
 
 	ln       net.Listener
 	closing  chan struct{}
-	sockets  map[net.Conn]struct{}
+	sockets  map[net.Conn]connAdmission
 	handlers sync.WaitGroup
 
 	started time.Time
@@ -109,7 +125,7 @@ func New(info protocol.DeviceInfo, display Display) *Server {
 		info:    info,
 		display: display,
 		closing: make(chan struct{}),
-		sockets: make(map[net.Conn]struct{}),
+		sockets: make(map[net.Conn]connAdmission),
 		started: time.Now(),
 	}
 }
@@ -168,6 +184,24 @@ func (s *Server) Serve(ln net.Listener) error {
 	return nil
 }
 
+// connQuotaKey groups a peer's connections by IPv4 address or IPv6 /64, so
+// rotating privacy addresses inside one /64 does not multiply its quota.
+// Unparsable transports (net.Pipe, tests) are bounded only by the global cap.
+func connQuotaKey(conn net.Conn) string {
+	if conn == nil || conn.RemoteAddr() == nil {
+		return ""
+	}
+	addr, err := netip.ParseAddr(ipOf(conn.RemoteAddr().String()))
+	if err != nil {
+		return ""
+	}
+	key, prefix := rateAddress(addr.Unmap().WithZone("").String())
+	if prefix != "" {
+		return prefix
+	}
+	return key
+}
+
 func (s *Server) admit(conn net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -179,9 +213,39 @@ func (s *Server) admit(conn net.Conn) bool {
 	if len(s.sockets) >= maxControlConnections {
 		return false
 	}
-	s.sockets[conn] = struct{}{}
+	key := connQuotaKey(conn)
+	if key != "" {
+		total, pending := 0, 0
+		for _, admitted := range s.sockets {
+			if admitted.key != key {
+				continue
+			}
+			total++
+			if admitted.pending {
+				pending++
+			}
+		}
+		if total >= maxConnectionsPerIP || pending >= maxPendingPerIP {
+			return false
+		}
+	}
+	if s.sockets == nil {
+		s.sockets = make(map[net.Conn]connAdmission)
+	}
+	s.sockets[conn] = connAdmission{key: key, pending: true}
 	s.handlers.Add(1)
 	return true
+}
+
+// markEstablished releases a connection's pending quota after its first
+// complete request was parsed.
+func (s *Server) markEstablished(conn net.Conn) {
+	s.mu.Lock()
+	if admitted, ok := s.sockets[conn]; ok && admitted.pending {
+		admitted.pending = false
+		s.sockets[conn] = admitted
+	}
+	s.mu.Unlock()
 }
 
 func (s *Server) finish(conn net.Conn) {

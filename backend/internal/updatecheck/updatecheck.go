@@ -16,12 +16,26 @@ import (
 // release. GitHub never serves drafts or prereleases here.
 const LatestURL = "https://api.github.com/repos/Miku0139oao/MirrPane/releases/latest"
 
+// ListURL returns recent releases, including prereleases when the user opted
+// into the beta channel.
+const ListURL = "https://api.github.com/repos/Miku0139oao/MirrPane/releases?per_page=20"
+
+// Asset is a downloadable file attached to a release.
+type Asset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+	Digest             string `json:"digest,omitempty"`
+}
+
 // Release is the subset of a GitHub release the updater needs.
 type Release struct {
-	TagName    string `json:"tag_name"`
-	HTMLURL    string `json:"html_url"`
-	Draft      bool   `json:"draft"`
-	Prerelease bool   `json:"prerelease"`
+	TagName    string  `json:"tag_name"`
+	HTMLURL    string  `json:"html_url"`
+	Body       string  `json:"body,omitempty"`
+	Draft      bool    `json:"draft"`
+	Prerelease bool    `json:"prerelease"`
+	Assets     []Asset `json:"assets,omitempty"`
 }
 
 // Fetch downloads the latest release from endpoint. userAgent identifies the
@@ -51,6 +65,62 @@ func Fetch(ctx context.Context, client *http.Client, endpoint, userAgent string)
 		return Release{}, fmt.Errorf("release has no tag")
 	}
 	return rel, nil
+}
+
+// FetchList downloads recent releases for the optional beta channel.
+func FetchList(ctx context.Context, client *http.Client, endpoint, userAgent string) ([]Release, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("releases API answered HTTP %d", resp.StatusCode)
+	}
+	var releases []Release
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&releases); err != nil {
+		return nil, fmt.Errorf("decode releases: %w", err)
+	}
+	return releases, nil
+}
+
+// PickLatest chooses the newest MirrPane release newer than current from the
+// release list. Drafts and non-MirrPane tags are ignored; prereleases are only
+// candidates when allowPrerelease is set.
+func PickLatest(releases []Release, current string, allowPrerelease bool) (Release, bool) {
+	var best Release
+	bestOK := false
+	for _, rel := range releases {
+		if rel.Draft || (rel.Prerelease && !allowPrerelease) {
+			continue
+		}
+		tag := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
+		if tag == "" {
+			continue
+		}
+		cmp, ok := Compare(current, tag)
+		if !ok || cmp >= 0 {
+			continue
+		}
+		if !bestOK {
+			best, bestOK = rel, true
+			continue
+		}
+		bestTag := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(best.TagName), "v"), "V")
+		if newer, ok := Compare(bestTag, tag); ok && newer < 0 {
+			best = rel
+		}
+	}
+	if !bestOK {
+		return Release{}, false
+	}
+	return best, true
 }
 
 // Compare orders two dotted versions, optionally prefixed with v/V and with a

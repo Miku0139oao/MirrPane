@@ -836,33 +836,42 @@ func (s *frameSink) SnapshotPNG(dir string) (string, error) {
 	return f.Name(), nil
 }
 
+// snapshotPicture captures the most recent picture as RGBA. Under s.mu it only
+// detaches the pixels (a GPU readback or the detached copy Publisher.Latest
+// makes); the NV12 to RGBA colour conversion runs after the lock is released,
+// so a 4K screenshot does not stall the frame pipeline for the conversion.
 func (s *frameSink) snapshotPicture() (*image.RGBA, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed || s.pub == nil {
+		s.mu.Unlock()
 		return nil, errors.New("no active decoder")
 	}
 	slot, format, ok := s.pub.LatestSlot()
 	if !ok {
+		s.mu.Unlock()
 		return nil, errors.New("no picture available yet")
 	}
 	if format == frames.FormatDXGIBGRA {
 		if s.dec == nil {
+			s.mu.Unlock()
 			return nil, errors.New("no active decoder")
 		}
 		pic, err := s.dec.ReadbackSlotGPU(slot)
+		s.mu.Unlock()
 		if err != nil {
 			return nil, err
 		}
 		return &image.RGBA{Pix: pic.Pixels, Stride: pic.Stride, Rect: image.Rect(0, 0, pic.Width, pic.Height)}, nil
 	}
 	pic, ok := s.pub.Latest()
+	s.mu.Unlock()
 	if !ok {
 		return nil, errors.New("no picture available yet")
 	}
 	if pic.Format == frames.FormatNV12 {
 		// Convert the planes the way the UI's GPU renderer does, so the
-		// screenshot shows what is on screen.
+		// screenshot shows what is on screen. The planes are already a detached
+		// copy, so the conversion needs no lock.
 		rgba := yuv.NV12ToRGBA(nil, pic.Pixels, pic.UV, pic.Width, pic.Height, pic.Stride, pic.Stride, pic.Color)
 		return &image.RGBA{Pix: rgba, Stride: pic.Width * 4, Rect: image.Rect(0, 0, pic.Width, pic.Height)}, nil
 	}

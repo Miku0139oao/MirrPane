@@ -3,11 +3,14 @@ package dmap
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // item encodes one DMAP item.
@@ -132,5 +135,76 @@ func TestParseArtworkWithoutMagicIsIgnored(t *testing.T) {
 	m := Parse(mlit(item("apic", []byte("not a picture"))))
 	if m.Artwork != nil || m.ArtworkType != "" {
 		t.Fatalf("junk artwork accepted: %+v", m)
+	}
+}
+
+func TestParseCapsAndSanitizesText(t *testing.T) {
+	long := strings.Repeat("界", maxTextRunes+200)
+	m := Parse(mlit(item("minm", []byte(long))))
+	if got := utf8.RuneCountInString(m.Title); got != maxTextRunes {
+		t.Fatalf("long title runes = %d, want %d", got, maxTextRunes)
+	}
+	// ASCII strings hit the same rune cap, and the byte cap holds for 4-byte
+	// runes too (512 * 4 == maxTextBytes).
+	m = Parse(mlit(item("asar", []byte(strings.Repeat("a", maxTextBytes+100)))))
+	if len(m.Artist) != maxTextRunes {
+		t.Fatalf("long artist bytes = %d, want %d", len(m.Artist), maxTextRunes)
+	}
+	m = Parse(mlit(item("asal", []byte(strings.Repeat("😀", maxTextRunes+10)))))
+	if len(m.Album) > maxTextBytes || utf8.RuneCountInString(m.Album) != maxTextRunes {
+		t.Fatalf("4-byte rune album = %d bytes, %d runes", len(m.Album), utf8.RuneCountInString(m.Album))
+	}
+
+	m = Parse(mlit(item("minm", []byte("  A\nB\tC\x00\x1b[31m\u202eD  "))))
+	if m.Title != "ABC[31mD" {
+		t.Fatalf("sanitized title = %q", m.Title)
+	}
+	// NUL terminator padding is still accepted.
+	m = Parse(mlit(item("asal", []byte("Album\x00\x00"))))
+	if m.Album != "Album" {
+		t.Fatalf("NUL-terminated album = %q", m.Album)
+	}
+}
+
+func TestParseBoundsRepeatedTextAndArtwork(t *testing.T) {
+	var body []byte
+	for i := range maxTextItems + 20 {
+		body = append(body, item("minm", []byte(fmt.Sprintf("title-%02d", i)))...)
+	}
+	m := Parse(mlit(body))
+	if m.Title != fmt.Sprintf("title-%02d", maxTextItems-1) {
+		t.Fatalf("title = %q, want the last accepted text item", m.Title)
+	}
+
+	img := picture(t, "jpeg")
+	var art []byte
+	for i := range maxArtworkItems + 5 {
+		payload := append([]byte{byte(i)}, img...)
+		art = append(art, item("apic", payload)...)
+	}
+	m = Parse(mlit(art))
+	if !bytes.Equal(m.Artwork, img) || m.ArtworkType != "image/jpeg" {
+		t.Fatalf("artwork after cap = %d bytes %q", len(m.Artwork), m.ArtworkType)
+	}
+
+	// A body with far more items than the budget ends promptly and ignores the
+	// remainder rather than walking all of it.
+	var flood []byte
+	unit := item("minm", []byte("x"))
+	for range maxItems * 4 {
+		flood = append(flood, unit...)
+	}
+	if m := Parse(mlit(flood)); len(m.Title) > maxTextBytes {
+		t.Fatalf("flooded tree produced a %d-byte title", len(m.Title))
+	}
+}
+
+func TestParseDropsOversizedArtwork(t *testing.T) {
+	img := picture(t, "jpeg")
+	huge := make([]byte, maxArtworkBytes+1)
+	copy(huge, img)
+	m := Parse(mlit(item("apic", huge)))
+	if m.Artwork != nil || m.ArtworkType != "" {
+		t.Fatalf("oversized artwork accepted: %d bytes", len(m.Artwork))
 	}
 }

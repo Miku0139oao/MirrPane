@@ -15,11 +15,11 @@ import (
 )
 
 func TestParentMonitorRejectsInvalidOrMissingParent(t *testing.T) {
-	if err := watchParent(0); err != nil {
-		t.Fatal(err)
+	if gone, err := watchParent(0); err != nil || gone != nil {
+		t.Fatalf("watchParent(0) = %v, %v", gone, err)
 	}
 	for _, pid := range []int{-1, 0x7fffffff} {
-		if err := watchParent(pid); err == nil {
+		if _, err := watchParent(pid); err == nil {
 			t.Fatalf("started without requested parent %d", pid)
 		}
 	}

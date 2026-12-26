@@ -234,6 +234,69 @@ func TestScaleNV12PlanesColorSpace(t *testing.T) {
 	near(t, "YUVJ420P full-range grey -> studio V", int(dst[w*h+1]), 128, 2)
 }
 
+// A reused destination still has the previous frame's pixels in its bars; the
+// letterbox fill must repaint every bar (left/right in a wide destination,
+// top/bottom in a tall one; luma and chroma) with studio black.
+func TestScaleNV12PlanesRepaintsDirtyLetterbox(t *testing.T) {
+	d, err := NewDecoder()
+	if err != nil {
+		t.Fatalf("NewDecoder: %v", err)
+	}
+	defer d.Close()
+	const sw, sh = 4, 4
+	srcY := make([]byte, sw*sh)
+	srcUV := make([]byte, sw*sh/2)
+	fillNV12(srcY, srcUV, sw, sh, sw, sw, 63, 102, 240)
+	check := func(name string, got, want byte) {
+		t.Helper()
+		if got != want {
+			t.Fatalf("%s = %d, want %d", name, got, want)
+		}
+	}
+
+	// Wide destination: 4x4 -> 64x36 fits 36x36 at x=14, so the bars sit left
+	// and right of the picture.
+	const wideW, wideH = 64, 36
+	wide := make([]byte, wideW*wideH*3/2)
+	for i := range wide {
+		wide[i] = 0xAA
+	}
+	wideFit := obsfeed.FitRect(sw, sh, wideW, wideH)
+	if wideFit != (obsfeed.Rect{X: 14, Y: 0, W: 36, H: 36}) {
+		t.Fatalf("FitRect(4,4 -> 64,36) = %+v", wideFit)
+	}
+	if _, err := d.ScaleNV12Planes(wide, wideW, wideH, wideFit.X, wideFit.Y, wideFit.W, wideFit.H, srcY, srcUV, sw, sh, sw, sw, yuv.BT709); err != nil {
+		t.Fatalf("ScaleNV12Planes wide: %v", err)
+	}
+	check("wide left luma bar", wide[10*wideW+0], 16)
+	check("wide right luma bar", wide[10*wideW+wideW-1], 16)
+	near(t, "wide picture Y", int(wide[18*wideW+32]), 63, 3)
+	wideBase := wideW * wideH
+	check("wide left chroma bar", wide[wideBase+5*wideW+0], 128)
+	check("wide right chroma bar", wide[wideBase+5*wideW+wideW-1], 128)
+
+	// Tall destination: 4x4 -> 32x64 fits 32x32 at y=16, so the bars sit
+	// above and below the picture.
+	const tallW, tallH = 32, 64
+	tall := make([]byte, tallW*tallH*3/2)
+	for i := range tall {
+		tall[i] = 0xAA
+	}
+	tallFit := obsfeed.FitRect(sw, sh, tallW, tallH)
+	if tallFit != (obsfeed.Rect{X: 0, Y: 16, W: 32, H: 32}) {
+		t.Fatalf("FitRect(4,4 -> 32,64) = %+v", tallFit)
+	}
+	if _, err := d.ScaleNV12Planes(tall, tallW, tallH, tallFit.X, tallFit.Y, tallFit.W, tallFit.H, srcY, srcUV, sw, sh, sw, sw, yuv.BT709); err != nil {
+		t.Fatalf("ScaleNV12Planes tall: %v", err)
+	}
+	check("tall top luma bar", tall[2*tallW+10], 16)
+	check("tall bottom luma bar", tall[62*tallW+10], 16)
+	near(t, "tall picture Y", int(tall[32*tallW+16]), 63, 3)
+	tallBase := tallW * tallH
+	check("tall top chroma bar", tall[tallBase+3*tallW+3], 128)
+	check("tall bottom chroma bar", tall[tallBase+31*tallW+3], 128)
+}
+
 // Invalid requests are contract errors, not hardware faults.
 func TestScaleNV12PlanesRejectsBadArguments(t *testing.T) {
 	d, err := NewDecoder()

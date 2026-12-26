@@ -173,9 +173,16 @@ func TestClearingTrustRevokesSessionsAndRequiresNewApproval(t *testing.T) {
 
 type failingTrust struct{}
 
-func (failingTrust) TrustSender(string) error    { return errors.New("storage unavailable") }
-func (failingTrust) IsTrustedSender(string) bool { return false }
-func (failingTrust) ClearTrustedSenders() error  { return errors.New("storage unavailable") }
+func (failingTrust) TrustSender(string) error { return errors.New("storage unavailable") }
+func (failingTrust) TrustSenderInfo(string, trust.SenderInfo) error {
+	return errors.New("storage unavailable")
+}
+func (failingTrust) IsTrustedSender(string) bool           { return false }
+func (failingTrust) TrustedSenders() []trust.TrustedSender { return nil }
+func (failingTrust) RevokeSender(string) (bool, error) {
+	return false, errors.New("storage unavailable")
+}
+func (failingTrust) ClearTrustedSenders() error { return errors.New("storage unavailable") }
 
 func TestUnavailableTrustFailsClosed(t *testing.T) {
 	r, m, a := bindingReceiver(t)

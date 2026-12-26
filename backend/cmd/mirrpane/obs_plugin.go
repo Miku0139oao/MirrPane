@@ -157,3 +157,29 @@ func installOBSPlugin(bundled string) error {
 	}
 	return nil
 }
+
+// removeOBSPlugin deletes the installed plugin DLL and the now-empty folders
+// it created, leaving the rest of OBS's plugins folder untouched. A running
+// OBS keeps the DLL locked and gets an actionable error.
+func removeOBSPlugin() error {
+	target, err := obsPluginInstallPath()
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("請先關閉 OBS 再試一次（%v）", err)
+	}
+	for dir := filepath.Dir(target); dir != ""; dir = filepath.Dir(dir) {
+		base := filepath.Base(dir)
+		if base == obsPluginModule {
+			_ = os.Remove(dir)
+			break
+		}
+		if base == "64bit" || base == "bin" {
+			_ = os.Remove(dir)
+			continue
+		}
+		break
+	}
+	return nil
+}

@@ -26,7 +26,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -60,6 +62,19 @@ var (
 	maxEntries = 2000
 	// maxUncompressedSize caps the total uncompressed bytes extracted.
 	maxUncompressedSize = int64(256 << 20)
+	// downloadIdleTimeout bounds how long a single read (or the wait for the
+	// response headers) may go without receiving bytes before the request is
+	// aborted and retried.
+	downloadIdleTimeout = 30 * time.Second
+	// downloadRetries is the number of extra attempts after the first failure.
+	downloadRetries = 3
+	// downloadRetryBaseDelay is the initial backoff between attempts; it
+	// doubles for every further retry.
+	downloadRetryBaseDelay = 200 * time.Millisecond
+	// staleTempAge is how old a leftover .platform-tools-* temp zip or staging
+	// directory must be before Install removes it. Younger entries may belong
+	// to an Install running concurrently in another process.
+	staleTempAge = 10 * time.Minute
 )
 
 // Result describes an installed platform-tools tree.
@@ -145,6 +160,9 @@ func Install(ctx context.Context, parentDir string, progress func(downloaded, to
 	if err := os.MkdirAll(parentDir, 0o755); err != nil {
 		return Result{}, fmt.Errorf("platformtools: create install directory: %w", err)
 	}
+	// Drop zip/staging leftovers from earlier crashed installs before creating
+	// our own temp entries; failures here never block the install.
+	cleanupStaleInstallTemp(parentDir, time.Now())
 
 	tmpFile, err := os.CreateTemp(parentDir, ".platform-tools-*.zip")
 	if err != nil {
@@ -153,13 +171,16 @@ func Install(ctx context.Context, parentDir string, progress func(downloaded, to
 	zipPath := tmpFile.Name()
 	defer os.Remove(zipPath)
 
-	size, sum256, err := downloadArchive(ctx, archiveURL, tmpFile, declaredSize, spec, progress)
-	closeErr := tmpFile.Close()
-	if err != nil {
+	if err := downloadArchiveToFile(ctx, archiveURL, tmpFile, declaredSize, progress); err != nil {
+		_ = tmpFile.Close()
 		return Result{}, err
 	}
-	if closeErr != nil {
-		return Result{}, fmt.Errorf("platformtools: write temp archive: %w", closeErr)
+	if err := tmpFile.Close(); err != nil {
+		return Result{}, fmt.Errorf("platformtools: write temp archive: %w", err)
+	}
+	size, sum256, err := verifyArchiveFile(zipPath, declaredSize, spec)
+	if err != nil {
+		return Result{}, err
 	}
 
 	// Extract into a fresh directory beside the target so the final rename
@@ -223,28 +244,173 @@ func wrapContextError(ctx context.Context, op string, err error) error {
 	return fmt.Errorf("platformtools: %s: %w", op, err)
 }
 
+// idleTimeout aborts a request when a response read (or the wait for the
+// response) receives no bytes for timeout. It cancels the request through a
+// derived context; the parent context is never canceled by it. Callers touch
+// it after every read that made progress.
+type idleTimeout struct {
+	timeout time.Duration
+	timer   *time.Timer
+	cancel  context.CancelFunc
+	fired   atomic.Bool
+}
+
+func newIdleTimeout(parent context.Context, timeout time.Duration) (*idleTimeout, context.Context) {
+	ctx, cancel := context.WithCancel(parent)
+	it := &idleTimeout{timeout: timeout, cancel: cancel}
+	if timeout > 0 {
+		it.timer = time.AfterFunc(timeout, func() {
+			it.fired.Store(true)
+			cancel()
+		})
+	}
+	return it, ctx
+}
+
+func (it *idleTimeout) touch() {
+	if it.timer != nil {
+		it.timer.Reset(it.timeout)
+	}
+}
+
+func (it *idleTimeout) stop() {
+	if it.timer != nil {
+		it.timer.Stop()
+	}
+	it.cancel()
+}
+
+func (it *idleTimeout) timedOut() bool {
+	return it.fired.Load()
+}
+
+// idleReader resets idle's timer whenever bytes arrive, so a transfer that
+// keeps making progress may run for as long as it needs while a stalled read
+// aborts after the idle timeout.
+type idleReader struct {
+	r    io.Reader
+	idle *idleTimeout
+}
+
+func (ir idleReader) Read(p []byte) (int, error) {
+	n, err := ir.r.Read(p)
+	if n > 0 {
+		ir.idle.touch()
+	}
+	return n, err
+}
+
+// idleErr merges an idle-timeout report into err. Parent cancellation is
+// reported as-is (wrapContextError turns it into ctx.Err()).
+func idleErr(ctx context.Context, idle *idleTimeout, err error) error {
+	if ctx.Err() != nil {
+		return err
+	}
+	if idle.timedOut() {
+		return fmt.Errorf("idle timeout: no data for %s: %w", idle.timeout, os.ErrDeadlineExceeded)
+	}
+	return err
+}
+
+// sleepWithContext waits d, returning ctx.Err() if the context ends first.
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// retryBackoff returns the wait before retry number attempt (1 = first retry):
+// base doubling per retry, capped at 30 seconds.
+func retryBackoff(base time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	const maxBackoff = 30 * time.Second
+	d := base
+	for i := 1; i < attempt; i++ {
+		if d >= maxBackoff/2 {
+			return maxBackoff
+		}
+		d *= 2
+	}
+	if d > maxBackoff {
+		return maxBackoff
+	}
+	return d
+}
+
+// retryableHTTPStatus reports whether an HTTP status is worth another attempt.
+func retryableHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+		return true
+	}
+	return code >= 500 && code <= 599
+}
+
+// fetchManifest downloads the SDK repository manifest, retrying transient
+// network errors, idle timeouts and retryable HTTP statuses with backoff.
 func fetchManifest(ctx context.Context) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
+	attempts := downloadRetries + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepWithContext(ctx, retryBackoff(downloadRetryBaseDelay, attempt)); err != nil {
+				return nil, wrapContextError(ctx, "fetch SDK repository manifest", err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, wrapContextError(ctx, "fetch SDK repository manifest", err)
+		}
+		data, retry, err := fetchManifestOnce(ctx)
+		if err == nil {
+			return data, nil
+		}
+		lastErr = err
+		if !retry || ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func fetchManifestOnce(ctx context.Context) ([]byte, bool, error) {
+	idle, reqCtx := newIdleTimeout(ctx, downloadIdleTimeout)
+	defer idle.stop()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, manifestURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("platformtools: build manifest request: %w", err)
+		return nil, false, fmt.Errorf("platformtools: build manifest request: %w", err)
 	}
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, wrapContextError(ctx, "fetch SDK repository manifest", err)
+		return nil, ctx.Err() == nil, wrapContextError(ctx, "fetch SDK repository manifest", idleErr(ctx, idle, err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("platformtools: fetch SDK repository manifest: HTTP %s", resp.Status)
+		return nil, retryableHTTPStatus(resp.StatusCode), fmt.Errorf("platformtools: fetch SDK repository manifest: HTTP %s", resp.Status)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, manifestMaxBytes+1))
+	idle.touch()
+	data, err := io.ReadAll(io.LimitReader(idleReader{r: resp.Body, idle: idle}, manifestMaxBytes+1))
 	if err != nil {
-		return nil, wrapContextError(ctx, "read SDK repository manifest", err)
+		return nil, ctx.Err() == nil, wrapContextError(ctx, "read SDK repository manifest", idleErr(ctx, idle, err))
 	}
 	if len(data) > manifestMaxBytes {
-		return nil, fmt.Errorf("platformtools: SDK repository manifest exceeds %d bytes", manifestMaxBytes)
+		return nil, false, fmt.Errorf("platformtools: SDK repository manifest exceeds %d bytes", manifestMaxBytes)
 	}
-	return data, nil
+	return data, false, nil
 }
 
 // SDK repository manifest (repository2-3.xml) shapes. Tags are matched by
@@ -511,85 +677,335 @@ func pickChecksum(entries []xmlChecksum) (checksumSpec, error) {
 	return checksumSpec{}, fmt.Errorf("platformtools: manifest archive has no usable checksum (%s)", strings.Join(rejected, "; "))
 }
 
-// downloadArchive streams archiveURL into dst, hashing as it goes, and returns
-// the byte count and the lower-case hex SHA-256 of the archive. It enforces the
-// declared size when known and verifies the manifest checksum before returning.
-func downloadArchive(ctx context.Context, archiveURL string, dst io.Writer, declaredSize int64, spec checksumSpec, progress func(downloaded, total int64)) (int64, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, archiveURL, nil)
+// contentRange is a parsed HTTP Content-Range header for a byte range.
+type contentRange struct {
+	Start int64
+	End   int64
+	Total int64 // -1 when the server sent "*"
+}
+
+// parseContentRange parses a "bytes <start>-<end>/<total|*>" header.
+func parseContentRange(value string) (contentRange, error) {
+	v := strings.TrimSpace(value)
+	const unit = "bytes "
+	if len(v) < len(unit) || !strings.EqualFold(v[:len(unit)], unit) {
+		return contentRange{}, errors.New("missing bytes unit")
+	}
+	span, totalText, ok := strings.Cut(strings.TrimSpace(v[len(unit):]), "/")
+	if !ok {
+		return contentRange{}, errors.New("missing total")
+	}
+	startText, endText, ok := strings.Cut(span, "-")
+	if !ok {
+		return contentRange{}, errors.New("missing range")
+	}
+	start, err := parseDecimal(startText)
 	if err != nil {
-		return 0, "", fmt.Errorf("platformtools: build download request: %w", err)
+		return contentRange{}, fmt.Errorf("invalid range start %q", startText)
+	}
+	end, err := parseDecimal(endText)
+	if err != nil || end < start {
+		return contentRange{}, fmt.Errorf("invalid range end %q", endText)
+	}
+	total := int64(-1)
+	if totalText != "*" {
+		total, err = parseDecimal(totalText)
+		if err != nil || total <= end {
+			return contentRange{}, fmt.Errorf("invalid total %q", totalText)
+		}
+	}
+	return contentRange{Start: start, End: end, Total: total}, nil
+}
+
+// parseDecimal parses a non-negative base-10 integer, rejecting signs and
+// whitespace.
+func parseDecimal(s string) (int64, error) {
+	if s == "" {
+		return 0, errors.New("empty number")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, errors.New("not a decimal number")
+		}
+	}
+	return strconv.ParseInt(s, 10, 64)
+}
+
+func progressTotal(expected int64) int64 {
+	if expected > 0 {
+		return expected
+	}
+	return -1
+}
+
+// resetDownloadFile empties dst and rewinds the download bookkeeping so the
+// next attempt starts from byte zero.
+func resetDownloadFile(dst *os.File, downloaded, expectedTotal *int64, total int64, progress func(int64, int64)) error {
+	if err := dst.Truncate(0); err != nil {
+		return fmt.Errorf("platformtools: write archive: %w", err)
+	}
+	if _, err := dst.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("platformtools: write archive: %w", err)
+	}
+	*downloaded = 0
+	*expectedTotal = total
+	if progress != nil {
+		progress(0, progressTotal(*expectedTotal))
+	}
+	return nil
+}
+
+// downloadArchiveToFile downloads archiveURL into dst with an idle timeout per
+// read, bounded retries with exponential backoff, and Range resumption after a
+// partial transfer. It returns once the file holds the complete archive;
+// verifyArchiveFile then checks the full size and manifest checksum.
+func downloadArchiveToFile(ctx context.Context, archiveURL string, dst *os.File, declaredSize int64, progress func(downloaded, total int64)) error {
+	limit := maxArchiveBytes
+	if declaredSize > 0 && declaredSize < limit {
+		limit = declaredSize
+	}
+	expectedTotal := declaredSize
+	var downloaded int64
+	attempts := downloadRetries + 1
+	if attempts < 1 {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			if err := sleepWithContext(ctx, retryBackoff(downloadRetryBaseDelay, attempt)); err != nil {
+				return wrapContextError(ctx, "download platform-tools", err)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return wrapContextError(ctx, "download platform-tools", err)
+		}
+		done, retry, err := downloadArchiveAttempt(ctx, archiveURL, dst, declaredSize, &downloaded, &expectedTotal, limit, progress)
+		if done {
+			return nil
+		}
+		lastErr = err
+		if !retry {
+			return err
+		}
+	}
+	return lastErr
+}
+
+// downloadArchiveAttempt performs one HTTP request for the archive. It resumes
+// from the bytes already written when possible (Range + validated 206), falls
+// back to a full 200 response when the server ignores Range, and reports
+// whether a failed attempt is worth retrying.
+func downloadArchiveAttempt(ctx context.Context, archiveURL string, dst *os.File, declaredSize int64, downloaded, expectedTotal *int64, limit int64, progress func(int64, int64)) (done, retry bool, err error) {
+	idle, reqCtx := newIdleTimeout(ctx, downloadIdleTimeout)
+	defer idle.stop()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, archiveURL, nil)
+	if err != nil {
+		return false, false, fmt.Errorf("platformtools: build download request: %w", err)
 	}
 	req.Header.Set("User-Agent", userAgent)
 	// Hashes and sizes are computed over the stored archive bytes, so ask for
 	// the body without transport-level compression.
 	req.Header.Set("Accept-Encoding", "identity")
+	resumeFrom := *downloaded
+	if resumeFrom > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", resumeFrom))
+	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return 0, "", wrapContextError(ctx, "download platform-tools", err)
+		if ctx.Err() != nil {
+			return false, false, wrapContextError(ctx, "download platform-tools", err)
+		}
+		if idle.timedOut() {
+			return false, true, fmt.Errorf("platformtools: download platform-tools: idle timeout after %s without data", idle.timeout)
+		}
+		return false, true, wrapContextError(ctx, "download platform-tools", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, "", fmt.Errorf("platformtools: download platform-tools: HTTP %s", resp.Status)
-	}
 
-	total := declaredSize
-	if total <= 0 {
-		total = resp.ContentLength
-		if total <= 0 {
-			total = -1
+	var cr *contentRange
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if resumeFrom > 0 {
+			// The server ignored our Range header: discard the partial file and
+			// start over from byte zero in this response.
+			restartTotal := declaredSize
+			if restartTotal <= 0 {
+				restartTotal = resp.ContentLength
+				if restartTotal <= 0 {
+					restartTotal = -1
+				}
+			}
+			if err := resetDownloadFile(dst, downloaded, expectedTotal, restartTotal, progress); err != nil {
+				return false, false, err
+			}
+		} else if *expectedTotal <= 0 {
+			if resp.ContentLength > 0 {
+				*expectedTotal = resp.ContentLength
+			} else {
+				*expectedTotal = -1
+			}
 		}
+	case http.StatusPartialContent:
+		parsed, parseErr := parseContentRange(resp.Header.Get("Content-Range"))
+		if parseErr != nil {
+			if resetErr := resetDownloadFile(dst, downloaded, expectedTotal, declaredSize, progress); resetErr != nil {
+				return false, false, resetErr
+			}
+			return false, true, fmt.Errorf("platformtools: download platform-tools: invalid Content-Range %q: %v", resp.Header.Get("Content-Range"), parseErr)
+		}
+		if parsed.Start != resumeFrom {
+			if resetErr := resetDownloadFile(dst, downloaded, expectedTotal, declaredSize, progress); resetErr != nil {
+				return false, false, resetErr
+			}
+			return false, true, fmt.Errorf("platformtools: download platform-tools: Content-Range starts at %d, wanted %d", parsed.Start, resumeFrom)
+		}
+		if parsed.Total >= 0 {
+			if *expectedTotal > 0 && parsed.Total != *expectedTotal {
+				return false, false, fmt.Errorf("platformtools: download platform-tools: Content-Range total %d does not match manifest size %d", parsed.Total, *expectedTotal)
+			}
+			*expectedTotal = parsed.Total
+		}
+		if want := parsed.End - parsed.Start + 1; resp.ContentLength >= 0 && resp.ContentLength != want {
+			if resetErr := resetDownloadFile(dst, downloaded, expectedTotal, declaredSize, progress); resetErr != nil {
+				return false, false, resetErr
+			}
+			return false, true, fmt.Errorf("platformtools: download platform-tools: Content-Range %q disagrees with Content-Length %d", resp.Header.Get("Content-Range"), resp.ContentLength)
+		}
+		if _, seekErr := dst.Seek(parsed.Start, io.SeekStart); seekErr != nil {
+			return false, false, fmt.Errorf("platformtools: write archive: %w", seekErr)
+		}
+		cr = &parsed
+	case http.StatusRequestedRangeNotSatisfiable:
+		if resumeFrom > 0 {
+			if resetErr := resetDownloadFile(dst, downloaded, expectedTotal, declaredSize, progress); resetErr != nil {
+				return false, false, resetErr
+			}
+			return false, true, fmt.Errorf("platformtools: download platform-tools: HTTP %s", resp.Status)
+		}
+		return false, false, fmt.Errorf("platformtools: download platform-tools: HTTP %s", resp.Status)
+	default:
+		statusErr := fmt.Errorf("platformtools: download platform-tools: HTTP %s", resp.Status)
+		return false, retryableHTTPStatus(resp.StatusCode), statusErr
 	}
-	limit := maxArchiveBytes
-	if declaredSize > 0 && declaredSize < limit {
-		limit = declaredSize
-	}
-
-	sha256Hash := sha256.New()
-	manifestHash := sha256Hash
-	writers := []io.Writer{dst, sha256Hash}
-	if spec.algorithm != "sha256" {
-		manifestHash = spec.newHash()
-		writers = append(writers, manifestHash)
-	}
-	out := io.MultiWriter(writers...)
 
 	if progress != nil {
-		progress(0, total)
+		progress(*downloaded, progressTotal(*expectedTotal))
 	}
+	idle.touch()
+	body := idleReader{r: resp.Body, idle: idle}
 	buf := make([]byte, downloadBufferSize)
-	var downloaded int64
+	var respRead int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, "", fmt.Errorf("platformtools: download platform-tools: %w", err)
+			return false, false, wrapContextError(ctx, "download platform-tools", err)
 		}
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := body.Read(buf)
 		if n > 0 {
-			downloaded += int64(n)
-			if downloaded > limit {
-				return 0, "", fmt.Errorf("platformtools: archive is larger than expected (limit %d bytes)", limit)
+			respRead += int64(n)
+			*downloaded += int64(n)
+			if *downloaded > limit {
+				return false, false, fmt.Errorf("platformtools: archive is larger than expected (limit %d bytes)", limit)
 			}
-			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
-				return 0, "", fmt.Errorf("platformtools: write archive: %w", writeErr)
+			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+				return false, false, fmt.Errorf("platformtools: write archive: %w", writeErr)
 			}
 			if progress != nil {
-				progress(downloaded, total)
+				progress(*downloaded, progressTotal(*expectedTotal))
 			}
 		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return 0, "", wrapContextError(ctx, "download platform-tools", readErr)
+			if ctx.Err() != nil {
+				return false, false, wrapContextError(ctx, "download platform-tools", readErr)
+			}
+			if idle.timedOut() {
+				return false, true, fmt.Errorf("platformtools: download platform-tools: idle timeout after %s without data", idle.timeout)
+			}
+			// A dropped connection resumes from the bytes already on disk.
+			return false, true, wrapContextError(ctx, "download platform-tools", readErr)
 		}
 	}
 
-	if declaredSize > 0 && downloaded != declaredSize {
-		return 0, "", fmt.Errorf("platformtools: archive size mismatch: manifest says %d bytes, downloaded %d", declaredSize, downloaded)
+	if cr != nil {
+		if want := cr.End - cr.Start + 1; respRead != want {
+			return false, true, fmt.Errorf("platformtools: download platform-tools: truncated range response (%d of %d bytes)", respRead, want)
+		}
+	} else if resp.ContentLength >= 0 && respRead != resp.ContentLength {
+		return false, true, fmt.Errorf("platformtools: download platform-tools: truncated response (%d of %d bytes)", respRead, resp.ContentLength)
+	}
+	if *expectedTotal > 0 {
+		if *downloaded > *expectedTotal {
+			return false, false, fmt.Errorf("platformtools: archive is larger than expected (limit %d bytes)", limit)
+		}
+		if *downloaded < *expectedTotal {
+			return false, true, fmt.Errorf("platformtools: archive size mismatch: manifest says %d bytes, downloaded %d", *expectedTotal, *downloaded)
+		}
+	}
+	return true, false, nil
+}
+
+// verifyArchiveFile hashes the downloaded archive in full, enforces the
+// manifest size when declared, and checks the manifest checksum. It returns
+// the archive size and the lower-case hex SHA-256.
+func verifyArchiveFile(path string, declaredSize int64, spec checksumSpec) (int64, string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, "", fmt.Errorf("platformtools: open downloaded archive: %w", err)
+	}
+	defer f.Close()
+
+	sha256Hash := sha256.New()
+	manifestHash := sha256Hash
+	writers := []io.Writer{sha256Hash}
+	if spec.algorithm != "sha256" {
+		manifestHash = spec.newHash()
+		writers = append(writers, manifestHash)
+	}
+	size, err := io.Copy(io.MultiWriter(writers...), f)
+	if err != nil {
+		return 0, "", fmt.Errorf("platformtools: read downloaded archive: %w", err)
+	}
+	if declaredSize > 0 && size != declaredSize {
+		return 0, "", fmt.Errorf("platformtools: archive size mismatch: manifest says %d bytes, downloaded %d", declaredSize, size)
 	}
 	if got := hex.EncodeToString(manifestHash.Sum(nil)); got != spec.value {
 		return 0, "", fmt.Errorf("platformtools: checksum mismatch: manifest %s %s, downloaded %s", spec.algorithm, spec.value, got)
 	}
-	return downloaded, hex.EncodeToString(sha256Hash.Sum(nil)), nil
+	return size, hex.EncodeToString(sha256Hash.Sum(nil)), nil
+}
+
+// cleanupStaleInstallTemp removes leftover .platform-tools-* temp archive, zip
+// and staging entries from an earlier crashed Install. Entries younger than
+// staleTempAge are kept because a concurrent Install may still own them.
+// Cleanup is best-effort: errors are ignored and never block an install.
+func cleanupStaleInstallTemp(parentDir string, now time.Time) {
+	entries, err := os.ReadDir(parentDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, ".platform-tools-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) < staleTempAge {
+			continue
+		}
+		path := filepath.Join(parentDir, name)
+		if entry.IsDir() {
+			_ = os.RemoveAll(path)
+		} else {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 // extractZip unpacks the platform-tools archive into destDir, stripping the

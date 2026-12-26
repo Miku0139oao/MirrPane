@@ -2349,3 +2349,46 @@ func TestLiveOutputRealEncoderStreams(t *testing.T) {
 		t.Fatalf("encoder stream has %d pictures and %d keyframes, want pictures with at least one keyframe and one P frame", pictures, keys)
 	}
 }
+
+// The live output's optional consumer limit refuses connections over the cap
+// without disturbing the connected ones, and a removed consumer frees a slot.
+func TestLiveOutputSubscriberLimit(t *testing.T) {
+	live, _ := newTestLiveOutput(t)
+	live.SetMaxSubs(2)
+	first, ok := live.addSub()
+	if !ok {
+		t.Fatal("first consumer refused below the limit")
+	}
+	second, ok := live.addSub()
+	if !ok {
+		t.Fatal("second consumer refused at the limit")
+	}
+	if extra, ok := live.addSub(); ok || extra != nil {
+		t.Fatal("a consumer over the limit was accepted")
+	}
+	if got := live.Clients(); got != 2 {
+		t.Fatalf("Clients = %d, want 2", got)
+	}
+	live.removeSub(first)
+	third, ok := live.addSub()
+	if !ok || third == nil {
+		t.Fatal("consumer refused after a slot was freed")
+	}
+	// The HTTP endpoint answers 503 instead of hanging when the limit is hit.
+	live.SetMaxSubs(1)
+	rec := httptest.NewRecorder()
+	live.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/live.flv", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("over-limit HTTP connection = %d, want 503", rec.Code)
+	}
+	live.removeSub(second)
+	live.removeSub(third)
+	live.SetMaxSubs(0)
+	for range 70 {
+		sub, ok := live.addSub()
+		if !ok {
+			t.Fatal("unlimited consumer refused")
+		}
+		live.removeSub(sub)
+	}
+}

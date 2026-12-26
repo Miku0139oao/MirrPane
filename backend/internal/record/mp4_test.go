@@ -3,6 +3,7 @@ package record
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -179,7 +180,7 @@ func trackSamples(t *testing.T, f mp4TestFile, trak tbox) [][]byte {
 			offsets = append(offsets, u64(body, 4+i*8))
 		}
 	}
-	mdatStart := 32 + 16 // after ftyp and the mdat header
+	mdatStart := mdatPayloadStart(t, f.raw)
 	var out [][]byte
 	sample := 0
 	entry := 0
@@ -205,6 +206,37 @@ func trackSamples(t *testing.T, f mp4TestFile, trak tbox) [][]byte {
 		t.Fatalf("chunk tables address %d samples, stsz lists %d", sample, count)
 	}
 	return out
+}
+
+// mdatPayloadStart finds the top-level mdat box in a whole file and returns
+// the offset of its payload (past the 8-byte header or the 16-byte largesize
+// header), so sample reconstruction works for both the default ftyp/mdat/moov
+// layout and the faststart ftyp/moov/mdat layout.
+func mdatPayloadStart(t *testing.T, raw []byte) int {
+	t.Helper()
+	for off := 0; off < len(raw); {
+		if off+8 > len(raw) {
+			t.Fatalf("truncated top-level box at %d", off)
+		}
+		size := int(binary.BigEndian.Uint32(raw[off:]))
+		hdr := 8
+		if size == 1 {
+			if off+16 > len(raw) {
+				t.Fatalf("truncated largesize box at %d", off)
+			}
+			size = int(binary.BigEndian.Uint64(raw[off+8:]))
+			hdr = 16
+		}
+		if size < hdr || off+size > len(raw) {
+			t.Fatalf("top-level box at %d has invalid size %d", off, size)
+		}
+		if string(raw[off+4:off+8]) == "mdat" {
+			return off + hdr
+		}
+		off += size
+	}
+	t.Fatalf("no mdat box in %d bytes", len(raw))
+	return 0
 }
 
 func parseStts(t *testing.T, stbl tbox) [][2]uint32 {
@@ -657,16 +689,33 @@ func TestMP4WriterErrors(t *testing.T) {
 }
 
 func TestMP4ChunkOffsetsWide(t *testing.T) {
-	small := mp4ChunkOffsets([]mp4Chunk{{offset: 48, count: 3}, {offset: 500, count: 1}})
+	small := mp4ChunkOffsets([]mp4Chunk{{offset: 48, count: 3}, {offset: 500, count: 1}}, 0, false)
 	if typ := string(small[4:8]); typ != "stco" {
 		t.Fatalf("small offsets use %q, want stco", typ)
 	}
-	wide := mp4ChunkOffsets([]mp4Chunk{{offset: 48, count: 1}, {offset: 1 << 33, count: 1}})
+	wide := mp4ChunkOffsets([]mp4Chunk{{offset: 48, count: 1}, {offset: 1 << 33, count: 1}}, 0, false)
 	if typ := string(wide[4:8]); typ != "co64" {
 		t.Fatalf("wide offsets use %q, want co64", typ)
 	}
 	if off := u64(wide, 16+8); off != 1<<33 {
 		t.Fatalf("co64 second offset = %d", off)
+	}
+	// A faststart shift that pushes an in-range offset past 4 GiB switches the
+	// table to co64 and stores the shifted offset.
+	shifted := mp4ChunkOffsets([]mp4Chunk{{offset: math.MaxUint32 - 100, count: 1}}, 400, false)
+	if typ := string(shifted[4:8]); typ != "co64" {
+		t.Fatalf("shifted offsets use %q, want co64", typ)
+	}
+	if off := u64(shifted, 16); off != uint64(math.MaxUint32-100+400) {
+		t.Fatalf("shifted co64 offset = %d, want %d", off, uint64(math.MaxUint32-100+400))
+	}
+	// forceWide stores offsets in co64 even when they would fit stco.
+	forced := mp4ChunkOffsets([]mp4Chunk{{offset: 48, count: 1}}, 24, true)
+	if typ := string(forced[4:8]); typ != "co64" {
+		t.Fatalf("forced offsets use %q, want co64", typ)
+	}
+	if off := u64(forced, 16); off != 72 {
+		t.Fatalf("forced co64 offset = %d, want 72", off)
 	}
 }
 
@@ -781,5 +830,209 @@ func TestMP4WriterAddVideoOwned(t *testing.T) {
 	// ownership check above always inspects the block just queued.
 	if a, b := write(true), write(false); !bytes.Equal(a, b) {
 		t.Fatalf("AddVideoOwned output differs from AddVideo (%d vs %d bytes)", len(a), len(b))
+	}
+}
+
+// writeTestMP4FastStart writes one faststart file and checks its top-level
+// layout: ftyp, moov, mdat.
+func writeTestMP4FastStart(t *testing.T, video *MP4VideoSpec, audio *MP4AudioSpec, add func(w *MP4Writer) error) mp4TestFile {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "faststart.mp4")
+	w, err := NewMP4WriterFastStart(path, video, audio)
+	if err != nil {
+		t.Fatalf("NewMP4WriterFastStart: %v", err)
+	}
+	if err := add(w); err != nil {
+		t.Fatalf("add samples: %v", err)
+	}
+	stats, err := w.Close()
+	if err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	raw := readFile(t, path)
+	if uint64(len(raw)) != stats.Bytes {
+		t.Fatalf("stats.Bytes = %d, file is %d bytes", stats.Bytes, len(raw))
+	}
+	top := mp4ParseBoxes(t, raw)
+	if len(top) != 3 || top[0].typ != "ftyp" || top[1].typ != "moov" || top[2].typ != "mdat" {
+		t.Fatalf("top-level boxes = %v, want ftyp, moov, mdat", mp4BoxTypes(top))
+	}
+	// The mdat box at the end carries the 64-bit largesize header and its size
+	// must cover exactly the remaining bytes of the file.
+	mdatOff := len(raw) - len(top[2].payload) - 16
+	if string(raw[mdatOff+4:mdatOff+8]) != "mdat" || binary.BigEndian.Uint32(raw[mdatOff:]) != 1 {
+		t.Fatalf("mdat header at %d is not a largesize box", mdatOff)
+	}
+	if got := binary.BigEndian.Uint64(raw[mdatOff+8:]); got != uint64(len(top[2].payload))+16 {
+		t.Fatalf("mdat largesize = %d, want %d", got, len(top[2].payload)+16)
+	}
+	return mp4TestFile{path: path, ftyp: top[0], moov: top[1], mdat: top[2], raw: raw}
+}
+
+// With faststart the moov is written ahead of the mdat and every chunk offset
+// in stco/co64 points at the media after the moov: the sample tables still
+// reconstruct every sample byte for byte.
+func TestMP4WriterFastStartVideoAndAudio(t *testing.T) {
+	cfg, video, keys := tinyFixture(t)
+	audioFrames := [][]byte{
+		{0x21, 0x10, 0x04, 0x60, 0x8c, 0x1c},
+		{0x21, 0x10, 0x04, 0x60, 0x8c, 0x1d, 0x00},
+		{0x21, 0x10, 0x04, 0x60},
+		{0x21, 0x10, 0x04, 0x60, 0x8c},
+		{0x21, 0x10},
+	}
+	audioDurations := []int{1024, 1024, 1024, 1024, 352}
+	videoTimes := []int64{0, 33, 66, 100}
+	videoSpec := &MP4VideoSpec{Width: cfg.Width, Height: cfg.Height, AvcC: cfg.AvcC}
+	audioSpec := &MP4AudioSpec{SampleRate: 48000, Channels: 2, AudioSpecificConfig: []byte{0x11, 0x90}, EncoderDelay: 1024}
+
+	f := writeTestMP4FastStart(t, videoSpec, audioSpec, func(w *MP4Writer) error {
+		for i, s := range video {
+			if err := w.AddVideo(videoTimes[i], keys[i], s); err != nil {
+				return err
+			}
+			if i < len(audioFrames) {
+				pts := int64(0)
+				for j := 0; j < i; j++ {
+					pts += int64(audioDurations[j])
+				}
+				if err := w.AddAudio(pts, audioDurations[i], audioFrames[i]); err != nil {
+					return err
+				}
+			}
+		}
+		// The remaining audio frames continue the contiguous timeline.
+		pts := int64(0)
+		for j := 0; j < len(video); j++ {
+			pts += int64(audioDurations[j])
+		}
+		for i := len(video); i < len(audioFrames); i++ {
+			if err := w.AddAudio(pts, audioDurations[i], audioFrames[i]); err != nil {
+				return err
+			}
+			pts += int64(audioDurations[i])
+		}
+		w.MarkEnd(400)
+		return nil
+	})
+	// The moov must be larger than zero and every chunk offset must land inside
+	// the trailing mdat (trackSamples verifies both).
+	vt := mp4FindTrak(t, f.moov, "vide")
+	at := mp4FindTrak(t, f.moov, "soun")
+	gotVideo := trackSamples(t, f, vt)
+	gotAudio := trackSamples(t, f, at)
+	if len(gotVideo) != len(video) || len(gotAudio) != len(audioFrames) {
+		t.Fatalf("reconstructed %d video / %d audio samples, want %d / %d", len(gotVideo), len(gotAudio), len(video), len(audioFrames))
+	}
+	for i := range video {
+		if !bytes.Equal(gotVideo[i], video[i]) {
+			t.Fatalf("video sample %d differs after faststart", i)
+		}
+	}
+	for i := range audioFrames {
+		if !bytes.Equal(gotAudio[i], audioFrames[i]) {
+			t.Fatalf("audio sample %d differs after faststart", i)
+		}
+	}
+	// The stco table is present (offsets are small) and the first offset is the
+	// mdat payload start, right after ftyp, moov and the mdat header.
+	stbl := mp4Child(t, mp4Child(t, mp4Child(t, vt, "mdia"), "minf"), "stbl")
+	stco := mp4Child(t, stbl, "stco")
+	_, _, body := fullBody(t, stco)
+	if first := uint64(u32(body, 4)); first != uint64(mdatPayloadStart(t, f.raw)) {
+		t.Fatalf("first chunk offset = %d, want mdat payload start %d", first, mdatPayloadStart(t, f.raw))
+	}
+}
+
+// Audio-only faststart files are laid out the same way.
+func TestMP4WriterFastStartAudioOnly(t *testing.T) {
+	audioSpec := &MP4AudioSpec{SampleRate: 48000, Channels: 2, AudioSpecificConfig: []byte{0x11, 0x90}, EncoderDelay: 1024}
+	frames := [][]byte{{1, 2, 3}, {4, 5, 6}, {7, 8}}
+	f := writeTestMP4FastStart(t, nil, audioSpec, func(w *MP4Writer) error {
+		for i, fr := range frames {
+			if err := w.AddAudio(int64(i*1024), 1024, fr); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	at := mp4FindTrak(t, f.moov, "soun")
+	got := trackSamples(t, f, at)
+	if len(got) != len(frames) {
+		t.Fatalf("reconstructed %d audio samples, want %d", len(got), len(frames))
+	}
+	for i := range frames {
+		if !bytes.Equal(got[i], frames[i]) {
+			t.Fatalf("audio sample %d differs after faststart", i)
+		}
+	}
+}
+
+// When the moov's own size pushes a chunk offset past 4 GiB, faststart planning
+// switches the table to co64. The co64 moov is larger, so the shift delta must
+// come from the co64 moov's size, not the stco one.
+func TestMP4FastStartPlanningSwitchesToCo64(t *testing.T) {
+	cfg, video, _ := tinyFixture(t)
+	makeTrack := func(offset int64) *mp4Track {
+		return &mp4Track{
+			video:  &MP4VideoSpec{Width: cfg.Width, Height: cfg.Height, AvcC: cfg.AvcC},
+			pts:    []int64{0},
+			sizes:  []uint32{uint32(len(video[0]))},
+			keys:   []uint32{1},
+			chunks: []mp4Chunk{{offset: offset, count: 1}},
+		}
+	}
+	// An offset close to 4 GiB: the stco moov is a few hundred bytes, enough to
+	// overflow. The plan must use co64 and shift by the co64 moov's length.
+	w := &MP4Writer{video: makeTrack(math.MaxUint32 - 64)}
+	moov, delta, _, err := w.fastStartMoov()
+	if err != nil {
+		t.Fatalf("fastStartMoov: %v", err)
+	}
+	if delta != int64(len(moov)) {
+		t.Fatalf("delta = %d, want the co64 moov size %d", delta, len(moov))
+	}
+	moovBox := mp4ParseBoxes(t, moov)[0]
+	stbl := mp4Child(t, mp4Child(t, mp4Child(t, mp4FindTrak(t, moovBox, "vide"), "mdia"), "minf"), "stbl")
+	if _, ok := mp4ChildOK(t, stbl, "stco"); ok {
+		t.Fatal("faststart kept stco after the shifted offset passed 4 GiB")
+	}
+	co64 := mp4Child(t, stbl, "co64")
+	_, _, body := fullBody(t, co64)
+	want := uint64(math.MaxUint32 - 64 + delta)
+	if got := u64(body, 4); got != want {
+		t.Fatalf("co64 offset = %d, want %d", got, want)
+	}
+	if want <= math.MaxUint32 {
+		t.Fatalf("test fixture did not overflow stco: offset %d", want)
+	}
+
+	// An offset already above 4 GiB (non-faststart would use co64 too) stays
+	// co64 and is shifted by the co64 moov's length.
+	w = &MP4Writer{video: makeTrack(1 << 33)}
+	moov, delta, _, err = w.fastStartMoov()
+	if err != nil {
+		t.Fatalf("fastStartMoov above 4 GiB: %v", err)
+	}
+	moovBox = mp4ParseBoxes(t, moov)[0]
+	stbl = mp4Child(t, mp4Child(t, mp4Child(t, mp4FindTrak(t, moovBox, "vide"), "mdia"), "minf"), "stbl")
+	co64 = mp4Child(t, stbl, "co64")
+	_, _, body = fullBody(t, co64)
+	if got, want := u64(body, 4), uint64(1<<33+delta); got != want {
+		t.Fatalf("co64 offset = %d, want %d", got, want)
+	}
+
+	// A small offset keeps stco and shifts by the stco moov's length.
+	w = &MP4Writer{video: makeTrack(48)}
+	moov, delta, _, err = w.fastStartMoov()
+	if err != nil {
+		t.Fatalf("fastStartMoov small: %v", err)
+	}
+	moovBox = mp4ParseBoxes(t, moov)[0]
+	stbl = mp4Child(t, mp4Child(t, mp4Child(t, mp4FindTrak(t, moovBox, "vide"), "mdia"), "minf"), "stbl")
+	stco := mp4Child(t, stbl, "stco")
+	_, _, body = fullBody(t, stco)
+	if got, want := uint64(u32(body, 4)), uint64(48+delta); got != want {
+		t.Fatalf("stco offset = %d, want %d", got, want)
 	}
 }

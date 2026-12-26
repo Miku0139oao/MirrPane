@@ -21,6 +21,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/fairplay"
 	"github.com/Miku0139oao/MirrPane/backend/internal/mirror"
 	"github.com/Miku0139oao/MirrPane/backend/internal/pairing"
+	"github.com/Miku0139oao/MirrPane/backend/internal/trust"
 )
 
 type testMirror struct {
@@ -65,9 +66,16 @@ type testAudio struct {
 // persisted owner-approval policy is exercised separately in trust_test.go.
 type allowTestSenders struct{}
 
-func (allowTestSenders) TrustSender(string) error    { return nil }
+func (allowTestSenders) TrustSender(string) error { return nil }
+func (allowTestSenders) TrustSenderInfo(string, trust.SenderInfo) error {
+	return nil
+}
 func (allowTestSenders) IsTrustedSender(string) bool { return true }
-func (allowTestSenders) ClearTrustedSenders() error  { return nil }
+func (allowTestSenders) TrustedSenders() []trust.TrustedSender {
+	return nil
+}
+func (allowTestSenders) RevokeSender(string) (bool, error) { return false, nil }
+func (allowTestSenders) ClearTrustedSenders() error        { return nil }
 
 func (a *testAudio) Ports() (int, int) { return 7200, 7201 }
 func (a *testAudio) ConfigurePeer(peer netip.Addr, controlPort int, keys []audio.Key, iv []byte, _ ...[]byte) {

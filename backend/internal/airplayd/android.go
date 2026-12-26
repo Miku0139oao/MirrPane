@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -141,14 +140,15 @@ func (m *androidManager) Devices(ctx context.Context) ([]adb.Device, error) {
 
 // WirelessConnects an already-paired device over TCP.
 func (m *androidManager) Wireless(ctx context.Context, address string) error {
-	if err := validAndroidAddress(address); err != nil {
+	normalized, err := normalizeAndroidAddress(address)
+	if err != nil {
 		return err
 	}
 	client, err := m.androidClient()
 	if err != nil {
 		return err
 	}
-	return client.Connect(ctx, address)
+	return client.Connect(ctx, normalized)
 }
 
 // MdnsServices lists the wireless-debugging endpoints adb discovered over
@@ -164,7 +164,8 @@ func (m *androidManager) MdnsServices(ctx context.Context) ([]adb.MdnsService, e
 // Pair performs adb wireless-debugging pairing with a code from the device
 // and returns the pairing guid (the mDNS instance name) when adb reports it.
 func (m *androidManager) Pair(ctx context.Context, address, code string) (string, error) {
-	if err := validAndroidAddress(address); err != nil {
+	normalized, err := normalizeAndroidAddress(address)
+	if err != nil {
 		return "", err
 	}
 	if !regexp.MustCompile(`^[0-9]{6}$`).MatchString(code) {
@@ -174,7 +175,7 @@ func (m *androidManager) Pair(ctx context.Context, address, code string) (string
 	if err != nil {
 		return "", err
 	}
-	return client.Pair(ctx, address, code)
+	return client.Pair(ctx, normalized, code)
 }
 
 // Connect starts a session and returns immediately; the UI follows the phase
@@ -236,6 +237,10 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	}
 
 	info := sess.Info()
+	// Start returns as soon as the video handshake completes; the audio header
+	// is still being read asynchronously. Use the current snapshot only to seed
+	// the state — runAudio publishes the authoritative audio-ready flag.
+	_, audioOK := sess.AudioInfo()
 	m.mu.Lock()
 	if m.gen != gen {
 		m.mu.Unlock()
@@ -248,25 +253,20 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	m.errMsg = ""
 	m.device = info.DeviceName
 	m.width, m.height = info.Width, info.Height
-	_, audioOK := sess.AudioInfo()
 	m.audio = audioOK
 	m.mu.Unlock()
 	m.log.Printf("android: session live (%s, %s %dx%d)", serial, info.Codec, info.Width, info.Height)
-
-	if info, ok := sess.AudioInfo(); ok {
-		m.log.Printf("android: audio %s %d Hz %d ch", info.Codec, info.SampleRate, info.Channels)
-	}
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	// pumpWG joins the audio and clipboard pumps: both read from the session,
 	// which is closed before the wait below, so they exit promptly.
 	var pumpWG sync.WaitGroup
-	if audioOK && m.speaker != nil {
+	if opt.Audio {
 		pumpWG.Add(1)
 		go func() {
 			defer pumpWG.Done()
-			m.pumpAudio(runCtx, sess)
+			m.runAudio(runCtx, gen, sess)
 		}()
 	}
 	if clip != nil {
@@ -289,9 +289,12 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 	// Claim the live stream only if this session still owns the display: Stop
 	// (for example an AirPlay session taking over) may have run since the
 	// generation check above, and its SourceEnded must not be undone here.
+	// m.audio is read under m.mu so an audio header that resolved in the
+	// meantime is reflected in the claimed stream shape.
 	m.mu.Lock()
 	if m.gen == gen && m.phase == androidLive && m.live != nil {
-		m.live.SetSource(recordSourceAndroid, false, audioOK)
+		withAudio := m.audio
+		m.live.SetSource(recordSourceAndroid, false, withAudio)
 		if m.rec != nil {
 			m.rec.SetSource(recordSourceAndroid)
 		}
@@ -347,6 +350,48 @@ func (m *androidManager) run(ctx context.Context, gen uint64, serial string, opt
 		// The source went away on its own: finish the file it was feeding.
 		m.rec.StopSource(recordSourceAndroid, "Android 串流已結束")
 	}
+}
+
+// androidAudioSession is the audio half of a scrcpy session runAudio needs;
+// tests feed it deterministic header results and packets without a device.
+type androidAudioSession interface {
+	AudioWait(ctx context.Context) (scrcpy.AudioInfo, bool, error)
+	ReadAudio(ctx context.Context) (scrcpy.AudioPacket, error)
+}
+
+// runAudio waits for scrcpy's asynchronous audio codec header, publishes the
+// audio-ready state (and flips the live output to carry audio), then runs
+// pumpAudio until the session ends. An unusable or missing audio stream is
+// logged and leaves the video session running.
+func (m *androidManager) runAudio(ctx context.Context, gen uint64, sess androidAudioSession) {
+	info, ok, err := sess.AudioWait(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			m.log.Printf("android: audio unavailable: %v", err)
+		}
+		return
+	}
+	if !ok {
+		m.log.Printf("android: device provided no audio stream; mirroring without sound")
+		return
+	}
+	m.mu.Lock()
+	current := m.gen == gen && m.phase == androidLive
+	if current {
+		m.audio = true
+		if m.live != nil {
+			m.live.SetSource(recordSourceAndroid, false, true)
+		}
+	}
+	m.mu.Unlock()
+	if !current {
+		return
+	}
+	m.log.Printf("android: audio %s %d Hz %d ch", info.Codec, info.SampleRate, info.Channels)
+	if m.speaker == nil {
+		return
+	}
+	m.pumpAudio(ctx, sess)
 }
 
 // androidAudioReader is the part of a scrcpy session pumpAudio needs; tests
@@ -408,11 +453,24 @@ func (m *androidManager) pumpClipboard(ctx context.Context, clip *clipboardBridg
 type androidPushResult struct {
 	Pushed []string             `json:"pushed"`
 	Failed []androidPushFailure `json:"failed"`
+	// Installed lists the .apk files that were installed on the device. Each
+	// installed name is also listed in Pushed.
+	Installed []string `json:"installed,omitempty"`
+	// Renamed reports files whose stored name changed because an earlier file
+	// in the same drop already used that name (compared case-insensitively).
+	Renamed []androidPushRename `json:"renamed,omitempty"`
 }
 
 type androidPushFailure struct {
 	Path  string `json:"path"`
 	Error string `json:"error"`
+}
+
+// androidPushRename maps a dropped file's original name to the numbered name
+// it was stored or installed under.
+type androidPushRename struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // androidDownloadDir is where dropped files land: the phone's user-visible
@@ -442,12 +500,118 @@ var adbPushMany = func(ctx context.Context, client *adb.Client, serial string, l
 	return client.PushMany(ctx, serial, locals, remoteDir)
 }
 
-// PushFiles copies local files into the device's Download folder and asks the
+// adbInstallAPK installs one .apk on the device; a variable so tests can record
+// and fail installations without a real adb executable.
+var adbInstallAPK = func(ctx context.Context, client *adb.Client, serial, local string) error {
+	return client.Install(ctx, serial, local)
+}
+
+// isAndroidAPKName reports whether name is an Android package archive (.apk,
+// compared case-insensitively) with a non-empty stem.
+func isAndroidAPKName(name string) bool {
+	ext := filepath.Ext(name)
+	return len(name) > len(ext) && strings.EqualFold(ext, ".apk")
+}
+
+// androidAPKInstallPath returns a spelling of local whose extension is the
+// lowercase ".apk" that adb recognizes. On Windows the filesystem is
+// case-insensitive, so swapping the extension spelling names the same file
+// without copying it; on a case-sensitive volume it falls back to the
+// original path.
+func androidAPKInstallPath(local string) string {
+	ext := filepath.Ext(local)
+	if ext == ".apk" {
+		return local
+	}
+	alt := strings.TrimSuffix(local, ext) + ".apk"
+	if info, err := os.Stat(alt); err == nil && !info.IsDir() {
+		return alt
+	}
+	return local
+}
+
+// androidUniqueName returns name, or "stem (n).ext" with the smallest n >= 2
+// whose case-folded form is not already in used, and records the choice in
+// used. Dropping two files named photo.jpg (or PHOTO.JPG) from different
+// folders therefore stores the second as "photo (2).jpg" instead of silently
+// overwriting the first.
+func androidUniqueName(name string, used map[string]bool) string {
+	key := strings.ToLower(name)
+	if !used[key] {
+		used[key] = true
+		return name
+	}
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	if stem == "" {
+		// Dotfiles such as ".env": filepath.Ext treats the whole name as the
+		// extension, so number the whole name instead.
+		stem, ext = name, ""
+	}
+	for n := 2; ; n++ {
+		candidate := fmt.Sprintf("%s (%d)%s", stem, n, ext)
+		k := strings.ToLower(candidate)
+		if !used[k] {
+			used[k] = true
+			return candidate
+		}
+	}
+}
+
+// androidInstallHints turns common Package Manager failure codes into what the
+// user can do about them.
+var androidInstallHints = map[string]string{
+	"INSTALL_FAILED_VERSION_DOWNGRADE":               "裝置上已安裝較新版本，請先解除安裝舊版再安裝",
+	"INSTALL_FAILED_UPDATE_INCOMPATIBLE":             "簽章與裝置上的版本不符，請先解除安裝舊版",
+	"INSTALL_FAILED_ALREADY_EXISTS":                  "裝置上已有相同套件",
+	"INSTALL_FAILED_INSUFFICIENT_STORAGE":            "裝置儲存空間不足",
+	"INSTALL_FAILED_USER_RESTRICTED":                 "裝置拒絕安裝，請在手機上允許透過 USB 安裝",
+	"INSTALL_FAILED_INVALID_APK":                     "APK 檔案無效或已損壞",
+	"INSTALL_FAILED_NO_MATCHING_ABIS":                "裝置的 CPU 架構不支援此 APK",
+	"INSTALL_FAILED_INVALID_INSTALL_LOCATION":        "裝置不允許安裝到指定位置",
+	"INSTALL_FAILED_VERIFICATION_FAILURE":            "裝置的安裝驗證失敗",
+	"INSTALL_FAILED_TEST_ONLY":                       "此 APK 僅供測試，不能一般安裝",
+	"INSTALL_FAILED_ABORTED":                         "裝置中止了安裝（請確認手機上的安裝提示）",
+	"INSTALL_FAILED_CONFLICTING_PROVIDER":            "裝置上已安裝使用相同內容提供者的其他 App",
+	"INSTALL_FAILED_DUPLICATE_PERMISSION":            "裝置上已有 App 宣告了相同權限",
+	"INSTALL_FAILED_MISSING_SHARED_LIBRARY":          "裝置缺少此 App 需要的系統程式庫",
+	"INSTALL_FAILED_UID_CHANGED":                     "此 App 的舊資料與新版本不相容，請先解除安裝舊版",
+	"INSTALL_PARSE_FAILED_MANIFEST_MALFORMED":        "APK 的資訊清單格式錯誤",
+	"INSTALL_PARSE_FAILED_NOT_APK":                   "檔案不是有效的 APK",
+	"INSTALL_PARSE_FAILED_NO_CERTIFICATES":           "APK 未簽章",
+	"INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES": "APK 的簽章不一致",
+}
+
+// androidInstallError turns an adb install failure into a message the UI can
+// show, preferring a hint for known INSTALL_* status codes.
+func androidInstallError(err error) string {
+	var ie *adb.InstallError
+	if errors.As(err, &ie) {
+		hint := androidInstallHints[ie.Code]
+		if hint == "" && strings.HasPrefix(ie.Code, "INSTALL_PARSE_FAILED_") {
+			hint = "APK 無法解析（檔案可能不完整或格式錯誤）"
+		}
+		switch {
+		case hint != "" && ie.Detail != "":
+			return fmt.Sprintf("安裝失敗：%s（%s：%s）", hint, ie.Code, ie.Detail)
+		case hint != "":
+			return fmt.Sprintf("安裝失敗：%s（%s）", hint, ie.Code)
+		default:
+			return "安裝失敗：" + ie.Error()
+		}
+	}
+	return "安裝失敗：" + err.Error()
+}
+
+// PushFiles sends local files to the device's Download folder and asks the
 // media scanner to index them, so they show up in the gallery and file apps.
-// Several valid files travel in one batched adb push; if the batch fails as a
-// whole, the files are retried one by one so failures stay attributed per
-// file. Every file is attempted; per-file failures are reported in Failed. An
-// error is returned only when another push is already running, there is no
+// Dropped .apk files are installed with `adb install -r` instead of copied (and
+// are not media-scanned). Several valid non-APK files travel in one batched adb
+// push; if the batch fails as a whole, the files are retried one by one so
+// failures stay attributed per file. Every file is attempted; per-file failures
+// are reported in Failed. Files duplicated within one drop (case-insensitive)
+// are stored under a numbered name ("photo (2).jpg") and reported in Renamed.
+// An error is returned only when another push is already running, there is no
 // live session, or adb is unavailable. While a push runs, its progress is
 // reported in /api/state (apiAndroid.PushTotal/PushDone/PushCurrent).
 func (m *androidManager) PushFiles(ctx context.Context, paths []string) (androidPushResult, error) {
@@ -479,9 +643,17 @@ func (m *androidManager) PushFiles(ctx context.Context, paths []string) (android
 		return res, err
 	}
 
-	// Validate every path first so the valid ones can travel in one batch.
-	type pushItem struct{ local, name, remote string }
+	// Validate every path first. Duplicate names within the drop are numbered
+	// so one file never overwrites another from the same drag-and-drop.
+	type pushItem struct {
+		local, name, origName, remote string
+		apk                           bool
+		succeeded                     bool
+		failed                        bool
+		errMsg                        string
+	}
 	var valid []pushItem
+	usedNames := make(map[string]bool, len(paths))
 	for _, p := range paths {
 		info, err := os.Stat(p)
 		if err != nil {
@@ -492,12 +664,19 @@ func (m *androidManager) PushFiles(ctx context.Context, paths []string) (android
 			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: "不支援資料夾，請拖曳檔案"})
 			continue
 		}
-		name := filepath.Base(p)
-		if name == "" || name == "." || name == ".." || name == string(filepath.Separator) {
+		origName := filepath.Base(p)
+		if origName == "" || origName == "." || origName == ".." || origName == string(filepath.Separator) {
 			res.Failed = append(res.Failed, androidPushFailure{Path: p, Error: "無效的檔案名稱"})
 			continue
 		}
-		valid = append(valid, pushItem{local: p, name: name, remote: androidDownloadDir + name})
+		name := androidUniqueName(origName, usedNames)
+		valid = append(valid, pushItem{
+			local:    p,
+			name:     name,
+			origName: origName,
+			remote:   androidDownloadDir + name,
+			apk:      isAndroidAPKName(name),
+		})
 	}
 	if len(valid) == 0 {
 		return res, nil
@@ -518,51 +697,118 @@ func (m *androidManager) PushFiles(ctx context.Context, paths []string) (android
 	}
 	m.mu.Unlock()
 
-	// scan reports one pushed file to the media scanner and records it.
-	scan := func(item pushItem) {
+	// scanRemote asks the media scanner to index one pushed file.
+	scanRemote := func(item pushItem) {
 		if ctrl := sess.Control(); ctrl != nil {
 			if err := ctrl.ScanFile(item.remote); err != nil {
 				// The file is on the phone; only the media-scanner hint failed.
 				m.log.Printf("android: scan file %s: %v", item.remote, err)
 			}
 		}
-		res.Pushed = append(res.Pushed, item.name)
+	}
+	markFailed := func(idx int, msg string) {
+		valid[idx].failed = true
+		valid[idx].errMsg = msg
+	}
+	markOK := func(idx int) { valid[idx].succeeded = true }
+
+	var fileIdx, apkIdx []int
+	for i, item := range valid {
+		if item.apk {
+			apkIdx = append(apkIdx, i)
+		} else {
+			fileIdx = append(fileIdx, i)
+		}
 	}
 
-	if len(valid) == 1 {
-		item := valid[0]
-		err := adbPushFile(ctx, client, serial, item.local, item.remote)
-		setProgress(1, item.name)
-		if err != nil {
-			res.Failed = append(res.Failed, androidPushFailure{Path: item.local, Error: err.Error()})
-			return res, nil
+	done := 0
+	// pushPerFile sends each non-APK file in its own adb push with its explicit
+	// remote path, so renamed duplicates land under their numbered names and
+	// failures stay attributed per file.
+	pushPerFile := func() {
+		for _, idx := range fileIdx {
+			item := valid[idx]
+			setProgress(done, item.name)
+			err := adbPushFile(ctx, client, serial, item.local, item.remote)
+			done++
+			setProgress(done, item.name)
+			if err != nil {
+				markFailed(idx, err.Error())
+				continue
+			}
+			markOK(idx)
+			scanRemote(item)
 		}
-		scan(item)
-		return res, nil
+	}
+	// Non-APK files: one per-file push, or one batched push with a per-file
+	// fallback when the batch fails as a whole. A batch push names each remote
+	// file after its local basename, so a drop containing a renamed duplicate
+	// must use per-file pushes to keep the numbered remote names.
+	switch len(fileIdx) {
+	case 0:
+	case 1:
+		pushPerFile()
+	default:
+		canBatch := true
+		for _, idx := range fileIdx {
+			if valid[idx].name != valid[idx].origName {
+				canBatch = false
+				break
+			}
+		}
+		if !canBatch {
+			pushPerFile()
+			break
+		}
+		locals := make([]string, len(fileIdx))
+		for i, idx := range fileIdx {
+			locals[i] = valid[idx].local
+		}
+		batchErr := adbPushMany(ctx, client, serial, locals, androidDownloadDir)
+		if batchErr == nil {
+			done = len(fileIdx)
+			setProgress(done, "")
+			for _, idx := range fileIdx {
+				markOK(idx)
+				scanRemote(valid[idx])
+			}
+		} else {
+			m.log.Printf("android: batch push failed, retrying per file: %v", batchErr)
+			pushPerFile()
+		}
 	}
 
-	locals := make([]string, len(valid))
-	for i, item := range valid {
-		locals[i] = item.local
-	}
-	batchErr := adbPushMany(ctx, client, serial, locals, androidDownloadDir)
-	if batchErr == nil {
-		setProgress(len(valid), "")
-		for _, item := range valid {
-			scan(item)
-		}
-		return res, nil
-	}
-	m.log.Printf("android: batch push failed, retrying per file: %v", batchErr)
-	for i, item := range valid {
-		setProgress(i, item.name)
-		err := adbPushFile(ctx, client, serial, item.local, item.remote)
-		setProgress(i+1, item.name)
+	// APK files: install each with adb install -r. They never land in Download
+	// and are not media-scanned.
+	for _, idx := range apkIdx {
+		item := valid[idx]
+		setProgress(done, item.name)
+		err := adbInstallAPK(ctx, client, serial, androidAPKInstallPath(item.local))
+		done++
+		setProgress(done, item.name)
 		if err != nil {
-			res.Failed = append(res.Failed, androidPushFailure{Path: item.local, Error: err.Error()})
+			markFailed(idx, androidInstallError(err))
 			continue
 		}
-		scan(item)
+		markOK(idx)
+	}
+
+	// Assemble the result in the original drop order.
+	for _, item := range valid {
+		if item.failed {
+			res.Failed = append(res.Failed, androidPushFailure{Path: item.local, Error: item.errMsg})
+			continue
+		}
+		if !item.succeeded {
+			continue
+		}
+		res.Pushed = append(res.Pushed, item.name)
+		if item.apk {
+			res.Installed = append(res.Installed, item.name)
+		}
+		if item.name != item.origName {
+			res.Renamed = append(res.Renamed, androidPushRename{From: item.origName, To: item.name})
+		}
 	}
 	return res, nil
 }
@@ -766,7 +1012,13 @@ func (m *androidManager) SetDisplayPower(on bool) error {
 // controller serialises them onto the scrcpy control socket.
 
 type androidInput struct {
-	Kind     string  `json:"kind"` // touch | scroll | key | text | back | home | appswitch | rotate
+	// Kind is one of touch | scroll | key | text | paste | clipboard | back |
+	// home | appswitch | rotate. "paste" and "clipboard" both set the device
+	// clipboard to Text and ask the focused field to paste it (SET_CLIPBOARD
+	// with paste=true). Text and clipboard payloads are truncated at a UTF-8
+	// boundary to the scrcpy protocol limits (300 bytes for inject-text, the
+	// control message maximum for the clipboard).
+	Kind     string  `json:"kind"`
 	Action   string  `json:"action,omitempty"`
 	X        int     `json:"x,omitempty"`
 	Y        int     `json:"y,omitempty"`
@@ -846,6 +1098,11 @@ func (m *androidManager) Input(in androidInput) error {
 		return ctrl.Key(action, in.Keycode, in.Repeat, in.Meta)
 	case "text":
 		return ctrl.Text(in.Text)
+	case "paste", "clipboard":
+		// Set the device clipboard to the supplied text and ask the focused
+		// field to paste it. Empty text sends nothing; oversized text is
+		// truncated at a UTF-8 boundary by the controller.
+		return ctrl.SetClipboard(in.Text, true)
 	case "back":
 		// With the panel blanked, BackOrScreenOn would press POWER and wake
 		// it; inject a plain BACK so the phone stays dark.
@@ -876,28 +1133,42 @@ func (m *androidManager) Input(in androidInput) error {
 }
 
 var (
-	serialPattern  = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
-	addressPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+:[0-9]{1,5}$`)
+	serialPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 )
 
 func validAndroidSerial(serial string) error {
-	if !serialPattern.MatchString(serial) || strings.HasPrefix(serial, "-") {
+	if serial == "" || len(serial) > 128 || strings.HasPrefix(serial, "-") {
 		return errors.New("無效的裝置序號")
 	}
-	return nil
+	if serialPattern.MatchString(serial) {
+		return nil
+	}
+	// A wireless IPv6 device's serial is its bracketed endpoint, for example
+	// "[fe80::1%wlan0]:5555"; accept it when it is a valid adb endpoint.
+	if strings.HasPrefix(serial, "[") {
+		if _, _, err := adb.ParseEndpoint(serial); err == nil {
+			return nil
+		}
+	}
+	return errors.New("無效的裝置序號")
+}
+
+// normalizeAndroidAddress validates a wireless adb endpoint and returns its
+// canonical host:port form. IPv4 literals and hostnames are preserved;
+// bracketed IPv6 literals with an optional %zone are accepted as written.
+func normalizeAndroidAddress(address string) (string, error) {
+	normalized, err := adb.NormalizeEndpoint(address)
+	switch {
+	case err == nil:
+		return normalized, nil
+	case errors.Is(err, adb.ErrInvalidPort):
+		return "", errors.New("無線位址的連接埠必須在 1 到 65535 之間")
+	default:
+		return "", errors.New("無效的無線位址，格式應為 IP:連接埠")
+	}
 }
 
 func validAndroidAddress(address string) error {
-	if !addressPattern.MatchString(address) || strings.HasPrefix(address, "-") {
-		return errors.New("無效的無線位址，格式應為 IP:連接埠")
-	}
-	_, portText, ok := strings.Cut(address, ":")
-	if !ok {
-		return errors.New("無效的無線位址，格式應為 IP:連接埠")
-	}
-	port, err := strconv.Atoi(portText)
-	if err != nil || port < 1 || port > 65535 {
-		return errors.New("無線位址的連接埠必須在 1 到 65535 之間")
-	}
-	return nil
+	_, err := normalizeAndroidAddress(address)
+	return err
 }

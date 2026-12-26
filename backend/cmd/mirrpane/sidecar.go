@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,56 +61,71 @@ type PendingSender struct {
 	Remote      string `json:"remote"`
 	AgeSeconds  int64  `json:"ageSeconds"`
 	Label       string `json:"label,omitempty"`
+	Model       string `json:"model,omitempty"`
 }
 
 // ReceiverState matches apiState in backend/cmd/airplayd/state.go.
 type ReceiverState struct {
-	Status          string         `json:"status"`
-	Reason          string         `json:"reason"`
-	Source          string         `json:"source"`
-	Name            string         `json:"name"`
-	IP              string         `json:"ip"`
-	Port            int            `json:"port"`
-	Sender          string         `json:"sender"`
-	Width           int            `json:"width"`
-	Height          int            `json:"height"`
-	VideoFrames     uint64         `json:"videoFrames"`
-	AudioFrames     uint64         `json:"audioFrames"`
-	Pictures        uint64         `json:"pictures"`
-	Dropped         uint64         `json:"dropped"`
-	Decoder         string         `json:"decoder"`
-	Muted           bool           `json:"muted"`
-	Volume          float64        `json:"volume"`
-	UptimeSeconds   float64        `json:"uptimeSeconds"`
-	Version         string         `json:"version"`
-	TargetWidth     int            `json:"targetWidth"`
-	TargetHeight    int            `json:"targetHeight"`
-	MaxFPS          int            `json:"maxFps"`
-	DecoderMode     string         `json:"decoderMode"`
-	ColorRange      string         `json:"colorRange"`
-	ScaleFilter     string         `json:"scaleFilter"`
-	AudioBuffer     string         `json:"audioBuffer"`
-	RequireApproval bool           `json:"requireApproval"`
-	PendingSender   *PendingSender `json:"pendingSender"`
-	FPS             float64        `json:"fps"`
-	DecodeAvgMs     float64        `json:"decodeAvgMs"`
-	DecodeP95Ms     float64        `json:"decodeP95Ms"`
-	DownloadAvgMs   float64        `json:"downloadAvgMs"`
-	DownloadP95Ms   float64        `json:"downloadP95Ms"`
-	ConvertAvgMs    float64        `json:"convertAvgMs"`
-	ConvertP95Ms    float64        `json:"convertP95Ms"`
-	PublishAvgMs    float64        `json:"publishAvgMs"`
-	PublishP95Ms    float64        `json:"publishP95Ms"`
-	LagFrames       uint64         `json:"lagFrames"`
-	ConsumerAgeMs   float64        `json:"consumerAgeMs"`
-	ConsumerAdopted uint64         `json:"consumerAdopted"`
-	HWMode          string         `json:"hwMode"`
-	GPUZeroCopy     bool           `json:"gpuZeroCopy"`
-	AudioOccupancy  float64        `json:"audioOccupancyMs"`
-	AudioUnderruns  uint64         `json:"audioUnderruns"`
-	AudioHighWater  float64        `json:"audioHighWaterMs"`
-	AudioTrims      uint64         `json:"audioTrims"`
-	AudioLateDrop   uint64         `json:"audioLateDropped"`
+	Status          string  `json:"status"`
+	Reason          string  `json:"reason"`
+	Source          string  `json:"source"`
+	Name            string  `json:"name"`
+	IP              string  `json:"ip"`
+	Port            int     `json:"port"`
+	Sender          string  `json:"sender"`
+	Width           int     `json:"width"`
+	Height          int     `json:"height"`
+	VideoFrames     uint64  `json:"videoFrames"`
+	AudioFrames     uint64  `json:"audioFrames"`
+	Pictures        uint64  `json:"pictures"`
+	Dropped         uint64  `json:"dropped"`
+	Decoder         string  `json:"decoder"`
+	Muted           bool    `json:"muted"`
+	Volume          float64 `json:"volume"`
+	UptimeSeconds   float64 `json:"uptimeSeconds"`
+	Version         string  `json:"version"`
+	TargetWidth     int     `json:"targetWidth"`
+	TargetHeight    int     `json:"targetHeight"`
+	MaxFPS          int     `json:"maxFps"`
+	DecoderMode     string  `json:"decoderMode"`
+	ColorRange      string  `json:"colorRange"`
+	ScaleFilter     string  `json:"scaleFilter"`
+	AudioBuffer     string  `json:"audioBuffer"`
+	AudioDevice     string  `json:"audioDevice,omitempty"`
+	RequireApproval bool    `json:"requireApproval"`
+	// PendingSender is the newest pending request for older builds;
+	// PendingSenders lists every pending request, newest first.
+	PendingSender   *PendingSender  `json:"pendingSender"`
+	PendingSenders  []PendingSender `json:"pendingSenders,omitempty"`
+	FPS             float64         `json:"fps"`
+	DecodeAvgMs     float64         `json:"decodeAvgMs"`
+	DecodeP95Ms     float64         `json:"decodeP95Ms"`
+	DownloadAvgMs   float64         `json:"downloadAvgMs"`
+	DownloadP95Ms   float64         `json:"downloadP95Ms"`
+	ConvertAvgMs    float64         `json:"convertAvgMs"`
+	ConvertP95Ms    float64         `json:"convertP95Ms"`
+	PublishAvgMs    float64         `json:"publishAvgMs"`
+	PublishP95Ms    float64         `json:"publishP95Ms"`
+	LagFrames       uint64          `json:"lagFrames"`
+	ConsumerAgeMs   float64         `json:"consumerAgeMs"`
+	ConsumerAdopted uint64          `json:"consumerAdopted"`
+	HWMode          string          `json:"hwMode"`
+	GPUZeroCopy     bool            `json:"gpuZeroCopy"`
+	AudioOccupancy  float64         `json:"audioOccupancyMs"`
+	AudioUnderruns  uint64          `json:"audioUnderruns"`
+	AudioHighWater  float64         `json:"audioHighWaterMs"`
+	AudioTrims      uint64          `json:"audioTrims"`
+	AudioLateDrop   uint64          `json:"audioLateDropped"`
+
+	AudioMaxInFlight     int    `json:"audioMaxInFlight"`
+	AudioDeviceErrors    uint64 `json:"audioDeviceErrors"`
+	AudioDeviceReopens   uint64 `json:"audioDeviceReopens"`
+	AudioDataRx          uint64 `json:"audioDataRx"`
+	AudioControlRx       uint64 `json:"audioControlRx"`
+	AudioPeerDrops       uint64 `json:"audioPeerDrops"`
+	AudioShortDrops      uint64 `json:"audioShortDrops"`
+	AudioSourceDrops     uint64 `json:"audioSourceDrops"`
+	AudioControlRTPDrops uint64 `json:"audioControlRtpDrops"`
 
 	// Android is the scrcpy session's state, if the receiver exposes one.
 	Android *AndroidState `json:"android,omitempty"`
@@ -134,10 +151,13 @@ type ReceiverState struct {
 	// SRTURL is the srt:// URL of the LAN SRT output, SRTPort its bound UDP
 	// port (0 while the output is off), SRTClients how many callers are
 	// connected and SRTError why it failed to start.
-	SRTURL     string `json:"srtUrl"`
-	SRTPort    int    `json:"srtPort"`
-	SRTClients int    `json:"srtClients"`
-	SRTError   string `json:"srtError"`
+	SRTURL         string `json:"srtUrl"`
+	SRTPort        int    `json:"srtPort"`
+	SRTClients     int    `json:"srtClients"`
+	SRTError       string `json:"srtError"`
+	SRTEncrypted   bool   `json:"srtEncrypted"`
+	SRTMaxClients  int    `json:"srtMaxClients"`
+	SRTBindAddress string `json:"srtBindAddress"`
 
 	// NowPlaying is the track an audio sender announced. The picture itself is
 	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
@@ -255,13 +275,57 @@ type Snapshot struct {
 
 // startupEvent is one line of the child's machine-readable startup protocol.
 // ffmpeg_setup reports first-run provisioning; api_ready names the localhost
-// API port the receiver actually bound.
+// API port the receiver actually bound and carries the per-launch bearer token
+// that every subsequent request must present. The token is never logged.
 type startupEvent struct {
 	Event   string `json:"event"`
 	Message string `json:"message"`
 	Done    bool   `json:"done"`
 	Failed  bool   `json:"failed"`
 	Port    int    `json:"port"`
+	Token   string `json:"token,omitempty"`
+}
+
+// withLaunchTokenEnv appends the per-launch bearer token to a child process
+// environment, copying the base slice so a shared os.Environ array is never
+// mutated. An empty token leaves the environment untouched.
+func withLaunchTokenEnv(env []string, token string) []string {
+	if token == "" {
+		return env
+	}
+	if env == nil {
+		env = os.Environ()
+	}
+	out := append([]string(nil), env...)
+	return append(out, airplayd.APITokenEnv+"="+token)
+}
+
+// mintAPIToken mints the per-launch bearer token the sidecar hands to its
+// receiver child. It returns "" if the system random source fails; the
+// receiver then mints its own and announces it in api_ready.
+func mintAPIToken() string {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+// validAPIToken accepts only the base64url shape the receiver generates, so a
+// malformed or oversized line cannot inject header bytes.
+func validAPIToken(token string) string {
+	if len(token) < 16 || len(token) > 256 {
+		return ""
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return ""
+		}
+	}
+	return token
 }
 
 // Sidecar owns the receiver child process — this same executable re-executed
@@ -285,14 +349,17 @@ type Sidecar struct {
 	// previous process is dropped instead of overwriting the new run's state.
 	gen uint64
 	// closed is set by Close and makes Start a permanent no-op.
-	closed       bool
-	cmd          *exec.Cmd
-	waitDone     chan struct{}
-	pollDone     chan struct{}
-	stdoutDone   chan struct{}
-	cancel       context.CancelFunc
-	launchCtx    context.Context
-	baseURL      string
+	closed     bool
+	cmd        *exec.Cmd
+	waitDone   chan struct{}
+	pollDone   chan struct{}
+	stdoutDone chan struct{}
+	cancel     context.CancelFunc
+	launchCtx  context.Context
+	baseURL    string
+	// token is the per-launch bearer token from api_ready. It lives only in
+	// memory, is cleared on launch/stop/exit and is never logged.
+	token        string
 	pollClient   *http.Client
 	postClient   *http.Client
 	lastProgress time.Time
@@ -384,8 +451,12 @@ func (s *Sidecar) startLocked() {
 	}
 
 	// The child binds its loopback API on an ephemeral port and announces it
-	// with api_ready; the UI never polls a port it guessed for itself.
+	// with api_ready; the UI never polls a port it guessed for itself. The
+	// bearer token is minted here per launch and handed to the child through
+	// its environment; a token announced in api_ready replaces it if different.
+	launchToken := mintAPIToken()
 	cmd := newSidecarCmd(exePath, s.installDir, sidecarArgs(s.installDir, s.mapping))
+	cmd.Env = withLaunchTokenEnv(cmd.Env, launchToken)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -398,6 +469,12 @@ func (s *Sidecar) startLocked() {
 		return
 	}
 
+	// Store the launch token before the child can announce another one, so a
+	// late stdout line from a receiver that mints its own token is not
+	// overwritten by this one after the fact.
+	s.mu.Lock()
+	s.token = launchToken
+	s.mu.Unlock()
 	if err := cmd.Start(); err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法啟動接收器：%v", err))
 		return
@@ -407,6 +484,7 @@ func (s *Sidecar) startLocked() {
 	waitDone := make(chan struct{})
 	pollDone := make(chan struct{})
 	stdoutDone := make(chan struct{})
+	stderrDone := make(chan struct{})
 	trigger := make(chan struct{}, 1)
 
 	s.mu.Lock()
@@ -417,6 +495,9 @@ func (s *Sidecar) startLocked() {
 	s.cancel = cancel
 	s.launchCtx = ctx
 	s.baseURL = ""
+	if s.token == "" {
+		s.token = launchToken
+	}
 	s.lastProgress = time.Now()
 	s.launchAt = s.lastProgress
 	s.everReached = false
@@ -429,7 +510,8 @@ func (s *Sidecar) startLocked() {
 	s.emitFor(gen, Snapshot{Phase: PhaseBooting, Message: "正在啟動接收器…"})
 
 	go func() {
-		_, _ = io.Copy(io.Discard, stderr)
+		defer close(stderrDone)
+		s.captureStderr(stderr)
 	}()
 
 	go func() {
@@ -441,9 +523,10 @@ func (s *Sidecar) startLocked() {
 		// Close waitDone only after the exit has been handled, so Stop (and the
 		// Start behind it) cannot overtake the failure this launch reports.
 		defer close(waitDone)
-		// Wait closes StdoutPipe. Drain short-lived children's startup errors
-		// before reaping so the UI can identify the conflicting installation.
+		// Wait closes StdoutPipe. Drain stdout and stderr before reaping so the
+		// UI sees startup errors and a crash stack from the exited child.
 		<-stdoutDone
+		<-stderrDone
 		s.handleExit(gen, cmd.Wait())
 	}()
 
@@ -463,6 +546,54 @@ func (s *Sidecar) startFailure(gen uint64, msg string) {
 	s.failureReported = true
 	s.mu.Unlock()
 	s.emitFor(gen, Snapshot{Phase: PhaseFailed, Error: msg})
+}
+
+// stderrLogPath holds the most recent child stderr (for example an unrecovered
+// Go panic stack) because the receiver has no console and otherwise writes it
+// to a pipe the UI used to discard.
+func (s *Sidecar) stderrLogPath() string {
+	return filepath.Join(s.installDir, "logs", "airplayd.stderr.log")
+}
+
+const maxCapturedStderr = 64 << 10
+
+// cappedWriter keeps at most left bytes while still accepting the rest, so the
+// child's stderr pipe never fills and blocks it.
+type cappedWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (c *cappedWriter) Write(p []byte) (int, error) {
+	original := len(p)
+	if c.left > 0 {
+		if int64(len(p)) > c.left {
+			p = p[:c.left]
+		}
+		n, err := c.w.Write(p)
+		c.left -= int64(n)
+		if err != nil {
+			return n, err
+		}
+	}
+	return original, nil
+}
+
+// captureStderr saves the child's stderr to logs/airplayd.stderr.log and drains
+// everything beyond the cap so the child can never block writing to the pipe.
+func (s *Sidecar) captureStderr(r io.Reader) {
+	path := s.stderrLogPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		_, _ = io.Copy(io.Discard, r)
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_, _ = io.Copy(io.Discard, r)
+		return
+	}
+	defer f.Close()
+	_, _ = io.Copy(&cappedWriter{w: f, left: maxCapturedStderr}, r)
 }
 
 // sidecarExecutable reports the binary to re-execute as the receiver. In a
@@ -606,6 +737,11 @@ func (s *Sidecar) handleStartupLine(gen uint64, line string) {
 		if ev.Port > 0 && ev.Port <= 65535 {
 			s.baseURL = fmt.Sprintf("http://127.0.0.1:%d", ev.Port)
 		}
+		// Keep an already stored token if a duplicate line omits it; only a
+		// well-formed value replaces it.
+		if token := validAPIToken(ev.Token); token != "" {
+			s.token = token
+		}
 		trigger := s.pollTrigger
 		s.mu.Unlock()
 		signalPoll(trigger)
@@ -748,6 +884,7 @@ func (s *Sidecar) tickFor(ctx context.Context, gen uint64) (time.Duration, bool)
 	s.mu.Lock()
 	live := !s.stopped && !s.closed && s.gen == gen
 	baseURL := s.baseURL
+	token := s.token
 	s.mu.Unlock()
 	if !live {
 		return pollInterval, false
@@ -764,6 +901,9 @@ func (s *Sidecar) tickFor(ctx context.Context, gen uint64) (time.Duration, bool)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, baseURL+"/api/state", nil)
 	if err != nil {
 		return pollInterval, false
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := s.pollClient.Do(req)
 	if err != nil {
@@ -819,6 +959,7 @@ func (s *Sidecar) tickFor(ctx context.Context, gen uint64) (time.Duration, bool)
 func (s *Sidecar) FetchArtwork() ([]byte, error) {
 	s.mu.Lock()
 	base := s.baseURL
+	token := s.token
 	stopped := s.stopped || s.closed
 	s.mu.Unlock()
 	if base == "" || stopped {
@@ -829,6 +970,9 @@ func (s *Sidecar) FetchArtwork() ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/artwork", nil)
 	if err != nil {
 		return nil, err
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := s.pollClient.Do(req)
 	if err != nil {
@@ -908,6 +1052,7 @@ func (s *Sidecar) handleExit(gen uint64, waitErr error) {
 	s.gen++
 	deadGen := s.gen
 	s.baseURL = ""
+	s.token = ""
 	cancel := s.cancel
 	s.mu.Unlock()
 
@@ -969,6 +1114,7 @@ func (s *Sidecar) requestJSON(method, path string, payload any, out any, timeout
 	}
 	gen := s.gen
 	baseURL := s.baseURL
+	token := s.token
 	launchCtx := s.launchCtx
 	s.mu.Unlock()
 
@@ -990,7 +1136,10 @@ func (s *Sidecar) requestJSON(method, path string, payload any, out any, timeout
 	if err != nil {
 		return err
 	}
-	if payload != nil {
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if payload != nil || method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
@@ -1072,8 +1221,17 @@ func (s *Sidecar) AndroidConnect(serial string, maxSize, maxFPS, bitRate int, ke
 // AndroidPushResult reports what a drag-and-drop transfer sent to the phone:
 // the file names copied into its Download folder and the files that failed.
 type AndroidPushResult struct {
-	Pushed []string             `json:"pushed"`
-	Failed []AndroidPushFailure `json:"failed"`
+	Pushed    []string             `json:"pushed"`
+	Failed    []AndroidPushFailure `json:"failed"`
+	Installed []string             `json:"installed,omitempty"`
+	Renamed   []AndroidPushRename  `json:"renamed,omitempty"`
+}
+
+// AndroidPushRename reports a dropped file stored under a numbered name
+// because an earlier file in the same drop used the same name.
+type AndroidPushRename struct {
+	From string `json:"from"`
+	To   string `json:"to"`
 }
 
 // AndroidPushFailure is one file a transfer could not deliver.
@@ -1205,19 +1363,38 @@ func (s *Sidecar) SetAudioDevice(name string) (AudioDeviceList, error) {
 
 // SRTState is the receiver's SRT output state as POST /api/srt reports it.
 type SRTState struct {
-	Enabled bool   `json:"enabled"`
-	Port    int    `json:"port"`
-	URL     string `json:"url"`
-	Clients int    `json:"clients"`
-	Error   string `json:"error"`
+	Enabled     bool   `json:"enabled"`
+	Port        int    `json:"port"`
+	URL         string `json:"url"`
+	Clients     int    `json:"clients"`
+	Encrypted   bool   `json:"encrypted"`
+	MaxClients  int    `json:"maxClients"`
+	BindAddress string `json:"bindAddress"`
+	Error       string `json:"error"`
 }
 
 // SetSRT turns the LAN SRT output on or off. The receiver starts or stops
 // the listener, saves the choice to config.json and answers with the bound
 // port and URL.
 func (s *Sidecar) SetSRT(enabled bool) (SRTState, error) {
+	return s.SetSRTOptions(enabled, nil, nil, nil)
+}
+
+// SetSRTOptions applies optional passphrase, caller limit and bind address
+// together with the enabled state; nil leaves that field unchanged.
+func (s *Sidecar) SetSRTOptions(enabled bool, passphrase *string, maxClients *int, bindAddress *string) (SRTState, error) {
+	payload := map[string]any{"enabled": enabled}
+	if passphrase != nil {
+		payload["passphrase"] = *passphrase
+	}
+	if maxClients != nil {
+		payload["maxClients"] = *maxClients
+	}
+	if bindAddress != nil {
+		payload["bindAddress"] = *bindAddress
+	}
 	var resp SRTState
-	if err := s.requestJSON(http.MethodPost, "/api/srt", map[string]any{"enabled": enabled}, &resp, 10*time.Second); err != nil {
+	if err := s.requestJSON(http.MethodPost, "/api/srt", payload, &resp, 10*time.Second); err != nil {
 		return resp, err
 	}
 	s.triggerPoll()
@@ -1364,6 +1541,41 @@ func (s *Sidecar) ResetTrustedSenders() error {
 	return err
 }
 
+// TrustedSender is one enrolled device as GET /api/pairing/trust reports it.
+// Label and Model come from the device and are display-only; Fingerprint is
+// the trust identity.
+type TrustedSender struct {
+	Fingerprint string `json:"fingerprint"`
+	Label       string `json:"label,omitempty"`
+	Model       string `json:"model,omitempty"`
+	LastRemote  string `json:"lastRemote,omitempty"`
+	FirstSeen   string `json:"firstSeen,omitempty"`
+	LastSeen    string `json:"lastSeen,omitempty"`
+}
+
+// TrustedSenders lists the receivers' trusted devices with their recorded
+// metadata.
+func (s *Sidecar) TrustedSenders() ([]TrustedSender, error) {
+	var resp struct {
+		Senders []TrustedSender `json:"senders"`
+	}
+	if err := s.requestJSON(http.MethodGet, "/api/pairing/trust", nil, &resp, 4*time.Second); err != nil {
+		return nil, err
+	}
+	if resp.Senders == nil {
+		resp.Senders = []TrustedSender{}
+	}
+	return resp.Senders, nil
+}
+
+// RevokeTrustedSender forgets one trusted device. If that device is currently
+// mirroring, the receiver ends its session as well.
+func (s *Sidecar) RevokeTrustedSender(fingerprint string) error {
+	err := s.postJSON("/api/pairing/trust/revoke", map[string]string{"fingerprint": fingerprint}, nil)
+	s.triggerPoll()
+	return err
+}
+
 // LogTail reads recent lines from the end of the log without loading an
 // entire long-running receiver log on the UI thread.
 func (s *Sidecar) LogTail(lines int) []string {
@@ -1387,25 +1599,31 @@ func (s *Sidecar) LogTailText() string {
 	return strings.Join(s.logTailLines(), "\r\n")
 }
 
-// logTailLines reads the last 128 KiB of the log, dropping the partial first
-// line when the read starts mid-file, and returns every remaining line.
+// logTailLines reads the last 128 KiB across the previous run's log (.1),
+// the current log and any captured stderr, dropping the partial first line when
+// a read starts mid-file, and returns every remaining line.
 func (s *Sidecar) logTailLines() []string {
-	file, err := os.Open(s.LogPath())
-	if err != nil {
-		return nil
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil
-	}
 	const maxBytes = 128 << 10
-	start := max(int64(0), info.Size()-maxBytes)
-	data, err := io.ReadAll(io.NewSectionReader(file, start, info.Size()-start))
-	if err != nil {
+	var data []byte
+	truncated := false
+	for _, path := range []string{s.LogPath() + ".1", s.LogPath(), s.stderrLogPath()} {
+		part, cut := readLogTail(path, maxBytes)
+		if len(part) == 0 {
+			continue
+		}
+		if len(data) == 0 {
+			truncated = cut
+		}
+		data = append(data, part...)
+		if len(data) > maxBytes {
+			data = data[len(data)-maxBytes:]
+			truncated = true
+		}
+	}
+	if len(data) == 0 {
 		return nil
 	}
-	if start > 0 {
+	if truncated {
 		if _, rest, ok := bytes.Cut(data, []byte{'\n'}); ok && len(rest) > 0 {
 			data = rest
 		}
@@ -1416,6 +1634,24 @@ func (s *Sidecar) logTailLines() []string {
 		return nil
 	}
 	return strings.Split(text, "\n")
+}
+
+func readLogTail(path string, maxBytes int64) ([]byte, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil, false
+	}
+	start := max(int64(0), info.Size()-maxBytes)
+	data, err := io.ReadAll(io.NewSectionReader(file, start, info.Size()-start))
+	if err != nil {
+		return nil, false
+	}
+	return data, start > 0
 }
 
 // Restart stops the sidecar if running and starts a fresh instance. Both steps
@@ -1454,6 +1690,7 @@ func (s *Sidecar) stopLocked() {
 	s.stopped = true
 	s.gen++
 	baseURL := s.baseURL
+	token := s.token
 	cancel := s.cancel
 	cmd := s.cmd
 	waitDone := s.waitDone
@@ -1466,6 +1703,7 @@ func (s *Sidecar) stopLocked() {
 	s.pollDone = nil
 	s.stdoutDone = nil
 	s.baseURL = ""
+	s.token = ""
 	s.pollTrigger = nil
 	s.mu.Unlock()
 
@@ -1479,7 +1717,7 @@ func (s *Sidecar) stopLocked() {
 		// Ask the receiver to quit gracefully first: it sends its mDNS
 		// goodbye (so iPhones drop the old entry) and finalizes a recording
 		// before exiting. A receiver that does not answer in time is killed.
-		if baseURL != "" && requestQuit(baseURL) {
+		if baseURL != "" && requestQuit(baseURL, token) {
 			waitClosed(waitDone, time.Now().Add(time.Second))
 		}
 		_ = cmd.Process.Kill()
@@ -1496,11 +1734,20 @@ func (s *Sidecar) stopLocked() {
 
 // requestQuit asks the receiver to shut down gracefully through its
 // loopback-only quit endpoint (mDNS goodbye, final recording flush). It
-// reports whether the receiver accepted the request; the caller then waits a
-// moment for the process to exit before falling back to killing it.
-func requestQuit(baseURL string) bool {
+// presents the launch's bearer token and reports whether the receiver
+// accepted the request; the caller then waits a moment for the process to exit
+// before falling back to killing it.
+func requestQuit(baseURL, token string) bool {
 	client := &http.Client{Timeout: 500 * time.Millisecond}
-	resp, err := client.Post(baseURL+"/api/quit", "application/json", nil)
+	req, err := http.NewRequest(http.MethodPost, baseURL+"/api/quit", nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}

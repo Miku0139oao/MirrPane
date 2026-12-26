@@ -860,10 +860,13 @@ func TestVirtualCameraConstantsMatchFilter(t *testing.T) {
 		t.Errorf("mirrpane_vircam.cpp kFilterData = %d bytes %x, want %d bytes %x", len(got), got, len(vircamFilterData), vircamFilterData)
 	}
 
-	// Inno Setup escapes a literal { as {{.
+	// The installer defines the two COM class IDs (overridable for isolated
+	// smoke tests) and uses them for both per-user cleanup registry entries.
 	for _, want := range []string{
-		`Software\Classes\CLSID\{` + vircamCLSID,
-		`Software\Classes\CLSID\{` + vircamCategoryCLSID + `\Instance\{` + vircamCLSID,
+		`#define VcamClsid "` + strings.Trim(vircamCLSID, "{}") + `"`,
+		`#define VcamInstanceClsid "` + strings.Trim(vircamCategoryCLSID, "{}") + `"`,
+		`Software\Classes\CLSID\{#VcamClsidInno}`,
+		`Software\Classes\CLSID\{#VcamInstanceClsidInno}\Instance\{#VcamClsidInno}`,
 	} {
 		if !strings.Contains(iss, want) {
 			t.Errorf("installer/MirrPane.iss does not contain %q", want)

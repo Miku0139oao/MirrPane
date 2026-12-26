@@ -104,20 +104,42 @@ func (le *liveEncoder) loop() {
 	le.raw.Close()
 }
 
-// submit queues a copy of frame as the picture to encode next, replacing a
-// picture that is still waiting. A keyframe request on either picture is kept.
-func (le *liveEncoder) submit(frame decode.SystemFrame, ts int64, forceKey bool) {
+// takePicture returns a reusable picture buffer for a copy made outside the
+// encoder mutex. It returns nil once the encoder is closed.
+func (le *liveEncoder) takePicture() *encPicture {
 	le.mu.Lock()
 	defer le.mu.Unlock()
 	if le.closed {
+		return nil
+	}
+	if n := len(le.free); n > 0 {
+		p := le.free[n-1]
+		le.free = le.free[:n-1]
+		return p
+	}
+	return &encPicture{}
+}
+
+// discardPicture returns a picture buffer that was copied but never queued
+// (the encoder was retired while the copy was in flight).
+func (le *liveEncoder) discardPicture(p *encPicture) {
+	if p == nil {
 		return
 	}
-	var p *encPicture
-	if n := len(le.free); n > 0 {
-		p = le.free[n-1]
-		le.free = le.free[:n-1]
-	} else {
-		p = &encPicture{}
+	le.mu.Lock()
+	le.recycleLocked(p)
+	le.mu.Unlock()
+}
+
+// enqueuePicture makes the copied picture p the next picture to encode,
+// replacing a picture that is still waiting. A keyframe request on either
+// picture is kept. A closed encoder drops the picture.
+func (le *liveEncoder) enqueuePicture(p *encPicture, ts int64, forceKey bool) {
+	le.mu.Lock()
+	defer le.mu.Unlock()
+	if le.closed {
+		le.recycleLocked(p)
+		return
 	}
 	if le.pending != nil {
 		if le.pending.forceKey {
@@ -126,9 +148,22 @@ func (le *liveEncoder) submit(frame decode.SystemFrame, ts int64, forceKey bool)
 		le.recycleLocked(le.pending)
 		le.pending = nil
 	}
-	fillPicture(p, frame, ts, forceKey)
+	p.ts = ts
+	p.forceKey = forceKey
 	le.pending = p
 	le.cond.Broadcast()
+}
+
+// submit queues a copy of frame as the picture to encode next, replacing a
+// picture that is still waiting. The copy is made before the encoder mutex is
+// taken, so the worker and the stop path never wait for it.
+func (le *liveEncoder) submit(frame decode.SystemFrame, ts int64, forceKey bool) {
+	p := le.takePicture()
+	if p == nil {
+		return
+	}
+	fillPicture(p, frame, ts, forceKey)
+	le.enqueuePicture(p, ts, forceKey)
 }
 
 // fillPicture copies frame into p, reusing p's plane buffers, and stamps it

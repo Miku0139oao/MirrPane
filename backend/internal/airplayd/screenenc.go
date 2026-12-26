@@ -134,30 +134,65 @@ func (re *recordEncoder) loop() {
 	close(re.done)
 }
 
-// submit queues a copy of frame as the next picture to encode. A picture that
-// arrives while the queue is full displaces the oldest waiting one; the
-// picture being encoded is never displaced.
-func (re *recordEncoder) submit(frame decode.SystemFrame, ts int64) {
+// takePicture returns a reusable picture buffer for a copy made outside the
+// encoder mutex. It returns nil once the encoder is closed.
+func (re *recordEncoder) takePicture() *encPicture {
 	re.mu.Lock()
 	defer re.mu.Unlock()
 	if re.closed {
+		return nil
+	}
+	if n := len(re.free); n > 0 {
+		p := re.free[n-1]
+		re.free = re.free[:n-1]
+		return p
+	}
+	return &encPicture{}
+}
+
+// discardPicture returns a picture buffer that was copied but never queued
+// (the encoder was retired or the recording stopped during the copy).
+func (re *recordEncoder) discardPicture(p *encPicture) {
+	if p == nil {
 		return
 	}
-	var p *encPicture
-	if n := len(re.free); n > 0 {
-		p = re.free[n-1]
-		re.free = re.free[:n-1]
-	} else {
-		p = &encPicture{}
+	re.mu.Lock()
+	re.recycleLocked(p)
+	re.mu.Unlock()
+}
+
+// enqueuePicture queues a picture whose planes were already copied into p. A
+// picture that arrives while the queue is full displaces the oldest waiting
+// one; the picture being encoded is never displaced. A closed encoder drops
+// the picture.
+func (re *recordEncoder) enqueuePicture(p *encPicture, ts int64) {
+	re.mu.Lock()
+	defer re.mu.Unlock()
+	if re.closed {
+		re.recycleLocked(p)
+		return
 	}
+	p.ts = ts
+	p.forceKey = false
 	if len(re.queue) >= recordQueueDepth {
 		re.recycleLocked(re.queue[0])
 		copy(re.queue, re.queue[1:])
 		re.queue = re.queue[:len(re.queue)-1]
 	}
-	fillPicture(p, frame, ts, false)
 	re.queue = append(re.queue, p)
 	re.cond.Broadcast()
+}
+
+// submit queues a copy of frame as the next picture to encode. The copy is
+// made before the queue mutex is taken, so the worker and the stop path never
+// wait for it.
+func (re *recordEncoder) submit(frame decode.SystemFrame, ts int64) {
+	p := re.takePicture()
+	if p == nil {
+		return
+	}
+	fillPicture(p, frame, ts, false)
+	re.enqueuePicture(p, ts)
 }
 
 // recycleLocked returns p's buffers to the pool, keeping at most two pictures

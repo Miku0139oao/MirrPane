@@ -10,6 +10,11 @@ import (
 // sequence-number check a few times a second is enough.
 const clipboardPollInterval = 300 * time.Millisecond
 
+// maxClipboardSyncBytes bounds one synced clipboard text in either direction.
+// Oversized texts are skipped with a log line instead of being truncated in the
+// middle of a character or kept unbounded in memory.
+const maxClipboardSyncBytes = 256 << 10
+
 // Platform clipboard hooks. They are variables so tests can substitute fakes
 // and never touch the user's real clipboard.
 var (
@@ -92,6 +97,10 @@ func (b *clipboardBridge) DeviceText(text string) {
 	if !b.enabled || text == "" {
 		return
 	}
+	if len(text) > maxClipboardSyncBytes {
+		b.logfPrintf("android: clipboard from device skipped: %d bytes exceeds %d", len(text), maxClipboardSyncBytes)
+		return
+	}
 	b.mu.Lock()
 	if text == b.lastDev || text == b.lastPC {
 		b.mu.Unlock()
@@ -143,6 +152,10 @@ func (b *clipboardBridge) PollPC() {
 
 	text, ok := read()
 	if !ok || text == "" {
+		return
+	}
+	if len(text) > maxClipboardSyncBytes {
+		b.logfPrintf("android: clipboard to device skipped: %d bytes exceeds %d", len(text), maxClipboardSyncBytes)
 		return
 	}
 	b.mu.Lock()

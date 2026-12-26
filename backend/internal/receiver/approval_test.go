@@ -35,7 +35,7 @@ func requestApproval(t *testing.T, r *Receiver, remote string, identity ed25519.
 	return trust.Fingerprint(identity.Public().(ed25519.PublicKey))
 }
 
-func TestPendingApprovalsAreBoundedExpireAndOwnTheirSnapshot(t *testing.T) {
+func TestPendingApprovalsAreBoundedExpireAndCloneSnapshots(t *testing.T) {
 	r, m, a, store, clock := approvalReceiver(t)
 	fingerprints := make([]string, 0, maxPendingSenders+1)
 	for i := range maxPendingSenders {
@@ -53,11 +53,13 @@ func TestPendingApprovalsAreBoundedExpireAndOwnTheirSnapshot(t *testing.T) {
 		t.Fatal("a retry prevented eviction of the oldest approval request")
 	}
 	snapshot := r.PendingSenders()
-	if len(snapshot) != maxPendingSenders || snapshot[0].Fingerprint != fingerprints[1] {
-		t.Fatal("pending snapshots are not oldest-first")
+	// Newest request first, oldest surviving request last.
+	if len(snapshot) != maxPendingSenders || snapshot[0].Fingerprint != fingerprints[maxPendingSenders] ||
+		snapshot[len(snapshot)-1].Fingerprint != fingerprints[1] {
+		t.Fatalf("pending snapshots are not newest-first: first=%s last=%s", snapshot[0].Fingerprint, snapshot[len(snapshot)-1].Fingerprint)
 	}
 	snapshot[0].Fingerprint, snapshot[0].Remote = "changed", "changed"
-	if r.PendingSenders()[0].Fingerprint != fingerprints[1] {
+	if r.PendingSenders()[0].Fingerprint != fingerprints[maxPendingSenders] {
 		t.Fatal("snapshot mutation changed receiver state")
 	}
 	clock.now = r.pending[fingerprints[1]].firstSeen.Add(approvalLifetime)
@@ -70,21 +72,50 @@ func TestPendingApprovalsAreBoundedExpireAndOwnTheirSnapshot(t *testing.T) {
 	}
 }
 
-func TestPendingMetadataRefreshDoesNotExtendExpiry(t *testing.T) {
+// The approval window is deliberately short so an uninvited device cannot sit
+// on the owner's screen for long.
+func TestApprovalLifetimeIsShortButUsable(t *testing.T) {
+	if approvalLifetime < time.Minute || approvalLifetime > 3*time.Minute {
+		t.Fatalf("approvalLifetime = %v, want roughly two minutes", approvalLifetime)
+	}
+	if rejectionLifetime <= approvalLifetime {
+		t.Fatalf("rejectionLifetime %v should outlive approvalLifetime %v", rejectionLifetime, approvalLifetime)
+	}
 	r, _, _, _, clock := approvalReceiver(t)
+	fingerprint := requestApproval(t, r, "192.168.1.20", senderIdentity(t))
+	clock.now = clock.now.Add(approvalLifetime - time.Second)
+	if len(r.PendingSenders()) != 1 {
+		t.Fatal("pending request expired before its lifetime")
+	}
+	clock.now = clock.now.Add(time.Second)
+	if len(r.PendingSenders()) != 0 {
+		t.Fatal("pending request outlived approvalLifetime")
+	}
+	if err := r.ApproveSender(fingerprint); !errors.Is(err, ErrNotPending) {
+		t.Fatalf("expired approval = %v, want ErrNotPending", err)
+	}
+}
+
+func TestPendingMetadataRefreshDoesNotExtendExpiry(t *testing.T) {
+	r, _, _, store, clock := approvalReceiver(t)
 	identity := senderIdentity(t)
 	fingerprint := requestApproval(t, r, "192.168.1.20", identity)
 	firstSeen := clock.now
 	clock.now = clock.now.Add(5 * time.Second)
 	finishVerificationAs(t, r, "2001:db8::20", identity)
-	_, err := r.Setup("2001:db8::20", map[string]any{"name": "  iPhone\n\u202e" + strings.Repeat("界", 100)})
+	_, err := r.Setup("2001:db8::20", map[string]any{
+		"name":    "  iPhone\n\u202e" + strings.Repeat("界", 100),
+		"model":   "iPhone18,2",
+		"streams": []any{map[string]any{"type": uint64(110)}},
+	})
 	wantProtocolError(t, err, 403, ErrUntrusted)
 	snapshot := r.PendingSenders()
 	pending := r.pending[fingerprint]
 	if len(snapshot) != 1 || snapshot[0].Remote != "2001:db8::20" || snapshot[0].AgeSeconds != 5 ||
+		snapshot[0].Model != "iPhone18,2" ||
 		!pending.firstSeen.Equal(firstSeen) || !pending.lastSeen.Equal(clock.now) ||
 		len([]rune(snapshot[0].Label)) != 64 || strings.ContainsAny(snapshot[0].Label, "\n\u202e") {
-		t.Fatal("pending retry lost metadata, duplicated identity or exposed an unsafe label")
+		t.Fatalf("pending retry lost metadata, duplicated identity or exposed an unsafe label: %+v", snapshot)
 	}
 	clock.now = firstSeen.Add(-time.Second)
 	if r.PendingSenders()[0].AgeSeconds != 0 {
@@ -93,6 +124,42 @@ func TestPendingMetadataRefreshDoesNotExtendExpiry(t *testing.T) {
 	clock.now = firstSeen.Add(approvalLifetime)
 	if len(r.PendingSenders()) != 0 {
 		t.Fatal("retry extended the first-seen approval lifetime")
+	}
+	if len(store.TrustedSenders()) != 0 {
+		t.Fatal("pending retry enrolled a sender")
+	}
+}
+
+// A verified device that only sends an empty or key-less setup probe must not
+// create an approval request: otherwise a squatter can fill the queue (and the
+// UI) without ever asking to stream.
+func TestKeyOnlySetupDoesNotCreatePendingApproval(t *testing.T) {
+	r, _, _, _, _ := approvalReceiver(t)
+	const remote = "192.168.1.20"
+	finishVerificationAs(t, r, remote, senderIdentity(t))
+	for _, req := range []map[string]any{
+		{},
+		{"name": "Squatter", "model": "iPhone"},
+		{"name": "Squatter", "streams": []any{}},
+	} {
+		_, err := r.Setup(remote, req)
+		wantProtocolError(t, err, 403, ErrUntrusted)
+		if len(r.PendingSenders()) != 0 {
+			t.Fatalf("material-free setup %v created a pending approval", req)
+		}
+	}
+	// Real stream material (a stream list, or ekey/eiv) does create exactly one
+	// pending request, with its label and model.
+	_, err := r.Setup(remote, map[string]any{
+		"name":  "Owner iPhone",
+		"model": "iPhone18,2",
+		"ekey":  make([]byte, 72),
+		"eiv":   make([]byte, 16),
+	})
+	wantProtocolError(t, err, 403, ErrUntrusted)
+	snapshot := r.PendingSenders()
+	if len(snapshot) != 1 || snapshot[0].Label != "Owner iPhone" || snapshot[0].Model != "iPhone18,2" {
+		t.Fatalf("material setup pending = %+v", snapshot)
 	}
 }
 
@@ -112,7 +179,7 @@ func TestRejectionSuppressesRetriesAndIsBounded(t *testing.T) {
 	if err := r.ApproveSender(fingerprint); !errors.Is(err, ErrNotPending) {
 		t.Fatal("rejected identity could be approved without a fresh request")
 	}
-	clock.now = clock.now.Add(approvalLifetime)
+	clock.now = clock.now.Add(rejectionLifetime)
 	_, err = r.Setup("192.168.1.20", streamRequest(110))
 	wantProtocolError(t, err, 403, ErrUntrusted)
 	if len(r.PendingSenders()) != 1 {
@@ -165,13 +232,55 @@ func TestApprovalValidationAndResetClearAllDecisionState(t *testing.T) {
 	if err := r.ClearTrustedSenders(); err != nil {
 		t.Fatal(err)
 	}
-	if len(r.pending)+len(r.rejected)+len(r.sessions)+len(r.approvalSources) != 0 || len(r.PendingSenders()) != 0 || r.pinnedSender != "" ||
+	if len(r.pending)+len(r.rejected)+len(r.sessions)+len(r.approvalSources) != 0 || len(r.PendingSenders()) != 0 ||
 		store.IsTrustedSender(approved) || m.drops != 1 || a.clears != 1 || r.activeRemote != "" {
 		t.Fatal("trust reset retained approved, pending, rejected or active media state")
 	}
+	if len(store.TrustedSenders()) != 0 {
+		t.Fatal("trust reset retained sender metadata")
+	}
 }
 
-func TestPendingSourceChurnCannotRemoveAnotherOwnersRequest(t *testing.T) {
+func TestEarlyAttackerCannotPinApprovalSlot(t *testing.T) {
+	r, _, _, store, clock := approvalReceiver(t)
+	attacker := requestApproval(t, r, "192.168.1.20", senderIdentity(t))
+	clock.now = clock.now.Add(time.Second)
+	owner := requestApproval(t, r, "192.168.1.10", senderIdentity(t))
+	snapshot := r.PendingSenders()
+	if len(snapshot) != 2 || snapshot[0].Fingerprint != owner || snapshot[1].Fingerprint != attacker {
+		t.Fatalf("newest request is not displayed first: %+v", snapshot)
+	}
+	// As the queue fills, the oldest attacker request is evicted before the
+	// later owner request, even though the attacker keeps retrying.
+	for i := range maxPendingSenders - 2 {
+		clock.now = clock.now.Add(time.Second)
+		_, err := r.Setup("192.168.1.20", streamRequest(110))
+		wantProtocolError(t, err, 403, ErrUntrusted)
+		requestApproval(t, r, fmt.Sprintf("192.168.1.%d", 30+i), senderIdentity(t))
+	}
+	clock.now = clock.now.Add(time.Second)
+	requestApproval(t, r, "192.168.1.90", senderIdentity(t))
+	if len(r.pending) != maxPendingSenders {
+		t.Fatalf("pending queue = %d, want %d", len(r.pending), maxPendingSenders)
+	}
+	if _, exists := r.pending[attacker]; exists {
+		t.Fatal("oldest attacker request survived a full-queue churn")
+	}
+	if _, exists := r.pending[owner]; !exists {
+		t.Fatal("owner request was evicted before the older attacker request")
+	}
+	if err := r.ApproveSender(owner); err != nil || !store.IsTrustedSender(owner) {
+		t.Fatalf("owner approval failed after churn: %v", err)
+	}
+	// The rejected/approved entries are gone from the list.
+	for _, pending := range r.PendingSenders() {
+		if pending.Fingerprint == owner {
+			t.Fatal("approved request remained in the pending list")
+		}
+	}
+}
+
+func TestPendingSourceChurnCannotExceedQuotaOrGrantTrust(t *testing.T) {
 	r, m, a, store, _ := approvalReceiver(t)
 	owner := requestApproval(t, r, "192.168.1.10", senderIdentity(t))
 	if snapshot := r.PendingSenders(); len(snapshot) != 1 || snapshot[0].Fingerprint != owner {
@@ -181,7 +290,7 @@ func TestPendingSourceChurnCannotRemoveAnotherOwnersRequest(t *testing.T) {
 	for range 20 {
 		attackerFingerprints = append(attackerFingerprints, requestApproval(t, r, "192.168.1.20", senderIdentity(t)))
 	}
-	if len(r.pending) != 1+maxPendingPerSource || r.pinnedSender != owner {
+	if len(r.pending) != 1+maxPendingPerSource {
 		t.Fatal("one source churned the pending queue beyond its quota")
 	}
 	for i, fingerprint := range attackerFingerprints {
@@ -190,27 +299,22 @@ func TestPendingSourceChurnCannotRemoveAnotherOwnersRequest(t *testing.T) {
 			t.Fatal("source churn created extra approval requests or granted trust")
 		}
 	}
-	if err := r.ApproveSender(owner); err != nil || !store.IsTrustedSender(owner) || r.pinnedSender != "" {
-		t.Fatalf("displayed owner request was no longer approvable: %v", err)
+	// Both the owner's request and the attacker's admitted requests remain
+	// individually approvable.
+	foundOwner := false
+	for _, pending := range r.PendingSenders() {
+		if pending.Fingerprint == owner {
+			foundOwner = true
+		}
+	}
+	if !foundOwner {
+		t.Fatal("owner request missing from snapshot")
+	}
+	if err := r.ApproveSender(owner); err != nil || !store.IsTrustedSender(owner) {
+		t.Fatalf("owner request was no longer approvable: %v", err)
 	}
 	if m.prepares != 0 || a.configures != 0 {
 		t.Fatal("approval churn changed media configuration")
-	}
-}
-
-func TestDisplayedPendingRequestSurvivesFullQueueChurn(t *testing.T) {
-	r, _, _, store, clock := approvalReceiver(t)
-	owner := requestApproval(t, r, "192.168.1.10", senderIdentity(t))
-	r.PendingSenders() // /api/state displays and pins this oldest request.
-	for i := range maxPendingSenders + 12 {
-		clock.now = clock.now.Add(time.Second)
-		requestApproval(t, r, fmt.Sprintf("192.168.1.%d", 20+i), senderIdentity(t))
-	}
-	if len(r.pending) != maxPendingSenders || r.PendingSenders()[0].Fingerprint != owner {
-		t.Fatal("multi-source queue churn evicted the displayed approval request")
-	}
-	if err := r.ApproveSender(owner); err != nil || !store.IsTrustedSender(owner) {
-		t.Fatalf("pinned approval became stale due to churn: %v", err)
 	}
 }
 
@@ -255,21 +359,19 @@ func TestPendingSourceQuotaGroupsAddressesAndSurvivesApproval(t *testing.T) {
 	}
 }
 
-func TestPinnedRequestExpiresOrCanBeRejectedByOwner(t *testing.T) {
+func TestPendingRequestExpiryAndRejectReleaseSlot(t *testing.T) {
 	r, _, _, _, clock := approvalReceiver(t)
 	fingerprint := requestApproval(t, r, "192.168.1.20", senderIdentity(t))
-	r.PendingSenders()
-	if r.pinnedSender != fingerprint {
-		t.Fatal("snapshot did not pin the displayed request")
+	if err := r.RejectSender(fingerprint); err != nil {
+		t.Fatal(err)
 	}
-	if err := r.RejectSender(fingerprint); err != nil || r.pinnedSender != "" {
-		t.Fatal("owner rejection did not release the displayed pin")
+	if len(r.PendingSenders()) != 0 {
+		t.Fatal("rejected request remained pending")
 	}
 	next := requestApproval(t, r, "192.168.1.21", senderIdentity(t))
-	r.PendingSenders()
 	clock.now = clock.now.Add(approvalLifetime)
-	if err := r.ApproveSender(next); !errors.Is(err, ErrNotPending) || r.pinnedSender != "" || len(r.PendingSenders()) != 0 {
-		t.Fatal("pin outlived its approval's expiry")
+	if err := r.ApproveSender(next); !errors.Is(err, ErrNotPending) || len(r.PendingSenders()) != 0 {
+		t.Fatal("pending request outlived its approval window")
 	}
 }
 
@@ -277,10 +379,10 @@ func TestPendingSourceMetadataIsBoundedAndInvalidSourcesFailClosed(t *testing.T)
 	r, _, _, _, clock := approvalReceiver(t)
 	r.mu.Lock()
 	for i := range maxApprovalSources {
-		r.recordPendingLocked(trust.Fingerprint([]byte(fmt.Sprint(i))), fmt.Sprintf("10.0.%d.1", i), "")
+		r.recordPendingLocked(trust.Fingerprint([]byte(fmt.Sprint(i))), fmt.Sprintf("10.0.%d.1", i), "", "")
 	}
-	r.recordPendingLocked(trust.Fingerprint([]byte("over capacity")), "10.1.0.1", "")
-	r.recordPendingLocked(trust.Fingerprint([]byte("invalid source")), "not-an-ip", "")
+	r.recordPendingLocked(trust.Fingerprint([]byte("over capacity")), "10.1.0.1", "", "")
+	r.recordPendingLocked(trust.Fingerprint([]byte("invalid source")), "not-an-ip", "", "")
 	if len(r.approvalSources) != maxApprovalSources || len(r.pending) > maxPendingSenders {
 		t.Error("source metadata or approval queue exceeded its bound")
 	}
@@ -334,4 +436,127 @@ func TestManySourcesDoNotBlockNewSource(t *testing.T) {
 		}
 	}
 	t.Fatal("a new source was refused after a multi-source flood")
+}
+
+// Approval feeds the trust store's display metadata; the sender's first-seen
+// time comes from the pending request, not from when the owner tapped approve.
+func TestApprovalRecordsTrustMetadata(t *testing.T) {
+	r, _, _, store, clock := approvalReceiver(t)
+	const remote = "2001:db8::20"
+	identity := senderIdentity(t)
+	finishVerificationAs(t, r, remote, identity)
+	_, err := r.Setup(remote, map[string]any{
+		"name":    "Miku 的 iPhone",
+		"model":   "iPhone18,2",
+		"streams": []any{map[string]any{"type": uint64(110)}},
+	})
+	wantProtocolError(t, err, 403, ErrUntrusted)
+	firstSeen := clock.now
+	clock.now = clock.now.Add(30 * time.Second)
+	fingerprint := trust.Fingerprint(identity.Public().(ed25519.PublicKey))
+	if err := r.ApproveSender(fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	list := r.TrustedSenders()
+	if len(list) != 1 || list[0].Fingerprint != fingerprint || list[0].Label != "Miku 的 iPhone" ||
+		list[0].Model != "iPhone18,2" || list[0].LastRemote != remote ||
+		!list[0].FirstSeen.Equal(firstSeen) || !list[0].LastSeen.Equal(clock.now) {
+		t.Fatalf("trusted sender metadata = %+v", list)
+	}
+	if persisted := store.TrustedSenders(); len(persisted) != 1 || persisted[0].Fingerprint != fingerprint ||
+		persisted[0].Label != "Miku 的 iPhone" {
+		t.Fatalf("persisted metadata = %+v", persisted)
+	}
+}
+
+// Re-observing a trusted sender refreshes lastSeen/label/model/lastRemote while
+// keeping the original firstSeen.
+func TestTrustedSetupRefreshesMetadataAndRevokeDropsSession(t *testing.T) {
+	r, m, a, store, clock := approvalReceiver(t)
+	const owner, other = "192.168.1.20", "192.168.1.21"
+	identity := senderIdentity(t)
+	finishVerificationAs(t, r, owner, identity)
+	_, err := r.Setup(owner, map[string]any{
+		"name":    "Old Name",
+		"model":   "iPhone17,1",
+		"streams": []any{map[string]any{"type": uint64(110)}},
+	})
+	wantProtocolError(t, err, 403, ErrUntrusted)
+	firstSeen := clock.now
+	fingerprint := trust.Fingerprint(identity.Public().(ed25519.PublicKey))
+	if err := r.ApproveSender(fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	clock.now = clock.now.Add(time.Minute)
+	keys := streamKeys(t, r, owner, 1)
+	keys["name"], keys["model"] = "New Name", "iPhone18,2"
+	if _, err := r.Setup(owner, keys); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Setup(owner, streamRequest(110, 96)); err != nil {
+		t.Fatal(err)
+	}
+	list := store.TrustedSenders()
+	if len(list) != 1 || list[0].Label != "New Name" || list[0].Model != "iPhone18,2" ||
+		!list[0].FirstSeen.Equal(firstSeen) || !list[0].LastSeen.Equal(clock.now) {
+		t.Fatalf("refreshed metadata = %+v", list)
+	}
+
+	// A second trusted sender stays untouched when the first is revoked.
+	otherIdentity := senderIdentity(t)
+	finishVerificationAs(t, r, other, otherIdentity)
+	_, err = r.Setup(other, map[string]any{
+		"name":    "Other",
+		"streams": []any{map[string]any{"type": uint64(110)}},
+	})
+	wantProtocolError(t, err, 403, ErrUntrusted)
+	otherFingerprint := trust.Fingerprint(otherIdentity.Public().(ed25519.PublicKey))
+	if err := r.ApproveSender(otherFingerprint); err != nil {
+		t.Fatal(err)
+	}
+
+	// Revoking the active sender drops its session and media immediately.
+	if err := r.RevokeTrustedSender(fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if store.IsTrustedSender(fingerprint) || !store.IsTrustedSender(otherFingerprint) {
+		t.Fatal("revoke removed the wrong trusted sender")
+	}
+	if r.activeRemote != "" || r.activeFingerprint != "" || m.drops != 1 || a.clears != 1 || r.videoSession != 0 {
+		t.Fatalf("revoking the active sender kept media state: active=%q drops=%d clears=%d", r.activeRemote, m.drops, a.clears)
+	}
+	for _, cs := range r.sessions {
+		if cs.pair != nil && cs.pair.Verified() && trust.Fingerprint(cs.pair.PeerPublicKey()) == fingerprint {
+			t.Fatal("revoked sender's verified session remained")
+		}
+	}
+	if err := r.RevokeTrustedSender(fingerprint); !errors.Is(err, ErrUnknownTrustedSender) {
+		t.Fatalf("second revoke = %v, want ErrUnknownTrustedSender", err)
+	}
+	if err := r.RevokeTrustedSender("bad"); !errors.Is(err, ErrInvalidFingerprint) {
+		t.Fatalf("invalid revoke fingerprint = %v", err)
+	}
+	if list := store.TrustedSenders(); len(list) != 1 || list[0].Fingerprint != otherFingerprint {
+		t.Fatalf("remaining trusted senders = %+v", list)
+	}
+}
+
+func TestAutoTrustRecordsSenderMetadata(t *testing.T) {
+	r, _, _, store, clock := approvalReceiver(t)
+	r.requireApproval = false
+	const remote = "192.168.1.20"
+	identity := senderIdentity(t)
+	finishVerificationAs(t, r, remote, identity)
+	keys := streamKeys(t, r, remote, 1)
+	keys["name"], keys["model"] = "Miku 的 iPhone", "iPhone18,2"
+	if _, err := r.Setup(remote, keys); err != nil {
+		t.Fatal(err)
+	}
+	fingerprint := trust.Fingerprint(identity.Public().(ed25519.PublicKey))
+	list := store.TrustedSenders()
+	if len(list) != 1 || list[0].Fingerprint != fingerprint || list[0].Label != "Miku 的 iPhone" ||
+		list[0].Model != "iPhone18,2" || list[0].LastRemote != remote ||
+		!list[0].FirstSeen.Equal(clock.now) || !list[0].LastSeen.Equal(clock.now) {
+		t.Fatalf("auto-trusted metadata = %+v", list)
+	}
 }

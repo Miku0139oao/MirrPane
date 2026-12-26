@@ -13,9 +13,17 @@ import (
 )
 
 const (
-	maxPendingSenders   = 8
-	maxRejectedSenders  = 32
-	approvalLifetime    = 10 * time.Minute
+	maxPendingSenders  = 8
+	maxRejectedSenders = 32
+	// approvalLifetime bounds how long a pending request stays visible and
+	// approvable, counted from first seen. Two minutes is enough to reach the
+	// UI and decide; a longer window only lets an uninvited device squat on the
+	// approval screen.
+	approvalLifetime = 2 * time.Minute
+	// rejectionLifetime suppresses retries from a rejected fingerprint longer
+	// than a pending request lives, so "reject" does not invite an immediate
+	// re-request.
+	rejectionLifetime   = 10 * time.Minute
 	maxPendingPerSource = 2
 	maxApprovalSources  = 128
 )
@@ -23,21 +31,26 @@ const (
 var (
 	ErrInvalidFingerprint = errors.New("receiver: invalid sender fingerprint")
 	ErrNotPending         = errors.New("receiver: sender is not pending approval")
+	// ErrUnknownTrustedSender reports a revoke for a fingerprint that is not
+	// currently trusted.
+	ErrUnknownTrustedSender = errors.New("receiver: sender is not trusted")
 )
 
-// PendingSender is a snapshot for the local approval UI. Labels are supplied
-// by the remote device and are not proof of identity. No session keys appear.
+// PendingSender is a snapshot for the local approval UI. Labels and models are
+// supplied by the remote device and are not proof of identity. No session keys
+// appear.
 type PendingSender struct {
 	Fingerprint string `json:"fingerprint"`
 	Remote      string `json:"remote"`
 	AgeSeconds  int64  `json:"ageSeconds"`
 	Label       string `json:"label,omitempty"`
+	Model       string `json:"model,omitempty"`
 }
 
 type pendingApproval struct {
 	remote              string
 	firstSeen, lastSeen time.Time
-	label               string
+	label, model        string
 }
 
 func (r *Receiver) approvalTimeLocked() time.Time {
@@ -52,9 +65,6 @@ func (r *Receiver) expireApprovalsLocked(now time.Time) {
 		// Retries update lastSeen, but cannot extend the first-seen lifetime.
 		if !now.Before(pending.firstSeen.Add(approvalLifetime)) {
 			delete(r.pending, fingerprint)
-			if r.pinnedSender == fingerprint {
-				r.pinnedSender = ""
-			}
 		}
 	}
 	for fingerprint, expires := range r.rejected {
@@ -90,7 +100,7 @@ func approvalSource(remote string) (netip.Prefix, bool) {
 	return netip.PrefixFrom(ip, bits).Masked(), true
 }
 
-func (r *Receiver) recordPendingLocked(fingerprint, remote, label string) {
+func (r *Receiver) recordPendingLocked(fingerprint, remote, label, model string) {
 	now := r.approvalTimeLocked()
 	r.expireApprovalsLocked(now)
 	if _, rejected := r.rejected[fingerprint]; rejected {
@@ -126,11 +136,10 @@ func (r *Receiver) recordPendingLocked(fingerprint, remote, label string) {
 			}
 		}
 		if len(r.pending) >= maxPendingSenders {
+			// Evict the oldest request. Nothing is pinned: a request that sat in
+			// the queue first cannot displace newer ones forever.
 			var oldest string
 			for key, candidate := range r.pending {
-				if key == r.pinnedSender {
-					continue
-				}
 				if oldest == "" || candidate.firstSeen.Before(r.pending[oldest].firstSeen) ||
 					(candidate.firstSeen.Equal(r.pending[oldest].firstSeen) && key < oldest) {
 					oldest = key
@@ -153,10 +162,16 @@ func (r *Receiver) recordPendingLocked(fingerprint, remote, label string) {
 	if label != "" {
 		pending.label = label
 	}
+	if model != "" {
+		pending.model = model
+	}
 	r.pending[fingerprint] = pending
 }
 
-// PendingSenders returns oldest-first snapshots, excluding expired requests.
+// PendingSenders returns newest-first snapshots, excluding expired requests.
+// Newest-first keeps the device that just asked (usually the owner's own)
+// first and stops an early squatter from holding the top slot: nothing is
+// pinned, and eviction removes the oldest request first.
 func (r *Receiver) PendingSenders() []PendingSender {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -171,33 +186,34 @@ func (r *Receiver) PendingSenders() []PendingSender {
 		if a.firstSeen.Equal(b.firstSeen) {
 			return keys[i] < keys[j]
 		}
-		return a.firstSeen.Before(b.firstSeen)
+		return a.firstSeen.After(b.firstSeen)
 	})
-	if len(keys) > 0 {
-		// /api/state displays this oldest request. It must remain actionable
-		// until expiry or the owner's own approval/rejection.
-		r.pinnedSender = keys[0]
-	} else {
-		r.pinnedSender = ""
-	}
 	result := make([]PendingSender, 0, len(keys))
 	for _, fingerprint := range keys {
 		pending := r.pending[fingerprint]
 		age := max(int64(now.Sub(pending.firstSeen)/time.Second), 0)
-		result = append(result, PendingSender{Fingerprint: fingerprint, Remote: pending.remote, AgeSeconds: age, Label: pending.label})
+		result = append(result, PendingSender{
+			Fingerprint: fingerprint,
+			Remote:      pending.remote,
+			AgeSeconds:  age,
+			Label:       pending.label,
+			Model:       pending.model,
+		})
 	}
 	return result
 }
 
-// ApproveSender durably trusts only an unexpired pending identity. The sender
-// can retry setup afterwards; an iPhone may need mirroring selected once again.
+// ApproveSender durably trusts only an unexpired pending identity, recording
+// the label, model and time the request was observed. The sender can retry
+// setup afterwards; an iPhone may need mirroring selected once again.
 func (r *Receiver) ApproveSender(fingerprint string) error {
 	if !trust.ValidFingerprint(fingerprint) {
 		return ErrInvalidFingerprint
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.expireApprovalsLocked(r.approvalTimeLocked())
+	now := r.approvalTimeLocked()
+	r.expireApprovalsLocked(now)
 	pending, exists := r.pending[fingerprint]
 	if !exists {
 		return ErrNotPending
@@ -205,13 +221,16 @@ func (r *Receiver) ApproveSender(fingerprint string) error {
 	if r.trust == nil {
 		return errors.New("receiver: sender trust store unavailable")
 	}
-	if err := r.trust.TrustSender(fingerprint); err != nil {
+	if err := r.trust.TrustSenderInfo(fingerprint, trust.SenderInfo{
+		Label:     pending.label,
+		Model:     pending.model,
+		Remote:    pending.remote,
+		FirstSeen: pending.firstSeen,
+		Seen:      now,
+	}); err != nil {
 		return fmt.Errorf("approve sender: %w", err)
 	}
 	delete(r.pending, fingerprint)
-	if r.pinnedSender == fingerprint {
-		r.pinnedSender = ""
-	}
 	delete(r.rejected, fingerprint)
 	if r.log != nil {
 		r.log.Printf("pair: approved sender %s from %s", fingerprint, pending.remote)
@@ -230,9 +249,6 @@ func (r *Receiver) RejectSender(fingerprint string) error {
 	now := r.approvalTimeLocked()
 	r.expireApprovalsLocked(now)
 	delete(r.pending, fingerprint)
-	if r.pinnedSender == fingerprint {
-		r.pinnedSender = ""
-	}
 	if r.rejected == nil {
 		r.rejected = make(map[string]time.Time)
 	}
@@ -245,7 +261,7 @@ func (r *Receiver) RejectSender(fingerprint string) error {
 		}
 		delete(r.rejected, oldest)
 	}
-	r.rejected[fingerprint] = now.Add(approvalLifetime)
+	r.rejected[fingerprint] = now.Add(rejectionLifetime)
 	return nil
 }
 

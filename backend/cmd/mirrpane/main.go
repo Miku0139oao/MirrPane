@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -42,26 +43,96 @@ func main() {
 	demoDevices := flag.Bool("demo-devices", false, "with -demo, open the Android device dialog over the waiting screen (UI testing)")
 	demoSettings := flag.Bool("demo-settings", false, "open the settings dialog at startup (UI testing)")
 	autostartFlag := flag.Bool("autostart", false, "launched by the Windows startup entry; starts hidden in the tray when 關閉視窗時縮到系統匣 is on")
+	versionFlag := flag.Bool("version", false, "print the MirrPane version and exit")
+	showFlag := flag.Bool("show", false, "control the running instance: show its window")
+	hideFlag := flag.Bool("hide", false, "control the running instance: hide its window")
+	toggleRecordFlag := flag.Bool("toggle-record", false, "control the running instance: toggle recording")
+	startRecordFlag := flag.Bool("start-record", false, "control the running instance: start recording")
+	stopRecordFlag := flag.Bool("stop-record", false, "control the running instance: stop recording")
+	screenshotFlag := flag.Bool("screenshot", false, "control the running instance: take a screenshot")
+	disconnectFlag := flag.Bool("disconnect", false, "control the running instance: disconnect the current source")
+	muteFlag := flag.Bool("mute", false, "control the running instance: mute audio")
+	unmuteFlag := flag.Bool("unmute", false, "control the running instance: unmute audio")
+	statusFlag := flag.Bool("status", false, "control the running instance: print its state as JSON")
 	flag.Parse()
+	if *versionFlag {
+		fmt.Println(appVersion)
+		return
+	}
+	controlCommand := ""
+	for _, c := range []struct {
+		on  bool
+		cmd string
+	}{
+		{*showFlag, "show"}, {*hideFlag, "hide"},
+		{*toggleRecordFlag, "toggle-record"}, {*startRecordFlag, "start-record"}, {*stopRecordFlag, "stop-record"},
+		{*screenshotFlag, "screenshot"}, {*disconnectFlag, "disconnect"},
+		{*muteFlag, "mute"}, {*unmuteFlag, "unmute"}, {*statusFlag, "status"},
+	} {
+		if !c.on {
+			continue
+		}
+		if controlCommand != "" {
+			fmt.Fprintln(os.Stderr, "一次只能指定一個控制指令")
+			os.Exit(2)
+		}
+		controlCommand = c.cmd
+	}
+	installDir := resolveInstallDir(*installDirFlag)
 
 	// One receiver per logon session: a second launch focuses the running
 	// window instead of starting another sidecar that would fight over the
 	// AirPlay port and advertise a duplicate name. Demo mode is a UI-test
 	// harness that starts no sidecar, so it may run beside a live receiver
-	// instead of focusing it.
+	// instead of focusing it. A CLI control command does not focus the window
+	// and is forwarded to the running instance over its token-protected API.
 	releaseInstance := func() {}
 	ok := true
 	if !*demoFlag {
-		releaseInstance, ok = acquireSingleInstance()
+		if controlCommand != "" {
+			releaseInstance, ok = acquireSingleInstanceQuiet()
+		} else {
+			releaseInstance, ok = acquireSingleInstance()
+		}
 	}
 	if !ok {
+		if controlCommand == "" {
+			return
+		}
+		resp, err := sendControlCommand(installDir, controlCommand, nil)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if !resp.OK {
+			fmt.Fprintln(os.Stderr, resp.Error)
+			os.Exit(1)
+		}
+		if controlCommand == "status" {
+			data, _ := json.MarshalIndent(resp.Status, "", "  ")
+			fmt.Println(string(data))
+		} else if resp.Message != "" {
+			fmt.Println(resp.Message)
+		}
 		return
 	}
 	defer releaseInstance()
-
-	installDir := resolveInstallDir(*installDirFlag)
+	if controlCommand != "" {
+		releaseInstance()
+		fmt.Fprintln(os.Stderr, "MirrPane 未在執行")
+		os.Exit(1)
+	}
 	if !*demoFlag {
 		cleanupStaleVirtualCameraImages(installDir)
+		logPath := filepath.Join(installDir, "logs", "mirrpane.log")
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
+			if lf, err := openUILog(logPath, 4<<20); err == nil {
+				defer lf.Close()
+				log.SetOutput(lf)
+				log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+				log.Printf("mirrpane: starting %s install=%s pid=%d", appVersion, installDir, os.Getpid())
+			}
+		}
 	}
 	var frameSrc FrameSource
 	if *demoFlag {
@@ -134,7 +205,7 @@ func main() {
 		if !*demoFlag {
 			// Let the installer ask this build to exit cleanly before it
 			// replaces files; older builds fall back to a window close.
-			watchUpdateQuit(app.quitForUpdate)
+			watchUpdateQuit(installDir, app.quitForUpdate)
 		}
 	})
 

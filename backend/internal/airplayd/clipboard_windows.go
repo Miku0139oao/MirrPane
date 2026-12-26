@@ -6,6 +6,7 @@ import (
 	"errors"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -27,6 +28,7 @@ var (
 	procSetClipboardData           = user32.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
 	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
+	procRegisterClipboardFormatW   = user32.NewProc("RegisterClipboardFormatW")
 	procGlobalAlloc                = kernel32.NewProc("GlobalAlloc")
 	procGlobalLock                 = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock               = kernel32.NewProc("GlobalUnlock")
@@ -48,6 +50,77 @@ const (
 // memory owned by the clipboard, never the Go heap) as an unsafe.Pointer.
 func uintptrToPointer(p uintptr) unsafe.Pointer {
 	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+}
+
+// Windows clipboard exclusion formats. Password managers and other apps set
+// them to keep sensitive content out of clipboard history, cloud clipboard and
+// monitor processing; the same intent should keep it off the phone.
+var (
+	clipboardExclusionOnce sync.Once
+	clipboardExcludeFormat uintptr
+	clipboardHistoryFormat uintptr
+	clipboardCloudFormat   uintptr
+)
+
+func registerClipboardExclusionFormats() {
+	for _, entry := range []struct {
+		name string
+		dst  *uintptr
+	}{
+		{"ExcludeClipboardContentFromMonitorProcessing", &clipboardExcludeFormat},
+		{"CanIncludeInClipboardHistory", &clipboardHistoryFormat},
+		{"CanUploadToCloudClipboard", &clipboardCloudFormat},
+	} {
+		p, err := syscall.UTF16PtrFromString(entry.name)
+		if err != nil {
+			continue
+		}
+		if r, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(p))); r != 0 {
+			*entry.dst = r
+		}
+	}
+}
+
+func clipboardFormatDWORD(format uintptr) (uint32, bool) {
+	h, _, _ := procGetClipboardData.Call(format)
+	if h == 0 {
+		return 0, false
+	}
+	p, _, _ := procGlobalLock.Call(h)
+	if p == 0 {
+		return 0, false
+	}
+	defer procGlobalUnlock.Call(h)
+	size, _, _ := procGlobalSize.Call(h)
+	if size < 4 {
+		return 0, false
+	}
+	return *(*uint32)(uintptrToPointer(p)), true
+}
+
+// clipboardContentExcluded reports whether the open clipboard carries a
+// Windows exclusion flag. Missing data or a read error is treated as excluded
+// so sensitive content fails closed.
+func clipboardContentExcluded() bool {
+	clipboardExclusionOnce.Do(registerClipboardExclusionFormats)
+	if clipboardExcludeFormat != 0 {
+		if r, _, _ := procIsClipboardFormatAvailable.Call(clipboardExcludeFormat); r != 0 {
+			return true
+		}
+	}
+	for _, format := range []uintptr{clipboardHistoryFormat, clipboardCloudFormat} {
+		if format == 0 {
+			continue
+		}
+		if r, _, _ := procIsClipboardFormatAvailable.Call(format); r == 0 {
+			continue
+		}
+		v, ok := clipboardFormatDWORD(format)
+		if !ok || v == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func openClipboard() bool {
@@ -73,6 +146,9 @@ func readPlatformClipboard() (string, bool) {
 	}
 	defer procCloseClipboard.Call()
 
+	if clipboardContentExcluded() {
+		return "", false
+	}
 	if r, _, _ := procIsClipboardFormatAvailable.Call(cfUnicodeText); r == 0 {
 		return "", false
 	}

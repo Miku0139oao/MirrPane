@@ -365,7 +365,7 @@ func TestAndroidPushSingleFileReportsProgress(t *testing.T) {
 	}
 }
 
-// When the batch fails, the files fall back to one adb push each and the
+// The batch fails, the files fall back to one adb push each and the
 // progress advances per file.
 func TestAndroidPushBatchFailureFallsBackPerFileWithProgress(t *testing.T) {
 	am, _ := pushTestSession(t)
@@ -412,5 +412,263 @@ func TestAndroidPushBatchFailureFallsBackPerFileWithProgress(t *testing.T) {
 	}
 	if st := am.Status(); st.PushTotal != 0 || st.PushDone != 0 || st.PushCurrent != "" {
 		t.Fatalf("progress after completion = %+v, want cleared", st)
+	}
+}
+
+// Duplicate names within one drop are stored under numbered names instead of
+// overwriting each other, compared case-insensitively, and the renames are
+// reported.
+func TestAndroidPushRenamesDuplicateFilesInOneDrop(t *testing.T) {
+	am, scanned := pushTestSession(t)
+	dir := t.TempDir()
+	write := func(rel, body string) string {
+		t.Helper()
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	paths := []string{
+		write("one/photo.jpg", "first"),
+		write("two/photo.jpg", "second"),
+		write("three/PHOTO.JPG", "third"),
+		write("four/readme", "one"),
+		write("five/readme", "two"),
+		write("six/.env", "one"),
+		write("seven/.env", "two"),
+	}
+	wantNames := []string{"photo.jpg", "photo (2).jpg", "PHOTO (3).JPG", "readme", "readme (2)", ".env", ".env (2)"}
+
+	// A batch push would write both files under their local basenames and
+	// overwrite the first; a drop with renamed duplicates must push per file.
+	oldMany := adbPushMany
+	adbPushMany = func(ctx context.Context, client *adb.Client, serial string, locals []string, remoteDir string) error {
+		t.Errorf("batch push called with renamed duplicates: %v", locals)
+		return nil
+	}
+	t.Cleanup(func() { adbPushMany = oldMany })
+	var pushedLocals, pushedRemotes []string
+	oldPush := adbPushFile
+	adbPushFile = func(ctx context.Context, client *adb.Client, serial, local, remote string) error {
+		pushedLocals = append(pushedLocals, local)
+		pushedRemotes = append(pushedRemotes, remote)
+		return nil
+	}
+	t.Cleanup(func() { adbPushFile = oldPush })
+
+	res, err := am.PushFiles(context.Background(), paths)
+	if err != nil {
+		t.Fatalf("PushFiles: %v", err)
+	}
+	if len(res.Failed) != 0 {
+		t.Fatalf("unexpected failures: %+v", res.Failed)
+	}
+	if !slices.Equal(res.Pushed, wantNames) {
+		t.Fatalf("Pushed = %v, want %v", res.Pushed, wantNames)
+	}
+	wantRenamed := []androidPushRename{
+		{From: "photo.jpg", To: "photo (2).jpg"},
+		{From: "PHOTO.JPG", To: "PHOTO (3).JPG"},
+		{From: "readme", To: "readme (2)"},
+		{From: ".env", To: ".env (2)"},
+	}
+	if !slices.Equal(res.Renamed, wantRenamed) {
+		t.Fatalf("Renamed = %+v, want %+v", res.Renamed, wantRenamed)
+	}
+	if !slices.Equal(pushedLocals, paths) {
+		t.Fatalf("pushed locals = %v, want original drop order %v", pushedLocals, paths)
+	}
+	for i, name := range wantNames {
+		if want := androidDownloadDir + name; pushedRemotes[i] != want {
+			t.Errorf("remote[%d] = %q, want %q", i, pushedRemotes[i], want)
+		}
+		select {
+		case got := <-scanned:
+			if got != pushedRemotes[i] {
+				t.Fatalf("scan[%d] = %q, want %q", i, got, pushedRemotes[i])
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no SCAN_FILE message for %s", pushedRemotes[i])
+		}
+	}
+}
+
+// Dropped .apk files are installed with adb install -r rather than pushed to
+// Download; other files still travel through the batched push and media scan.
+func TestAndroidPushInstallsAPKsAndPushesOtherFiles(t *testing.T) {
+	am, scanned := pushTestSession(t)
+	dir := t.TempDir()
+	write := func(name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	apk := write("app-release.apk")
+	noteA := write("a.txt")
+	noteB := write("b.txt")
+	apkUpper := write("Game.APK")
+
+	var installed []string
+	oldInstall := adbInstallAPK
+	adbInstallAPK = func(ctx context.Context, client *adb.Client, serial, local string) error {
+		installed = append(installed, serial+"|"+local)
+		return nil
+	}
+	t.Cleanup(func() { adbInstallAPK = oldInstall })
+
+	var batches [][]string
+	oldMany := adbPushMany
+	adbPushMany = func(ctx context.Context, client *adb.Client, serial string, locals []string, remoteDir string) error {
+		batches = append(batches, append([]string(nil), locals...))
+		if remoteDir != androidDownloadDir {
+			t.Errorf("batch remoteDir = %q, want %q", remoteDir, androidDownloadDir)
+		}
+		return nil
+	}
+	t.Cleanup(func() { adbPushMany = oldMany })
+	oldPush := adbPushFile
+	adbPushFile = func(ctx context.Context, client *adb.Client, serial, local, remote string) error {
+		t.Errorf("per-file push %s after a successful batch", local)
+		return nil
+	}
+	t.Cleanup(func() { adbPushFile = oldPush })
+
+	res, err := am.PushFiles(context.Background(), []string{apk, noteA, noteB, apkUpper})
+	if err != nil {
+		t.Fatalf("PushFiles: %v", err)
+	}
+	if len(res.Failed) != 0 {
+		t.Fatalf("unexpected failures: %+v", res.Failed)
+	}
+	wantPushed := []string{"app-release.apk", "a.txt", "b.txt", "Game.APK"}
+	if !slices.Equal(res.Pushed, wantPushed) {
+		t.Fatalf("Pushed = %v, want %v", res.Pushed, wantPushed)
+	}
+	if want := []string{"app-release.apk", "Game.APK"}; !slices.Equal(res.Installed, want) {
+		t.Fatalf("Installed = %v, want %v", res.Installed, want)
+	}
+	// An uppercase .APK is installed through a lowercase-extension spelling so
+	// adb accepts the file; on Windows it names the same file.
+	wantInstalled := []string{"R58M12345|" + apk, "R58M12345|" + androidAPKInstallPath(apkUpper)}
+	if !slices.Equal(installed, wantInstalled) {
+		t.Fatalf("install calls = %v, want %v", installed, wantInstalled)
+	}
+	if len(batches) != 1 || !slices.Equal(batches[0], []string{noteA, noteB}) {
+		t.Fatalf("batches = %v, want one batch of the non-APK files only", batches)
+	}
+	// Only the pushed files are media-scanned; installed APKs are not in Download.
+	for _, want := range []string{"/sdcard/Download/a.txt", "/sdcard/Download/b.txt"} {
+		select {
+		case got := <-scanned:
+			if got != want {
+				t.Fatalf("scan path = %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no SCAN_FILE message for %s", want)
+		}
+	}
+	select {
+	case got := <-scanned:
+		t.Fatalf("unexpected scan for an APK: %q", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// A failed APK install is reported per file with the parsed INSTALL_* status
+// and an actionable hint when one is known.
+func TestAndroidPushAPKInstallFailureReported(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cases := []struct {
+		name     string
+		err      error
+		wantSubs []string
+	}{
+		{
+			name:     "version downgrade hint",
+			err:      &adb.InstallError{Code: "INSTALL_FAILED_VERSION_DOWNGRADE", Detail: "Downgrade detected"},
+			wantSubs: []string{"INSTALL_FAILED_VERSION_DOWNGRADE", "較新版本", "Downgrade detected"},
+		},
+		{
+			name:     "storage hint",
+			err:      &adb.InstallError{Code: "INSTALL_FAILED_INSUFFICIENT_STORAGE"},
+			wantSubs: []string{"INSTALL_FAILED_INSUFFICIENT_STORAGE", "儲存空間不足"},
+		},
+		{
+			name:     "parse failure hint",
+			err:      &adb.InstallError{Code: "INSTALL_PARSE_FAILED_MANIFEST_MALFORMED", Detail: "bad manifest"},
+			wantSubs: []string{"INSTALL_PARSE_FAILED_MANIFEST_MALFORMED", "資訊清單格式錯誤", "bad manifest"},
+		},
+		{
+			name:     "generic parse failure hint",
+			err:      &adb.InstallError{Code: "INSTALL_PARSE_FAILED_UNEXPECTED_EXCEPTION", Detail: "boom"},
+			wantSubs: []string{"INSTALL_PARSE_FAILED_UNEXPECTED_EXCEPTION", "APK 無法解析"},
+		},
+		{
+			name:     "unknown status keeps the code",
+			err:      &adb.InstallError{Code: "INSTALL_FAILED_SOMETHING_NEW", Detail: "explanation"},
+			wantSubs: []string{"INSTALL_FAILED_SOMETHING_NEW", "explanation"},
+		},
+		{
+			name:     "plain adb error",
+			err:      errors.New("adb install: exit status 1: device offline"),
+			wantSubs: []string{"安裝失敗", "device offline"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			am, _ := pushTestSession(t)
+			apk := write(tc.name + ".apk")
+			oldInstall := adbInstallAPK
+			adbInstallAPK = func(ctx context.Context, client *adb.Client, serial, local string) error {
+				if local != apk {
+					t.Errorf("install called with %q, want %q", local, apk)
+				}
+				return tc.err
+			}
+			t.Cleanup(func() { adbInstallAPK = oldInstall })
+			oldPush := adbPushFile
+			adbPushFile = func(ctx context.Context, client *adb.Client, serial, local, remote string) error {
+				t.Errorf("APK reached adb push: %s -> %s", local, remote)
+				return nil
+			}
+			t.Cleanup(func() { adbPushFile = oldPush })
+			oldMany := adbPushMany
+			adbPushMany = func(ctx context.Context, client *adb.Client, serial string, locals []string, remoteDir string) error {
+				t.Errorf("APK reached batch push: %v", locals)
+				return nil
+			}
+			t.Cleanup(func() { adbPushMany = oldMany })
+
+			res, err := am.PushFiles(context.Background(), []string{apk})
+			if err != nil {
+				t.Fatalf("PushFiles: %v", err)
+			}
+			if len(res.Pushed) != 0 || len(res.Installed) != 0 {
+				t.Fatalf("failed install reported success: %+v", res)
+			}
+			if len(res.Failed) != 1 || res.Failed[0].Path != apk {
+				t.Fatalf("Failed = %+v, want one entry for %s", res.Failed, apk)
+			}
+			for _, want := range tc.wantSubs {
+				if !strings.Contains(res.Failed[0].Error, want) {
+					t.Errorf("error %q does not contain %q", res.Failed[0].Error, want)
+				}
+			}
+		})
 	}
 }

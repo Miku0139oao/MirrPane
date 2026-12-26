@@ -58,16 +58,58 @@ func (r *Request) Header(name string) string {
 const (
 	// maxHeaderBytes bounds one control message header block.
 	maxHeaderBytes = 32 << 10
-	// maxBodyBytes bounds one control message body.
+	// maxBodyBytes bounds one SET_PARAMETER body, the one endpoint that
+	// legitimately carries a DMAP tree with cover art.
 	maxBodyBytes = 4 << 20
-	// readTimeout bounds how long a sender may stall mid-request.
-	readTimeout = 30 * time.Second
-	// idleTimeout closes connections that have gone quiet.
+	// maxSetupBodyBytes bounds /setup plists (keys and stream descriptions).
+	maxSetupBodyBytes = 64 << 10
+	// maxFeedbackBodyBytes bounds the periodic streaming report.
+	maxFeedbackBodyBytes = 256 << 10
+	// maxSmallBodyBytes bounds every other control endpoint (pairing, FairPlay,
+	// /info and the reverse HTTP API). Real messages are a few hundred bytes.
+	maxSmallBodyBytes = 16 << 10
+	// firstRequestTimeout bounds how long a fresh connection may stay silent.
+	firstRequestTimeout = 5 * time.Second
+	// requestReadTimeout bounds reading one complete request once its first
+	// byte arrived, so a trickling sender cannot hold a slot open.
+	requestReadTimeout = 10 * time.Second
+	// probeIdleTimeout closes an unauthenticated connection that goes quiet
+	// between requests, so a probe cannot hold a slot for the long idle window.
+	probeIdleTimeout = 30 * time.Second
+	// idleTimeout closes authenticated connections that have gone quiet.
 	idleTimeout = 5 * time.Minute
+	// writeTimeout bounds writing one reply.
+	writeTimeout = 10 * time.Second
 )
 
 // errBadRequest reports a syntactically invalid control message.
 var errBadRequest = errors.New("rtsp: malformed request")
+
+// errBodyTooLarge reports a Content-Length beyond the endpoint's cap. It wraps
+// errBadRequest so existing callers still classify it as a rejected message,
+// and gets its own 413 reply on the wire.
+var errBodyTooLarge = fmt.Errorf("%w: body too large", errBadRequest)
+
+// endpointBodyLimit is the largest body one request may declare. The request
+// line and headers are parsed before the body is allocated, so an oversized
+// declaration is refused before reserving any memory.
+func endpointBodyLimit(req *Request) int {
+	if req.Method == "SET_PARAMETER" {
+		return maxBodyBytes
+	}
+	switch req.Method {
+	case "SETUP":
+		return maxSetupBodyBytes
+	case "POST":
+		switch req.Path() {
+		case "/setup":
+			return maxSetupBodyBytes
+		case "/feedback":
+			return maxFeedbackBodyBytes
+		}
+	}
+	return maxSmallBodyBytes
+}
 
 // readRequest parses one control message off conn.
 func readRequest(r *bufio.Reader) (*Request, error) {
@@ -112,8 +154,11 @@ func readRequest(r *bufio.Reader) (*Request, error) {
 
 	if cl := req.Header("Content-Length"); cl != "" {
 		n, err := strconv.Atoi(cl)
-		if err != nil || n < 0 || n > maxBodyBytes {
+		if err != nil || n < 0 {
 			return nil, fmt.Errorf("%w: Content-Length %q", errBadRequest, cl)
+		}
+		if limit := endpointBodyLimit(req); n > limit {
+			return nil, fmt.Errorf("%w: Content-Length %q exceeds %d for %s", errBodyTooLarge, cl, limit, logTarget(req.Path()))
 		}
 		if n > 0 {
 			req.Body = make([]byte, n)
@@ -195,6 +240,8 @@ func statusText(code int) string {
 		return "Unauthorized"
 	case 403:
 		return "Forbidden"
+	case 413:
+		return "Payload Too Large"
 	case 429:
 		return "Too Many Requests"
 	case 431:
@@ -344,26 +391,51 @@ func (s *Server) serveConn(conn net.Conn) {
 
 	r := bufio.NewReaderSize(conn, 32<<10)
 	w := bufio.NewWriterSize(conn, 32<<10)
-	readTimeout := 10 * time.Second
+	// A fresh connection gets a short window to send its first request. A
+	// connection that has not proved pairing or a stream setup keeps a short
+	// idle window too, so probes cannot pin control slots for minutes.
+	readTimeout := firstRequestTimeout
+	authenticated := false
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		// Wait for the next request's first byte under the idle window, then
+		// bound the rest of the message with a short, fixed read window so a
+		// sender that trickles a request cannot hold the slot open.
+		if _, err := r.Peek(1); err != nil {
+			return
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(requestReadTimeout))
 		req, err := readRequest(r)
 		if err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
 				// A sender that speaks something we cannot parse gets one clear
 				// rejection instead of a silent hang.
 				if errors.Is(err, errBadRequest) {
-					resp := &Response{Status: 400}
+					status := 400
+					if errors.Is(err, errBodyTooLarge) {
+						status = 413
+					}
+					_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+					resp := &Response{Status: status}
 					_ = resp.write(w, &Request{Protocol: "RTSP/1.0"})
 				}
 			}
 			return
 		}
-		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		readTimeout = idleTimeout
+		// One complete request proves this is not a silent pending socket.
+		s.markEstablished(conn)
+		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
 		start := time.Now()
 
 		resp := s.dispatch(req, connKey)
+		if !authenticated && authenticatesConnection(req, resp) {
+			authenticated = true
+		}
+		if authenticated {
+			readTimeout = idleTimeout
+		} else {
+			readTimeout = probeIdleTimeout
+		}
 		if err := resp.write(w, req); err != nil {
 			return
 		}
@@ -373,6 +445,25 @@ func (s *Server) serveConn(conn net.Conn) {
 		if resp.Disconnect || req.Close {
 			return
 		}
+	}
+}
+
+// authenticatesConnection reports whether a successful reply proves the peer
+// paired or committed a stream setup. Everything before that is a probe and
+// keeps the short unauthenticated idle timeout.
+func authenticatesConnection(req *Request, resp *Response) bool {
+	if resp == nil || resp.status() != 200 {
+		return false
+	}
+	switch req.Method {
+	case "SETUP":
+		return true
+	case "POST":
+		// pair-verify answers an empty 200 on failure and a signed reply on
+		// success, so a non-empty body is the proof.
+		return req.Path() == "/pair-verify" && len(resp.Body) > 0
+	default:
+		return false
 	}
 }
 

@@ -321,6 +321,27 @@ func main() {
 			_ = os.WriteFile(out, []byte(strings.Join(args, "\n")), 0o600)
 		}
 		os.Stdout.WriteString("pushed\n")
+	case len(args) >= 5 && args[0] == "-s" && args[2] == "install" && args[3] == "-r":
+		if out := os.Getenv("FAKE_ADB_INSTALL_OUT"); out != "" {
+			_ = os.WriteFile(out, []byte(strings.Join(args, "\n")), 0o600)
+		}
+		switch mode {
+		case "install_fail":
+			os.Stdout.WriteString("Performing Streamed Install\n")
+			os.Stderr.WriteString("adb: failed to install " + args[4] + ": Failure [INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: Update version code 1 is older than current 2]\n")
+			os.Exit(1)
+		case "install_failure_exit0":
+			os.Stdout.WriteString("Performing Streamed Install\nFailure [INSTALL_FAILED_INSUFFICIENT_STORAGE]\n")
+		case "install_parse_fail":
+			os.Stdout.WriteString("Performing Streamed Install\n")
+			os.Stderr.WriteString("adb: failed to install " + args[4] + ": Failure [INSTALL_PARSE_FAILED_MANIFEST_MALFORMED: Failed parse during installPackageLI]\n")
+			os.Exit(1)
+		case "install_plain_error":
+			os.Stderr.WriteString("adb: failed to install: Error: Unknown option -r\n")
+			os.Exit(1)
+		default:
+			os.Stdout.WriteString("Performing Streamed Install\nSuccess\n")
+		}
 	case len(args) >= 1 && args[0] == "sleep":
 		time.Sleep(5 * time.Second)
 	default:
@@ -481,6 +502,79 @@ func TestClientWithFakeADB(t *testing.T) {
 		}
 		if err := client.PushMany(ctx, "SER123", nil, "/sdcard/Download/"); err == nil || !strings.Contains(err.Error(), "no local files") {
 			t.Fatalf("PushMany empty locals = %v", err)
+		}
+	})
+
+	t.Run("Install", func(t *testing.T) {
+		t.Setenv("FAKE_ADB_MODE", "")
+		record := filepath.Join(t.TempDir(), "install-args.txt")
+		t.Setenv("FAKE_ADB_INSTALL_OUT", record)
+
+		if err := client.Install(ctx, "SER123", `C:\tmp\app.apk`); err != nil {
+			t.Fatalf("Install: %v", err)
+		}
+		raw, err := os.ReadFile(record)
+		if err != nil {
+			t.Fatalf("read recorded install args: %v", err)
+		}
+		want := strings.Join([]string{"-s", "SER123", "install", "-r", `C:\tmp\app.apk`}, "\n")
+		if got := string(raw); got != want {
+			t.Fatalf("install args = %q, want %q", got, want)
+		}
+
+		// A device-side rejection is a typed InstallError carrying the status
+		// code and adb's explanation, even though adb also exited nonzero.
+		t.Setenv("FAKE_ADB_MODE", "install_fail")
+		err = client.Install(ctx, "SER123", `C:\tmp\app.apk`)
+		var ie *InstallError
+		if !errors.As(err, &ie) {
+			t.Fatalf("Install failure = %v, want *InstallError", err)
+		}
+		if ie.Code != "INSTALL_FAILED_VERSION_DOWNGRADE" {
+			t.Fatalf("InstallError.Code = %q", ie.Code)
+		}
+		if !strings.Contains(ie.Detail, "Downgrade detected") {
+			t.Fatalf("InstallError.Detail = %q, want adb's explanation", ie.Detail)
+		}
+		if !strings.Contains(err.Error(), "INSTALL_FAILED_VERSION_DOWNGRADE") {
+			t.Fatalf("error text = %q", err.Error())
+		}
+
+		// Parse failures carry their own INSTALL_PARSE_FAILED_* code.
+		t.Setenv("FAKE_ADB_MODE", "install_parse_fail")
+		err = client.Install(ctx, "SER123", `C:\tmp\app.apk`)
+		var pe *InstallError
+		if !errors.As(err, &pe) || pe.Code != "INSTALL_PARSE_FAILED_MANIFEST_MALFORMED" || !strings.Contains(pe.Detail, "Failed parse") {
+			t.Fatalf("parse failure = %#v (%v)", pe, err)
+		}
+
+		// Some adb builds exit 0 while printing Failure [...]; that is still a
+		// failure, with no detail when the bracket carries only the code.
+		t.Setenv("FAKE_ADB_MODE", "install_failure_exit0")
+		err = client.Install(ctx, "SER123", `C:\tmp\app.apk`)
+		var ze *InstallError
+		if !errors.As(err, &ze) || ze.Code != "INSTALL_FAILED_INSUFFICIENT_STORAGE" || ze.Detail != "" {
+			t.Fatalf("exit-0 failure = %#v (%v)", ze, err)
+		}
+
+		// An error without any Failure summary is reported as a command error,
+		// not an InstallError with a made-up code.
+		t.Setenv("FAKE_ADB_MODE", "install_plain_error")
+		err = client.Install(ctx, "SER123", `C:\tmp\app.apk`)
+		var other *InstallError
+		if err == nil || errors.As(err, &other) {
+			t.Fatalf("plain error = %v, want a non-InstallError", err)
+		}
+		if !strings.Contains(err.Error(), "Unknown option") {
+			t.Fatalf("plain error = %v, want adb stderr", err)
+		}
+
+		t.Setenv("FAKE_ADB_MODE", "")
+		if err := client.Install(ctx, "", `C:\tmp\app.apk`); err == nil || !strings.Contains(err.Error(), "empty serial") {
+			t.Fatalf("empty serial = %v", err)
+		}
+		if err := client.Install(ctx, "SER123", "  "); err == nil || !strings.Contains(err.Error(), "empty apk path") {
+			t.Fatalf("empty path = %v", err)
 		}
 	})
 

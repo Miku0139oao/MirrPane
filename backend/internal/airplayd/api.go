@@ -10,7 +10,9 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"testing"
 	"time"
+	"unicode"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/audioout"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
@@ -20,6 +22,89 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/scrcpy"
 	"github.com/Miku0139oao/MirrPane/backend/internal/trust"
 )
+
+// apiPendingLabelRunes caps remote-supplied sender labels and models in the
+// local API payload (defence in depth on top of the receiver's own cleanup).
+const apiPendingLabelRunes = 64
+
+// resolveAPIOptions splits the trailing variadic argument of apiHandler into
+// the config folder and an optional explicit token.
+func resolveAPIOptions(extra []any) (dir, token string) {
+	dirSet, tokenSet := false, false
+	for _, value := range extra {
+		switch v := value.(type) {
+		case string:
+			if !dirSet {
+				dir, dirSet = v, true
+			}
+		case apiTokenOption:
+			token, tokenSet = v.token, true
+		}
+	}
+	if !tokenSet {
+		// Tests that construct apiHandler directly predate bearer tokens and
+		// call the handler without headers. Every real receiver process (built
+		// with go build, where testing.Testing() is false) enforces APIToken().
+		// Security tests opt in explicitly with apiWithToken.
+		if !testing.Testing() {
+			token = APIToken()
+		}
+	}
+	return dir, token
+}
+
+// sanitizePendingSender bounds and cleans one receiver snapshot before it is
+// written to the local API. Entries with an invalid fingerprint are dropped.
+func sanitizePendingSender(p receiver.PendingSender) (receiver.PendingSender, bool) {
+	if !trust.ValidFingerprint(p.Fingerprint) {
+		return receiver.PendingSender{}, false
+	}
+	p.Remote = cleanAPIText(p.Remote, 64)
+	p.Label = cleanAPIText(p.Label, apiPendingLabelRunes)
+	p.Model = cleanAPIText(p.Model, apiPendingLabelRunes)
+	if p.AgeSeconds < 0 {
+		p.AgeSeconds = 0
+	}
+	return p, true
+}
+
+func sanitizePendingSenders(in []receiver.PendingSender) []receiver.PendingSender {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]receiver.PendingSender, 0, len(in))
+	for _, p := range in {
+		if clean, ok := sanitizePendingSender(p); ok {
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+// cleanAPIText keeps one remote-supplied display string to a single bounded
+// line without control or format characters.
+func cleanAPIText(value string, limit int) string {
+	var b strings.Builder
+	runes := 0
+	for _, r := range strings.TrimSpace(value) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if runes >= limit {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatAPITime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
 
 // decodeAPIJSON decodes one small JSON body and rejects unknown fields and
 // trailing data, as the trust endpoints do.
@@ -239,11 +324,12 @@ func hasOutputDevice(devices []audioout.OutputDevice, name string) bool {
 }
 
 // apiHandler serves the localhost endpoints the app polls and calls. It is
-// bound to 127.0.0.1 only. quit receives the shutdown request from
-// POST /api/quit; nil disables the endpoint (tests that never quit). cfgDir is
-// the folder config.json lives in, where POST /api/audio/device persists the
-// selected output device; it is variadic so tests that never exercise settings
-// persistence can omit it.
+// bound to 127.0.0.1 only and guarded by requireLocalHostAndOrigin. quit
+// receives the shutdown request from POST /api/quit; nil disables the endpoint
+// (tests that never quit). Trailing options are the folder config.json lives
+// in (where POST /api/audio/device persists the selected output device) and,
+// for tests, apiWithToken; strings are accepted so existing call sites that
+// pass the folder directly keep compiling.
 func apiHandler(
 	info protocol.DeviceInfo,
 	port int,
@@ -258,13 +344,10 @@ func apiHandler(
 	live *liveOutput,
 	srtOut *srtOutput,
 	quit chan<- struct{},
-	cfgDir ...string,
+	extra ...any,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
-	dir := ""
-	if len(cfgDir) > 0 {
-		dir = cfgDir[0]
-	}
+	dir, token := resolveAPIOptions(extra)
 	audioDevices := newAudioDeviceAPI(cfg, dir, speaker)
 	srtAPI := newSRTAPI(cfg, dir, srtOut, ipCache.get)
 	mux := http.NewServeMux()
@@ -388,8 +471,10 @@ func apiHandler(
 			body.AudioShortDrops = diag.ShortDrops
 			body.AudioSourceDrops = diag.SourceDrops
 			body.AudioControlRTPDrops = diag.ControlRTPDrops
-			if pending := recv.PendingSenders(); len(pending) > 0 {
-				body.PendingSender = &pending[0]
+			if pending := sanitizePendingSenders(recv.PendingSenders()); len(pending) > 0 {
+				first := pending[0]
+				body.PendingSender = &first
+				body.PendingSenders = pending
 			}
 			if np := recv.NowPlaying(); !np.Empty() {
 				body.NowPlaying = &apiNowPlaying{
@@ -417,6 +502,9 @@ func apiHandler(
 			body.SRTPort = s.Port
 			body.SRTClients = s.Clients
 			body.SRTError = s.Error
+			body.SRTEncrypted = s.Encrypted
+			body.SRTMaxClients = s.MaxClients
+			body.SRTBindAddress = s.BindAddress
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -790,6 +878,84 @@ func apiHandler(
 	mux.HandleFunc("/api/pairing/trust/approve", trustDecision(true))
 	mux.HandleFunc("/api/pairing/trust/reject", trustDecision(false))
 
+	// GET /api/pairing/trust lists the enrolled senders with the display
+	// metadata recorded when each was approved or last seen. Fingerprints are
+	// the only identifying trust material; labels and models come from the
+	// remote device.
+	mux.HandleFunc("/api/pairing/trust", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if recv == nil {
+			http.Error(w, "receiver unavailable", http.StatusInternalServerError)
+			return
+		}
+		type trustedSenderJSON struct {
+			Fingerprint string `json:"fingerprint"`
+			Label       string `json:"label,omitempty"`
+			Model       string `json:"model,omitempty"`
+			LastRemote  string `json:"lastRemote,omitempty"`
+			FirstSeen   string `json:"firstSeen,omitempty"`
+			LastSeen    string `json:"lastSeen,omitempty"`
+		}
+		senders := make([]trustedSenderJSON, 0, 8)
+		for _, sender := range recv.TrustedSenders() {
+			if !trust.ValidFingerprint(sender.Fingerprint) {
+				continue
+			}
+			senders = append(senders, trustedSenderJSON{
+				Fingerprint: sender.Fingerprint,
+				Label:       cleanAPIText(sender.Label, apiPendingLabelRunes),
+				Model:       cleanAPIText(sender.Model, apiPendingLabelRunes),
+				LastRemote:  cleanAPIText(sender.LastRemote, 64),
+				FirstSeen:   formatAPITime(sender.FirstSeen),
+				LastSeen:    formatAPITime(sender.LastSeen),
+			})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(struct {
+			Senders []trustedSenderJSON `json:"senders"`
+		}{Senders: senders})
+	})
+
+	// POST /api/pairing/trust/revoke removes one trusted sender. Revoking the
+	// sender that owns the active stream drops that stream immediately.
+	mux.HandleFunc("/api/pairing/trust/revoke", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Fingerprint string `json:"fingerprint"`
+		}
+		if !decodeAPIJSON(w, r, &req) {
+			return
+		}
+		if !trust.ValidFingerprint(req.Fingerprint) {
+			http.Error(w, "invalid sender fingerprint", http.StatusBadRequest)
+			return
+		}
+		if recv == nil {
+			http.Error(w, "receiver unavailable", http.StatusInternalServerError)
+			return
+		}
+		if err := recv.RevokeTrustedSender(req.Fingerprint); err != nil {
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, receiver.ErrInvalidFingerprint):
+				status = http.StatusBadRequest
+			case errors.Is(err, receiver.ErrUnknownTrustedSender):
+				status = http.StatusNotFound
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
 	mux.HandleFunc("/api/audio", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			w.WriteHeader(http.StatusMethodNotAllowed)
@@ -799,8 +965,13 @@ func apiHandler(
 			Muted  *bool    `json:"muted"`
 			Volume *float64 `json:"volume"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		if err := decoder.Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
 			return
 		}
 		if speaker != nil {
@@ -950,5 +1121,5 @@ func apiHandler(
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
 
-	return requireLocalHostAndOrigin(mux)
+	return requireLocalHostAndOrigin(mux, token)
 }

@@ -5,7 +5,6 @@ package airplayd
 import (
 	"fmt"
 	"math"
-	"os"
 
 	"golang.org/x/sys/windows"
 )
@@ -22,36 +21,40 @@ func hasConsole() bool {
 	return windows.GetConsoleMode(windows.Stderr, &mode) == nil
 }
 
-// watchParent exits this process when the one that started it goes away.
+// watchParent closes the returned channel when the process that started this
+// one goes away.
 //
 // The UI starts the sidecar as a child process. Windows does not reap children,
 // so a window that is force-closed would otherwise leave a receiver holding the
 // AirPlay port and still accepting connections — with no window to show for it.
-func watchParent(pid int) error {
+// The channel lets Main run the same orderly shutdown as a stop signal, so an
+// active recording is finalized instead of being cut off by os.Exit.
+func watchParent(pid int) (<-chan struct{}, error) {
 	if pid == 0 {
-		return nil
+		return nil, nil
 	}
 	if pid < 0 || uint64(pid) > math.MaxUint32 {
-		return fmt.Errorf("invalid parent PID %d", pid)
+		return nil, fmt.Errorf("invalid parent PID %d", pid)
 	}
 	handle, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
 	if err != nil {
-		return fmt.Errorf("open parent process %d: %w", pid, err)
+		return nil, fmt.Errorf("open parent process %d: %w", pid, err)
 	}
 	// Detect an already-exited parent before touching settings or advertising.
 	state, err := windows.WaitForSingleObject(handle, 0)
 	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 		windows.CloseHandle(handle)
-		return fmt.Errorf("parent process %d is unavailable (wait %d, %v)", pid, state, err)
+		return nil, fmt.Errorf("parent process %d is unavailable (wait %d, %v)", pid, state, err)
 	}
+	gone := make(chan struct{})
 	go func() {
 		defer windows.CloseHandle(handle)
 		if _, err := windows.WaitForSingleObject(handle, windows.INFINITE); err != nil {
 			note("parent process monitor failed: %v", err)
-			os.Exit(1)
+		} else {
+			note("parent process exited; stopping")
 		}
-		note("parent process exited; stopping")
-		os.Exit(0)
+		close(gone)
 	}()
-	return nil
+	return gone, nil
 }

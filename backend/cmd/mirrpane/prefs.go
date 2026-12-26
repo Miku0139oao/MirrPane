@@ -30,6 +30,7 @@ type UIPrefs struct {
 	Muted          bool    `json:"muted"`
 	Volume         float64 `json:"volume"`
 	CheckUpdates   bool    `json:"checkUpdates"`
+	BetaUpdates    bool    `json:"betaUpdates"`
 	SkippedUpdate  string  `json:"skippedUpdate"`
 	// AndroidKeepAwake asks the scrcpy server to keep the phone awake while
 	// an Android session runs (keep_active); on by default.
@@ -37,6 +38,15 @@ type UIPrefs struct {
 	// AndroidClipboardSync syncs text between the PC clipboard and the
 	// Android device's clipboard while mirroring; on by default.
 	AndroidClipboardSync bool `json:"androidClipboardSync"`
+	// AndroidMaxSize, AndroidMaxFPS and AndroidBitRate cap the scrcpy video
+	// stream; zero keeps the server default (native size, unlimited fps,
+	// default bitrate). Applied on the next Android connection.
+	AndroidMaxSize int `json:"androidMaxSize"`
+	AndroidMaxFPS  int `json:"androidMaxFps"`
+	AndroidBitRate int `json:"androidBitRate"`
+	// AndroidLastAddress remembers the last wireless debugging endpoint the
+	// user connected to, so the connect field is prefilled on the next launch.
+	AndroidLastAddress string `json:"androidLastAddress"`
 	// RecordDir is the folder chosen for recordings; empty uses the default
 	// recordings folder beside the program.
 	RecordDir string `json:"recordDir"`
@@ -60,6 +70,14 @@ type UIPrefs struct {
 	// displayed picture's orientation flips (the sender rotates, or the view
 	// is rotated with R); on by default.
 	AutoResizeOnRotate bool `json:"autoResizeOnRotate"`
+	// Notifications shows native Windows notifications for device approval
+	// requests, finished recordings, Android session errors and new versions
+	// while the MirrPane window is in the background; on by default.
+	Notifications bool `json:"notifications"`
+	// GlobalShortcuts registers system-wide shortcuts (Ctrl+Alt+R record,
+	// Ctrl+Alt+S screenshot, Ctrl+Alt+M mute, Ctrl+Alt+O Android screen);
+	// off by default so they never surprise or conflict with other apps.
+	GlobalShortcuts bool `json:"globalShortcuts"`
 }
 
 var (
@@ -92,6 +110,7 @@ func DefaultUIPrefs() UIPrefs {
 		RecordFormat:         "mp4",
 		RecordQuality:        "high",
 		AutoResizeOnRotate:   true,
+		Notifications:        true,
 	}
 }
 
@@ -127,8 +146,37 @@ func (p UIPrefs) Sanitize() UIPrefs {
 		p.RecordQuality = "high"
 	}
 	p.RecordNameTemplate = recname.SanitizeTemplate(p.RecordNameTemplate)
+	if !slices.Contains(allowedAndroidMaxSizes, p.AndroidMaxSize) {
+		p.AndroidMaxSize = 0
+	}
+	if !slices.Contains(allowedAndroidMaxFPS, p.AndroidMaxFPS) {
+		p.AndroidMaxFPS = 0
+	}
+	if !slices.Contains(allowedAndroidBitRates, p.AndroidBitRate) {
+		p.AndroidBitRate = 0
+	}
+	p.AndroidLastAddress = sanitizeAndroidLastAddress(p.AndroidLastAddress)
 	return p
 }
+
+func sanitizeAndroidLastAddress(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || len(addr) > 128 {
+		return ""
+	}
+	for _, r := range addr {
+		if r <= ' ' || r == 0x7f {
+			return ""
+		}
+	}
+	return addr
+}
+
+var (
+	allowedAndroidMaxSizes = []int{0, 1920, 1280}
+	allowedAndroidMaxFPS   = []int{0, 60, 30}
+	allowedAndroidBitRates = []int{0, 8_000_000, 4_000_000, 2_000_000}
+)
 
 // sanitizeRecordDir normalizes a chosen recordings folder. An empty value
 // means the default folder beside the program; a relative, oversized or
@@ -222,6 +270,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	if v, ok := raw["checkUpdates"].(bool); ok {
 		p.CheckUpdates = v
 	}
+	if v, ok := raw["betaUpdates"].(bool); ok {
+		p.BetaUpdates = v
+	}
 	if v, ok := raw["skippedUpdate"].(string); ok {
 		p.SkippedUpdate = v
 	}
@@ -230,6 +281,18 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["androidClipboardSync"].(bool); ok {
 		p.AndroidClipboardSync = v
+	}
+	if v, ok := asFloat(raw["androidMaxSize"]); ok {
+		p.AndroidMaxSize = int(v)
+	}
+	if v, ok := asFloat(raw["androidMaxFps"]); ok {
+		p.AndroidMaxFPS = int(v)
+	}
+	if v, ok := asFloat(raw["androidBitRate"]); ok {
+		p.AndroidBitRate = int(v)
+	}
+	if v, ok := raw["androidLastAddress"].(string); ok {
+		p.AndroidLastAddress = v
 	}
 	if v, ok := raw["recordDir"].(string); ok {
 		p.RecordDir = v
@@ -251,6 +314,12 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["autoResizeOnRotate"].(bool); ok {
 		p.AutoResizeOnRotate = v
+	}
+	if v, ok := raw["notifications"].(bool); ok {
+		p.Notifications = v
+	}
+	if v, ok := raw["globalShortcuts"].(bool); ok {
+		p.GlobalShortcuts = v
 	}
 	return p.Sanitize()
 }

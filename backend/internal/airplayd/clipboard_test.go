@@ -178,6 +178,36 @@ func TestClipboardBridgeDisabledDoesNothing(t *testing.T) {
 	}
 }
 
+func TestClipboardBridgeSkipsOversizedText(t *testing.T) {
+	pc := &fakePCClipboard{}
+	pc.seq = 1 // Start records this as the baseline
+	installFakeClipboard(t, pc)
+	var logs []string
+	bridge := newClipboardBridge(true, func(format string, args ...any) {
+		logs = append(logs, format)
+	})
+	var sent []string
+	bridge.setSend(func(text string) error {
+		sent = append(sent, text)
+		return nil
+	})
+	bridge.Start()
+
+	huge := strings.Repeat("a", maxClipboardSyncBytes+1)
+	pc.userCopy(huge)
+	bridge.PollPC()
+	if len(sent) != 0 {
+		t.Fatalf("oversized PC text was sent (%d bytes)", len(sent[0]))
+	}
+	bridge.DeviceText(huge)
+	if pc.writeCount() != 0 {
+		t.Fatalf("oversized device text was written to the PC clipboard")
+	}
+	if len(logs) != 2 {
+		t.Fatalf("oversized text was not logged: %v", logs)
+	}
+}
+
 func TestClipboardBridgeLogsFailures(t *testing.T) {
 	pc := &fakePCClipboard{fail: errors.New("clipboard is busy")}
 	pc.seq = 1 // Start records this as the baseline

@@ -26,7 +26,17 @@ var (
 // the process lifetime. When another instance already owns it, that instance's
 // window is restored and focused and ok reports false so this launch exits.
 func acquireSingleInstance() (func(), bool) {
-	handle, ok := acquireInstanceMutex(instanceMutexName, true)
+	return acquireSingleInstanceMode(true)
+}
+
+// acquireSingleInstanceQuiet is acquireSingleInstance without restoring and
+// focusing an existing window, for CLI control commands such as --status.
+func acquireSingleInstanceQuiet() (func(), bool) {
+	return acquireSingleInstanceMode(false)
+}
+
+func acquireSingleInstanceMode(focusExisting bool) (func(), bool) {
+	handle, ok := acquireInstanceMutex(instanceMutexName, focusExisting)
 	if !ok {
 		return func() {}, false
 	}

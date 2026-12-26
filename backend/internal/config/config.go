@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,6 +28,14 @@ const (
 
 	dpapiPrefix  = "dpapi:"
 	keySeedBytes = 32
+	// srtBase64Prefix marks a base64-encoded SRT passphrase on platforms
+	// without DPAPI (the file's ACL still restricts it to the user).
+	srtBase64Prefix = "b64:"
+	// SRT passphrase bounds, matching gosrt's SRTO_PASSPHRASE validation.
+	srtPassphraseMinBytes = 10
+	srtPassphraseMaxBytes = 80
+	// maxSRTClients bounds the stored SRT caller limit.
+	maxSRTClients = 64
 	// maxAudioDeviceBytes caps the stored output device name; longer or
 	// malformed values reset to the system default.
 	maxAudioDeviceBytes = 256
@@ -65,6 +74,19 @@ type Config struct {
 	// SRTPort is the UDP port the SRT output listens on; 0 keeps the SRT
 	// output off.
 	SRTPort int `json:"srtPort,omitempty"`
+	// SRTPassphrase encrypts the SRT listener (AES) when non-empty; empty keeps
+	// the stream unencrypted, as before. gosrt requires 10-80 bytes. On
+	// Windows, Save persists this field DPAPI-encrypted with a "dpapi:" prefix
+	// while keeping the plaintext passphrase in memory (like KeySeed); other
+	// platforms store it base64-encoded with a "b64:" prefix inside the
+	// ACL-restricted config file.
+	SRTPassphrase string `json:"srtPassphrase,omitempty"`
+	// SRTMaxClients caps simultaneous SRT callers; 0 means no limit. The
+	// listener rejects further callers with REJ_PEER while the limit is reached.
+	SRTMaxClients int `json:"srtMaxClients,omitempty"`
+	// SRTBindAddress pins the SRT listener to one local IP address; empty
+	// listens on every interface.
+	SRTBindAddress string `json:"srtBindAddress,omitempty"`
 }
 
 // Load reads the config from dir, creating it on first run. The defaults are
@@ -88,6 +110,14 @@ func Load(dir, defaultName string) (*Config, error) {
 			wasProtected = protected
 			c.KeySeed = base64.StdEncoding.EncodeToString(seed)
 			clear(seed)
+		}
+		if c.SRTPassphrase != "" {
+			pass, protected, err := decodeSRTPassphrase(c.SRTPassphrase)
+			if err != nil {
+				return nil, err
+			}
+			wasProtected = wasProtected && protected
+			c.SRTPassphrase = pass
 		}
 		before := c
 		if err := c.fill(defaultName); err != nil {
@@ -192,7 +222,37 @@ func (c *Config) fill(defaultName string) error {
 	if c.SRTPort < 0 || c.SRTPort > 65535 {
 		c.SRTPort = 0
 	}
+	if !validSRTPassphrase(c.SRTPassphrase) {
+		c.SRTPassphrase = ""
+	}
+	if c.SRTMaxClients < 0 {
+		c.SRTMaxClients = 0
+	} else if c.SRTMaxClients > maxSRTClients {
+		c.SRTMaxClients = maxSRTClients
+	}
+	c.SRTBindAddress = strings.TrimSpace(c.SRTBindAddress)
+	if c.SRTBindAddress != "" {
+		ip := net.ParseIP(c.SRTBindAddress)
+		if ip == nil || strings.ContainsAny(c.SRTBindAddress, "% \t\r\n\x00") {
+			c.SRTBindAddress = ""
+		} else {
+			c.SRTBindAddress = ip.String()
+		}
+	}
 	return nil
+}
+
+// validSRTPassphrase reports whether pass is acceptable to gosrt: either empty
+// (no encryption) or 10-80 bytes. Values outside that range or with NUL bytes
+// are dropped rather than failing the whole config load.
+func validSRTPassphrase(pass string) bool {
+	if pass == "" {
+		return true
+	}
+	if len(pass) < srtPassphraseMinBytes || len(pass) > srtPassphraseMaxBytes {
+		return false
+	}
+	return utf8.ValidString(pass) && !strings.ContainsRune(pass, 0)
 }
 
 // generateKeySeed creates a fresh 32-byte random pairing seed.
@@ -216,8 +276,13 @@ func (c *Config) Save(dir string) error {
 	if err != nil {
 		return fmt.Errorf("config: protect keySeed: %w", err)
 	}
+	diskPassphrase, err := protectSRTSecret(c.SRTPassphrase)
+	if err != nil {
+		return fmt.Errorf("config: protect srtPassphrase: %w", err)
+	}
 	diskCfg := *c
 	diskCfg.KeySeed = diskKeySeed
+	diskCfg.SRTPassphrase = diskPassphrase
 
 	data, err := json.MarshalIndent(&diskCfg, "", "  ")
 	if err != nil {
@@ -310,6 +375,47 @@ func (c *Config) Seed() ([]byte, error) {
 		return nil, err
 	}
 	return seed, nil
+}
+
+// protectSRTSecret encodes the SRT passphrase for config.json. On Windows it
+// reuses the DPAPI protection of KeySeed (a "dpapi:" prefix, encrypted for the
+// current user); elsewhere it stores base64 with a "b64:" prefix in the same
+// ACL-restricted file as the other settings. An empty passphrase stays empty
+// (unencrypted SRT, the default).
+func protectSRTSecret(pass string) (string, error) {
+	if pass == "" {
+		return "", nil
+	}
+	if dpapiProtectAtRest {
+		return protectKeySeed([]byte(pass))
+	}
+	return srtBase64Prefix + base64.StdEncoding.EncodeToString([]byte(pass)), nil
+}
+
+// decodeSRTPassphrase reverses protectSRTSecret. It reports whether the stored
+// value was protected (so Load knows to re-save a hand-edited plaintext
+// passphrase protected). A plaintext value is accepted as is.
+func decodeSRTPassphrase(stored string) (pass string, protected bool, err error) {
+	if stored == "" {
+		return "", false, nil
+	}
+	if strings.HasPrefix(stored, dpapiPrefix) {
+		raw, err := unprotectKeySeed(stored)
+		if err != nil {
+			return "", false, fmt.Errorf("config: decrypt srtPassphrase: %w", err)
+		}
+		defer clear(raw)
+		return string(raw), true, nil
+	}
+	if encoded, ok := strings.CutPrefix(stored, srtBase64Prefix); ok {
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return "", false, fmt.Errorf("config: decode srtPassphrase: %w", err)
+		}
+		defer clear(raw)
+		return string(raw), true, nil
+	}
+	return stored, false, nil
 }
 
 func decodeKeySeed(raw string) ([]byte, bool, error) {

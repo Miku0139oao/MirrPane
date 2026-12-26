@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,7 +42,19 @@ const maxPayload = 8 << 20
 const (
 	pendingLifetime = 8 * time.Second
 	streamIdleTime  = 4 * time.Second
-	maxPendingPeers = 16
+	// maxPendingPeers bounds unauthenticated connections competing for one
+	// fresh setup. Four covers the sender's IPv4/IPv6 peers and a retry without
+	// letting a LAN peer pin megabytes of speculative buffers.
+	maxPendingPeers = 4
+	// A connection starts with a tiny read buffer; only after a frame proves
+	// the setup key does it grow to the buffered size a live stream wants.
+	pendingReadBufferSize     = 4 << 10
+	establishedReadBufferSize = 1 << 20
+	// maxPendingBufferedBytes caps the total payload buffers (read scratch +
+	// decrypted frame) held by uncommitted connections, so speculative peers
+	// cannot pin tens of megabytes before proving their setup key. A 4K IDR
+	// first frame fits comfortably; the budget is released on commit.
+	maxPendingBufferedBytes = 24 << 20
 )
 
 // reportTrailer is the size of the opaque trailer some streaming reports carry
@@ -185,6 +198,10 @@ type Server struct {
 
 	received uint64
 	frames   uint64
+
+	// pendingBytes is the payload-buffer memory currently reserved by
+	// uncommitted connections; see reservePendingMemory.
+	pendingBytes atomic.Int64
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -501,6 +518,7 @@ func (s *Server) serve(conn net.Conn) {
 	s.logf("mirror: checking stream key from %s", remote)
 	st := &streamState{srv: s, conn: conn, pending: pending, active: -1}
 	defer func() {
+		st.releasePendingMemory()
 		s.mu.Lock()
 		current := s.conn == conn
 		session := st.session
@@ -538,7 +556,8 @@ func (s *Server) serve(conn net.Conn) {
 		s.logf("mirror: no stream key prepared; encrypted packets cannot be read")
 	}
 
-	st.read(bufio.NewReaderSize(conn, 1<<20))
+	st.reader = bufio.NewReaderSize(conn, pendingReadBufferSize)
+	st.read()
 }
 
 // streamState is the per-connection decode state.
@@ -569,10 +588,53 @@ type streamState struct {
 	// synchronously and must copy anything they keep.
 	videoBuf []byte
 	frame    Frame
+
+	// reader starts small so a pending connection costs a few KiB, and is
+	// swapped for a larger buffer once a valid frame commits the stream.
+	reader          *bufio.Reader
+	growAfter       bool
+	committed       bool
+	drop            bool
+	pendingReserved int64
 }
 
-func (st *streamState) read(r io.Reader) {
+// reservePendingMemory accounts buffer memory an uncommitted connection is
+// about to allocate against the server-wide pre-auth budget. It always
+// succeeds once the connection committed a valid frame.
+func (st *streamState) reservePendingMemory(n int) bool {
+	if n <= 0 || st.committed || st.pending == nil || st.srv == nil {
+		return true
+	}
+	if !st.srv.reservePendingBudget(int64(n)) {
+		return false
+	}
+	st.pendingReserved += int64(n)
+	return true
+}
+
+// releasePendingMemory returns this connection's share of the pre-auth budget.
+func (st *streamState) releasePendingMemory() {
+	if st.pendingReserved > 0 && st.srv != nil {
+		st.srv.pendingBytes.Add(-st.pendingReserved)
+		st.pendingReserved = 0
+	}
+}
+
+func (s *Server) reservePendingBudget(n int64) bool {
+	for {
+		cur := s.pendingBytes.Load()
+		if cur+n > maxPendingBufferedBytes {
+			return false
+		}
+		if s.pendingBytes.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (st *streamState) read() {
 	header := make([]byte, HeaderLen)
+	r := st.reader
 	var scratch []byte
 	for {
 		if _, err := io.ReadFull(r, header); err != nil {
@@ -588,6 +650,10 @@ func (st *streamState) read(r io.Reader) {
 			return
 		}
 		if cap(scratch) < int(n) {
+			if !st.reservePendingMemory(int(n) - cap(scratch)) {
+				st.srv.logf("mirror: pending memory budget exhausted; dropping connection")
+				return
+			}
 			scratch = make([]byte, n)
 		}
 		payload := scratch[:n]
@@ -609,7 +675,30 @@ func (st *streamState) read(r io.Reader) {
 		st.srv.mu.Unlock()
 
 		st.handle(header, payload)
+		if st.drop {
+			return
+		}
+		if st.growAfter {
+			st.growAfter = false
+			st.upgradeReader()
+			r = st.reader
+		}
 	}
+}
+
+// upgradeReader grows the connection's read buffer after it proved ownership.
+// Bytes already buffered by the small reader are preserved in order.
+func (st *streamState) upgradeReader() {
+	if st.reader == nil || st.conn == nil || st.reader.Size() >= establishedReadBufferSize {
+		return
+	}
+	var src io.Reader = st.conn
+	if n := st.reader.Buffered(); n > 0 {
+		if buffered, err := st.reader.Peek(n); err == nil && len(buffered) > 0 {
+			src = io.MultiReader(bytes.NewReader(append([]byte(nil), buffered...)), st.conn)
+		}
+	}
+	st.reader = bufio.NewReaderSize(src, establishedReadBufferSize)
 }
 
 func (st *streamState) handle(header, payload []byte) {
@@ -658,6 +747,11 @@ func (st *streamState) handleVideo(payload []byte, ntp, duration uint64) {
 	prefixLen := len(st.spsPPS)
 	need := prefixLen + len(payload)
 	if cap(st.videoBuf) < need {
+		if !st.reservePendingMemory(need - cap(st.videoBuf)) {
+			st.srv.logf("mirror: pending memory budget exhausted; dropping connection")
+			st.drop = true
+			return
+		}
 		st.videoBuf = make([]byte, need)
 	}
 	data := st.videoBuf[:need]
@@ -694,6 +788,14 @@ func (st *streamState) handleVideo(payload []byte, ntp, duration uint64) {
 			return
 		}
 		connected = came
+		if came {
+			// The setup key proved ownership: the pre-auth memory budget no
+			// longer applies, and the small read buffer can grow after the
+			// current packet has been consumed.
+			st.committed = true
+			st.releasePendingMemory()
+			st.growAfter = true
+		}
 	}
 	st.srv.deliver(st, frame, valid, connected)
 }

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"image"
 	"math"
+	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
 	"github.com/egoist/mygo/ui"
@@ -222,17 +224,38 @@ func (a *mirrpaneApp) clearVideoPicture() {
 }
 
 // buildVideoSurface mounts the full-viewport video canvas and paints the current
-// bitmap inside Draw. When live is true, Draw calls Painter.AnimationFrame so
-// mygo repaints the video surface at display refresh without rebuilding or
-// re-laying-out the view tree (including the glass-blur top bar). It returns
-// the surface so the caller can handle its input there: mygo offers a press to
-// the innermost handler before any child control, so a handler on the screen
-// box would take the presses meant for the toolbar drawn over the picture.
+// bitmap inside Draw. When live is true, Draw calls Painter.AnimationFrame
+// shortly after pictures arrive so mygo repaints the video surface at display
+// refresh without rebuilding or re-laying-out the view tree (including the
+// glass-blur top bar). When the stream stops publishing pictures (a paused
+// sender, a static Android screen, a hidden main window's clean view), it
+// falls back to occasional repaint polls instead of presenting every vsync. It
+// returns the surface so the caller can handle its input there: mygo offers a
+// press to the innermost handler before any child control, so a handler on the
+// screen box would take the presses meant for the toolbar drawn over the
+// picture.
 func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) ui.Element {
-	surf := ui.Box(c).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
+	label := "鏡像畫面"
+	if st := a.snap.State; st != nil {
+		if st.Sender != "" {
+			label += "：" + st.Sender
+		}
+		if st.Width > 0 && st.Height > 0 {
+			label += "，" + fmt.Sprintf("%d×%d", st.Width, st.Height)
+		}
+	}
+	surf := ui.Box(c).Fill().Role(ui.RoleImage).Label(label).Draw(func(p *ui.Painter, r ui.Rect) {
 		if live {
-			p.AnimationFrame()
-			a.presentFrame(p.Now())
+			now := p.Now()
+			got := a.presentFrame(now)
+			if got || (!a.lastNewFrame.IsZero() && now.Sub(a.lastNewFrame) < 250*time.Millisecond) {
+				p.AnimationFrame()
+			} else {
+				// Poll at 10 Hz while idle; a resumed stream's first picture
+				// is adopted here and in the 250 ms window switches back to
+				// display-refresh repaints.
+				p.After(100 * time.Millisecond)
+			}
 		}
 		a.applySamplingMode()
 		a.paintVideoBitmap(p, r)

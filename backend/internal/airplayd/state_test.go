@@ -13,6 +13,7 @@ import (
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
+	"github.com/Miku0139oao/MirrPane/backend/internal/trust"
 )
 
 func newTestAPIHandler(receivers ...receiverControl) http.Handler {
@@ -41,6 +42,9 @@ type trustResetControl struct {
 	pending                   []receiver.PendingSender
 	approved, rejected        []string
 	approvalErr, rejectionErr error
+	trusted                   []trust.TrustedSender
+	revoked                   []string
+	revokeErr                 error
 	nowPlaying                receiver.NowPlayingInfo
 	artwork                   []byte
 	artworkType               string
@@ -51,8 +55,27 @@ func (c *trustResetControl) ClearTrustedSenders() error {
 	c.resets++
 	if c.err == nil {
 		c.pending = nil
+		c.trusted = nil
 	}
 	return c.err
+}
+
+func (c *trustResetControl) TrustedSenders() []trust.TrustedSender {
+	return append([]trust.TrustedSender(nil), c.trusted...)
+}
+
+func (c *trustResetControl) RevokeTrustedSender(fingerprint string) error {
+	if c.revokeErr != nil {
+		return c.revokeErr
+	}
+	for i, sender := range c.trusted {
+		if sender.Fingerprint == fingerprint {
+			c.trusted = append(c.trusted[:i], c.trusted[i+1:]...)
+			c.revoked = append(c.revoked, fingerprint)
+			return nil
+		}
+	}
+	return receiver.ErrUnknownTrustedSender
 }
 
 func (c *trustResetControl) PendingSenders() []receiver.PendingSender {
@@ -169,6 +192,7 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 		name   string
 		host   string
 		origin string
+		site   string
 	}{
 		{name: "ipv4 loopback no port no origin", host: "127.0.0.1"},
 		{name: "ipv4 loopback with port no origin", host: "127.0.0.1:54321"},
@@ -176,8 +200,8 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 		{name: "localhost with port no origin", host: "localhost:54321"},
 		{name: "ipv6 loopback no port no origin", host: "[::1]"},
 		{name: "ipv6 loopback with port no origin", host: "[::1]:54321"},
-		{name: "ipv4 origin", host: "127.0.0.1:54321", origin: "http://127.0.0.1:8080"},
-		{name: "localhost origin", host: "localhost:54321", origin: "http://localhost:3000"},
+		{name: "fetch site none", host: "127.0.0.1:54321", site: "none"},
+		{name: "fetch site same-origin", host: "localhost:54321", site: "same-origin"},
 	}
 
 	for _, tc := range accepted {
@@ -187,6 +211,9 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 			req.Host = tc.host
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.site != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.site)
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
@@ -209,6 +236,7 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 		path   string
 		host   string
 		origin string
+		site   string
 		emptyO bool
 	}{
 		{name: "empty host", method: http.MethodGet, path: "/api/state", host: ""},
@@ -225,6 +253,11 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 		{name: "origin with path", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", origin: "http://localhost:3000/app"},
 		{name: "origin subdomain spoof", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", origin: "http://127.0.0.1.evil.com:3000"},
 		{name: "empty origin header", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", emptyO: true},
+		{name: "loopback ipv4 origin", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", origin: "http://127.0.0.1:8080"},
+		{name: "loopback localhost origin", method: http.MethodGet, path: "/api/state", host: "localhost:54321", origin: "http://localhost:3000"},
+		{name: "cross-site fetch", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", site: "cross-site"},
+		{name: "same-site fetch", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", site: "same-site"},
+		{name: "empty fetch site", method: http.MethodGet, path: "/api/state", host: "127.0.0.1:54321", site: " "},
 	}
 
 	for _, tc := range rejected {
@@ -236,6 +269,9 @@ func TestAPIHostAndOriginValidation(t *testing.T) {
 				req.Header.Set("Origin", "")
 			} else if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.site != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.site)
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)

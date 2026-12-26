@@ -24,6 +24,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/Miku0139oao/MirrPane/backend/internal/adb"
 	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
 	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
@@ -32,6 +33,8 @@ import (
 type mirrpaneApp struct {
 	installDir   string
 	sidecar      *Sidecar
+	controlSrv   *http.Server
+	controlPath  string
 	frameSrc     FrameSource
 	bitmap       *ui.Bitmap
 	videoPicture image.Image // the frame currently held for display
@@ -70,7 +73,15 @@ type mirrpaneApp struct {
 	// Capture (see cleanwin.go); nil when closed.
 	cleanWin *mygo.Window
 	// tray is the notification-area icon while 關閉視窗時縮到系統匣 is on.
-	tray *mygo.Tray
+	tray    *mygo.Tray
+	traySig string
+	// projectorWin is the optional borderless full-screen presentation window.
+	projectorWin         *mygo.Window
+	projectorDisplayName string
+	// notifiedUpdate is the latest release already announced with a native
+	// notification, so the periodic background check does not repeat it.
+	notifiedUpdate    string
+	globalShortcutsOn bool
 	// quitting is set when the app is really ending (tray 結束), so the
 	// close handler lets the window go instead of hiding it to the tray.
 	quitting bool
@@ -94,18 +105,22 @@ type mirrpaneApp struct {
 	demoDevices bool
 
 	// Main-thread UI state (mutated inside view or win.Update / RunOnMain).
-	snap                   Snapshot
-	prefs                  UIPrefs
-	alwaysOnTop            bool
-	fullscreen             bool
-	audioSynced            bool
-	showSettings           bool
-	showLogs               bool
-	showShortcuts          bool
-	logLines               []string
-	uiFPS                  float64
-	fpsStart               time.Time
-	fpsFrames              int
+	snap          Snapshot
+	prefs         UIPrefs
+	alwaysOnTop   bool
+	fullscreen    bool
+	audioSynced   bool
+	showSettings  bool
+	showLogs      bool
+	showShortcuts bool
+	logLines      []string
+	uiFPS         float64
+	fpsStart      time.Time
+	fpsFrames     int
+	// lastNewFrame is the frame clock time the latest picture was adopted.
+	// The video surface keeps repainting at display refresh only shortly after
+	// a new picture; a static stream falls back to occasional repaint polls.
+	lastNewFrame           time.Time
 	restarting             bool
 	settingsConfirm        string
 	settingsConfirmTab     int
@@ -114,8 +129,9 @@ type mirrpaneApp struct {
 	// logsScroll and failLogScroll follow the end of their log wells: the
 	// newest lines are at the bottom, so opening, refreshing or receiving a
 	// new failure jumps to the end unless the user scrolled up.
-	logsScroll    ui.ScrollState
-	failLogScroll ui.ScrollState
+	logsScroll        ui.ScrollState
+	failLogScroll     ui.ScrollState
+	failRepairConfirm bool
 	// obsPluginStatusAt and obsPluginStatusCache cache the installed OBS plugin
 	// check (see obs_plugin.go); UI-thread only.
 	obsPluginStatusAt    time.Time
@@ -153,14 +169,42 @@ type mirrpaneApp struct {
 	barLocked bool
 	// barHovered pauses auto-hide while the pointer is over the top bar, so a
 	// button cannot disappear under the cursor before it is clicked;
-	// barFocused does the same while one of its controls has the keyboard.
-	barHovered bool
-	barFocused bool
+	// barFocused does the same while one of its controls has the keyboard
+	// focus. A pointer click also focuses a button in mygo, but that focus is
+	// not keyboard-visible and must not pin the bar open.
+	barHovered      bool
+	barFocused      bool
+	barKeyboardHold bool
+	// lastInputWasKey remembers whether the most recent input was keyboard or
+	// pointer, so returning focus to the bar from a keyboard menu keeps it up
+	// while a pointer-focused button still lets it auto-hide.
+	lastInputWasKey bool
 
 	// configDraft collects the restart-required settings from the settings UI.
 	configDraft   configDraft
 	initialConfig configDraft
 	settingsTab   int
+	// settingsRailFocus tracks the last focused settings rail row so arrow-key
+	// focus movement selects the tab, while programmatic settingsTab changes
+	// (tests, shortcuts) are not overridden by the existing pointer focus.
+	settingsRailFocus int
+	// Trusted-device management in the System tab (collapsed until opened).
+	showTrusted      bool
+	trustedSenders   []TrustedSender
+	trustedLoaded    bool
+	trustedLoading   bool
+	trustedErr       string
+	trustedConfirmFP string
+	// SRT advanced options in the recording/OBS tab.
+	srtOptionsOpen bool
+	srtPassDraft   string
+	srtMaxChoice   int
+	srtBindDraft   string
+	srtEncrypted   bool
+	srtMaxClients  int
+	srtBindAddress string
+	srtLoaded      bool
+	srtOptionBusy  bool
 	// Audio output device selector (settings → 音訊). The list is fetched
 	// from the receiver each time the settings dialog opens or the audio tab
 	// is shown; audioDeviceChoice is the device name the receiver reported as
@@ -186,17 +230,29 @@ type mirrpaneApp struct {
 
 	// Android (scrcpy) session UI. The receiver owns the adb session; these
 	// fields only mirror its phase and the device list dialog.
-	showAndroid    bool
-	androidDevices []AndroidDevice
-	androidErr     string
-	androidLoading bool
+	showAndroid      bool
+	showAndroidText  bool
+	androidTextDraft string
+	androidDevices   []AndroidDevice
+	androidErr       string
+	androidLoading   bool
+	// androidConnectErr is the last scrcpy connection/session failure, kept	// visible in the device dialog instead of surviving only as a one-shot
+	// toast that disappears before the user can read it. The target fields
+	// let the dialog retry the same attempt.
+	androidConnectErr      string
+	androidConnectSerial   string
+	androidConnectWireless bool
 	// androidPolledAt is the frame time of the last device-list refresh the
 	// open Android dialog scheduled; zero arms the first 2-second timer. The
 	// dialog re-lists adb devices and mDNS services while it is open, so
 	// plugging in a phone or allowing USB debugging shows up without pressing
 	// refresh.
 	androidPolledAt time.Time
-	androidAddress  string
+	// androidPollFastUntil bounds the initial fast poll (2 s) after the dialog
+	// opens or is refreshed; after that polling backs off to 8 s.
+	androidPollFastUntil time.Time
+	androidBGLoading     bool
+	androidAddress       string
 	// androidAddressAuto is the last address the app itself wrote into
 	// androidAddress (auto-fill or auto-connect). While the field equals it
 	// the address is app-managed and may be refreshed to the current pairing
@@ -222,8 +278,19 @@ type mirrpaneApp struct {
 	// (installADB); the percentage is -1 while the size is unknown.
 	adbInstallBusy bool
 	adbInstallPct  int
-	inputCh        chan AndroidInput
+	// inputQ is the Android input queue. A mutex-protected slice instead of a
+	// channel lets forwardInput coalesce queued pointer moves and shed older
+	// moves when the receiver is slow, without ever dropping down/up/key events
+	// (which would leave a finger or key stuck down on the phone).
+	inputMu        sync.Mutex
+	inputQ         []AndroidInput
+	inputWake      chan struct{}
+	inputClosed    bool
 	androidPointer bool
+	// androidHeldKeys tracks the navigation/editing keys whose key-down was
+	// forwarded to the phone, so key-up and auto-repeat reach it too.
+	androidHeldKeys  map[ui.Key]bool
+	androidKeyRepeat map[ui.Key]int
 	// androidDisplay* track the panel state the user last asked for while a
 	// toggle request or the 350ms snapshot poll is in flight, so rapid Ctrl+O
 	// presses alternate instead of resending the stale snapshot's target.
@@ -274,10 +341,16 @@ type mirrpaneApp struct {
 
 	// Update-check results, written and read on the UI thread only (the
 	// background checker hands them over through dispatchUI).
-	updateLatest    string // newest release version seen, without the v
-	updateURL       string // that release's page
-	updateCheckedAt time.Time
-	updateErr       bool
+	updateLatest string // newest release version seen, without the v
+	updateURL    string // that release's page
+	updateAssets []updatecheck.Asset
+	updateBody   string
+	// updateDownloading and updateDownloadPct describe the optional in-app
+	// installer download and SHA-256 verification.
+	updateDownloading bool
+	updateDownloadPct int
+	updateCheckedAt   time.Time
+	updateErr         bool
 	// updateChecking is true while a manual check (or the immediate check
 	// after turning automatic checks on) is in flight; the settings row shows
 	// a spinner instead of the check button meanwhile.
@@ -333,55 +406,69 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 		prefChanges: make(chan prefChange, 1),
 	}
 	a.sidecar = NewSidecar(installDir, a.onSidecarSnapshot)
+	a.androidAddress = prefs.AndroidLastAddress
+	a.androidAddressAuto = prefs.AndroidLastAddress
 	a.hudVisible.Store(prefs.ShowHud)
 	a.updateCheckOn.Store(prefs.CheckUpdates)
-	a.inputCh = make(chan AndroidInput, 128)
+	a.inputWake = make(chan struct{}, 1)
 	a.workers.Add(2)
 	go a.writePreferences()
 	go a.writeAndroidInput()
 	return a
 }
 
-// writeAndroidInput drains forwarded input onto the receiver's API. A full
-// queue drops events; pointer moves may be dropped, presses never block the
-// UI thread. A run of queued pointer moves is collapsed into its newest
-// position, so a burst (a UI stall or a high-rate mouse) reaches the device
-// at once instead of sending every intermediate point over HTTP in order;
-// non-move events keep their place in the sequence.
+// writeAndroidInput drains forwarded input onto the receiver's API. Pointer
+// moves are coalesced to the newest queued position, so a burst (a UI stall or
+// a high-rate mouse) reaches the device at once instead of sending every
+// intermediate point over HTTP; down, up, key, scroll and other non-move
+// events are never dropped. The UI thread never blocks on the receiver.
 func (a *mirrpaneApp) writeAndroidInput() {
 	defer a.workers.Done()
-	var carry AndroidInput
-	hasCarry := false
 	for {
-		var in AndroidInput
-		if hasCarry {
-			in, hasCarry = carry, false
-		} else {
-			var ok bool
-			in, ok = <-a.inputCh
-			if !ok {
-				return
-			}
-		}
-		if isAndroidTouchMove(in) {
-			for {
-				select {
-				case more, ok := <-a.inputCh:
-					if !ok {
-						a.sendAndroidInput(in)
-						return
-					}
-					if isAndroidTouchMove(more) {
-						in = more
-						continue
-					}
-					carry, hasCarry = more, true
-				default:
-				}
-				break
-			}
+		in, ok := a.popAndroidInput()
+		if !ok {
+			return
 		}
 		a.sendAndroidInput(in)
+	}
+}
+
+// popAndroidInput waits for and returns the next queued event, collapsing a
+// consecutive run of touch moves into the newest one. It returns false once
+// the queue is closed and drained.
+func (a *mirrpaneApp) popAndroidInput() (AndroidInput, bool) {
+	for {
+		a.inputMu.Lock()
+		if len(a.inputQ) > 0 {
+			in := a.inputQ[0]
+			a.inputQ[0] = AndroidInput{}
+			a.inputQ = a.inputQ[1:]
+			if isAndroidTouchMove(in) {
+				for len(a.inputQ) > 0 && isAndroidTouchMove(a.inputQ[0]) {
+					in = a.inputQ[0]
+					a.inputQ[0] = AndroidInput{}
+					a.inputQ = a.inputQ[1:]
+				}
+			}
+			if len(a.inputQ) == 0 {
+				a.inputQ = a.inputQ[:0]
+			}
+			a.inputMu.Unlock()
+			return in, true
+		}
+		closed := a.inputClosed
+		a.inputMu.Unlock()
+		if closed {
+			return AndroidInput{}, false
+		}
+		<-a.inputWake
+	}
+}
+
+func (a *mirrpaneApp) notifyAndroidInput() {
+	select {
+	case a.inputWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -398,15 +485,25 @@ func isAndroidTouchMove(in AndroidInput) bool {
 	return in.Kind == "touch" && in.Action == "move"
 }
 
-// forwardInput queues one input message for the Android session.
+// forwardInput queues one input message for the Android session. A touch move
+// replaces the previous queued move so drags stay bounded; all other events are
+// always kept in order (coalescing only moves after the fact).
 func (a *mirrpaneApp) forwardInput(in AndroidInput) {
 	if a.closed.Load() || a.demo {
 		return
 	}
-	select {
-	case a.inputCh <- in:
-	default:
+	a.inputMu.Lock()
+	if a.inputClosed {
+		a.inputMu.Unlock()
+		return
 	}
+	if isAndroidTouchMove(in) && len(a.inputQ) > 0 && isAndroidTouchMove(a.inputQ[len(a.inputQ)-1]) {
+		a.inputQ[len(a.inputQ)-1] = in
+	} else {
+		a.inputQ = append(a.inputQ, in)
+	}
+	a.inputMu.Unlock()
+	a.notifyAndroidInput()
 }
 
 func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
@@ -498,6 +595,20 @@ func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
 	a.startUpdateChecks()
 	a.syncTray()
 	a.syncAutostart()
+	a.syncGlobalShortcuts()
+	a.startControlServer()
+	if !a.demo {
+		go func() {
+			switch detectOBSPluginState(a.obsPluginBundledPath()) {
+			case obsPluginOutdated, obsPluginIncompatible:
+				a.dispatchUI(func() {
+					if a.pendingToast == "" {
+						a.pendingToast = "OBS 外掛有新版本，請到「設定 → 錄影與 OBS」更新"
+					}
+				})
+			}
+		}()
+	}
 }
 
 // applyAppearance selects the palette for dark, rebuilds the theme from it and
@@ -588,6 +699,8 @@ func (a *mirrpaneApp) shutdown() {
 	if a.closed.Swap(true) {
 		return
 	}
+	a.stopControlServer()
+	a.closeProjectorWindow()
 	if a.cleanWin != nil && !a.cleanWin.IsDestroyed() {
 		a.cleanWin.Destroy()
 	}
@@ -596,8 +709,15 @@ func (a *mirrpaneApp) shutdown() {
 		a.tray.Destroy()
 		a.tray = nil
 	}
+	if a.globalShortcutsOn {
+		mygo.GlobalShortcut.UnregisterAll()
+		a.globalShortcutsOn = false
+	}
 	close(a.prefChanges)
-	close(a.inputCh)
+	a.inputMu.Lock()
+	a.inputClosed = true
+	a.inputMu.Unlock()
+	a.notifyAndroidInput()
 	a.workers.Wait()
 	// The sidecar is killed, not asked to quit, so a recording in progress
 	// would lose its pending blocks and its final index. Ask the receiver to
@@ -868,6 +988,7 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	if snap.Phase == PhaseLive && a.snap.Phase != PhaseLive {
 		a.showLiveBar()
 		a.fpsStart, a.fpsFrames, a.uiFPS = time.Now(), 0, 0
+		a.lastNewFrame = time.Time{}
 	}
 	if a.streaming() && snap.Phase != PhaseLive && snap.Phase != PhaseInterrupted {
 		// Stop showing the prior sender when another session starts.
@@ -898,8 +1019,26 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	if msg := connectionAnnouncement(prevPhase, prevPending, snap); msg != "" {
 		a.pendingAnnounce = msg
 	}
+	if pending := pendingSenderOf(snap.State); pending != nil &&
+		(prevPending == nil || prevPending.Fingerprint != pending.Fingerprint) {
+		label := nonEmpty(pending.Label, "未知裝置")
+		a.notifyDesktop("mirrpane-approval", "有裝置要求連線",
+			label+"（"+shortFingerprint(pending.Fingerprint)+"）", func() {
+				a.showMainWindow()
+			})
+	}
 	a.reconcileAndroidDisplay()
 	a.syncNowArtwork(snap)
+	if st := snap.State; st != nil {
+		a.srtEncrypted = st.SRTEncrypted
+		a.srtMaxClients = st.SRTMaxClients
+		a.srtBindAddress = st.SRTBindAddress
+		if !a.srtLoaded {
+			a.srtMaxChoice = st.SRTMaxClients
+			a.srtBindDraft = st.SRTBindAddress
+			a.srtLoaded = true
+		}
+	}
 	if prevRecording != nil && snap.State != nil && snap.State.Recording != nil {
 		cur := snap.State.Recording
 		if cur.Converting && !prevRecording.Converting {
@@ -911,7 +1050,11 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 	}
 	if snap.State != nil && snap.State.Android != nil {
 		switch snap.State.Android.Phase {
+		case "connecting":
+			a.androidConnectErr = ""
 		case "live":
+			a.androidConnectErr = ""
+			a.androidConnectSerial = ""
 			a.showAndroid = false
 			// Say once, when the picture starts, that the device's audio
 			// cannot be captured (Android 10 and older). Silence alongside a
@@ -920,6 +1063,20 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 				a.pendingToast = "此裝置無法擷取系統音訊（需 Android 11 以上），畫面鏡像不受影響"
 			}
 		case "error":
+			if snap.State.Android.Error != "" && (prevAndroid == nil || prevAndroid.Phase != "error" || prevAndroid.Error != snap.State.Android.Error) {
+				a.androidConnectErr = snap.State.Android.Error
+				if snap.State.Android.Serial != "" {
+					a.androidConnectSerial = snap.State.Android.Serial
+				}
+				title := "Android 鏡像中斷"
+				if prevAndroid == nil || prevAndroid.Phase == "connecting" {
+					title = "Android 連線失敗"
+				}
+				a.notifyDesktop("mirrpane-android", title, snap.State.Android.Error, func() {
+					a.showMainWindow()
+					a.openAndroid()
+				})
+			}
 			if prevAndroid != nil && prevAndroid.Phase == "connecting" {
 				a.pendingToast = "Android 連線失敗：" + snap.State.Android.Error
 			} else if prevAndroid != nil && prevAndroid.Phase == "live" {
@@ -946,6 +1103,7 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 		a.audioDevicesErr = ""
 		a.syncRecordQuality()
 	}
+	a.updateTray()
 }
 
 // syncRecordQuality tells the receiver the configured recording quality so
@@ -1059,48 +1217,67 @@ func (a *mirrpaneApp) toggleRecording() {
 // recordingEndedToast announces a recording that just finished, whether the
 // user stopped it, the source ended, or the picture format changed under it.
 func (a *mirrpaneApp) recordingEndedToast(r *RecordingState) {
+	body, folder := "", ""
 	if r.Converting {
 		// The receiver was killed before the MP4 conversion finished; the
 		// Matroska capture next to the MP4 path is complete and playable.
 		name := filepath.Base(mkvPathFor(r.Path))
 		if r.Path == "" {
 			a.pendingToast = "MP4 轉換尚未完成，已保留 MKV 檔"
+			a.notifyDesktop("mirrpane-recording", "錄影已結束", a.pendingToast, nil)
 			return
 		}
+		msg := "MP4 轉換尚未完成，已保留 " + name
 		a.pendingToastAction = &toastAction{
-			msg:    "MP4 轉換尚未完成，已保留 " + name,
+			msg:    msg,
 			label:  "開啟資料夾",
 			folder: filepath.Dir(r.Path),
 		}
-		return
-	}
-	hasFile := r.Path != ""
-	name := ""
-	if hasFile {
-		name = filepath.Base(r.Path)
-	}
-	switch {
-	case r.Note != "" && hasFile:
-		a.pendingToastAction = &toastAction{
-			msg:    "錄影已結束：" + r.Note + "（已儲存 " + name + "）",
-			label:  "開啟資料夾",
-			folder: filepath.Dir(r.Path),
+		body, folder = msg, filepath.Dir(r.Path)
+	} else {
+		hasFile := r.Path != ""
+		name := ""
+		if hasFile {
+			name = filepath.Base(r.Path)
 		}
-	case r.Note != "":
-		a.pendingToast = "錄影已結束：" + r.Note
-	case hasFile:
-		detail := ""
-		if r.ElapsedMs > 0 || r.Bytes > 0 {
-			detail = fmt.Sprintf("（%s · %s）", formatRecordClock(r.ElapsedMs), formatRecordBytes(r.Bytes))
+		switch {
+		case r.Note != "" && hasFile:
+			msg := "錄影已結束：" + r.Note + "（已儲存 " + name + "）"
+			a.pendingToastAction = &toastAction{
+				msg:    msg,
+				label:  "開啟資料夾",
+				folder: filepath.Dir(r.Path),
+			}
+			body, folder = msg, filepath.Dir(r.Path)
+		case r.Note != "":
+			a.pendingToast = "錄影已結束：" + r.Note
+			body = a.pendingToast
+		case hasFile:
+			detail := ""
+			if r.ElapsedMs > 0 || r.Bytes > 0 {
+				detail = fmt.Sprintf("（%s · %s）", formatRecordClock(r.ElapsedMs), formatRecordBytes(r.Bytes))
+			}
+			msg := "已儲存錄影：" + name + detail
+			a.pendingToastAction = &toastAction{
+				msg:    msg,
+				label:  "開啟資料夾",
+				folder: filepath.Dir(r.Path),
+			}
+			body, folder = msg, filepath.Dir(r.Path)
+		default:
+			a.pendingToast = "錄影已結束"
+			body = a.pendingToast
 		}
-		a.pendingToastAction = &toastAction{
-			msg:    "已儲存錄影：" + name + detail,
-			label:  "開啟資料夾",
-			folder: filepath.Dir(r.Path),
-		}
-	default:
-		a.pendingToast = "錄影已結束"
 	}
+	var onClick func()
+	if folder != "" {
+		onClick = func() {
+			if err := openFolder(folder); err != nil {
+				a.pendingToast = "無法開啟資料夾：" + err.Error()
+			}
+		}
+	}
+	a.notifyDesktop("mirrpane-recording", "錄影已結束", body, onClick)
 }
 
 // mkvPathFor returns the Matroska work file an MP4 recording was captured to:
@@ -1152,16 +1329,19 @@ func formatRecordBytes(n uint64) string {
 // presentFrame polls the latest decoded frame on the UI thread and updates UI
 // presentation FPS. Called from the video surface's Draw callback so frame
 // pacing uses Painter.AnimationFrame without rebuilding the view tree.
-func (a *mirrpaneApp) presentFrame(now time.Time) {
+func (a *mirrpaneApp) presentFrame(now time.Time) bool {
 	if a.closed.Load() {
-		return
+		return false
 	}
 	if a.fpsStart.IsZero() {
 		a.fpsStart = now
 	}
 	prevW, prevH := a.bitmap.Size()
+	adopted := false
 	if a.frameSrc != nil && a.adoptFrame() {
 		a.fpsFrames++
+		a.lastNewFrame = now
+		adopted = true
 	}
 	if elapsed := now.Sub(a.fpsStart); elapsed >= time.Second {
 		a.uiFPS = float64(a.fpsFrames) / elapsed.Seconds()
@@ -1172,6 +1352,7 @@ func (a *mirrpaneApp) presentFrame(now time.Time) {
 			a.win.Invalidate()
 		}
 	}
+	return adopted
 }
 
 // adoptFrame takes the newest picture from the frame source and presents it.
@@ -1495,6 +1676,7 @@ func (a *mirrpaneApp) openAndroid() {
 	a.showAndroid = true
 	a.androidErr = ""
 	a.androidPolledAt = time.Time{}
+	a.androidPollFastUntil = time.Time{}
 	a.refreshAndroidDevices()
 }
 
@@ -1502,17 +1684,33 @@ func (a *mirrpaneApp) openAndroid() {
 // worker and publishes the result to the UI. The prologue runs through
 // dispatchUI so worker goroutines may call it too: androidLoading and
 // androidErr are UI-thread state.
-func (a *mirrpaneApp) refreshAndroidDevices() {
+func (a *mirrpaneApp) refreshAndroidDevices() { a.refreshAndroidDevicesMode(false) }
+
+// refreshAndroidDevicesQuiet polls in the background without toggling the
+// visible loading state, so a steady device list does not rebuild the dialog
+// every poll interval.
+func (a *mirrpaneApp) refreshAndroidDevicesQuiet() { a.refreshAndroidDevicesMode(true) }
+
+func (a *mirrpaneApp) refreshAndroidDevicesMode(quiet bool) {
 	a.dispatchUI(func() {
 		if a.demo {
-			a.androidErr = "預覽模式無法使用 ADB；請從正式版連接 Android 裝置"
+			if !quiet {
+				a.androidErr = "預覽模式無法使用 ADB；請從正式版連接 Android 裝置"
+			}
 			return
 		}
-		if a.androidLoading {
-			return
+		if quiet {
+			if a.androidBGLoading {
+				return
+			}
+			a.androidBGLoading = true
+		} else {
+			if a.androidLoading {
+				return
+			}
+			a.androidLoading = true
+			a.androidErr = ""
 		}
-		a.androidLoading = true
-		a.androidErr = ""
 		go func() {
 			// Both are separate adb CLI runs (~50 ms each); run them
 			// concurrently so the list appears in about one adb spawn.
@@ -1541,7 +1739,11 @@ func (a *mirrpaneApp) refreshAndroidDevices() {
 				msg = androidDeviceErrorText(err.Error())
 			}
 			a.dispatchUI(func() {
-				a.androidLoading = false
+				if quiet {
+					a.androidBGLoading = false
+				} else {
+					a.androidLoading = false
+				}
 				a.androidDevices = devices
 				a.androidMdns = services
 				// Refresh the address to the current pairing service while it
@@ -1568,10 +1770,16 @@ func (a *mirrpaneApp) connectAndroid(serial string) {
 		return
 	}
 	a.androidErr = ""
+	a.androidConnectErr = ""
+	a.androidConnectSerial = serial
+	a.androidConnectWireless = false
+	a.androidConnectErr = ""
+	a.androidConnectSerial = ""
+	a.androidConnectWireless = false
 	keepActive := a.prefs.AndroidKeepAwake
 	clipboardSync := a.prefs.AndroidClipboardSync
 	go func() {
-		if err := a.sidecar.AndroidConnect(serial, 0, 0, 0, keepActive, clipboardSync); err != nil {
+		if err := a.sidecar.AndroidConnect(serial, a.prefs.AndroidMaxSize, a.prefs.AndroidMaxFPS, a.prefs.AndroidBitRate, keepActive, clipboardSync); err != nil {
 			a.toastAsync("連接 Android 失敗：" + err.Error())
 		}
 	}()
@@ -1633,7 +1841,7 @@ func (a *mirrpaneApp) buildAndroidPushBadge(c *ui.Context, st *ReceiverState) {
 					ui.Text(c, names).FontSize(12.5).TextColor(colMuted).
 						TextAlign(ui.Center).SingleLine().TruncateMiddle().MaxWidth(320)
 				}
-				progress := "檔案會存到手機的 Download 資料夾"
+				progress := "檔案會存到手機的 Download 資料夾；.apk 會直接安裝"
 				if total > 0 {
 					progress = fmt.Sprintf("已傳送 %d／%d 個檔案", done, total)
 				}
@@ -1644,18 +1852,50 @@ func (a *mirrpaneApp) buildAndroidPushBadge(c *ui.Context, st *ReceiverState) {
 
 // androidPushToast summarizes a file drop transfer for the toast.
 func androidPushToast(res AndroidPushResult) string {
-	n := len(res.Pushed)
+	installed := map[string]bool{}
+	for _, name := range res.Installed {
+		installed[name] = true
+	}
+	var pushed []string
+	for _, name := range res.Pushed {
+		if !installed[name] {
+			pushed = append(pushed, name)
+		}
+	}
+	renamedSuffix := ""
+	if len(res.Renamed) > 0 {
+		r := res.Renamed[0]
+		renamedSuffix = fmt.Sprintf("（同名檔案已改名：%s → %s", r.From, r.To)
+		if len(res.Renamed) > 1 {
+			renamedSuffix += fmt.Sprintf(" 等 %d 個", len(res.Renamed))
+		}
+		renamedSuffix += "）"
+	}
+	successSummary := func() string {
+		switch {
+		case len(res.Installed) > 0 && len(pushed) > 0:
+			return "已安裝 APK：" + androidFileList(res.Installed) + "；已傳送到手機的 Download 資料夾：" + androidFileList(pushed)
+		case len(res.Installed) > 0:
+			return "已安裝 APK：" + androidFileList(res.Installed)
+		default:
+			return "已傳送到手機的 Download 資料夾：" + androidFileList(res.Pushed)
+		}
+	}
+	successCount := len(res.Installed) + len(pushed)
 	switch {
-	case n == 0 && len(res.Failed) == 0:
-		return "沒有可傳送的檔案"
+	case successCount == 0 && len(res.Failed) == 0:
+		return "沒有可傳送的檔案" + renamedSuffix
 	case len(res.Failed) == 0:
-		return "已傳送到手機的 Download 資料夾：" + androidFileList(res.Pushed)
-	case n == 0:
+		return successSummary() + renamedSuffix
+	case successCount == 0:
 		f := res.Failed[0]
-		return fmt.Sprintf("傳送檔案失敗：%s（%s）", filepath.Base(f.Path), f.Error)
+		return fmt.Sprintf("傳送檔案失敗：%s（%s）%s", filepath.Base(f.Path), f.Error, renamedSuffix)
 	default:
 		f := res.Failed[0]
-		return fmt.Sprintf("已傳送 %d 個檔案到手機；%d 個失敗（%s：%s）", n, len(res.Failed), filepath.Base(f.Path), f.Error)
+		if len(res.Installed) == 0 && len(res.Renamed) == 0 {
+			return fmt.Sprintf("已傳送 %d 個檔案到手機；%d 個失敗（%s：%s）", len(res.Pushed), len(res.Failed), filepath.Base(f.Path), f.Error)
+		}
+		return fmt.Sprintf("%s；%d 個失敗（%s：%s）%s", successSummary(), len(res.Failed), filepath.Base(f.Path), f.Error, renamedSuffix)
 	}
 }
 
@@ -1723,6 +1963,11 @@ func (a *mirrpaneApp) pairAndroidWireless() {
 			// is not a pairing address, so later device refreshes leave it
 			// alone.
 			a.androidAddress, a.androidAddressAuto, a.androidWirelessTab = ep, ep, 1
+			a.androidConnectSerial = ep
+			a.androidConnectWireless = true
+			next := a.prefs
+			next.AndroidLastAddress = ep
+			a.savePrefs(next)
 		})
 		a.toastAsync("配對成功，已無線連線 " + ep)
 		a.refreshAndroidDevices()
@@ -1759,6 +2004,9 @@ func (a *mirrpaneApp) connectAndroidWireless() {
 		return
 	}
 	a.androidActionBusy = "正在連線…"
+	a.androidConnectErr = ""
+	a.androidConnectSerial = address
+	a.androidConnectWireless = true
 	known := a.androidMdns
 	go func() {
 		defer a.dispatchUI(func() { a.androidActionBusy = "" })
@@ -1767,6 +2015,11 @@ func (a *mirrpaneApp) connectAndroidWireless() {
 			return
 		}
 		a.toastAsync("已無線連線 " + address)
+		a.dispatchUI(func() {
+			next := a.prefs
+			next.AndroidLastAddress = address
+			a.savePrefs(next)
+		})
 		a.refreshAndroidDevices()
 	}()
 }
@@ -1822,7 +2075,6 @@ func androidAddressManaged(addr, auto string) bool {
 // the caller reports "no connect service" instead of connecting to the wrong
 // device.
 func pickConnectEndpoint(services []AndroidMdnsService, guid, pairedAddr string) (string, bool) {
-	host, _, _ := strings.Cut(pairedAddr, ":")
 	var onHost []string
 	for _, svc := range services {
 		if svc.Type != mdnsConnectType {
@@ -1831,7 +2083,7 @@ func pickConnectEndpoint(services []AndroidMdnsService, guid, pairedAddr string)
 		if guid != "" && svc.Name == guid {
 			return svc.Address, true
 		}
-		if h, _, _ := strings.Cut(svc.Address, ":"); host != "" && h == host {
+		if pairedAddr != "" && adb.SameEndpointHost(pairedAddr, svc.Address) {
 			onHost = append(onHost, svc.Address)
 		}
 	}
@@ -2562,17 +2814,7 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 			a.openShortcuts()
 		}
 		if shortcut(c, 0, ui.KeyEscape) {
-			switch {
-			case a.displayMenuOpen || a.moreMenuOpen:
-				// Close the menu before exiting fullscreen or sending Back to
-				// the Android device behind it.
-				a.displayMenuOpen, a.moreMenuOpen = false, false
-			case a.fullscreen:
-				a.setFullScreen(false)
-			case a.androidLive() && !c.FocusTakesText():
-				// Escape is Android's Back while a device owns the picture.
-				a.forwardInput(AndroidInput{Kind: "back"})
-			}
+			a.handleEscapeShortcut(c)
 		}
 		// F10 only acts where the live toolbar can actually be built; the
 		// interrupted screen hides the bar and carries its own actions, so a
@@ -2580,6 +2822,10 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 		if shortcut(c, 0, ui.KeyF10) && a.snap.Phase == PhaseLive {
 			a.showLiveBar()
 			a.focusLiveBar = true
+		}
+		if shortcut(c, 0, ui.KeyF2) && a.androidLive() {
+			a.showAndroidText = true
+			a.androidTextDraft = ""
 		}
 		if shortcut(c, ui.Ctrl, ui.KeyD) && a.streaming() {
 			a.disconnect()
@@ -2638,14 +2884,30 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 			a.toggleLiveBar()
 		}
 	}
-	if a.androidLive() && !modalOpen && !a.barFocused && !a.displayMenuOpen && !a.moreMenuOpen && !c.FocusTakesText() {
-		a.forwardAndroidKeys(c)
+	if a.androidLive() && !modalOpen && !a.barFocused && !a.barKeyboardHold && !a.displayMenuOpen && !a.moreMenuOpen && !c.FocusTakesText() {
+		if shortcut(c, ui.Ctrl|ui.Shift, ui.KeyV) {
+			if text := c.ReadClipboard(); text != "" {
+				a.sendAndroidText(text)
+			} else {
+				a.pendingToast = "剪貼簿沒有可貼上的文字"
+			}
+		} else {
+			a.forwardAndroidKeys(c)
+		}
+	} else {
+		a.releaseAndroidKeys()
 	}
 
 	root := ui.Box(c).Fill().Background(colGround)
 	// mygo reports punctuation keys as KeyUnknown while Ctrl is held, so the
 	// settings shortcut is also matched by the physical key code.
 	root.ObserveInput(func(ev ui.InputEvent) {
+		switch ev.Kind {
+		case ui.InputKeyDown, ui.InputKeyUp:
+			a.lastInputWasKey = true
+		case ui.InputPointerDown, ui.InputPointerMove, ui.InputPointerUp:
+			a.lastInputWasKey = false
+		}
 		if ev.Kind == ui.InputKeyDown && !ev.Repeat && ev.Mods&ui.Ctrl != 0 &&
 			(ev.Key == ui.KeyComma || ev.Code == ui.CodeComma) && !a.showSettings {
 			a.openSettings()
@@ -2678,6 +2940,7 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 	a.buildLogsModal(c)
 	a.buildSettingsModal(c)
 	a.buildAndroidModal(c)
+	a.buildAndroidTextModal(c)
 	a.buildShortcutsModal(c)
 	mirrpaneToastViewport(c)
 }
@@ -3004,13 +3267,54 @@ func (a *mirrpaneApp) buildConnectingScreen(c *ui.Context) {
 	})
 }
 
+// liveStatusSummary is the accessible live-region text: it stays in the
+// accessibility tree after the toolbar auto-hides.
+func liveStatusSummary(st *ReceiverState, interrupted bool) string {
+	if interrupted {
+		return "畫面暫時中斷"
+	}
+	if st == nil {
+		return "正在鏡像畫面"
+	}
+	label := "正在鏡像"
+	if st.Sender != "" {
+		label += "：" + st.Sender
+	}
+	if st.Width > 0 && st.Height > 0 {
+		label += fmt.Sprintf("，%d×%d", st.Width, st.Height)
+	}
+	if st.FPS > 0 {
+		label += fmt.Sprintf("，%.0f fps", st.FPS)
+	}
+	return label
+}
+
+// handleEscapeShortcut runs the window-level Escape action. The live toolbar
+// and idle chrome register it on their own rows so a keyboard-focused control
+// there handles Escape before a focus tooltip's overlay shortcut can swallow it.
+func (a *mirrpaneApp) handleEscapeShortcut(c *ui.Context) {
+	if a.showSettings || a.showLogs || a.showAndroid || a.showShortcuts {
+		return
+	}
+	switch {
+	case a.displayMenuOpen || a.moreMenuOpen:
+		// Close the menu before exiting fullscreen or sending Back to
+		// the Android device behind it.
+		a.displayMenuOpen, a.moreMenuOpen = false, false
+	case a.fullscreen:
+		a.setFullScreen(false)
+	case a.androidLive() && !c.FocusTakesText():
+		// Escape is Android's Back while a device owns the picture.
+		a.forwardInput(AndroidInput{Kind: "back"})
+	}
+}
+
 func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 	st := a.snap.State
 	if st == nil {
 		s := defaultReceiverState()
 		st = &s
 	}
-
 	media := audioOnly(st)
 	if interrupted {
 		// The interrupted card carries its own actions and no toolbar; drop a
@@ -3114,6 +3418,11 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		return false
 	}
 	box.Children(func() {
+		// A persistent status region keeps the session accessible when the
+		// toolbar auto-hides; the visible overlay disappears, but the screen
+		// reader still hears sender, resolution and frame rate changes.
+		ui.Box(c).Key("live-status").Role(ui.RoleStatus).Label(liveStatusSummary(st, interrupted)).
+			Absolute().Top(0).Left(0).Width(1).Height(1).Opacity(0).IgnoreInput(true)
 		if media && !interrupted {
 			ui.Box(c).Fill().HandleInput(handleInput)
 		} else {
@@ -3125,6 +3434,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		showBar := a.barShown(interrupted)
 		if !showBar {
 			a.barHovered, a.barFocused = false, false
+			a.barKeyboardHold = false
 		}
 		if showBar {
 			ui.Column(c).Absolute().Top(14).Left(14).Right(14).AlignItems(ui.Center).
@@ -3211,7 +3521,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 						Shadow(0, 18, 44, 0, colShadow).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, icons.folder).Width(26).Height(26).TextColor(colAccentText)
 						ui.Text(c, "放開即可傳送到手機").Font(fontDisplay).FontSize(17).Bold().TextColor(colInk)
-						ui.Text(c, "檔案會存到手機的 Download 資料夾").FontSize(12.5).TextColor(colMuted)
+						ui.Text(c, "檔案會存到手機的 Download 資料夾；.apk 會直接安裝").FontSize(12.5).TextColor(colMuted)
 					})
 				})
 		}
@@ -3425,8 +3735,15 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		iconPad = 6
 		sliderW = 66
 	}
+	var barHasKeyboardFocus bool
+	noteBarFocus := func(el ui.Element) ui.Element {
+		if el.FocusVisible() {
+			barHasKeyboardFocus = true
+		}
+		return el
+	}
 	barBtn := func(key any, ic *ui.SVG, tip string, active, danger bool) ui.Element {
-		return iconButtonSized(c, key, ic, tip, active, danger, iconPad)
+		return noteBarFocus(iconButtonSized(c, key, ic, tip, active, danger, iconPad))
 	}
 
 	var dispBtn, moreBtn ui.Element
@@ -3435,13 +3752,21 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 			Background(colGlass).Border(1, colModalBorder)
 		// Hovered and FocusWithin are read as the bar builds: mygo rebuilds when
 		// the pointer comes over it, leaves, or the keyboard focus changes, and
-		// while a control holds either the hide timer stays paused.
-		hovered, focused := bar.Hovered(), bar.FocusWithin()
-		a.barHovered, a.barFocused = hovered, focused
-		if hovered || focused {
-			a.barLastMove = c.Now()
+		// while a control holds either the hide timer stays paused. FocusWithin
+		// is also true after a pointer click focuses a button, so only a
+		// keyboard-visible focus (or F10's explicit hold) counts as barFocused.
+		focused := bar.FocusWithin()
+		if a.displayMenuOpen || a.moreMenuOpen {
+			// A menu takes focus out of the bar; remember it as keyboard
+			// context so returning focus to its trigger keeps the bar up.
+			a.barKeyboardHold = true
 		}
-
+		if !focused && !a.displayMenuOpen && !a.moreMenuOpen {
+			a.barKeyboardHold = false
+		}
+		if bar.Shortcut(0, ui.KeyEscape) {
+			a.handleEscapeShortcut(c)
+		}
 		bar.Children(func() {
 			// Sender and stream quality.
 			lamp := colOK
@@ -3498,9 +3823,13 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 			if a.prefs.Muted {
 				muteIcon, muteTip = icons.mute, "恢復聲音 (M)"
 			}
-			muteBtn := barBtn("live-mute", muteIcon, muteTip, a.prefs.Muted, false).KeyShortcuts(0, ui.KeyM)
+			var muteBtn ui.Element
+			muteBtn = barBtn("live-mute", muteIcon, muteTip, a.prefs.Muted, false).KeyShortcuts(0, ui.KeyM)
 			if a.focusLiveBar {
 				a.focusLiveBar = false
+				// Programmatic Focus does not mark the focus keyboard-visible;
+				// hold the bar open until focus leaves it or the bar hides.
+				a.barKeyboardHold = true
 				muteBtn.Focus()
 			}
 			if muteBtn.Clicked() {
@@ -3535,11 +3864,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				if !showMore {
 					switch {
 					case recActive:
-						if barRecordButton(c, "live-rec", recIcon, recClock, recLabel, recTip, true, iconPad).Clicked() {
+						if noteBarFocus(barRecordButton(c, "live-rec", recIcon, recClock, recLabel, recTip, true, iconPad)).Clicked() {
 							a.toggleRecording()
 						}
 					case recConverting:
-						if barRecordButton(c, "live-rec", recIcon, "轉換中", recLabel, recTip, false, iconPad).Clicked() {
+						if noteBarFocus(barRecordButton(c, "live-rec", recIcon, "轉換中", recLabel, recTip, false, iconPad)).Clicked() {
 							a.toggleRecording()
 						}
 					default:
@@ -3550,7 +3879,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				}
 			}
 			videoTransformed := !media && (a.quarterTurns%4 != 0 || a.prefs.FlipHorizontal || a.prefs.FillViewport)
-			dispBtn = iconCaretButton(c, "live-display", icons.display, "畫面調整", a.displayMenuOpen || videoTransformed || a.prefs.ShowHud, iconPad)
+			dispBtn = noteBarFocus(iconCaretButton(c, "live-display", icons.display, "畫面調整", a.displayMenuOpen || videoTransformed || a.prefs.ShowHud, iconPad))
 			dispBtn.Role(ui.RoleMenuButton).Expanded(a.displayMenuOpen).HasPopup(ui.PopupMenu)
 			if dispBtn.Clicked() || !a.displayMenuOpen && dispBtn.Shortcut(0, ui.KeyDown) {
 				a.displayMenuOpen = !a.displayMenuOpen
@@ -3598,6 +3927,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				a.disconnect()
 			}
 		})
+		a.barHovered = bar.Hovered()
+		a.barFocused = bar.FocusWithin() && (barHasKeyboardFocus || a.barKeyboardHold || a.lastInputWasKey)
+		if a.barHovered || a.barFocused {
+			a.barLastMove = c.Now()
+		}
 	})
 
 	// The display menu: rotation, flip, fill, and HUD toggle. Opening it moves
@@ -3608,6 +3942,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		panel.Width(232).ZIndex(240)
 		if panel.Shortcut(0, ui.KeyTab) || panel.Shortcut(ui.Shift, ui.KeyTab) {
 			a.displayMenuOpen = false
+			a.barKeyboardHold = true
 		}
 		var first ui.Element
 		pick := func(row ui.Element, disabled bool) {
@@ -3645,6 +3980,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 		panel.Width(216).ZIndex(240)
 		if panel.Shortcut(0, ui.KeyTab) || panel.Shortcut(ui.Shift, ui.KeyTab) {
 			a.moreMenuOpen = false
+			a.barKeyboardHold = true
 		}
 		var first ui.Element
 		pick := func(row ui.Element, disabled bool) {
@@ -3678,6 +4014,11 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				pick(menuItem(c, "more-screen", icons.screenOff, screenLabel, "Ctrl+O", false, displayOff, false, false, func() {
 					a.moreMenuOpen = false
 					a.toggleAndroidDisplay()
+				}), false)
+				pick(menuItem(c, "more-text", icons.keyboard, "輸入文字…", "F2", false, false, false, false, func() {
+					a.moreMenuOpen = false
+					a.showAndroidText = true
+					a.androidTextDraft = ""
 				}), false)
 				pick(menuItem(c, "more-rec", recIcon, recMenuLabel, "Ctrl+R", false, recActive, false, false, func() {
 					a.moreMenuOpen = false
@@ -4039,29 +4380,169 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 
 			ui.Row(c).Gap(10).Wrap().Children(func() {
 				softButton(c, "fail-open-dir", icons.folder, "開啟程式資料夾", false, a.openInstallDir)
+				softButton(c, "fail-diag", icons.logs, "匯出診斷包", false, a.exportDiagnostics)
 				softButton(c, "fail-logs", icons.logs, "完整日誌", false, a.openLogs)
+				if failNeedsConfigRepair(a.snap.Error) && !a.failRepairConfirm {
+					softButton(c, "fail-repair", icons.refresh, "備份並重建設定", true, func() {
+						a.failRepairConfirm = true
+					})
+				}
 				primaryButton(c, "fail-retry", icons.refresh, "重試", func() {
 					a.restartReceiver(nil, "")
 				})
 			})
+			if a.failRepairConfirm && failNeedsConfigRepair(a.snap.Error) {
+				well(c).FillWidth().Padding(12, 14).Gap(10).Children(func() {
+					ui.Text(c, "設定檔無法解析。確定要將損壞的設定檔改名備份，重建接收器設定與配對身分？所有裝置需要重新配對，原檔會保留在 config 資料夾。").
+						FontSize(12.5).TextColor(colDanger)
+					ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+						softButton(c, "fail-repair-cancel", nil, "取消", false, func() { a.failRepairConfirm = false })
+						softButton(c, "fail-repair-confirm", icons.refresh, "確認備份並重建", true, func() {
+							a.failRepairConfirm = false
+							if err := repairConfigFiles(a.installDir); err != nil {
+								a.pendingToast = "備份設定檔失敗：" + err.Error()
+								return
+							}
+							a.restartReceiver(nil, "已備份損壞的設定，接收器已重建")
+						})
+					})
+				})
+			}
 		})
 	})
 }
 
-// forwardAndroidKeys sends the editing and navigation keys an Android device
-// expects. Letters are left to the app's shortcuts: a desktop keyboard layout
-// does not map onto the phone's IME, so typing on it is a later phase.
-func (a *mirrpaneApp) forwardAndroidKeys(c *ui.Context) {
-	pairs := []struct {
-		key  ui.Key
-		code int
-	}{
-		{ui.KeyTab, 61}, {ui.KeyBackspace, 67}, {ui.KeyEnter, 66}, {ui.KeyDelete, 112},
-		{ui.KeyLeft, 21}, {ui.KeyRight, 22}, {ui.KeyUp, 19}, {ui.KeyDown, 20},
+// refreshTrustedSenders loads the receiver's trusted-device list on a worker.
+func (a *mirrpaneApp) refreshTrustedSenders() {
+	if a.demo {
+		a.trustedLoaded = true
+		a.trustedSenders = nil
+		a.trustedErr = "預覽模式無法讀取信任裝置"
+		return
 	}
-	for _, p := range pairs {
-		if shortcut(c, 0, p.key) {
-			a.forwardInput(AndroidInput{Kind: "key", Action: "down", Keycode: p.code})
+	if a.trustedLoading {
+		return
+	}
+	a.trustedLoading = true
+	a.trustedErr = ""
+	go func() {
+		senders, err := a.sidecar.TrustedSenders()
+		a.dispatchUI(func() {
+			a.trustedLoading = false
+			a.trustedLoaded = true
+			if err != nil {
+				a.trustedErr = "讀取已信任裝置失敗：" + err.Error()
+				return
+			}
+			a.trustedSenders = senders
+		})
+	}()
+}
+
+func (a *mirrpaneApp) revokeTrustedSender(fp string) {
+	a.trustedConfirmFP = ""
+	go func() {
+		if err := a.sidecar.RevokeTrustedSender(fp); err != nil {
+			a.toastAsync("移除已信任裝置失敗：" + err.Error())
+			return
+		}
+		a.toastAsync("已移除已信任裝置")
+		a.dispatchUI(a.refreshTrustedSenders)
+	}()
+}
+
+// friendlyTrustTime formats an RFC3339 last-seen time in local time; malformed
+// values are returned clipped.
+func friendlyTrustTime(raw string) string {
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t.Local().Format("2006-01-02 15:04")
+	}
+	if len(raw) > 16 {
+		return raw[:16]
+	}
+	return raw
+}
+
+// failNeedsConfigRepair reports a startup failure caused by a malformed
+// config.json or trusted_senders.json, where offering a backup-and-rebuild is
+// useful; unrelated failures keep only the retry action.
+func failNeedsConfigRepair(msg string) bool {
+	return strings.Contains(msg, "config: parse") || strings.Contains(msg, "trust: parse")
+}
+
+// repairConfigFiles renames damaged config files aside with a timestamp so no
+// data is destroyed, allowing the next receiver start to create fresh files.
+func repairConfigFiles(installDir string) error {
+	stamp := time.Now().Format("20060102-150405")
+	dir := filepath.Join(installDir, "config")
+	for _, name := range []string{"config.json", "trusted_senders.json", "ui_prefs.json"} {
+		path := filepath.Join(dir, name)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		backup := path + ".corrupt-" + stamp
+		if err := os.Rename(path, backup); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// androidKeyMap lists the editing and navigation keys forwarded to Android.
+// Letters stay with the app's shortcuts; typing text is handled separately.
+var androidKeyMap = []struct {
+	key  ui.Key
+	code int
+}{
+	{ui.KeyTab, 61}, {ui.KeyBackspace, 67}, {ui.KeyEnter, 66}, {ui.KeyDelete, 112},
+	{ui.KeyLeft, 21}, {ui.KeyRight, 22}, {ui.KeyUp, 19}, {ui.KeyDown, 20},
+}
+
+// forwardAndroidKeys sends editing and navigation keys to an Android device,
+// including auto-repeat and key-up so holding Backspace or an arrow moves like
+// a real keyboard. MyGo only reports a key-down shortcut while the key is
+// pressed; KeysDown tells whether it is still held, so a missing key-up on
+// focus loss cannot leave the phone stuck holding the key.
+func (a *mirrpaneApp) forwardAndroidKeys(c *ui.Context) {
+	if a.androidHeldKeys == nil {
+		a.androidHeldKeys = map[ui.Key]bool{}
+		a.androidKeyRepeat = map[ui.Key]int{}
+	}
+	heldNow := map[ui.Key]bool{}
+	for _, k := range c.KeysDown() {
+		heldNow[k] = true
+	}
+	for _, p := range androidKeyMap {
+		if c.Shortcut(0, p.key) {
+			if a.androidHeldKeys[p.key] {
+				if c.ShortcutRepeated() {
+					a.androidKeyRepeat[p.key]++
+				}
+			} else {
+				a.androidHeldKeys[p.key] = true
+				a.androidKeyRepeat[p.key] = 0
+			}
+			a.forwardInput(AndroidInput{Kind: "key", Action: "down", Keycode: p.code, Repeat: a.androidKeyRepeat[p.key]})
+			continue
+		}
+		if a.androidHeldKeys[p.key] && !heldNow[p.key] {
+			delete(a.androidHeldKeys, p.key)
+			delete(a.androidKeyRepeat, p.key)
+			a.forwardInput(AndroidInput{Kind: "key", Action: "up", Keycode: p.code})
+		}
+	}
+}
+
+// releaseAndroidKeys lifts any key still held on the phone, as when the toolbar
+// takes focus, a dialog opens, or the session ends.
+func (a *mirrpaneApp) releaseAndroidKeys() {
+	if len(a.androidHeldKeys) == 0 {
+		return
+	}
+	for _, p := range androidKeyMap {
+		if a.androidHeldKeys[p.key] {
+			delete(a.androidHeldKeys, p.key)
+			delete(a.androidKeyRepeat, p.key)
 			a.forwardInput(AndroidInput{Kind: "key", Action: "up", Keycode: p.code})
 		}
 	}
@@ -4227,16 +4708,24 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 		// Keep the USB and wireless lists current while the dialog is open:
 		// the receiver's own state poll does not include adb's device list,
 		// so plugging in a phone or allowing USB debugging would otherwise
-		// stay invisible until the refresh button is pressed.
-		if !active && !a.androidLoading {
-			const poll = 2 * time.Second
+		// stay invisible until the refresh button is pressed. Poll quickly for
+		// the first ten seconds, then back off; pause while minimized/hidden.
+		windowHidden := a.win != nil && !a.win.IsDestroyed() && (!a.win.IsVisible() || a.win.IsMinimized())
+		if !active && !a.androidLoading && !a.androidBGLoading && !windowHidden {
+			poll := 8 * time.Second
+			if a.androidPollFastUntil.IsZero() || c.Now().Before(a.androidPollFastUntil) {
+				poll = 2 * time.Second
+			}
 			switch {
 			case a.androidPolledAt.IsZero():
 				a.androidPolledAt = c.Now()
+				if a.androidPollFastUntil.IsZero() {
+					a.androidPollFastUntil = c.Now().Add(10 * time.Second)
+				}
 				c.After(poll)
 			case c.Now().Sub(a.androidPolledAt) >= poll:
 				a.androidPolledAt = c.Now()
-				a.refreshAndroidDevices()
+				a.refreshAndroidDevicesQuiet()
 			default:
 				c.After(poll - c.Now().Sub(a.androidPolledAt) + time.Millisecond)
 			}
@@ -4248,6 +4737,8 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 			ui.Spacer(c)
 			if !active {
 				if iconButtonQuiet(c, "android-refresh", icons.refresh, "重新整理裝置", a.androidLoading, false).Clicked() {
+					a.androidPollFastUntil = c.Now().Add(10 * time.Second)
+					a.androidPolledAt = c.Now()
 					a.refreshAndroidDevices()
 				}
 			}
@@ -4288,6 +4779,27 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 					return
 				}
 
+				if a.androidConnectErr != "" {
+					ui.Column(c).FillWidth().Padding(10, 13).Radius(radiusControl).Gap(8).
+						Background(colDanger.Alpha(0.10)).Border(1, colDanger.Alpha(0.30)).Children(func() {
+						ui.Row(c).FillWidth().Gap(9).AlignItems(ui.Center).Children(func() {
+							ui.Icon(c, icons.alert).Width(16).Height(16).TextColor(colDanger)
+							ui.Text(c, "Android 連線失敗："+a.androidConnectErr).FontSize(12.5).TextColor(colDanger).Grow(1)
+						})
+						if a.androidConnectSerial != "" {
+							ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+								if softButton(c, "android-retry", icons.refresh, "重試", false, func() {
+									if a.androidConnectWireless {
+										a.connectAndroidWireless()
+									} else {
+										a.connectAndroid(a.androidConnectSerial)
+									}
+								}) {
+								}
+							})
+						}
+					})
+				}
 				adbMissing := adbMissingError(a.androidErr)
 				if a.androidErr != "" {
 					ui.Column(c).FillWidth().Padding(10, 13).Radius(radiusControl).Gap(8).
@@ -4327,6 +4839,47 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 				}
 
 				sectionLabel(c, "USB 裝置")
+				well(c).FillWidth().Padding(14).Gap(10).Children(func() {
+					sectionLabel(c, "鏡像品質（下次連線生效）")
+					sizeIdx := 0
+					for i, v := range allowedAndroidMaxSizes {
+						if v == a.prefs.AndroidMaxSize {
+							sizeIdx = i
+						}
+					}
+					if segmentedControl(c, "android-quality-size", &sizeIdx, "原生解析度", "1080p", "720p").
+						Label("Android 鏡像解析度").Changed() {
+						next := a.prefs
+						next.AndroidMaxSize = allowedAndroidMaxSizes[sizeIdx]
+						a.savePrefs(next)
+					}
+					fpsIdx := 0
+					for i, v := range allowedAndroidMaxFPS {
+						if v == a.prefs.AndroidMaxFPS {
+							fpsIdx = i
+						}
+					}
+					if segmentedControl(c, "android-quality-fps", &fpsIdx, "自動 FPS", "最高 60", "最高 30").
+						Label("Android 鏡像影格率").Changed() {
+						next := a.prefs
+						next.AndroidMaxFPS = allowedAndroidMaxFPS[fpsIdx]
+						a.savePrefs(next)
+					}
+					bitIdx := 0
+					for i, v := range allowedAndroidBitRates {
+						if v == a.prefs.AndroidBitRate {
+							bitIdx = i
+						}
+					}
+					if segmentedControl(c, "android-quality-bitrate", &bitIdx, "預設位元率", "8 Mbps", "4 Mbps", "2 Mbps").
+						Label("Android 鏡像位元率").Changed() {
+						next := a.prefs
+						next.AndroidBitRate = allowedAndroidBitRates[bitIdx]
+						a.savePrefs(next)
+					}
+					ui.Text(c, "降低解析度、FPS 或位元率可減少無線鏡像的頻寬與延遲；Android 錄影直通時會沿用此品質。").
+						FontSize(12).TextColor(colMuted)
+				})
 				ui.Scroll(c).MaxHeight(220).FillWidth().Children(func() {
 					ui.Column(c).FillWidth().Gap(7).Children(func() {
 						if len(a.androidDevices) == 0 {
@@ -4461,6 +5014,77 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 // modalOverlay draws a centred modal panel above the app and runs fn inside
 // it. Context.Size and element positions both use logical pixels. A height of
 // zero lets the panel size itself to its content, up to the window height.
+// buildAndroidTextModal is the small composer for sending text to the Android
+// device's currently focused field. Short ASCII text is injected as key events;
+// other text is sent through the device clipboard with paste=true.
+func (a *mirrpaneApp) buildAndroidTextModal(c *ui.Context) {
+	a.modalOverlay(c.Key("android-text-panel"), "輸入文字到 Android", &a.showAndroidText, 480, 0, 20, 13, false, func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Icon(c, icons.keyboard).Width(17).Height(17).TextColor(colAccentText)
+			ui.Text(c, "輸入文字到 Android").Font(fontDisplay).FontSize(16.5).Bold().TextColor(colInk)
+			ui.Spacer(c)
+			if iconButtonQuiet(c, "android-text-close", icons.close, "關閉 (Esc)", false, false).Clicked() {
+				a.showAndroidText = false
+			}
+		})
+		if !a.androidLive() {
+			ui.Text(c, "Android 鏡像連線後才能傳送文字。").FontSize(12.5).TextColor(colMuted)
+			return
+		}
+		input := ui.TextInput(c.Key("android-text-input"), &a.androidTextDraft).
+			FillWidth().Label("要送到 Android 的文字").
+			Placeholder("輸入文字後按 Enter 送出").
+			OnSubmit(a.submitAndroidText)
+		input.AutoFocus()
+		ui.Text(c, "英數字短文字會直接輸入；中文或較長的文字會經手機剪貼簿貼上到目前欄位。").
+			FontSize(12).TextColor(colMuted)
+		ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
+			softButton(c, "android-text-cancel", nil, "取消", false, func() { a.showAndroidText = false })
+			primaryButton(c, "android-text-send", icons.check, "送出", a.submitAndroidText)
+		})
+	})
+}
+
+func (a *mirrpaneApp) submitAndroidText() {
+	text := a.androidTextDraft
+	if text == "" {
+		a.pendingToast = "請輸入要送到 Android 的文字"
+		return
+	}
+	if !a.androidLive() {
+		a.pendingToast = "Android 鏡像未連線"
+		return
+	}
+	a.showAndroidText = false
+	a.androidTextDraft = ""
+	a.sendAndroidText(text)
+}
+
+func androidTextIsShortASCII(text string) bool {
+	if len(text) == 0 || len(text) > 300 {
+		return false
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] < 0x20 || text[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// sendAndroidText routes text to the phone: short printable ASCII through
+// INJECT_TEXT, everything else through clipboard SET_CLIPBOARD with paste.
+func (a *mirrpaneApp) sendAndroidText(text string) {
+	if text == "" {
+		return
+	}
+	if androidTextIsShortASCII(text) {
+		a.forwardInput(AndroidInput{Kind: "text", Text: text})
+		return
+	}
+	a.forwardInput(AndroidInput{Kind: "paste", Text: text})
+}
+
 func (a *mirrpaneApp) modalOverlay(c *ui.Context, title string, open *bool, width, height, padding, gap float32, clip bool, fn func()) {
 	availW, availH := c.Size()
 	ui.DialogBase(c, open, func(back, panel ui.Element) {
@@ -4595,9 +5219,13 @@ func (a *mirrpaneApp) armSettingsConfirm(kind string) {
 	a.settingsScroll.Y = math.MaxFloat32
 }
 
+// settingsRailHandles bind the settings rail rows across frames so keyboard
+// focus moved by the focus group can select the focused tab on the next frame.
+var settingsRailHandles = make([]ui.Handle, len(settingsTabNames))
+
 // settingsNavItem is one row of the settings left rail: a rounded tab whose
 // selected state lifts onto a surface card with an amber icon.
-func settingsNavItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, dirty bool, onClick func()) {
+func settingsNavItem(c *ui.Context, key any, ic *ui.SVG, label string, selected, dirty bool, onClick func()) ui.Element {
 	row := railItem(c, key, ic, label, selected, false, func() {
 		if dirty {
 			ui.Box(c).Width(6).Height(6).Radius(3).Background(colAccent)
@@ -4607,6 +5235,7 @@ func settingsNavItem(c *ui.Context, key any, ic *ui.SVG, label string, selected,
 	// assistive technology can read (the compact fallback uses ui.Tabs, which
 	// already exposes the same).
 	row.Role(ui.RoleTab).AccessSelected(selected)
+	return row
 }
 
 // settingsCard is one section of the settings dialog: a raised sheet on the
@@ -4720,6 +5349,26 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 		}
 
 		if wide {
+			// Arrow keys move keyboard focus inside the rail's focus group;
+			// mirror a focus move into the selected tab, as the compact ui.Tabs
+			// fallback does. Only a change of focused row selects, so setting
+			// settingsTab directly is not overridden by the old focus.
+			focusedIdx := -1
+			for i := range settingsRailHandles {
+				if c.Focused(settingsRailHandles[i]) {
+					focusedIdx = i
+					break
+				}
+			}
+			if focusedIdx >= 0 {
+				if a.settingsRailFocus >= 0 && focusedIdx != a.settingsRailFocus && a.settingsTab != focusedIdx {
+					a.settingsTab = focusedIdx
+					a.settingsConfirm = ""
+				}
+				a.settingsRailFocus = focusedIdx
+			} else {
+				a.settingsRailFocus = -1
+			}
 			ui.Row(c).Fill().Children(func() {
 				// Left rail on the dialog's ground, divided from the body by a hairline.
 				ui.Column(c).Width(212).FillHeight().Shrink(0).
@@ -4729,15 +5378,17 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 						brandTile(c, 30)
 						ui.Text(c, "設定").Font(fontDisplay).FontSize(19).Bold().TextColor(colInk)
 					})
-					ui.Column(c).FillWidth().Gap(3).Role(ui.RoleTabList).Label("設定分頁").Children(func() {
+					ui.Column(c).FillWidth().Gap(3).Role(ui.RoleTabList).Label("設定分頁").
+						FocusGroup(ui.Vertical).Children(func() {
 						for i, name := range settingsTabNames {
 							idx := i
 							tabDirty := a.settingsTabDirty(idx)
-							settingsNavItem(c, "set-nav-"+strconv.Itoa(i), settingsTabIcons[i], name,
+							row := settingsNavItem(c, "set-nav-"+strconv.Itoa(i), settingsTabIcons[i], name,
 								a.settingsTab == i, tabDirty, func() {
 									a.settingsTab = idx
 									a.settingsConfirm = ""
 								})
+							row.Bind(&settingsRailHandles[idx])
 						}
 					})
 					ui.Spacer(c)
@@ -4927,11 +5578,35 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 				a.runUpdateCheck(false)
 			}
 		}
+		if appVersion != "dev" {
+			beta := a.prefs.BetaUpdates
+			if switchRow(c, "set-update-beta", "接收測試版",
+				"更新檢查包含 GitHub Pre-release 測試版；關閉時只檢查正式版", &beta) {
+				next := a.prefs
+				next.BetaUpdates = beta
+				a.savePrefs(next)
+				a.updateLatest, a.updateAssets, a.updateBody = "", nil, ""
+				a.updateCheckedAt = time.Time{}
+				if a.prefs.CheckUpdates {
+					a.updateChecking = true
+					a.runUpdateCheck(false)
+				}
+			}
+		}
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Wrap().Children(func() {
 			if v := a.updateOffer(); v != "" {
 				statusDot(c, colWarn, 6)
 				ui.Textf(c, "有新版本 v%s 可用", v).FontSize(12.5).TextColor(colInk)
 				ui.Spacer(c)
+				if a.updateDownloading {
+					ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Spinner(c)
+						ui.Textf(c, "正在下載更新… %d%%", a.updateDownloadPct).FontSize(12.5).TextColor(colMuted)
+					})
+				} else if _, ok := a.updateInstallerReady(); ok {
+					if softButton(c, "set-update-install", icons.check, "下載並安裝", false, a.startUpdateInstall) {
+					}
+				}
 				if softButton(c, "set-update-get", icons.external, "前往下載", false, a.openUpdatePage) {
 				}
 				if softButton(c, "set-update-skip", nil, "略過此版本", false, func() {
@@ -4939,6 +5614,9 @@ func (a *mirrpaneApp) buildSettingsGeneral(c *ui.Context) {
 					next.SkippedUpdate = v
 					a.savePrefs(next)
 				}) {
+				}
+				if body := releaseNotesExcerpt(a.updateBody); body != "" {
+					ui.Text(c, body).FontSize(12).TextColor(colMuted).Grow(1)
 				}
 			} else {
 				if a.updateChecking {
@@ -5353,6 +6031,59 @@ func (a *mirrpaneApp) selectAudioDevice(name string) {
 
 // setSRT turns the receiver's LAN SRT output on or off and reports the
 // result on the toast; the settings card follows the polled state.
+var srtClientChoices = []int{0, 4, 8, 16}
+
+func indexOfInt(list []int, v int) int {
+	for i, x := range list {
+		if x == v {
+			return i
+		}
+	}
+	return 0
+}
+
+// applySRTOptions sends the advanced SRT settings (passphrase, caller limit,
+// bind address) together with the current enabled state.
+func (a *mirrpaneApp) applySRTOptions(clearPassphrase bool) {
+	if a.demo {
+		a.toastAsync("預覽模式無法設定 SRT 輸出")
+		return
+	}
+	if a.srtOptionBusy || a.closed.Load() {
+		return
+	}
+	enabled := a.snap.State != nil && a.snap.State.SRTPort > 0
+	var pass *string
+	switch {
+	case clearPassphrase:
+		empty := ""
+		pass = &empty
+	case a.srtPassDraft != "":
+		p := a.srtPassDraft
+		pass = &p
+	}
+	maxClients := a.srtMaxChoice
+	bind := strings.TrimSpace(a.srtBindDraft)
+	a.srtOptionBusy = true
+	go func() {
+		st, err := a.sidecar.SetSRTOptions(enabled, pass, &maxClients, &bind)
+		a.dispatchUI(func() {
+			a.srtOptionBusy = false
+			if err != nil {
+				a.pendingToast = "SRT 選項設定失敗：" + err.Error()
+				return
+			}
+			a.srtPassDraft = ""
+			a.srtEncrypted = st.Encrypted
+			a.srtMaxClients = st.MaxClients
+			a.srtBindAddress = st.BindAddress
+			a.srtMaxChoice = st.MaxClients
+			a.srtBindDraft = st.BindAddress
+			a.pendingToast = "已套用 SRT 選項"
+		})
+	}()
+}
+
 func (a *mirrpaneApp) setSRT(enabled bool) {
 	if a.demo {
 		a.toastAsync("預覽模式無法啟用 SRT 輸出")
@@ -5478,6 +6209,21 @@ func (a *mirrpaneApp) buildSettingsSystem(c *ui.Context) {
 				a.savePrefs(next)
 			}
 		}
+		notify := a.prefs.Notifications
+		if switchRow(c, "set-notify", "系統通知",
+			"視窗不在前景時，以 Windows 通知顯示連線核准、錄影完成、Android 錯誤與新版本", &notify) {
+			next := a.prefs
+			next.Notifications = notify
+			a.savePrefs(next)
+		}
+		globals := a.prefs.GlobalShortcuts
+		if switchRow(c, "set-global-keys", "全域快捷鍵",
+			"在其他視窗使用 Ctrl+Alt+R 錄影、Ctrl+Alt+S 截圖、Ctrl+Alt+M 靜音、Ctrl+Alt+O 切換 Android 熄屏", &globals) {
+			next := a.prefs
+			next.GlobalShortcuts = globals
+			a.savePrefs(next)
+			a.syncGlobalShortcuts()
+		}
 		resize := a.prefs.AutoResizeOnRotate
 		if switchRow(c, "set-autoresize", "旋轉時自動調整視窗比例",
 			"畫面由直式變橫式（或相反）時，視窗寬高跟著對調，並縮到螢幕範圍內", &resize) {
@@ -5497,6 +6243,92 @@ func (a *mirrpaneApp) buildSettingsSystem(c *ui.Context) {
 			if softButton(c, "sys-clean", icons.display, label, false, a.toggleCleanWindow) {
 			}
 			ui.Text(c, "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。").
+				FontSize(12.5).TextColor(colMuted).Grow(1)
+		})
+	})
+
+	settingsCard(c, func() {
+		sectionLabel(c, "投影模式")
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+			label := "開啟投影模式"
+			if a.projectorWindowOpen() {
+				label = "關閉投影模式"
+			}
+			if softButton(c, "sys-projector", icons.display, label, false, a.toggleProjectorWindow) {
+			}
+			detail := "在次要螢幕以無邊框全螢幕顯示鏡像畫面（只有一個螢幕時使用主螢幕）；Esc 關閉。"
+			if a.projectorWindowOpen() && a.projectorDisplayName != "" {
+				detail = "投影中：" + a.projectorDisplayName + "。Esc 關閉投影視窗。"
+			}
+			ui.Text(c, detail).FontSize(12.5).TextColor(colMuted).Grow(1)
+		})
+	})
+
+	settingsCard(c, func() {
+		sectionLabel(c, "已信任裝置")
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+			label := "顯示已信任裝置"
+			if a.showTrusted {
+				label = "隱藏已信任裝置"
+			}
+			if softButton(c, "sys-trusted-toggle", icons.phone, label, false, func() {
+				a.showTrusted = !a.showTrusted
+				if a.showTrusted {
+					a.refreshTrustedSenders()
+				}
+			}) {
+			}
+			if a.showTrusted {
+				if softButton(c, "sys-trusted-refresh", icons.refresh, "重新整理", false, a.refreshTrustedSenders) {
+				}
+			}
+			ui.Text(c, "可查看已信任的手機名稱與最後連線時間，並只移除其中一台。").
+				FontSize(12.5).TextColor(colMuted).Grow(1)
+		})
+		if a.showTrusted {
+			if a.trustedLoading {
+				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+					ui.Spinner(c)
+					ui.Text(c, "正在讀取已信任裝置…").FontSize(12.5).TextColor(colMuted)
+				})
+			} else if a.trustedErr != "" {
+				ui.Text(c, a.trustedErr).FontSize(12.5).TextColor(colWarn)
+			} else if len(a.trustedSenders) == 0 {
+				ui.Text(c, "目前沒有已信任的裝置。").FontSize(12.5).TextColor(colMuted)
+			}
+			for i, s := range a.trustedSenders {
+				s := s
+				ui.Column(c).FillWidth().Padding(10, 12).Radius(radiusControl).Gap(6).
+					Background(colWell).Border(1, colHairline).Children(func() {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+						ui.Column(c).Grow(1).Gap(2).Children(func() {
+							name := nonEmpty(s.Label, nonEmpty(s.Model, "未命名裝置"))
+							ui.Text(c, name).FontSize(13).FontWeight(600).TextColor(colInk).SingleLine()
+							meta := shortFingerprint(s.Fingerprint)
+							if s.LastSeen != "" {
+								meta += " · 最後連線 " + friendlyTrustTime(s.LastSeen)
+							}
+							ui.Text(c, meta).Font(fontMono).FontSize(12).TextColor(colFaint).SingleLine().Tooltip(s.Fingerprint)
+						})
+						if a.trustedConfirmFP == s.Fingerprint {
+							softButton(c, "trusted-cancel-"+strconv.Itoa(i), nil, "取消", false, func() { a.trustedConfirmFP = "" })
+							softButton(c, "trusted-confirm-"+strconv.Itoa(i), icons.close, "確認移除", true, func() { a.revokeTrustedSender(s.Fingerprint) })
+						} else {
+							if softButton(c, "trusted-revoke-"+strconv.Itoa(i), icons.close, "移除", true, func() { a.trustedConfirmFP = s.Fingerprint }) {
+							}
+						}
+					})
+				})
+			}
+		}
+	})
+
+	settingsCard(c, func() {
+		sectionLabel(c, "診斷")
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+			if softButton(c, "set-diag", icons.logs, "匯出診斷包", false, a.exportDiagnostics) {
+			}
+			ui.Text(c, "將日誌、環境與硬體狀態整理成 ZIP（不含配對金鑰與密碼），方便回報問題。").
 				FontSize(12.5).TextColor(colMuted).Grow(1)
 		})
 	})
@@ -5712,6 +6544,17 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					}) {
 					}
 				}
+				if st := a.obsPluginStatus(); st == obsPluginInstalled || st == obsPluginOutdated {
+					if softButton(c, "obs-plugin-remove", nil, "移除", true, func() {
+						if err := removeOBSPlugin(); err != nil {
+							c.Toast("移除 OBS 外掛失敗：" + err.Error())
+							return
+						}
+						a.invalidateOBSPluginStatus()
+						c.Toast("已移除 OBS 外掛")
+					}) {
+					}
+				}
 			})
 			const cleanWindowDetail = "無邊框、只有畫面的視窗，可在 OBS 以「視窗擷取」擷取（標題：鏡屏 MirrPane 純畫面）；拖曳移動、Esc 關閉。"
 			settingsDisclosure(c, "obs-help", "OBS 設定說明", &a.obsHelpOpen, func() {
@@ -5847,8 +6690,12 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 				ui.Text(c, srtStatus).FontSize(12.5).TextColor(srtCol).SingleLine()
 			})
 			want := srtOn
-			const srtDesc = "UDP 47822・未加密，請僅在可信任區網開啟"
-			const srtDetail = "以 MPEG-TS 透過 SRT 監聽（UDP 47822），OBS、VLC 等播放器可用 srt:// 網址連線。監聽所有網路介面且未加密，請只在可信任的區域網路開啟。"
+			srtDesc := "UDP 47822・未加密，請僅在可信任區網開啟"
+			srtDetail := "以 MPEG-TS 透過 SRT 監聽（UDP 47822），OBS、VLC 等播放器可用 srt:// 網址連線。監聽所有網路介面且未加密，請只在可信任的區域網路開啟。"
+			if a.srtEncrypted {
+				srtDesc = "UDP 47822・已加密（SRT AES），需輸入密碼連線"
+				srtDetail = "以 MPEG-TS 透過 SRT 監聽（UDP 47822），已設定密碼加密；播放器連線時需提供相同密碼（passphrase）。"
+			}
 			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
 				var descEl ui.Element
 				ui.Column(c).Grow(1).Gap(2).Children(func() {
@@ -5873,6 +6720,41 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 			}
 			if a.demo {
 				ui.Text(c, "預覽模式不連接接收器，無法啟用 SRT 輸出。").FontSize(12).TextColor(colFaint)
+			} else {
+				settingsDisclosure(c, "set-srt-options", "SRT 進階選項（加密・連線數・介面）", &a.srtOptionsOpen, func() {
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Text(c, "SRT 密碼（10–80 位元組；留空表示不變）").FontSize(12.5).TextColor(colInk)
+						ui.TextInput(c.Key("srt-pass"), &a.srtPassDraft).Password().
+							FillWidth().Font(fontMono).FontSize(12.5).
+							Placeholder("留空保留目前密碼；按「清除密碼」停用加密").
+							Label("SRT 密碼")
+					})
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Text(c, "最多連線數").FontSize(12.5).TextColor(colInk)
+						idx := indexOfInt(srtClientChoices, a.srtMaxChoice)
+						if segmentedControl(c, "srt-max-clients", &idx, "無限制", "4", "8", "16").Label("SRT 最多連線數").Changed() {
+							a.srtMaxChoice = srtClientChoices[idx]
+						}
+					})
+					ui.Column(c).FillWidth().Gap(4).Children(func() {
+						ui.Text(c, "綁定介面 IP（留空表示所有介面）").FontSize(12.5).TextColor(colInk)
+						ui.TextInput(c.Key("srt-bind"), &a.srtBindDraft).Font(fontMono).FontSize(12.5).
+							FillWidth().Placeholder("例如 192.168.1.10").Label("SRT 綁定介面 IP")
+					})
+					ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+						if primaryActionButton(c, "srt-apply-options", icons.check, "套用 SRT 選項", a.srtOptionBusy) {
+							a.applySRTOptions(false)
+						}
+						if a.srtEncrypted {
+							if softButton(c, "srt-clear-pass", icons.close, "清除密碼（停用加密）", true, func() {
+								a.applySRTOptions(true)
+							}) {
+							}
+						}
+						ui.Text(c, "變更後會重新啟動 SRT 監聽；密碼以 DPAPI 保護存放，不會顯示在日誌或狀態中。").
+							FontSize(12).TextColor(colMuted).Grow(1)
+					})
+				})
 			}
 		}).Padding(14, 18).Gap(12)
 	})
@@ -5925,6 +6807,8 @@ func (a *mirrpaneApp) buildShortcutsModal(c *ui.Context) {
 				sectionLabel(c, "Android 鏡像控制")
 				infoRow(c, "返回鍵", "Esc")
 				infoRow(c, "熄屏操控（Android）", "Ctrl+O")
+				infoRow(c, "輸入文字到 Android（彈出輸入框）", "F2")
+				infoRow(c, "貼上電腦剪貼簿文字到 Android", "Ctrl+Shift+V")
 				infoRow(c, "裝置導覽按鍵（工具列未聚焦時）", "方向鍵 / Enter / Tab / Backspace / Delete")
 			})
 		})
@@ -6031,6 +6915,7 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 		return done
 	}
 	seq := a.updateSeq.Add(1)
+	beta := a.prefs.BetaUpdates
 	go func() {
 		if !manual && !a.updateCheckOn.Load() {
 			done <- nil
@@ -6038,12 +6923,28 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		rel, err := updatecheck.Fetch(ctx, updateHTTPClient, updatecheck.LatestURL, "MirrPane/"+appVersion)
+		var (
+			rel updatecheck.Release
+			err error
+		)
+		if beta {
+			var list []updatecheck.Release
+			list, err = updatecheck.FetchList(ctx, updateHTTPClient, updatecheck.ListURL, "MirrPane/"+appVersion)
+			if err == nil {
+				if picked, ok := updatecheck.PickLatest(list, appVersion, true); ok {
+					rel = picked
+				} else {
+					rel = updatecheck.Release{TagName: "v" + strings.TrimPrefix(appVersion, "v")}
+				}
+			}
+		} else {
+			rel, err = updatecheck.Fetch(ctx, updateHTTPClient, updatecheck.LatestURL, "MirrPane/"+appVersion)
+		}
 		a.dispatchUI(func() {
-			a.updateChecking = false
 			if a.closed.Load() || a.updateSeq.Load() != seq {
 				return
 			}
+			a.updateChecking = false
 			a.updateCheckedAt = time.Now()
 			a.updateErr = err != nil
 			if err != nil {
@@ -6054,12 +6955,14 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 				}
 				return
 			}
-			if rel.Draft || rel.Prerelease {
+			if rel.Draft || (rel.Prerelease && !beta) {
 				// releases/latest never serves these; ignore if it ever does.
 				return
 			}
 			latest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v"), "V")
 			a.updateLatest = latest
+			a.updateAssets = rel.Assets
+			a.updateBody = rel.Body
 			if u, perr := url.Parse(rel.HTMLURL); perr == nil && u.Scheme == "https" && strings.EqualFold(u.Host, "github.com") {
 				a.updateURL = rel.HTMLURL
 			} else {
@@ -6069,6 +6972,13 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 				if cmp, ok := updatecheck.Compare(appVersion, latest); ok && cmp >= 0 {
 					a.pendingToast = "已是最新版本（v" + strings.TrimPrefix(appVersion, "v") + "）"
 				}
+			} else if updateAvailable(appVersion, latest, a.prefs.SkippedUpdate) && a.notifiedUpdate != latest {
+				a.notifiedUpdate = latest
+				a.notifyDesktop("mirrpane-update", "有新版本 v"+latest,
+					"開啟鏡屏設定即可查看版本資訊與下載連結。", func() {
+						a.showMainWindow()
+						a.openSettings()
+					})
 			}
 		})
 		done <- err
@@ -6108,6 +7018,33 @@ func updateAvailable(current, latest, skipped string) bool {
 	}
 	cmp, ok := updatecheck.Compare(current, latest)
 	return ok && cmp < 0
+}
+
+// releaseNotesExcerpt condenses a GitHub release body to a few readable lines
+// for the settings update row.
+func releaseNotesExcerpt(body string) string {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return ""
+	}
+	lines := strings.Split(body, "\n")
+	out := make([]string, 0, 3)
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "**Full Changelog**") {
+			continue
+		}
+		out = append(out, line)
+		if len(out) == 3 {
+			break
+		}
+	}
+	text := strings.Join(out, " · ")
+	runes := []rune(text)
+	if len(runes) > 180 {
+		text = string(runes[:180]) + "…"
+	}
+	return text
 }
 
 // updateOffer returns the newer version the settings tab should announce, or "".

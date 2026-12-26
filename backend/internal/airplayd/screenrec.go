@@ -639,32 +639,43 @@ func (r *screenRecorder) WantsPictures() bool {
 // the warm encoder of an idle AirPlay stream. For a recording the first
 // picture starts opening the H.264 encoder and the Matroska file in the
 // background; pictures that arrive while the encoder is still opening are
-// skipped. Afterwards each picture is copied into the encoder worker's queue,
-// which encodes it and writes the packets as video blocks on the recording's
-// wall clock without blocking the frame sink.
+// skipped. Afterwards each picture is copied into an encoder worker's queue
+// picture (the full-frame copy runs outside r.mu so the stop, audio and tick
+// paths never wait for it), and the worker encodes it and writes the packets
+// as video blocks on the recording's wall clock without blocking the frame
+// sink.
 func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if r == nil || frame.Width <= 0 || frame.Height <= 0 {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.active.Load() {
 		r.warmPictureLocked(frame)
+		r.mu.Unlock()
 		return
 	}
 	if !r.encode {
+		r.mu.Unlock()
 		return
 	}
 	if r.enc == nil {
 		if !r.encOpening || frame.Width != r.picW || frame.Height != r.picH {
 			r.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format)
 		}
+		r.mu.Unlock()
 		return
 	}
 	if frame.Width != r.picW || frame.Height != r.picH {
 		// The phone rotated or the stream resized: one Matroska track cannot
 		// change its picture size, so end here and let the user start again.
 		r.stopLocked("畫面格式變更，已自動結束錄影")
+		r.mu.Unlock()
+		return
+	}
+	enc := r.enc
+	p := enc.takePicture()
+	if p == nil {
+		r.mu.Unlock()
 		return
 	}
 	now := r.now()
@@ -677,8 +688,26 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if ts < r.lastVideoTS {
 		ts = r.lastVideoTS
 	}
-	r.lastVideoTS = ts
-	r.enc.submit(frame, ts)
+	r.mu.Unlock()
+
+	// Copy the decoder's reusable plane buffers while r.mu is free. The
+	// timestamp is committed below only if this encoder is still the active
+	// recording's encoder.
+	fillPicture(p, frame, ts, false)
+
+	r.mu.Lock()
+	if r.active.Load() && r.enc == enc {
+		if ts < r.lastVideoTS {
+			ts = r.lastVideoTS
+		}
+		r.lastVideoTS = ts
+		enc.enqueuePicture(p, ts)
+		r.mu.Unlock()
+		return
+	}
+	r.mu.Unlock()
+	// The recording stopped or restarted during the copy: return the buffer.
+	enc.discardPicture(p)
 }
 
 // newRecordEncoder wraps enc in the worker that encodes this recording's

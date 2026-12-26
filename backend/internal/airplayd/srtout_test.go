@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -271,5 +273,256 @@ func TestSRTStartReportsTakenExplicitPort(t *testing.T) {
 	}
 	if _, _, errMsg := second.Status(); errMsg == "" {
 		t.Fatal("a failed Start left no error in Status")
+	}
+}
+
+// fakeConnRequest is a ConnRequest whose encryption and passphrase checks are
+// driven by the test, so admitSRTCaller's policy can be verified without a
+// real handshake.
+type fakeConnRequest struct {
+	encrypted  bool
+	wantPass   string
+	gotPass    string
+	rejected   bool
+	rejectCode srt.RejectionReason
+}
+
+func (f *fakeConnRequest) RemoteAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+}
+func (f *fakeConnRequest) Version() uint32      { return 5 }
+func (f *fakeConnRequest) StreamId() string     { return "" }
+func (f *fakeConnRequest) SocketId() uint32     { return 1 }
+func (f *fakeConnRequest) PeerSocketId() uint32 { return 2 }
+func (f *fakeConnRequest) IsEncrypted() bool    { return f.encrypted }
+func (f *fakeConnRequest) SetPassphrase(p string) error {
+	f.gotPass = p
+	if p != f.wantPass {
+		return errors.New("km: wrong passphrase")
+	}
+	return nil
+}
+func (f *fakeConnRequest) SetRejectionReason(code srt.RejectionReason) {
+	f.rejected = true
+	f.rejectCode = code
+}
+func (f *fakeConnRequest) Accept() (srt.Conn, error) { return nil, errors.New("not used") }
+func (f *fakeConnRequest) Reject(code srt.RejectionReason) {
+	f.rejected = true
+	f.rejectCode = code
+}
+
+// admitSRTCaller enforces the SRT passphrase and caller-limit policy with the
+// SRT rejection codes: REJ_UNSECURE for missing/unexpected encryption,
+// REJ_BADSECRET for a wrong passphrase and REJ_PEER over the caller limit.
+func TestAdmitSRTCaller(t *testing.T) {
+	const pass = "correct horse battery staple"
+	cases := []struct {
+		name       string
+		opts       srtOptions
+		clients    int
+		req        fakeConnRequest
+		accepted   bool
+		rejectCode srt.RejectionReason
+		wantPass   string
+	}{
+		{name: "unencrypted listener accepts unencrypted caller", req: fakeConnRequest{}, accepted: true},
+		{
+			name:       "unencrypted listener rejects encrypted caller",
+			req:        fakeConnRequest{encrypted: true, wantPass: pass},
+			rejectCode: srt.REJ_UNSECURE,
+		},
+		{
+			name:       "encrypted listener rejects unencrypted caller",
+			opts:       srtOptions{Passphrase: pass},
+			req:        fakeConnRequest{},
+			rejectCode: srt.REJ_UNSECURE,
+		},
+		{
+			name:     "encrypted listener accepts the right passphrase",
+			opts:     srtOptions{Passphrase: pass},
+			req:      fakeConnRequest{encrypted: true, wantPass: pass},
+			accepted: true, wantPass: pass,
+		},
+		{
+			name:       "encrypted listener rejects a wrong passphrase",
+			opts:       srtOptions{Passphrase: pass},
+			req:        fakeConnRequest{encrypted: true, wantPass: "another passphrase"},
+			rejectCode: srt.REJ_BADSECRET,
+			wantPass:   pass,
+		},
+		{
+			name:       "caller limit rejects the next caller",
+			opts:       srtOptions{MaxClients: 2},
+			clients:    2,
+			req:        fakeConnRequest{},
+			rejectCode: srt.REJ_PEER,
+		},
+		{
+			name:     "caller limit allows a caller below the limit",
+			opts:     srtOptions{MaxClients: 2},
+			clients:  1,
+			req:      fakeConnRequest{},
+			accepted: true,
+		},
+		{
+			name:     "zero caller limit means unlimited",
+			opts:     srtOptions{MaxClients: 0},
+			clients:  1000,
+			req:      fakeConnRequest{},
+			accepted: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := tc.req
+			err := admitSRTCaller(&req, tc.opts, tc.clients)
+			if tc.accepted {
+				if err != nil || req.rejected {
+					t.Fatalf("admit = %v (rejected %v), want accepted", err, req.rejected)
+				}
+			} else {
+				if err == nil || !req.rejected || req.rejectCode != tc.rejectCode {
+					t.Fatalf("admit = %v, rejected=%v code=%v; want rejection %v", err, req.rejected, req.rejectCode, tc.rejectCode)
+				}
+			}
+			if req.gotPass != tc.wantPass {
+				t.Fatalf("SetPassphrase called with %q, want %q", req.gotPass, tc.wantPass)
+			}
+		})
+	}
+}
+
+func TestSRTConfigureValidatesOptions(t *testing.T) {
+	o := newSRTOutput(nil, func() string { return "" })
+	t.Cleanup(o.Close)
+	bad := []srtOptions{
+		{Passphrase: "short"},                 // under 10 bytes
+		{Passphrase: strings.Repeat("x", 81)}, // over 80 bytes
+		{Passphrase: "has\x00nul-passphrase"}, // NUL byte
+		{MaxClients: -1},                      // negative
+		{BindAddress: "not-an-ip"},            // invalid address
+		{BindAddress: "fe80::1%eth0"},         // zone-scoped address
+	}
+	for _, opts := range bad {
+		if err := o.Configure(opts); err == nil {
+			t.Fatalf("Configure(%+v) accepted invalid options", opts)
+		}
+	}
+	if got := o.Options(); got != (srtOptions{}) {
+		t.Fatalf("invalid Configure changed options to %+v", got)
+	}
+
+	good := srtOptions{Passphrase: "correct horse battery staple", MaxClients: 5, BindAddress: "2001:0db8::0001"}
+	if err := o.Configure(good); err != nil {
+		t.Fatalf("Configure valid: %v", err)
+	}
+	want := srtOptions{Passphrase: "correct horse battery staple", MaxClients: 5, BindAddress: "2001:db8::1"}
+	if got := o.Options(); got != want {
+		t.Fatalf("Options = %+v, want %+v", got, want)
+	}
+}
+
+// A passphrase-protected listener streams to a caller that presents the right
+// passphrase; callers with a wrong passphrase or none are rejected during the
+// SRT handshake (REJ_BADSECRET / REJ_UNSECURE).
+func TestSRTEncryptedListenerStreamsToCaller(t *testing.T) {
+	flv := cannedLiveFLV()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-flv")
+		_, _ = w.Write(flv)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(800 * time.Millisecond):
+		}
+	}))
+	defer srv.Close()
+
+	o := newSRTOutput(nil, func() string { return srv.URL })
+	defer o.Close()
+	const pass = "srt-test-passphrase"
+	if err := o.Configure(srtOptions{Passphrase: pass, BindAddress: "127.0.0.1"}); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	port, err := o.Start(0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+
+	// A wrong passphrase and an unencrypted caller must both fail to connect.
+	for name, dialPass := range map[string]string{"wrong": "definitely-not-the-passphrase", "none": ""} {
+		t.Run(name, func(t *testing.T) {
+			cfg := srt.DefaultConfig()
+			cfg.Passphrase = dialPass
+			cfg.ConnectionTimeout = 1500 * time.Millisecond
+			conn, err := srt.Dial("srt", addr, cfg)
+			if err == nil {
+				conn.Close()
+				t.Fatalf("caller with %s passphrase connected to an encrypted listener", name)
+			}
+		})
+	}
+
+	cfg := srt.DefaultConfig()
+	cfg.Passphrase = pass
+	conn, err := srt.Dial("srt", addr, cfg)
+	if err != nil {
+		t.Fatalf("srt.Dial with the right passphrase: %v", err)
+	}
+	defer conn.Close()
+	got := make([]byte, 0, 8192)
+	buf := make([]byte, 2048)
+	deadline := time.Now().Add(10 * time.Second)
+	for len(got) < srtChunkSize && time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := conn.Read(buf)
+		got = append(got, buf[:n]...)
+		if err != nil && len(got) < srtChunkSize {
+			t.Fatalf("encrypted SRT read: %v after %d bytes", err, len(got))
+		}
+	}
+	if len(got)%188 != 0 || got[0] != 0x47 {
+		t.Fatalf("encrypted SRT payload is not transport stream packets: %d bytes, first %#x", len(got), got[0])
+	}
+	tsPackets(t, got[:len(got)/188*188])
+	if port, clients, _ := o.Status(); port == 0 || clients != 1 {
+		t.Fatalf("Status = port %d clients %d, want the listener and one caller", port, clients)
+	}
+}
+
+// Configuring the passphrase of a running listener applies to new callers
+// without interrupting the listener; changing the bind address rebinds the
+// same port.
+func TestSRTConfigureLiveRebind(t *testing.T) {
+	o := newSRTOutput(nil, func() string { return "" })
+	t.Cleanup(o.Close)
+	if err := o.Configure(srtOptions{BindAddress: "127.0.0.1"}); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	port, err := o.Start(0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := o.Configure(srtOptions{BindAddress: "127.0.0.1", MaxClients: 2, Passphrase: "live-updated-passphrase"}); err != nil {
+		t.Fatalf("Configure live options: %v", err)
+	}
+	if p, _, _ := o.Status(); p != port {
+		t.Fatalf("port after live option change = %d, want %d", p, port)
+	}
+	if got := o.Options(); got.Passphrase != "live-updated-passphrase" || got.MaxClients != 2 {
+		t.Fatalf("live options = %+v", got)
+	}
+	if err := o.Configure(srtOptions{MaxClients: 2}); err != nil {
+		t.Fatalf("Configure rebind: %v", err)
+	}
+	if p, _, _ := o.Status(); p != port {
+		t.Fatalf("port after rebind = %d, want %d", p, port)
+	}
+	if got := o.Options(); got.BindAddress != "" {
+		t.Fatalf("bind address after rebind = %q, want any interface", got.BindAddress)
 	}
 }

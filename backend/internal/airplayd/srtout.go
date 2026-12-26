@@ -10,8 +10,10 @@ import (
 	"net/http"
 	neturl "net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	srt "github.com/datarhei/gosrt"
 
@@ -43,6 +45,12 @@ const (
 // parameter sets on keyframes, raw AAC to ADTS — and sends the packets over
 // SRT. Keyframe requests, audio silence fill and re-encoding are therefore
 // exactly the live output's.
+//
+// A configured passphrase turns the listener into an encrypted (AES) SRT
+// endpoint: callers must present the same passphrase, an unencrypted caller is
+// rejected with REJ_UNSECURE and a wrong passphrase with REJ_BADSECRET. The
+// listener can also be pinned to one bind address and capped at a number of
+// simultaneous callers.
 type srtOutput struct {
 	log     *log.Logger
 	liveURL func() string
@@ -52,11 +60,47 @@ type srtOutput struct {
 	client *http.Client
 
 	mu     sync.Mutex
+	opts   srtOptions
 	ln     srt.Listener
 	port   int
 	errMsg string
 	conns  map[srt.Conn]context.CancelFunc
 	closed bool
+}
+
+// srtOptions are the listener settings besides the UDP port.
+type srtOptions struct {
+	// Passphrase enables AES encryption when non-empty. gosrt accepts 10-80
+	// bytes; empty keeps the stream unencrypted.
+	Passphrase string
+	// MaxClients caps simultaneous callers; 0 means unlimited.
+	MaxClients int
+	// BindAddress is the local IP to listen on; empty listens on every
+	// interface.
+	BindAddress string
+}
+
+// normalizeSRTOptions validates opts and canonicalizes the bind address.
+func normalizeSRTOptions(opts srtOptions) (srtOptions, error) {
+	if opts.Passphrase != "" {
+		if len(opts.Passphrase) < srt.MIN_PASSPHRASE_SIZE || len(opts.Passphrase) > srt.MAX_PASSPHRASE_SIZE {
+			return opts, fmt.Errorf("srt: passphrase must be %d-%d bytes", srt.MIN_PASSPHRASE_SIZE, srt.MAX_PASSPHRASE_SIZE)
+		}
+		if !utf8.ValidString(opts.Passphrase) || strings.ContainsRune(opts.Passphrase, 0) {
+			return opts, errors.New("srt: passphrase contains invalid characters")
+		}
+	}
+	if opts.MaxClients < 0 {
+		return opts, errors.New("srt: max clients must not be negative")
+	}
+	if opts.BindAddress != "" {
+		ip := net.ParseIP(opts.BindAddress)
+		if ip == nil || strings.ContainsAny(opts.BindAddress, "% \t\r\n\x00") {
+			return opts, fmt.Errorf("srt: invalid bind address %q", opts.BindAddress)
+		}
+		opts.BindAddress = ip.String()
+	}
+	return opts, nil
 }
 
 func newSRTOutput(logger *log.Logger, liveURL func() string) *srtOutput {
@@ -75,6 +119,43 @@ func newSRTOutput(logger *log.Logger, liveURL func() string) *srtOutput {
 	}
 }
 
+// Configure stores the listener's passphrase, caller limit and bind address.
+// The passphrase and limit apply to the next callers at once; changing the
+// bind address restarts a running listener on the same port (which drops
+// connected callers). It returns an error for invalid options without
+// changing the running output.
+func (o *srtOutput) Configure(opts srtOptions) error {
+	opts, err := normalizeSRTOptions(opts)
+	if err != nil {
+		return err
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed {
+		return errors.New("srt: output is closed")
+	}
+	if o.ln != nil && o.opts.BindAddress != opts.BindAddress {
+		port := o.port
+		ln, conns := o.detachLocked()
+		o.opts = opts
+		closeSRTListener(ln, conns)
+		_, err := o.startLocked(port)
+		return err
+	}
+	o.opts = opts
+	return nil
+}
+
+// Options reports the listener's current options.
+func (o *srtOutput) Options() srtOptions {
+	if o == nil {
+		return srtOptions{}
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.opts
+}
+
 // Start opens the SRT listener on port (0 picks a free port). A taken
 // defaultSRTPort falls back to any free port so the feature still starts;
 // an explicitly configured port that is taken is an error. It returns the
@@ -88,25 +169,34 @@ func (o *srtOutput) Start(port int) (int, error) {
 	if o.ln != nil {
 		return o.port, nil
 	}
+	return o.startLocked(port)
+}
+
+// startLocked opens the listener on port with the current options. The caller
+// holds o.mu.
+func (o *srtOutput) startLocked(port int) (int, error) {
 	o.errMsg = ""
+	opts := o.opts
 	candidates := []int{port}
 	if port == defaultSRTPort {
 		candidates = append(candidates, 0)
 	}
 	cfg := srt.DefaultConfig()
 	cfg.Latency = srtLatency
+	cfg.Passphrase = opts.Passphrase
 	var lastErr error
 	for _, p := range candidates {
+		addr := net.JoinHostPort(opts.BindAddress, strconv.Itoa(p))
 		if p != 0 {
 			// gosrt sets SO_REUSEADDR, which on Windows lets a second listener
 			// bind a UDP port already in use. Probe the port first with a plain
 			// socket so a taken port is detected and the fallback runs.
-			if err := probeUDPPort(p); err != nil {
+			if err := probeUDPPort(addr); err != nil {
 				lastErr = err
 				continue
 			}
 		}
-		ln, err := o.listen("srt", ":"+strconv.Itoa(p), cfg)
+		ln, err := o.listen("srt", addr, cfg)
 		if err != nil {
 			lastErr = err
 			continue
@@ -123,6 +213,9 @@ func (o *srtOutput) Start(port int) (int, error) {
 		go o.acceptLoop(ln)
 		return bound, nil
 	}
+	if lastErr == nil {
+		lastErr = errors.New("srt: no listen address")
+	}
 	o.errMsg = lastErr.Error()
 	return 0, lastErr
 }
@@ -130,12 +223,23 @@ func (o *srtOutput) Start(port int) (int, error) {
 // Stop closes the listener and every caller's connection.
 func (o *srtOutput) Stop() {
 	o.mu.Lock()
+	ln, conns := o.detachLocked()
+	o.mu.Unlock()
+	closeSRTListener(ln, conns)
+}
+
+// detachLocked takes the listener and caller table off the output so a later
+// start can reuse the port. The caller holds o.mu.
+func (o *srtOutput) detachLocked() (srt.Listener, map[srt.Conn]context.CancelFunc) {
 	ln := o.ln
 	o.ln = nil
 	o.port = 0
 	conns := o.conns
 	o.conns = nil
-	o.mu.Unlock()
+	return ln, conns
+}
+
+func closeSRTListener(ln srt.Listener, conns map[srt.Conn]context.CancelFunc) {
 	if ln != nil {
 		ln.Close()
 	}
@@ -161,9 +265,10 @@ func (o *srtOutput) Status() (port, clients int, errMsg string) {
 }
 
 // probeUDPPort reports whether a UDP port is free by binding it with a plain
-// socket (no SO_REUSEADDR) and releasing it again.
-func probeUDPPort(port int) error {
-	pc, err := net.ListenPacket("udp", ":"+strconv.Itoa(port))
+// socket (no SO_REUSEADDR) and releasing it again. address is a host:port
+// listen address (":port" or "ip:port").
+func probeUDPPort(address string) error {
+	pc, err := net.ListenPacket("udp", address)
 	if err != nil {
 		return err
 	}
@@ -206,10 +311,17 @@ func (o *srtOutput) acceptLoop(ln srt.Listener) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		if req.IsEncrypted() {
-			// No passphrase is configured: a caller asking for encryption is
-			// told the secret is unexpected instead of silently failing.
-			req.Reject(srt.REJ_UNSECURE)
+		o.mu.Lock()
+		current := o.ln == ln && !o.closed
+		opts := o.opts
+		clients := len(o.conns)
+		o.mu.Unlock()
+		if !current {
+			req.Reject(srt.REJ_PEER)
+			return
+		}
+		if err := admitSRTCaller(req, opts, clients); err != nil {
+			o.log.Printf("srt: rejected caller from %s: %v", req.RemoteAddr(), err)
 			continue
 		}
 		conn, err := req.Accept()
@@ -230,6 +342,40 @@ func (o *srtOutput) acceptLoop(ln srt.Listener) {
 		o.log.Printf("srt: caller connected from %s (%d total)", req.RemoteAddr(), n)
 		go o.serve(ctx, cancel, conn)
 	}
+}
+
+// admitSRTCaller applies the listener's passphrase and caller-limit policy to
+// one incoming request before it is accepted. Rejections follow the SRT
+// convention:
+//   - a listener without a passphrase rejects an encrypted caller with
+//     REJ_UNSECURE (password unexpected);
+//   - a passphrase-protected listener rejects an unencrypted caller with
+//     REJ_UNSECURE (password required);
+//   - a wrong passphrase is rejected with REJ_BADSECRET;
+//   - a caller over MaxClients is rejected with REJ_PEER.
+//
+// It returns nil when the request may be accepted.
+func admitSRTCaller(req srt.ConnRequest, opts srtOptions, clients int) error {
+	if opts.Passphrase == "" {
+		if req.IsEncrypted() {
+			req.Reject(srt.REJ_UNSECURE)
+			return errors.New("encryption requested but no passphrase is configured")
+		}
+	} else {
+		if !req.IsEncrypted() {
+			req.Reject(srt.REJ_UNSECURE)
+			return errors.New("unencrypted caller but a passphrase is configured")
+		}
+		if err := req.SetPassphrase(opts.Passphrase); err != nil {
+			req.Reject(srt.REJ_BADSECRET)
+			return fmt.Errorf("wrong passphrase: %w", err)
+		}
+	}
+	if opts.MaxClients > 0 && clients >= opts.MaxClients {
+		req.Reject(srt.REJ_PEER)
+		return fmt.Errorf("caller limit of %d reached", opts.MaxClients)
+	}
+	return nil
 }
 
 // serve streams the live output to one SRT caller until either end closes.

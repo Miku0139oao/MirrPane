@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
@@ -81,11 +82,16 @@ type mp4Track struct {
 // The file is only playable once Close has written the moov: a process killed
 // mid-write leaves an unplayable partial file. The recorder therefore records
 // to Matroska and converts the finished recording through this writer.
+//
+// With faststart (NewMP4WriterFastStart) Close moves the moov ahead of the mdat
+// and patches every chunk offset, so the index is at the front of the file for
+// progressive playback. The default layout writes ftyp, mdat, moov.
 type MP4Writer struct {
 	f   *os.File
 	bw  *bufio.Writer
 	pos int64 // logical file position: bytes handed to bw
 
+	faststart   bool
 	mdatSizePos int64 // offset of the 8-byte largesize field in the mdat header
 	mdatStart   int64 // offset of the first payload byte
 	video       *mp4Track
@@ -104,6 +110,19 @@ type MP4Writer struct {
 // NewMP4Writer creates path and writes the ftyp and mdat headers. video may be
 // nil for an audio-only file; audio may be nil for a video-only file.
 func NewMP4Writer(path string, video *MP4VideoSpec, audio *MP4AudioSpec) (*MP4Writer, error) {
+	return newMP4Writer(path, video, audio, false)
+}
+
+// NewMP4WriterFastStart is NewMP4Writer with the moov placed ahead of the mdat
+// ("fast start"): the sample tables sit at the front of the file, so a player
+// can start from a partially downloaded or progressively streamed file. Close
+// moves the mdat behind the moov and adds the moov size to every chunk offset,
+// switching stco to co64 when a shifted offset passes 4 GiB.
+func NewMP4WriterFastStart(path string, video *MP4VideoSpec, audio *MP4AudioSpec) (*MP4Writer, error) {
+	return newMP4Writer(path, video, audio, true)
+}
+
+func newMP4Writer(path string, video *MP4VideoSpec, audio *MP4AudioSpec, faststart bool) (*MP4Writer, error) {
 	if video == nil && audio == nil {
 		return nil, errors.New("record: nothing to write")
 	}
@@ -121,7 +140,7 @@ func NewMP4Writer(path string, video *MP4VideoSpec, audio *MP4AudioSpec) (*MP4Wr
 	if err != nil {
 		return nil, err
 	}
-	w := &MP4Writer{f: f, bw: bufio.NewWriterSize(f, 256*1024), lastTrackWritten: -1}
+	w := &MP4Writer{f: f, bw: bufio.NewWriterSize(f, 256*1024), lastTrackWritten: -1, faststart: faststart}
 	if video != nil {
 		w.video = &mp4Track{video: video}
 	}
@@ -429,12 +448,16 @@ func (w *MP4Writer) Close() (Stats, error) {
 	var stats Stats
 	var mdatSize uint64
 	if w.err == nil && w.blocks > 0 {
-		stats, mdatSize = w.finish()
+		if w.faststart {
+			stats, _ = w.finishFastStart()
+		} else {
+			stats, mdatSize = w.finish()
+		}
 	}
 	if err := w.bw.Flush(); err != nil && w.err == nil {
 		w.err = err
 	}
-	if w.err == nil && mdatSize > 0 {
+	if w.err == nil && mdatSize > 0 && !w.faststart {
 		var size [8]byte
 		binary.BigEndian.PutUint64(size[:], mdatSize)
 		if _, err := w.f.WriteAt(size[:], w.mdatSizePos); err != nil {
@@ -450,9 +473,9 @@ func (w *MP4Writer) Close() (Stats, error) {
 	return stats, nil
 }
 
-// finish writes the moov and reports the stats and the mdat box size (header
-// included) the caller patches into the mdat largesize field.
-func (w *MP4Writer) finish() (Stats, uint64) {
+// buildMoov writes the movie box with chunk offsets shifted by delta. forceWide
+// makes every track use co64 even when its offsets would fit stco.
+func (w *MP4Writer) buildMoov(delta int64, forceWide bool) ([]byte, uint64) {
 	var videoTiming, audioTiming mp4TrackTiming
 	haveVideo := w.video != nil && len(w.video.pts) > 0
 	haveAudio := w.audio != nil && len(w.audio.pts) > 0
@@ -475,13 +498,20 @@ func (w *MP4Writer) finish() (Stats, uint64) {
 		timings = append(timings, audioTiming)
 	}
 
-	mdatEnd := w.pos
 	var moovBody []byte
 	moovBody = append(moovBody, mp4Mvhd(movieMs, uint32(len(tracks)+1))...)
 	for i, t := range tracks {
-		moovBody = append(moovBody, mp4Trak(t, uint32(i+1), timings[i])...)
+		moovBody = append(moovBody, mp4Trak(t, uint32(i+1), timings[i], delta, forceWide)...)
 	}
-	w.write(mp4Box("moov", moovBody))
+	return mp4Box("moov", moovBody), movieMs
+}
+
+// finish writes the moov and reports the stats and the mdat box size (header
+// included) the caller patches into the mdat largesize field.
+func (w *MP4Writer) finish() (Stats, uint64) {
+	mdatEnd := w.pos
+	moov, movieMs := w.buildMoov(0, false)
+	w.write(moov)
 	if w.err != nil {
 		return Stats{}, 0
 	}
@@ -492,9 +522,113 @@ func (w *MP4Writer) finish() (Stats, uint64) {
 	}, uint64(mdatEnd-w.mdatStart) + 16
 }
 
+// chunkOffsetOverflows reports whether moving every chunk by delta would push
+// an stco chunk offset past 32 bits, so the moov has to use co64.
+func (w *MP4Writer) chunkOffsetOverflows(delta int64) bool {
+	for _, t := range []*mp4Track{w.video, w.audio} {
+		if t == nil {
+			continue
+		}
+		for _, c := range t.chunks {
+			if c.offset+delta > math.MaxUint32 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fastStartMoov builds the moov for the faststart layout and reports the
+// distance delta the mdat moves: every chunk offset grows by the moov size.
+// When the shifted offsets no longer fit stco, the moov is rebuilt with co64;
+// its larger size shifts the offsets further, so the final build uses that
+// width's own size.
+func (w *MP4Writer) fastStartMoov() (moov []byte, delta int64, movieMs uint64, err error) {
+	moov, movieMs = w.buildMoov(0, false)
+	delta = int64(len(moov))
+	if w.chunkOffsetOverflows(delta) {
+		moov, movieMs = w.buildMoov(0, true)
+		delta = int64(len(moov))
+		moov, movieMs = w.buildMoov(delta, true)
+	} else {
+		moov, movieMs = w.buildMoov(delta, false)
+	}
+	if int64(len(moov)) != delta {
+		return nil, 0, 0, errors.New("record: MP4 moov size changed while shifting chunk offsets")
+	}
+	return moov, delta, movieMs, nil
+}
+
+// finishFastStart lays the file out as ftyp, moov, mdat. The bytes on disk are
+// ftyp followed by the mdat (header and payload); the mdat region is moved right
+// by the moov size and the moov is written where it was, ahead of the media.
+func (w *MP4Writer) finishFastStart() (Stats, bool) {
+	mdatEnd := w.pos
+	if w.mdatStart != 32+16 || mdatEnd < w.mdatStart {
+		w.err = errors.New("record: unexpected MP4 layout for fast start")
+		return Stats{}, false
+	}
+	moov, delta, movieMs, err := w.fastStartMoov()
+	if err != nil {
+		w.err = err
+		return Stats{}, false
+	}
+	if err := w.bw.Flush(); err != nil {
+		w.err = err
+		return Stats{}, false
+	}
+	// Move ftyp's successors (the mdat header and payload) right by delta, from
+	// the end of the file backwards so the in-place move cannot overwrite bytes
+	// it has not copied yet.
+	if err := shiftFileRight(w.f, 32, mdatEnd, delta); err != nil {
+		w.err = err
+		return Stats{}, false
+	}
+	if _, err := w.f.WriteAt(moov, 32); err != nil {
+		w.err = err
+		return Stats{}, false
+	}
+	// The mdat header moved to 32+delta; patch its 64-bit largesize.
+	var size [8]byte
+	binary.BigEndian.PutUint64(size[:], uint64(mdatEnd-w.mdatStart)+16)
+	if _, err := w.f.WriteAt(size[:], 32+delta+8); err != nil {
+		w.err = err
+		return Stats{}, false
+	}
+	return Stats{
+		DurationMs: int64(movieMs),
+		Bytes:      uint64(mdatEnd + delta),
+		Blocks:     w.blocks,
+	}, true
+}
+
+// shiftFileRight moves the bytes of f in [start, end) right by shift in place,
+// copying backwards in chunks so even a multi-gigabyte mdat is moved without
+// holding it in memory.
+func shiftFileRight(f *os.File, start, end, shift int64) error {
+	if shift <= 0 || end <= start {
+		return nil
+	}
+	const chunk = 1 << 20
+	buf := make([]byte, min(int64(chunk), end-start))
+	for end > start {
+		n := min(end-start, int64(len(buf)))
+		from := end - n
+		read, err := f.ReadAt(buf[:n], from)
+		if err != nil && !(errors.Is(err, io.EOF) && int64(read) == n) {
+			return err
+		}
+		if _, err := f.WriteAt(buf[:n], from+shift); err != nil {
+			return err
+		}
+		end = from
+	}
+	return nil
+}
+
 // ---------- moov boxes ----------
 
-func mp4Trak(t *mp4Track, id uint32, timing mp4TrackTiming) []byte {
+func mp4Trak(t *mp4Track, id uint32, timing mp4TrackTiming, offsetDelta int64, forceWide bool) []byte {
 	var body []byte
 	if timing.editList {
 		body = append(body, mp4Edts(timing.presentedMs, timing.editMediaTime)...)
@@ -511,7 +645,7 @@ func mp4Trak(t *mp4Track, id uint32, timing mp4TrackTiming) []byte {
 		var minf []byte
 		minf = append(minf, mp4FullBox("vmhd", 0, 1, make([]byte, 8))...)
 		minf = append(minf, mp4Dinf()...)
-		minf = append(minf, mp4Box("stbl", mp4Stbl(t, timing))...)
+		minf = append(minf, mp4Box("stbl", mp4Stbl(t, timing, offsetDelta, forceWide))...)
 		mdia = append(mdia, mp4Box("minf", minf)...)
 	} else {
 		mdia = append(mdia, mp4Mdhd(uint32(t.audio.SampleRate), timing.mediaDuration)...)
@@ -519,7 +653,7 @@ func mp4Trak(t *mp4Track, id uint32, timing mp4TrackTiming) []byte {
 		var minf []byte
 		minf = append(minf, mp4FullBox("smhd", 0, 0, make([]byte, 4))...)
 		minf = append(minf, mp4Dinf()...)
-		minf = append(minf, mp4Box("stbl", mp4Stbl(t, timing))...)
+		minf = append(minf, mp4Box("stbl", mp4Stbl(t, timing, offsetDelta, forceWide))...)
 		mdia = append(mdia, mp4Box("minf", minf)...)
 	}
 	body = append(body, mp4Box("mdia", mdia)...)
@@ -659,7 +793,7 @@ func mp4Edts(segmentDurationMs, mediaTime uint64) []byte {
 
 // mp4Stbl builds the sample table: stsd, stts, stss (video), stsc, stsz and
 // stco or co64.
-func mp4Stbl(t *mp4Track, timing mp4TrackTiming) []byte {
+func mp4Stbl(t *mp4Track, timing mp4TrackTiming, offsetDelta int64, forceWide bool) []byte {
 	var stbl []byte
 	if t.video != nil {
 		stbl = append(stbl, mp4Stsd(mp4Avc1(t.video))...)
@@ -686,7 +820,7 @@ func mp4Stbl(t *mp4Track, timing mp4TrackTiming) []byte {
 	}
 	stbl = append(stbl, mp4Stsc(t.chunks)...)
 	stbl = append(stbl, mp4Stsz(t.sizes)...)
-	stbl = append(stbl, mp4ChunkOffsets(t.chunks)...)
+	stbl = append(stbl, mp4ChunkOffsets(t.chunks, offsetDelta, forceWide)...)
 	return stbl
 }
 
@@ -845,23 +979,25 @@ func mp4Stsz(sizes []uint32) []byte {
 	return mp4FullBox("stsz", 0, 0, body)
 }
 
-func mp4ChunkOffsets(chunks []mp4Chunk) []byte {
-	var wide bool
-	for _, c := range chunks {
-		if c.offset > math.MaxUint32 {
-			wide = true
-			break
+func mp4ChunkOffsets(chunks []mp4Chunk, offsetDelta int64, forceWide bool) []byte {
+	wide := forceWide
+	if !wide {
+		for _, c := range chunks {
+			if c.offset+offsetDelta > math.MaxUint32 {
+				wide = true
+				break
+			}
 		}
 	}
 	body := binary.BigEndian.AppendUint32(nil, uint32(len(chunks)))
 	if wide {
 		for _, c := range chunks {
-			body = binary.BigEndian.AppendUint64(body, uint64(c.offset))
+			body = binary.BigEndian.AppendUint64(body, uint64(c.offset+offsetDelta))
 		}
 		return mp4FullBox("co64", 0, 0, body)
 	}
 	for _, c := range chunks {
-		body = binary.BigEndian.AppendUint32(body, uint32(c.offset))
+		body = binary.BigEndian.AppendUint32(body, uint32(c.offset+offsetDelta))
 	}
 	return mp4FullBox("stco", 0, 0, body)
 }

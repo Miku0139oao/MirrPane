@@ -58,7 +58,9 @@ func convertRecordingToMP4(mkvPath, mp4Path string) (record.Stats, error) {
 
 	tmp := mp4Path + ".partial"
 	_ = os.Remove(tmp)
-	w, err := record.NewMP4Writer(tmp, videoSpec, audioSpec)
+	// Fast start puts the moov ahead of the mdat, so the converted recording
+	// plays from the start over progressive download or streaming.
+	w, err := record.NewMP4WriterFastStart(tmp, videoSpec, audioSpec)
 	if err != nil {
 		return record.Stats{}, err
 	}

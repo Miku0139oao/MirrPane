@@ -80,10 +80,14 @@ type audioReceiver interface {
 
 // TrustStore persists the sender identities admitted by the owner or by
 // trust-on-first-use, and checks current trust on every stream setup,
-// including sessions verified before revocation.
+// including sessions verified before revocation. The metadata methods carry
+// display-only device details alongside the fingerprint.
 type TrustStore interface {
 	TrustSender(string) error
+	TrustSenderInfo(string, trust.SenderInfo) error
 	IsTrustedSender(string) bool
+	TrustedSenders() []trust.TrustedSender
+	RevokeSender(string) (bool, error)
 	ClearTrustedSenders() error
 }
 
@@ -120,7 +124,6 @@ type Receiver struct {
 	pending           map[string]pendingApproval
 	rejected          map[string]time.Time
 	approvalSources   map[netip.Prefix][]time.Time
-	pinnedSender      string
 
 	// Media session ownership. preparedSession is the mirror generation the
 	// latest accepted /setup authorized; videoSession is the generation that
@@ -854,25 +857,116 @@ func (r *Receiver) PairVerify(remote string, body []byte) ([]byte, error) {
 
 // authorizeSetupLocked admits a verified sender. A new identity is trusted on
 // first use by default; with manual approval enabled it is instead recorded
-// for the local owner and the setup is refused until approved.
-func (r *Receiver) authorizeSetupLocked(fingerprint, remote, label string) error {
+// for the local owner and the setup is refused until approved. Under manual
+// approval only a setup carrying real stream material (streams, or ekey/eiv
+// for the mirror key) may create a pending request: an empty probe from a
+// paired device must not squat on the approval UI. autoTrusted reports whether
+// this call enrolled the sender (so the caller does not immediately rewrite the
+// same metadata).
+func (r *Receiver) authorizeSetupLocked(fingerprint, remote, label, model string, material bool) (autoTrusted bool, err error) {
 	if r.trust == nil {
-		return &protocolError{status: 503, err: errors.New("receiver: sender trust store unavailable")}
+		return false, &protocolError{status: 503, err: errors.New("receiver: sender trust store unavailable")}
 	}
 	if r.trust.IsTrustedSender(fingerprint) {
-		return nil
+		return false, nil
 	}
 	if r.requireApproval {
-		r.recordPendingLocked(fingerprint, remote, label)
-		return &protocolError{status: 403, err: ErrUntrusted}
+		if material {
+			r.recordPendingLocked(fingerprint, remote, label, model)
+		}
+		return false, &protocolError{status: 403, err: ErrUntrusted}
 	}
-	if err := r.trust.TrustSender(fingerprint); err != nil {
+	now := r.approvalTimeLocked()
+	if err := r.trust.TrustSenderInfo(fingerprint, trust.SenderInfo{
+		Label:  label,
+		Model:  model,
+		Remote: remote,
+		Seen:   now,
+	}); err != nil {
 		// Fail closed: without a persisted identity the admission would not
 		// survive a restart, and silently streaming would hide the failure.
 		r.log.Printf("pair: auto-trust sender %s from %s: %v", fingerprint, remote, err)
-		return &protocolError{status: 503, err: fmt.Errorf("receiver: enroll sender: %w", err)}
+		return false, &protocolError{status: 503, err: fmt.Errorf("receiver: enroll sender: %w", err)}
 	}
 	r.log.Printf("pair: auto-trusted sender %s from %s", fingerprint, remote)
+	return true, nil
+}
+
+// touchTrustedSenderLocked refreshes the cached display metadata of a sender
+// that is already trusted. A persistence failure is logged and never blocks
+// streaming: the trust policy itself is unchanged.
+func (r *Receiver) touchTrustedSenderLocked(fingerprint, remote, label, model string) {
+	if fingerprint == "" || r.trust == nil {
+		return
+	}
+	if err := r.trust.TrustSenderInfo(fingerprint, trust.SenderInfo{
+		Label:  label,
+		Model:  model,
+		Remote: remote,
+		Seen:   r.approvalTimeLocked(),
+	}); err != nil && r.log != nil {
+		r.log.Printf("pair: update sender metadata %s: %v", fingerprint, err)
+	}
+}
+
+// TrustedSenders lists the enrolled senders with their optional metadata.
+func (r *Receiver) TrustedSenders() []trust.TrustedSender {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.trust == nil {
+		return nil
+	}
+	return r.trust.TrustedSenders()
+}
+
+// RevokeTrustedSender durably removes one trusted identity. Revoking the
+// sender that owns the active session drops that session immediately, just
+// like a full trust reset, without affecting other sessions.
+func (r *Receiver) RevokeTrustedSender(fingerprint string) error {
+	if !trust.ValidFingerprint(fingerprint) {
+		return ErrInvalidFingerprint
+	}
+	r.transitionMu.Lock()
+	defer r.transitionMu.Unlock()
+	r.mu.Lock()
+	if r.trust == nil {
+		r.mu.Unlock()
+		return errors.New("receiver: sender trust store unavailable")
+	}
+	removed, err := r.trust.RevokeSender(fingerprint)
+	if err != nil {
+		r.mu.Unlock()
+		return fmt.Errorf("revoke sender: %w", err)
+	}
+	if !removed {
+		r.mu.Unlock()
+		return ErrUnknownTrustedSender
+	}
+	var fx mediaEffects
+	revokedActive := r.activeFingerprint == fingerprint
+	if revokedActive {
+		r.cleanStop.Store(true)
+		r.cancelAllDisconnectsLocked()
+		fx = r.dropMediaLocked()
+	}
+	for key, cs := range r.sessions {
+		if cs.pair == nil || !cs.pair.Verified() {
+			continue
+		}
+		if trust.Fingerprint(cs.pair.PeerPublicKey()) != fingerprint {
+			continue
+		}
+		r.cancelDisconnectLocked(key)
+		delete(r.sessions, key)
+	}
+	if revokedActive {
+		r.recordStateLocked(StatusIdle, "sender revoked")
+	}
+	r.mu.Unlock()
+	if revokedActive {
+		r.applyEffects(fx)
+		r.flushState()
+	}
 	return nil
 }
 
@@ -898,7 +992,6 @@ func (r *Receiver) ClearTrustedSenders() error {
 	clear(r.pending)
 	clear(r.rejected)
 	clear(r.approvalSources)
-	r.pinnedSender = ""
 	// A successful clear revokes the session no matter which state the UI was
 	// showing, so record idle explicitly and notify after the lock is released.
 	r.recordStateLocked(StatusIdle, "trust cleared")
@@ -981,19 +1074,23 @@ func (r *Receiver) setupLocked(remote string, req map[string]any) (map[string]an
 	streams, _ := req["streams"].([]any)
 	_, hasEKey := req["ekey"]
 	_, hasEIV := req["eiv"]
-	if (hasEKey || hasEIV || len(streams) > 0) && !cs.pair.Verified() {
+	material := hasEKey || hasEIV || len(streams) > 0
+	if material && !cs.pair.Verified() {
 		return nil, &protocolError{status: 403, err: ErrNotPaired}, fx
 	}
 	var fingerprint string
 	var clientDeviceID, clientName, clientModel string
+	autoTrusted := false
 	if cs.pair.Verified() {
 		fingerprint = trust.Fingerprint(cs.pair.PeerPublicKey())
 		clientName = senderLabel(req)
 		clientDeviceID = senderDeviceID(req)
 		clientModel = senderModel(req)
-		if err := r.authorizeSetupLocked(fingerprint, remoteIP, clientName); err != nil {
+		trusted, err := r.authorizeSetupLocked(fingerprint, remoteIP, clientName, clientModel, material)
+		if err != nil {
 			return nil, err, fx
 		}
+		autoTrusted = trusted
 	}
 	// Stage all per-sender changes until the complete request is accepted.
 	next := *cs
@@ -1034,6 +1131,9 @@ func (r *Receiver) setupLocked(remote string, req map[string]any) (map[string]an
 
 	if len(streams) == 0 {
 		*cs = next
+		if fingerprint != "" && !autoTrusted {
+			r.touchTrustedSenderLocked(fingerprint, remoteIP, clientName, clientModel)
+		}
 		// A key-only setup is still the first accepted contact: name the sender
 		// once its identity is authorized.
 		if deviceID, name, model, changed := r.recordClientLocked(clientDeviceID, clientName, clientModel); changed {
@@ -1181,6 +1281,9 @@ func (r *Receiver) setupLocked(remote string, req map[string]any) (map[string]an
 		}
 	}
 	*cs = next
+	if fingerprint != "" && !autoTrusted {
+		r.touchTrustedSenderLocked(fingerprint, remoteIP, clientName, clientModel)
+	}
 	// The sender is now the accepted owner; only a completed setup may name it
 	// to the UI, so a trusted but busy probe cannot mislabel a live session.
 	if deviceID, name, model, changed := r.recordClientLocked(clientDeviceID, clientName, clientModel); changed {

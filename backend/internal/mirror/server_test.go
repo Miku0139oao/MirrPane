@@ -1,11 +1,13 @@
 package mirror
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha512"
 	"encoding/binary"
+	"io"
 	"math"
 	"testing"
 )
@@ -366,5 +368,84 @@ func TestVideoSingleAllocAssembleAndChooseKey(t *testing.T) {
 	}
 	if !bytes.Equal(failedFrame.Data, cand0Out) {
 		t.Fatalf("failed fallback data = % x, want candidate 0 output % x", failedFrame.Data, cand0Out)
+	}
+}
+
+// A pending connection's reader starts small and grows only after the setup
+// key was proved, preserving bytes the small buffer already read ahead.
+func TestPendingReaderGrowsAfterCommitWithoutLosingBytes(t *testing.T) {
+	if pendingReadBufferSize > 8<<10 || establishedReadBufferSize < 256<<10 {
+		t.Fatalf("read buffer sizes pending=%d established=%d", pendingReadBufferSize, establishedReadBufferSize)
+	}
+	if maxPendingPeers != 4 {
+		t.Fatalf("maxPendingPeers = %d, want 4", maxPendingPeers)
+	}
+	header := bytes.Repeat([]byte{0xAB}, HeaderLen)
+	payload := bytes.Repeat([]byte{0x5A}, 6*pendingReadBufferSize)
+	conn := &memoryStreamConn{remote: "192.168.1.20:5000", input: bytes.NewReader(append(append([]byte(nil), header...), payload...))}
+	st := &streamState{srv: bindingServer(), conn: conn, reader: bufio.NewReaderSize(conn, pendingReadBufferSize)}
+	if st.reader.Size() != pendingReadBufferSize {
+		t.Fatalf("pending reader size = %d", st.reader.Size())
+	}
+	got := make([]byte, HeaderLen)
+	if _, err := io.ReadFull(st.reader, got); err != nil || !bytes.Equal(got, header) {
+		t.Fatalf("header read: %v", err)
+	}
+	st.upgradeReader()
+	if st.reader.Size() != establishedReadBufferSize {
+		t.Fatalf("established reader size = %d, want %d", st.reader.Size(), establishedReadBufferSize)
+	}
+	rest := make([]byte, len(payload))
+	if _, err := io.ReadFull(st.reader, rest); err != nil || !bytes.Equal(rest, payload) {
+		t.Fatalf("buffered bytes lost across reader growth: %v", err)
+	}
+	// A streamState built without a reader (direct handler tests) is a no-op.
+	(&streamState{}).upgradeReader()
+}
+
+// Uncommitted connections share a bounded payload-buffer budget, and a
+// committed stream is no longer charged against it.
+func TestPendingBufferBudgetBoundsUncommittedMemory(t *testing.T) {
+	s := bindingServer()
+	prepareBinding(t, s, "192.168.1.20", 42)
+	peer := &memoryStreamConn{remote: "192.168.1.20:5000"}
+	pending := s.admit(peer)
+	if pending == nil {
+		t.Fatal("admission refused")
+	}
+	st := &streamState{srv: s, conn: peer, pending: pending}
+	if !st.reservePendingMemory(maxPendingBufferedBytes) {
+		t.Fatal("full budget was refused")
+	}
+	if st.reservePendingMemory(1) {
+		t.Fatal("budget accepted memory beyond its cap")
+	}
+	if got := s.pendingBytes.Load(); got != maxPendingBufferedBytes {
+		t.Fatalf("pendingBytes = %d, want %d", got, maxPendingBufferedBytes)
+	}
+	st.releasePendingMemory()
+	if got := s.pendingBytes.Load(); got != 0 {
+		t.Fatalf("release left %d bytes", got)
+	}
+	// A committed stream is not charged against the pre-auth budget.
+	st.committed = true
+	if !st.reservePendingMemory(maxPendingBufferedBytes * 4) {
+		t.Fatal("committed stream was charged against the pending budget")
+	}
+	if got := s.pendingBytes.Load(); got != 0 {
+		t.Fatalf("committed reservation touched pendingBytes: %d", got)
+	}
+
+	// With the budget exhausted, a pending frame dropped rather than allocated.
+	if !s.reservePendingBudget(maxPendingBufferedBytes) {
+		t.Fatal("could not reserve test budget")
+	}
+	defer s.pendingBytes.Add(-maxPendingBufferedBytes)
+	frames := 0
+	s.handlers.OnFrame = func(*Frame) { frames++ }
+	st2 := &streamState{srv: s, conn: peer, pending: pending, active: -1}
+	st2.handleVideo([]byte{1, 2, 3, 4, 5}, 0, 0)
+	if !st2.drop || frames != 0 || st2.videoBuf != nil {
+		t.Fatalf("exhausted budget: drop=%v frames=%d videoBuf=%d", st2.drop, frames, len(st2.videoBuf))
 	}
 }

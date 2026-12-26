@@ -1,6 +1,7 @@
 package decode
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"runtime"
@@ -124,15 +125,10 @@ func (d *Decoder) scaleNV12Planes(dst []byte, dstW, dstH, fitX, fitY, fitW, fitH
 	start := qpcNow()
 	full := fitX == 0 && fitY == 0 && fitW == dstW && fitH == dstH
 	if !full {
-		// Video-range black outside the picture: Y 16, CbCr 128.
-		black := dst[:luma]
-		for i := range black {
-			black[i] = 16
-		}
-		chroma := dst[luma:need]
-		for i := range chroma {
-			chroma[i] = 128
-		}
+		// Studio-range black (Y 16, CbCr 128) only outside the fitted picture:
+		// the destination is reused every frame, so the bars are repainted but
+		// the fitted region is overwritten by the scaler right after.
+		fillNV12Letterbox(dst, dstW, dstH, fitX, fitY, fitW, fitH)
 	}
 	// A source that is already BT.709 studio NV12 at the destination size
 	// needs no conversion: copy the planes row by row.
@@ -182,4 +178,69 @@ func (d *Decoder) scaleNV12Planes(dst []byte, dstW, dstH, fitX, fitY, fitW, fitH
 	copyPlane(dst[luma+(fitY/2)*dstW+fitX:], dstW, scratch[fitLuma:fitNeed], fitW, fitW, fitH/2)
 	runtime.KeepAlive(dst)
 	return qpcElapsedNanos(start), nil
+}
+
+// nv12BlackRow and nv12NeutralRow are the fill patterns for studio-range
+// letterbox bars: limited-range black luma (16) and neutral chroma (128). They
+// are read-only and shared; the runtime initialises them once.
+var (
+	nv12BlackRow   = bytes.Repeat([]byte{16}, 8192)
+	nv12NeutralRow = bytes.Repeat([]byte{128}, 8192)
+)
+
+// fillNV12Bytes sets every byte of dst to v (16 or 128), copying from the
+// matching prebuilt row so the compiler emits memmove instead of a byte loop.
+func fillNV12Bytes(dst []byte, v byte) {
+	seed := nv12BlackRow
+	if v == 128 {
+		seed = nv12NeutralRow
+	}
+	for len(dst) > 0 {
+		dst = dst[copy(dst, seed):]
+	}
+}
+
+// fillNV12Letterbox paints the studio-range black bars around the fitted
+// picture rect of an NV12 destination: Y 16 in the luma plane, UV 128 in the
+// chroma plane. Only the area outside the fit rect is written, so a
+// letterboxed frame does not rewrite the whole destination every time.
+// dstW and dstH are even and the fit rect is even-aligned, so the chroma plane
+// gets the same bar layout at half height.
+func fillNV12Letterbox(dst []byte, dstW, dstH, fitX, fitY, fitW, fitH int) {
+	luma := dstW * dstH
+	// Luma: full rows above and below the fitted picture.
+	for y := 0; y < fitY; y++ {
+		fillNV12Bytes(dst[y*dstW:(y+1)*dstW], 16)
+	}
+	for y := fitY + fitH; y < dstH; y++ {
+		fillNV12Bytes(dst[y*dstW:(y+1)*dstW], 16)
+	}
+	// Luma: left and right bars beside the fitted picture.
+	for y := fitY; y < fitY+fitH; y++ {
+		row := dst[y*dstW : (y+1)*dstW]
+		if fitX > 0 {
+			fillNV12Bytes(row[:fitX], 16)
+		}
+		if fitX+fitW < dstW {
+			fillNV12Bytes(row[fitX+fitW:], 16)
+		}
+	}
+	// Chroma plane (interleaved UV at half height, full row width).
+	chroma := dst[luma : luma+luma/2]
+	cy0, cy1 := fitY/2, (fitY+fitH)/2
+	for y := 0; y < cy0; y++ {
+		fillNV12Bytes(chroma[y*dstW:(y+1)*dstW], 128)
+	}
+	for y := cy1; y < dstH/2; y++ {
+		fillNV12Bytes(chroma[y*dstW:(y+1)*dstW], 128)
+	}
+	for y := cy0; y < cy1; y++ {
+		row := chroma[y*dstW : (y+1)*dstW]
+		if fitX > 0 {
+			fillNV12Bytes(row[:fitX], 128)
+		}
+		if fitX+fitW < dstW {
+			fillNV12Bytes(row[fitX+fitW:], 128)
+		}
+	}
 }

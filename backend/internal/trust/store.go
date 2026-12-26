@@ -9,8 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"time"
+	"unicode"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
 )
@@ -24,9 +27,49 @@ func Fingerprint(publicKey []byte) string {
 	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
+// SenderInfo is the optional display metadata recorded when a trusted sender is
+// enrolled or seen again. The remote device supplies it, so it is display-only:
+// trust is still decided by the fingerprint alone.
+type SenderInfo struct {
+	Label  string
+	Model  string
+	Remote string
+	// Seen is when the sender was observed. Zero means the current time.
+	Seen time.Time
+	// FirstSeen, when non-zero on enrollment, remembers when the sender first
+	// asked for approval rather than when it was approved. Ignored for existing
+	// identities, whose stored firstSeen is kept.
+	FirstSeen time.Time
+}
+
+// TrustedSender is one enrolled sender together with whatever display metadata
+// the store holds for it. Fields other than Fingerprint are empty for entries
+// written by older builds.
+type TrustedSender struct {
+	Fingerprint string
+	Label       string
+	Model       string
+	LastRemote  string
+	FirstSeen   time.Time
+	LastSeen    time.Time
+}
+
+// senderRecord is the persisted metadata for one trusted fingerprint. The
+// legacy trustedSenders string array remains authoritative for membership, so
+// older builds can still read and rewrite the file.
+type senderRecord struct {
+	Fingerprint string `json:"fingerprint"`
+	Label       string `json:"label,omitempty"`
+	Model       string `json:"model,omitempty"`
+	LastRemote  string `json:"lastRemote,omitempty"`
+	FirstSeen   string `json:"firstSeen,omitempty"`
+	LastSeen    string `json:"lastSeen,omitempty"`
+}
+
 type record struct {
-	Receiver       string   `json:"receiver"`
-	TrustedSenders []string `json:"trustedSenders,omitempty"`
+	Receiver       string         `json:"receiver"`
+	TrustedSenders []string       `json:"trustedSenders,omitempty"`
+	Senders        []senderRecord `json:"senders,omitempty"`
 }
 
 // Store serializes trust decisions with persistence. A failed save never
@@ -65,12 +108,11 @@ func Open(dir string, receiverPublicKey []byte) (*Store, error) {
 	if !validFingerprint(saved.Receiver) {
 		return nil, errors.New("trust: invalid receiver fingerprint")
 	}
-	for _, sender := range saved.TrustedSenders {
-		if !validFingerprint(sender) {
-			return nil, errors.New("trust: invalid sender fingerprint")
-		}
+	normalized, err := validateRecord(saved)
+	if err != nil {
+		return nil, err
 	}
-	if saved.Receiver != s.data.Receiver {
+	if normalized.Receiver != s.data.Receiver {
 		if err := s.save(s.data); err != nil {
 			return nil, err
 		}
@@ -84,9 +126,58 @@ func Open(dir string, receiverPublicKey []byte) (*Store, error) {
 		if err := config.RestrictFileACL(s.path); err != nil {
 			return nil, fmt.Errorf("trust: permissions: %w", err)
 		}
-		s.data = saved
+		s.data = normalized
 	}
 	return s, nil
+}
+
+// validateRecord checks a decoded trust file and returns its canonical form.
+// Trust files are security state, so anything inconsistent fails closed.
+func validateRecord(saved record) (record, error) {
+	out := record{Receiver: saved.Receiver}
+	trusted := make(map[string]struct{}, len(saved.TrustedSenders))
+	for _, sender := range saved.TrustedSenders {
+		if !validFingerprint(sender) {
+			return record{}, errors.New("trust: invalid sender fingerprint")
+		}
+		if _, dup := trusted[sender]; dup {
+			continue
+		}
+		trusted[sender] = struct{}{}
+		out.TrustedSenders = append(out.TrustedSenders, sender)
+	}
+	metadata := make(map[string]senderRecord, len(saved.Senders))
+	for _, rec := range saved.Senders {
+		if !validFingerprint(rec.Fingerprint) {
+			return record{}, errors.New("trust: invalid sender metadata fingerprint")
+		}
+		if _, ok := trusted[rec.Fingerprint]; !ok {
+			return record{}, errors.New("trust: sender metadata is not a trusted sender")
+		}
+		if _, dup := metadata[rec.Fingerprint]; dup {
+			return record{}, errors.New("trust: duplicate sender metadata")
+		}
+		cleaned := senderRecord{
+			Fingerprint: rec.Fingerprint,
+			Label:       cleanDisplay(rec.Label, maxLabelRunes),
+			Model:       cleanDisplay(rec.Model, maxLabelRunes),
+			LastRemote:  cleanDisplay(rec.LastRemote, maxRemoteRunes),
+		}
+		if _, err := parseSeen(rec.FirstSeen); err != nil {
+			return record{}, fmt.Errorf("trust: invalid first-seen time: %w", err)
+		}
+		if _, err := parseSeen(rec.LastSeen); err != nil {
+			return record{}, fmt.Errorf("trust: invalid last-seen time: %w", err)
+		}
+		cleaned.FirstSeen, cleaned.LastSeen = rec.FirstSeen, rec.LastSeen
+		metadata[rec.Fingerprint] = cleaned
+	}
+	for _, fingerprint := range out.TrustedSenders {
+		if rec, ok := metadata[fingerprint]; ok {
+			out.Senders = append(out.Senders, rec)
+		}
+	}
+	return out, nil
 }
 
 // IsTrustedSender checks the current policy, including revocations since pairing.
@@ -97,26 +188,88 @@ func (s *Store) IsTrustedSender(fingerprint string) bool {
 }
 
 func (s *Store) contains(fingerprint string) bool {
-	for _, sender := range s.data.TrustedSenders {
-		if sender == fingerprint {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.data.TrustedSenders, fingerprint)
 }
 
-// TrustSender enrolls a sender identity: automatically on first use, or after
-// the owner approves it in manual approval mode.
+// TrustSender enrolls a sender identity without metadata: automatically on
+// first use, or after the owner approves it in manual approval mode. Calling it
+// for an already trusted sender leaves the stored file untouched.
 func (s *Store) TrustSender(fingerprint string) error {
+	return s.TrustSenderInfo(fingerprint, SenderInfo{})
+}
+
+// TrustSenderInfo enrolls a sender identity, or refreshes the display metadata
+// of an already trusted one. A save failure leaves both membership and metadata
+// unchanged.
+func (s *Store) TrustSenderInfo(fingerprint string, info SenderInfo) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !validFingerprint(fingerprint) {
 		return errors.New("trust: invalid sender fingerprint")
 	}
-	if s.contains(fingerprint) {
+	seen := info.Seen
+	if seen.IsZero() {
+		seen = time.Now()
+	}
+	seen = seen.UTC()
+	label := cleanDisplay(info.Label, maxLabelRunes)
+	model := cleanDisplay(info.Model, maxLabelRunes)
+	remote := cleanDisplay(info.Remote, maxRemoteRunes)
+
+	next := cloneRecord(s.data)
+	existing, has := next.senderRecordFor(fingerprint)
+	if !s.contains(fingerprint) {
+		next.TrustedSenders = append(next.TrustedSenders, fingerprint)
+		first := seen
+		if !info.FirstSeen.IsZero() && info.FirstSeen.Before(seen) {
+			first = info.FirstSeen.UTC()
+		}
+		existing = senderRecord{
+			Fingerprint: fingerprint,
+			Label:       label,
+			Model:       model,
+			LastRemote:  remote,
+			FirstSeen:   formatSeen(first),
+			LastSeen:    formatSeen(seen),
+		}
+		next.setSenderRecord(existing)
+	} else {
+		if !has {
+			existing.Fingerprint = fingerprint
+		}
+		changed := false
+		if label != "" && label != existing.Label {
+			existing.Label, changed = label, true
+		}
+		if model != "" && model != existing.Model {
+			existing.Model, changed = model, true
+		}
+		if remote != "" && remote != existing.LastRemote {
+			existing.LastRemote, changed = remote, true
+		}
+		// A bare TrustSender call only refreshes metadata when there is some;
+		// repeating it must not rewrite the file (older builds rely on that).
+		// Any real observation refreshes lastSeen even when the display fields
+		// are unchanged.
+		if info.Seen.IsZero() && label == "" && model == "" && remote == "" {
+			changed = false
+		} else {
+			changed = true
+		}
+		if changed {
+			existing.LastSeen = formatSeen(seen)
+			if existing.FirstSeen == "" {
+				existing.FirstSeen = formatSeen(seen)
+			}
+		}
+		if changed || has {
+			next.setSenderRecord(existing)
+		}
+	}
+	next.canonicalize()
+	if recordsEqual(s.data, next) {
 		return nil
 	}
-	next := record{Receiver: s.data.Receiver, TrustedSenders: append(append([]string(nil), s.data.TrustedSenders...), fingerprint)}
 	if err := s.save(next); err != nil {
 		return err
 	}
@@ -124,7 +277,48 @@ func (s *Store) TrustSender(fingerprint string) error {
 	return nil
 }
 
-// ClearTrustedSenders durably clears every trusted identity.
+// TrustedSenders lists enrolled senders in enrollment order, with their
+// optional metadata. The result is a copy.
+func (s *Store) TrustedSenders() []TrustedSender {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]TrustedSender, 0, len(s.data.TrustedSenders))
+	for _, fingerprint := range s.data.TrustedSenders {
+		entry := TrustedSender{Fingerprint: fingerprint}
+		if rec, ok := s.data.senderRecordFor(fingerprint); ok {
+			entry.Label, entry.Model, entry.LastRemote = rec.Label, rec.Model, rec.LastRemote
+			entry.FirstSeen, _ = parseSeen(rec.FirstSeen)
+			entry.LastSeen, _ = parseSeen(rec.LastSeen)
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+// RevokeSender durably removes one trusted identity. It reports whether the
+// fingerprint was present; a failed save leaves the policy unchanged.
+func (s *Store) RevokeSender(fingerprint string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validFingerprint(fingerprint) {
+		return false, errors.New("trust: invalid sender fingerprint")
+	}
+	idx := slices.Index(s.data.TrustedSenders, fingerprint)
+	if idx < 0 {
+		return false, nil
+	}
+	next := cloneRecord(s.data)
+	next.TrustedSenders = slices.Delete(next.TrustedSenders, idx, idx+1)
+	next.removeSenderRecord(fingerprint)
+	next.canonicalize()
+	if err := s.save(next); err != nil {
+		return false, err
+	}
+	s.data = next
+	return true, nil
+}
+
+// ClearTrustedSenders durably clears every trusted identity and its metadata.
 func (s *Store) ClearTrustedSenders() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -136,6 +330,78 @@ func (s *Store) ClearTrustedSenders() error {
 	return nil
 }
 
+func cloneRecord(in record) record {
+	out := record{Receiver: in.Receiver}
+	out.TrustedSenders = append([]string(nil), in.TrustedSenders...)
+	out.Senders = append([]senderRecord(nil), in.Senders...)
+	return out
+}
+
+func (r *record) senderRecordFor(fingerprint string) (senderRecord, bool) {
+	for _, rec := range r.Senders {
+		if rec.Fingerprint == fingerprint {
+			return rec, true
+		}
+	}
+	return senderRecord{}, false
+}
+
+func (r *record) removeSenderRecord(fingerprint string) {
+	senders := r.Senders[:0]
+	for _, rec := range r.Senders {
+		if rec.Fingerprint != fingerprint {
+			senders = append(senders, rec)
+		}
+	}
+	r.Senders = senders
+	if len(r.Senders) == 0 {
+		r.Senders = nil
+	}
+}
+
+func (r *record) setSenderRecord(rec senderRecord) {
+	for i := range r.Senders {
+		if r.Senders[i].Fingerprint == rec.Fingerprint {
+			r.Senders[i] = rec
+			return
+		}
+	}
+	r.Senders = append(r.Senders, rec)
+}
+
+// canonicalize orders metadata by the trusted list and drops orphan entries so
+// the file stays deterministic.
+func (r *record) canonicalize() {
+	if len(r.Senders) == 0 {
+		r.Senders = nil
+		return
+	}
+	ordered := make([]senderRecord, 0, len(r.Senders))
+	for _, fingerprint := range r.TrustedSenders {
+		if rec, ok := r.senderRecordFor(fingerprint); ok {
+			rec.Fingerprint = fingerprint
+			ordered = append(ordered, rec)
+		}
+	}
+	if len(ordered) == 0 {
+		r.Senders = nil
+		return
+	}
+	r.Senders = ordered
+}
+
+func recordsEqual(a, b record) bool {
+	if a.Receiver != b.Receiver || !slices.Equal(a.TrustedSenders, b.TrustedSenders) || len(a.Senders) != len(b.Senders) {
+		return false
+	}
+	for i := range a.Senders {
+		if a.Senders[i] != b.Senders[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func validFingerprint(fingerprint string) bool {
 	hexValue, ok := strings.CutPrefix(fingerprint, "sha256:")
 	if !ok || len(hexValue) != 64 || hexValue != strings.ToLower(hexValue) {
@@ -143,6 +409,47 @@ func validFingerprint(fingerprint string) bool {
 	}
 	_, err := hex.DecodeString(hexValue)
 	return err == nil
+}
+
+// Metadata comes from remote devices and is rendered by the UI, so it is kept
+// to one bounded line without control or format characters.
+const (
+	maxLabelRunes  = 64
+	maxRemoteRunes = 64
+)
+
+func cleanDisplay(value string, limit int) string {
+	var b strings.Builder
+	runes := 0
+	for _, r := range strings.TrimSpace(value) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if runes >= limit {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatSeen(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func parseSeen(raw string) (time.Time, error) {
+	if raw == "" {
+		return time.Time{}, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return t.UTC(), nil
 }
 
 // save uses an owner-only temporary file in the destination directory and an

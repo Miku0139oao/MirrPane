@@ -1,12 +1,14 @@
 package airplayd
 
 import (
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/audio"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
+	"github.com/Miku0139oao/MirrPane/backend/internal/trust"
 )
 
 // runtimeState is what the UI asks for over the local API. It lives beside the
@@ -78,7 +80,10 @@ type apiState struct {
 	AudioDevice     string  `json:"audioDevice,omitempty"`
 	RequireApproval bool    `json:"requireApproval"`
 
-	PendingSender *receiver.PendingSender `json:"pendingSender"`
+	// PendingSender is the first (newest) pending request, kept for older UIs.
+	// PendingSenders lists every pending request, newest first.
+	PendingSender  *receiver.PendingSender  `json:"pendingSender"`
+	PendingSenders []receiver.PendingSender `json:"pendingSenders,omitempty"`
 
 	// Pipeline telemetry. All durations are milliseconds over the last
 	// frames.StatsWindow pictures; keys are additive so older app builds keep
@@ -151,6 +156,13 @@ type apiState struct {
 	SRTPort    int    `json:"srtPort,omitempty"`
 	SRTClients int    `json:"srtClients,omitempty"`
 	SRTError   string `json:"srtError,omitempty"`
+	// SRTEncrypted reports that the SRT listener requires a passphrase;
+	// SRTMaxClients is the caller cap (0 = unlimited) and SRTBindAddress the
+	// configured listener IP ("" = all interfaces). The passphrase itself is
+	// never exposed.
+	SRTEncrypted   bool   `json:"srtEncrypted,omitempty"`
+	SRTMaxClients  int    `json:"srtMaxClients,omitempty"`
+	SRTBindAddress string `json:"srtBindAddress,omitempty"`
 }
 
 // apiNowPlaying mirrors receiver.NowPlayingInfo for the UI.
@@ -194,8 +206,63 @@ type receiverControl interface {
 	PendingSenders() []receiver.PendingSender
 	ApproveSender(string) error
 	RejectSender(string) error
+	TrustedSenders() []trust.TrustedSender
+	RevokeTrustedSender(string) error
 	AudioLateDropped() uint64
 	AudioDiagnostics() audio.Diagnostics
 	NowPlaying() receiver.NowPlayingInfo
 	Artwork() ([]byte, string)
+}
+
+// APIStateJSONKeys returns the JSON keys apiState can emit. top lists the
+// top-level keys; nested maps each object/list field's JSON key to the keys of
+// its element struct. cmd/mirrpane's contract test compares this with its
+// ReceiverState so a new receiver-side key cannot silently drop out of the
+// sidecar's decoder.
+func APIStateJSONKeys() (top []string, nested map[string][]string) {
+	nested = make(map[string][]string)
+	t := reflect.TypeOf(apiState{})
+	for i := 0; i < t.NumField(); i++ {
+		field := t.Field(i)
+		name := jsonFieldName(field)
+		if name == "" {
+			continue
+		}
+		top = append(top, name)
+		if keys := nestedStructKeys(field.Type); keys != nil {
+			nested[name] = keys
+		}
+	}
+	return top, nested
+}
+
+func jsonFieldName(field reflect.StructField) string {
+	tag := field.Tag.Get("json")
+	name, _, _ := strings.Cut(tag, ",")
+	switch name {
+	case "-":
+		return ""
+	case "":
+		return field.Name
+	default:
+		return name
+	}
+}
+
+// nestedStructKeys unwraps pointers and slices to the element struct's JSON
+// keys. Scalars and slices of scalars return nil.
+func nestedStructKeys(t reflect.Type) []string {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice {
+		t = t.Elem()
+	}
+	if t.Kind() != reflect.Struct {
+		return nil
+	}
+	keys := make([]string, 0, t.NumField())
+	for i := 0; i < t.NumField(); i++ {
+		if name := jsonFieldName(t.Field(i)); name != "" {
+			keys = append(keys, name)
+		}
+	}
+	return keys
 }

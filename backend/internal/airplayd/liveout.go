@@ -112,6 +112,10 @@ type liveOutput struct {
 	enc         *liveEncoder
 	picW, picH  int
 	lastVideoTS int64
+	// maxSubs caps simultaneous live consumers (OBS and the SRT relay alike);
+	// 0 means no limit. A connection over the limit is refused before it joins
+	// the tap.
+	maxSubs int
 	// lastKeyTS is the timestamp of the last keyframe of the encoder-driven
 	// stream, for the wall-clock keyframe interval.
 	lastKeyTS int64
@@ -374,6 +378,21 @@ func (o *liveOutput) Clients() int {
 		}
 	}
 	return n
+}
+
+// SetMaxSubs caps simultaneous live consumers; 0 removes the limit. A
+// connection that arrives while the limit is reached is refused and does not
+// start the tap.
+func (o *liveOutput) SetMaxSubs(n int) {
+	if o == nil {
+		return
+	}
+	if n < 0 {
+		n = 0
+	}
+	o.mu.Lock()
+	o.maxSubs = n
+	o.mu.Unlock()
 }
 
 // SetSource announces which source owns the display and its stream shape.
@@ -967,9 +986,11 @@ func (o *liveOutput) WantsPictures() bool {
 }
 
 // WritePicture feeds one decoded picture to an encoding tap. It never waits
-// for the encoder: the picture is copied and handed to the encoder worker,
-// which encodes the newest picture and skips any it could not keep up with.
-// The first picture (and the first after a size change) starts opening a fresh
+// for the encoder: the picture is copied into the worker's queue picture and
+// handed to the encoder worker, which encodes the newest picture and skips any
+// it could not keep up with. The full-frame copy runs outside o.mu so the
+// consumers, the audio path and the stop/reset paths never wait for it. The
+// first picture (and the first after a size change) starts opening a fresh
 // H.264 encoder in the background; its IDR opens the stream for the consumers
 // of the re-encoded stream. A picture is marked for an IDR when such a
 // consumer is waiting for a keyframe, is inside its opening burst, or the
@@ -979,8 +1000,8 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 		return
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.closed || (!o.encode && !o.warm) || frame.Width <= 0 || frame.Height <= 0 {
+		o.mu.Unlock()
 		return
 	}
 	if o.enc == nil || frame.Width != o.picW || frame.Height != o.picH {
@@ -993,10 +1014,18 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 			// encoder is unavailable.
 			o.startEncoderOpenLocked(frame.Width, frame.Height, frame.Format, !o.encode)
 		}
+		o.mu.Unlock()
 		return
 	}
 	if !o.encode || len(o.subs) == 0 {
+		o.mu.Unlock()
 		return // passthrough is being served; the encoder is only kept warm
+	}
+	le := o.enc
+	p := le.takePicture()
+	if p == nil {
+		o.mu.Unlock()
+		return
 	}
 	ts := o.now().Sub(o.base).Milliseconds()
 	if ts < 0 {
@@ -1019,7 +1048,18 @@ func (o *liveOutput) WritePicture(frame decode.SystemFrame) {
 	if forceKey {
 		o.keyPending = true
 	}
-	o.enc.submit(frame, ts, forceKey)
+	o.mu.Unlock()
+
+	fillPicture(p, frame, ts, forceKey)
+
+	o.mu.Lock()
+	if !o.closed && o.enc == le {
+		le.enqueuePicture(p, ts, forceKey)
+		o.mu.Unlock()
+		return
+	}
+	o.mu.Unlock()
+	le.discardPicture(p)
 }
 
 // keyframeIntervalLocked is the steady keyframe interval for the open encoder:
@@ -1564,6 +1604,11 @@ func (o *liveOutput) addSubTagged(srt bool) (*liveSubscriber, bool) {
 		o.mu.Unlock()
 		return nil, false
 	}
+	if o.maxSubs > 0 && len(o.subs) >= o.maxSubs {
+		o.mu.Unlock()
+		o.log.Printf("live: consumer refused (limit of %d reached)", o.maxSubs)
+		return nil, false
+	}
 	o.expireWarmLocked()
 	if o.subs == nil {
 		o.subs = make(map[*liveSubscriber]struct{})
@@ -1629,7 +1674,7 @@ func (o *liveOutput) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	sub, ok := o.addSubTagged(r.URL.Query().Get("consumer") == "srt")
 	if !ok {
-		http.Error(w, "live output is closed", http.StatusServiceUnavailable)
+		http.Error(w, "live output is closed or at its consumer limit", http.StatusServiceUnavailable)
 		return
 	}
 	defer o.removeSub(sub)

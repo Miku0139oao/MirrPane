@@ -12,12 +12,31 @@ import (
 	"bytes"
 	"encoding/binary"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-// maxDepth bounds container recursion so a malicious body cannot recurse the
-// stack. Real senders nest two or three levels.
-const maxDepth = 8
+// Bounds for a tree that comes from an unauthenticated SET_PARAMETER body.
+// Real senders carry five short strings and one picture; anything larger is
+// truncated rather than trusted.
+const (
+	// maxDepth bounds container recursion so a malicious body cannot recurse the
+	// stack. Real senders nest two or three levels.
+	maxDepth = 8
+	// maxItems bounds how many items a tree may make the parser inspect.
+	maxItems = 512
+	// maxTextItems bounds duplicate text tags across the whole tree.
+	maxTextItems = 32
+	// maxArtworkItems bounds how many apic payloads are scanned; the last valid
+	// one wins, matching the previous overwrite behaviour without letting a body
+	// repeat artwork forever.
+	maxArtworkItems = 2
+	// maxTextBytes and maxTextRunes bound one display string.
+	maxTextBytes = 2048
+	maxTextRunes = 512
+	// maxArtworkBytes bounds a picture taken from the body.
+	maxArtworkBytes = 8 << 20
+)
 
 // Metadata is the subset of a DMAP tree MirrPane shows: the track identity and
 // the embedded artwork.
@@ -42,20 +61,33 @@ func (m Metadata) Empty() bool {
 		m.AlbumArtist == "" && m.Genre == "" && len(m.Artwork) == 0
 }
 
-// Parse walks a DMAP body. Unknown tags are skipped by their own length and a
-// truncated item ends the walk quietly: senders include fields we do not model,
-// and rejecting the whole tree over one would lose the track name.
-func Parse(body []byte) Metadata {
-	var m Metadata
-	walk(body, &m, 0)
-	return m
+type walker struct {
+	m            Metadata
+	items        int
+	textItems    int
+	artworkItems int
 }
 
-func walk(b []byte, m *Metadata, depth int) {
+// Parse walks a DMAP body. Unknown tags are skipped by their own length and a
+// truncated item ends the walk quietly: senders include fields we do not model,
+// and rejecting the whole tree over one would lose the track name. The walk is
+// bounded in recursion depth, item count and string size so a hostile body
+// cannot turn into unbounded work or UI memory.
+func Parse(body []byte) Metadata {
+	var w walker
+	w.walk(body, 0)
+	return w.m
+}
+
+func (w *walker) walk(b []byte, depth int) {
 	if depth > maxDepth {
 		return
 	}
 	for len(b) >= 8 {
+		w.items++
+		if w.items > maxItems {
+			return
+		}
 		tag := string(b[0:4])
 		n := binary.BigEndian.Uint32(b[4:8])
 		b = b[8:]
@@ -66,32 +98,62 @@ func walk(b []byte, m *Metadata, depth int) {
 		b = b[n:]
 		switch tag {
 		case "mlit", "cmst", "dmcp", "mcon", "msrv":
-			walk(item, m, depth+1)
-		case "minm":
-			m.Title = text(item)
-		case "asar":
-			m.Artist = text(item)
-		case "asal":
-			m.Album = text(item)
-		case "asaa":
-			m.AlbumArtist = text(item)
-		case "asgn":
-			m.Genre = text(item)
+			w.walk(item, depth+1)
+		case "minm", "asar", "asal", "asaa", "asgn":
+			if w.textItems >= maxTextItems {
+				continue
+			}
+			w.textItems++
+			value := text(item)
+			switch tag {
+			case "minm":
+				w.m.Title = value
+			case "asar":
+				w.m.Artist = value
+			case "asal":
+				w.m.Album = value
+			case "asaa":
+				w.m.AlbumArtist = value
+			case "asgn":
+				w.m.Genre = value
+			}
 		case "apic":
+			if w.artworkItems >= maxArtworkItems {
+				continue
+			}
+			w.artworkItems++
 			if img, typ, ok := artwork(item); ok {
-				m.Artwork, m.ArtworkType = img, typ
+				w.m.Artwork, w.m.ArtworkType = img, typ
 			}
 		}
 	}
 }
 
-// text interprets a string item: UTF-8, optionally NUL-terminated.
+// text interprets a string item: UTF-8, optionally NUL-terminated. Control and
+// format (bidi override) characters are dropped and the result is capped to
+// maxTextRunes runes and maxTextBytes bytes.
 func text(b []byte) string {
 	b = bytes.TrimRight(b, "\x00")
 	if len(b) == 0 || !utf8.Valid(b) {
 		return ""
 	}
-	return strings.TrimSpace(string(b))
+	trimmed := strings.TrimSpace(string(b))
+	var out strings.Builder
+	runes := 0
+	for _, r := range trimmed {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			continue
+		}
+		if runes >= maxTextRunes {
+			break
+		}
+		if out.Len()+utf8.RuneLen(r) > maxTextBytes {
+			break
+		}
+		out.WriteRune(r)
+		runes++
+	}
+	return strings.TrimSpace(out.String())
 }
 
 var jpegMagic = []byte{0xFF, 0xD8, 0xFF}
@@ -104,6 +166,9 @@ const artworkPrefixScan = 32
 
 // artwork returns the picture inside an apic payload and its MIME type.
 func artwork(b []byte) ([]byte, string, bool) {
+	if len(b) > maxArtworkBytes {
+		return nil, "", false
+	}
 	head := b
 	if len(head) > artworkPrefixScan {
 		head = head[:artworkPrefixScan]

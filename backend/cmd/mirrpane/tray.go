@@ -3,6 +3,7 @@ package main
 import (
 	_ "embed"
 	"log"
+	"strings"
 
 	"github.com/egoist/mygo"
 )
@@ -23,33 +24,105 @@ func (a *mirrpaneApp) syncTray() {
 			ID:      "main",
 			Icon:    trayIconPNG,
 			ToolTip: "鏡屏 MirrPane",
-			Menu: mygo.NewMenu([]*mygo.MenuItem{
-				{ID: "tray-show", Label: "顯示鏡屏", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.showMainWindow()
-				}},
-				{ID: "tray-clean", Label: "純畫面視窗", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.openCleanWindow()
-				}},
-				{Type: mygo.MenuItemSeparator},
-				{ID: "tray-quit", Label: "結束", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.quitFromTray()
-				}},
-			}),
 		})
 		if err != nil {
 			log.Printf("mirrpane: tray icon unavailable: %v", err)
 			return
 		}
 		// A left click on the tray icon brings the window back; the
-		// right-click menu stays for the clean window and quitting. (On
-		// Windows the click is delivered whether or not a menu is set.)
+		// right-click menu carries the current session actions. (On Windows
+		// the click is delivered whether or not a menu is set.)
 		tray.OnClick(a.showMainWindow)
 		a.tray = tray
+		a.traySig = ""
 	}
 	if !want && a.tray != nil {
 		a.tray.Destroy()
 		a.tray = nil
+		a.traySig = ""
 	}
+	a.updateTray()
+}
+
+// updateTray refreshes the tray tooltip and menu when the mirroring or
+// recording state changes. It rebuilds only on a state signature change, so
+// the 350 ms snapshot poll does not churn native menu objects.
+func (a *mirrpaneApp) updateTray() {
+	if a.tray == nil || a.demo {
+		return
+	}
+	st := a.snap.State
+	parts := []string{"鏡屏 MirrPane"}
+	rec := a.recordingState()
+	recording := rec != nil && rec.Active
+	converting := rec != nil && rec.Converting
+	switch {
+	case recording:
+		parts = append(parts, "錄影中 "+formatRecordClock(rec.ElapsedMs))
+	case converting:
+		parts = append(parts, "轉換中…")
+	}
+	live := a.snap.Phase == PhaseLive || a.snap.Phase == PhaseInterrupted
+	if live {
+		if a.androidLive() {
+			device := ""
+			if as := a.androidState(); as != nil {
+				device = nonEmpty(as.Device, nonEmpty(as.Model, as.Serial))
+			}
+			parts = append(parts, nonEmpty(device, "Android"))
+		} else if st != nil && st.Sender != "" {
+			parts = append(parts, st.Sender)
+		}
+	}
+	tooltip := strings.Join(parts, " · ")
+
+	var items []*mygo.MenuItem
+	items = append(items,
+		&mygo.MenuItem{ID: "tray-show", Label: "顯示鏡屏", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.showMainWindow()
+		}},
+		&mygo.MenuItem{ID: "tray-clean", Label: "純畫面視窗", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.openCleanWindow()
+		}},
+	)
+	if recording {
+		items = append(items, &mygo.MenuItem{ID: "tray-rec", Label: "停止錄影", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.toggleRecording()
+		}})
+	} else if a.snap.Phase == PhaseLive && !converting {
+		items = append(items, &mygo.MenuItem{ID: "tray-rec", Label: "開始錄影", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.toggleRecording()
+		}})
+	}
+	if live || a.androidActive() {
+		items = append(items, &mygo.MenuItem{ID: "tray-disc", Label: "中斷連線", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if a.androidActive() {
+				a.disconnectAndroid()
+			} else {
+				a.disconnect()
+			}
+		}})
+	}
+	items = append(items,
+		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
+		&mygo.MenuItem{ID: "tray-quit", Label: "結束", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.quitFromTray()
+		}},
+	)
+
+	var sig strings.Builder
+	sig.WriteString(tooltip)
+	for _, it := range items {
+		sig.WriteByte('|')
+		sig.WriteString(it.ID)
+		sig.WriteString(it.Label)
+	}
+	if sig.String() == a.traySig {
+		return
+	}
+	a.traySig = sig.String()
+	a.tray.SetToolTip(tooltip)
+	a.tray.SetMenu(mygo.NewMenu(items))
 }
 
 // showMainWindow brings the main window back from the tray or the taskbar.
@@ -73,8 +146,13 @@ func (a *mirrpaneApp) quitFromTray() {
 	if a.tray != nil {
 		a.tray.Destroy()
 		a.tray = nil
+		a.traySig = ""
 	}
 	a.closeCleanWindow()
+	if a.globalShortcutsOn {
+		mygo.GlobalShortcut.UnregisterAll()
+		a.globalShortcutsOn = false
+	}
 	mygo.App.Quit()
 }
 

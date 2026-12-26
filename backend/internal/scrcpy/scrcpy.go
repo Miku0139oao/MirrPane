@@ -36,14 +36,61 @@ const (
 	// hostage: the v5.0.1 server's CleanUp restores the panel on clean
 	// shutdown, so abandoning a timed-out restore loses nothing.
 	panelWriteTimeout = time.Second
+
+	// Quality option bounds enforced by NormalizeOptions. Zero means unset.
+	minMaxSize = 144
+	maxMaxSize = 4096
+	minMaxFPS  = 1
+	maxMaxFPS  = 120
+	minBitRate = 100_000
+	maxBitRate = 50_000_000
 )
 
-// Options configures a scrcpy v5.0.1 mirroring session.
+// audioHeaderTimeout bounds how long the asynchronous audio codec header read
+// may wait for the server. It is a variable so tests can shorten it.
+var audioHeaderTimeout = 10 * time.Second
+
+// NormalizeOptions clamps a session's mirror quality settings to the ranges
+// the scrcpy server accepts. Zero and negative values mean "unset": negative
+// numbers fold to zero, a positive MaxSize is clamped to [144, 4096] pixels, a
+// positive MaxFPS to [1, 120] frames per second, and a positive BitRate to
+// [100 kbit/s, 50 Mbit/s]. Every other field is returned unchanged.
+func NormalizeOptions(opt Options) Options {
+	if opt.MaxSize < 0 {
+		opt.MaxSize = 0
+	}
+	if opt.MaxSize > maxMaxSize {
+		opt.MaxSize = maxMaxSize
+	} else if opt.MaxSize > 0 && opt.MaxSize < minMaxSize {
+		opt.MaxSize = minMaxSize
+	}
+	if opt.MaxFPS < 0 {
+		opt.MaxFPS = 0
+	}
+	if opt.MaxFPS > maxMaxFPS {
+		opt.MaxFPS = maxMaxFPS
+	} else if opt.MaxFPS > 0 && opt.MaxFPS < minMaxFPS {
+		opt.MaxFPS = minMaxFPS
+	}
+	if opt.BitRate < 0 {
+		opt.BitRate = 0
+	}
+	if opt.BitRate > maxBitRate {
+		opt.BitRate = maxBitRate
+	} else if opt.BitRate > 0 && opt.BitRate < minBitRate {
+		opt.BitRate = minBitRate
+	}
+	return opt
+}
+
+// Options configures a scrcpy v5.0.1 mirroring session. Start normalizes the
+// quality fields with NormalizeOptions: zero (or negative) means the server
+// default, and positive values are clamped to the ranges documented there.
 type Options struct {
 	Serial  string // adb serial from Devices
-	MaxSize int    // 0 = device native
-	MaxFPS  int    // 0 = unlimited
-	BitRate int    // bits/s, 0 = scrcpy default
+	MaxSize int    // 0 = device native; positive clamped to [144, 4096] pixels
+	MaxFPS  int    // 0 = unlimited; positive clamped to [1, 120] fps
+	BitRate int    // bits/s, 0 = scrcpy default; positive clamped to [100 kbit/s, 50 Mbit/s]
 	Audio   bool   // request raw PCM audio (48 kHz stereo s16le)
 	// KeepActive asks the server to signal user activity periodically so the
 	// device does not fall asleep from its screen timeout while mirroring.
@@ -106,8 +153,15 @@ type Session struct {
 	audioConn   net.Conn
 	audioReader *bufio.Reader
 	audioBuf    []byte // grow-only packet buffer reused by ReadAudio
-	audioInfo   AudioInfo
-	audioOK     bool
+
+	// audioMu guards the audio header state published by the asynchronous
+	// header read started in Start: audioInfo/audioOK/audioErr and the channel
+	// that closes once the header resolved.
+	audioMu   sync.RWMutex
+	audioInfo AudioInfo
+	audioOK   bool
+	audioErr  error
+	audioDone chan struct{} // closed when the audio header read finished (or audio was not requested)
 
 	infoMu sync.RWMutex
 	info   Info
@@ -119,6 +173,9 @@ type Session struct {
 	drainDone chan struct{}
 	// onClipboard receives device clipboard texts from the control reader.
 	onClipboard func(string)
+	// remoteSocket is the localabstract scid tunnel this session created (empty
+	// for sessions built directly over connections).
+	remoteSocket string
 
 	// displayMu serialises panel-power changes with Close, so a toggle that
 	// races the teardown cannot leave the phone dark after the session ends.
@@ -145,7 +202,10 @@ type Session struct {
 
 // Start pushes the embedded scrcpy-server jar, establishes an adb forward tunnel,
 // launches app_process, opens video and control sockets in scrcpy v5.0.1 order,
-// and completes the initial handshake (dummy byte, device name, codec & session meta).
+// and completes the initial video handshake (dummy byte, device name, codec &
+// session meta). When audio is requested Start returns without waiting for the
+// audio codec header: the header is read in the background and reported through
+// AudioWait / AudioInfo / AudioErr, so video can start immediately.
 func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, error) {
 	if client == nil {
 		return nil, errors.New("scrcpy: nil adb client")
@@ -156,6 +216,7 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	opt = NormalizeOptions(opt)
 
 	logLevel, err := normalizeLogLevel(opt.LogLevel)
 	if err != nil {
@@ -167,10 +228,10 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 		return nil, err
 	}
 
-	// The jar push, the stale-forward cleanup and the tunnel request are
-	// independent adb round trips; run them together. The cleanup removes only
-	// forwards from the snapshot taken before the new tunnel and never the new
-	// remote itself.
+	// The jar push, the forward-list snapshot and the tunnel request are
+	// independent adb round trips; run them together. Stale-forward cleanup
+	// only removes tunnels recorded in MirrPane's own forward registry and runs
+	// in the background after this wait, so it never delays the new session.
 	remoteSocket := "localabstract:" + socketPrefix + scidHex
 	var (
 		startWG             sync.WaitGroup
@@ -195,15 +256,14 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 		}
 		return nil, fmt.Errorf("scrcpy: push server jar: %w", pushErr)
 	}
-	if listErr == nil {
-		for _, entry := range entries {
-			if strings.HasPrefix(entry.Remote, "localabstract:"+socketPrefix) && entry.Remote != remoteSocket {
-				_ = client.ForwardRemove(ctx, opt.Serial, entry.Local)
-			}
-		}
-	}
 	if forwardErr != nil {
 		return nil, fmt.Errorf("scrcpy: forward %s: %w", remoteSocket, forwardErr)
+	}
+	// From here on the new tunnel exists; record it as ours before anything
+	// else can fail so teardown forgets it and a later Start may clean it up.
+	registerForward(opt.Serial, port, remoteSocket)
+	if listErr == nil {
+		startStaleForwardCleanup(client, opt.Serial, remoteSocket, entries)
 	}
 
 	var (
@@ -235,8 +295,12 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 			}
 		}
 		rmCtx, rmCancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = client.ForwardRemove(rmCtx, opt.Serial, fmt.Sprintf("tcp:%d", port))
+		err := client.ForwardRemove(rmCtx, opt.Serial, fmt.Sprintf("tcp:%d", port))
 		rmCancel()
+		deactivateForward(opt.Serial, port, remoteSocket)
+		if err == nil || isForwardNotFound(err) {
+			unregisterForward(opt.Serial, port, remoteSocket)
+		}
 	}
 
 	fail := func(err error) error {
@@ -277,16 +341,16 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 	// The server accepts one socket per stream in this order: video, audio,
 	// control, and only starts the streams once all are connected. Only the
 	// first connection carries the dummy byte.
-	var (
-		audioReader *bufio.Reader
-		audioInfo   AudioInfo
-	)
+	var audioReader *bufio.Reader
+	audioDone := make(chan struct{})
 	if opt.Audio {
 		audioConn, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
 		if err != nil {
 			return nil, fail(fmt.Errorf("scrcpy: connect audio socket: %w", err))
 		}
 		audioReader = bufio.NewReaderSize(audioConn, 64*1024)
+	} else {
+		close(audioDone)
 	}
 
 	controlConn, err = (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp", addr)
@@ -302,55 +366,32 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 		return nil, fail(fmt.Errorf("scrcpy: handshake: %w", err))
 	}
 
-	if audioReader != nil {
-		_ = audioConn.SetReadDeadline(time.Now().Add(10 * time.Second))
-		// A canceled Start aborts the header read at once; the 10 s deadline
-		// only bounds a device that never sends the header. Without this the
-		// receiver's Stop would wait out the whole deadline for the session
-		// goroutine to return.
-		stopWatch := context.AfterFunc(ctx, func() { _ = audioConn.SetReadDeadline(time.Now()) })
-		codec, err := readAudioHeader(audioReader)
-		stopWatch()
-		if err == nil && ctx.Err() != nil {
-			// Cancellation raced the last byte: fail rather than hand back a
-			// connection whose read deadline the watcher just expired.
-			err = ctx.Err()
-		}
-		if err != nil {
-			return nil, fail(fmt.Errorf("scrcpy: audio header: %w", err))
-		}
-		_ = audioConn.SetReadDeadline(time.Time{})
-		if codec == "" {
-			// The device could not capture audio (Android 10 and older). Video
-			// continues; the receiver just has no sound.
-			_ = audioConn.Close()
-			audioConn, audioReader = nil, nil
-		} else if codec != "raw" {
-			return nil, fail(fmt.Errorf("scrcpy: unexpected audio codec %q (raw was requested)", codec))
-		} else {
-			audioInfo = AudioInfo{Codec: codec, SampleRate: 48000, Channels: 2}
-		}
-	}
-
 	sess := &Session{
-		adbClient:   client,
-		serial:      opt.Serial,
-		port:        port,
-		videoConn:   videoConn,
-		videoReader: videoReader,
-		controlConn: controlConn,
-		controller:  newController(controlConn),
-		audioConn:   audioConn,
-		audioReader: audioReader,
-		audioInfo:   audioInfo,
-		audioOK:     audioReader != nil,
-		info:        info,
-		procCancel:  procCancel,
-		procDone:    procDone,
-		drainDone:   make(chan struct{}),
-		onClipboard: opt.OnClipboard,
+		adbClient:    client,
+		serial:       opt.Serial,
+		port:         port,
+		videoConn:    videoConn,
+		videoReader:  videoReader,
+		controlConn:  controlConn,
+		controller:   newController(controlConn),
+		audioConn:    audioConn,
+		audioReader:  audioReader,
+		audioDone:    audioDone,
+		info:         info,
+		procCancel:   procCancel,
+		procDone:     procDone,
+		drainDone:    make(chan struct{}),
+		onClipboard:  opt.OnClipboard,
+		remoteSocket: remoteSocket,
 	}
 	sess.controller.onBroken = sess.abort
+	if opt.Audio {
+		// Read the audio codec header asynchronously: Start must return as soon
+		// as video is live, and a device that never sends the header (or sends
+		// an unexpected codec) must not hold the video session hostage. The
+		// read is bounded by audioHeaderTimeout and by Close closing the socket.
+		go sess.readAudioHeader()
+	}
 
 	go sess.drainControl(opt.Logf)
 
@@ -361,12 +402,15 @@ func Start(ctx context.Context, client *adb.Client, opt Options) (*Session, erro
 // connections with the given stream metadata. Start normally creates these
 // itself; the constructor exists for embedding and tests.
 func NewSessionWithConns(videoConn, controlConn net.Conn, info Info) *Session {
+	audioDone := make(chan struct{})
+	close(audioDone) // no audio header is pending on a directly built session
 	sess := &Session{
 		videoConn:   videoConn,
 		videoReader: bufio.NewReaderSize(videoConn, 64*1024),
 		controlConn: controlConn,
 		controller:  newController(controlConn),
 		info:        info,
+		audioDone:   audioDone,
 		drainDone:   make(chan struct{}),
 	}
 	sess.controller.onBroken = sess.abort
@@ -394,10 +438,104 @@ func (s *Session) Info() Info {
 	return s.info
 }
 
+// readAudioHeader performs the audio stream's four-byte codec header read that
+// Start kicks off without waiting for. It publishes the outcome and closes
+// audioDone so AudioWait/AudioInfo/AudioErr can observe it.
+func (s *Session) readAudioHeader() {
+	defer close(s.audioDone)
+
+	var (
+		info          AudioInfo
+		ok            bool
+		err           error
+		releaseSocket bool
+	)
+	_ = s.audioConn.SetReadDeadline(time.Now().Add(audioHeaderTimeout))
+	codec, readErr := readAudioHeader(s.audioReader)
+	_ = s.audioConn.SetReadDeadline(time.Time{})
+	switch {
+	case readErr != nil:
+		err = fmt.Errorf("scrcpy: audio header: %w", readErr)
+		releaseSocket = true
+	case codec == "":
+		// The device could not capture audio (Android 10 and older). Video
+		// continues; the session just has no sound.
+		releaseSocket = true
+	case codec != "raw":
+		err = fmt.Errorf("scrcpy: audio header: unexpected audio codec %q (raw was requested)", codec)
+		releaseSocket = true
+	default:
+		info = AudioInfo{Codec: codec, SampleRate: 48000, Channels: 2}
+		ok = true
+	}
+
+	// No audio pump will ever consume an unusable socket; release it now.
+	// Close ignores the resulting net.ErrClosed on its own close.
+	if releaseSocket && s.audioConn != nil {
+		_ = s.audioConn.Close()
+	}
+
+	s.audioMu.Lock()
+	if s.closed.Load() {
+		// Teardown raced the read: report closed, not a header failure.
+		s.audioOK = false
+		s.audioErr = nil
+	} else {
+		s.audioInfo = info
+		s.audioOK = ok
+		s.audioErr = err
+	}
+	s.audioMu.Unlock()
+}
+
 // AudioInfo reports the audio stream's format; ok is false when audio was not
-// requested or the device could not capture it.
+// requested, the device could not capture it, or the asynchronous header read
+// has not completed yet. Use AudioWait to block until the header resolved.
 func (s *Session) AudioInfo() (AudioInfo, bool) {
+	s.audioMu.RLock()
+	defer s.audioMu.RUnlock()
 	return s.audioInfo, s.audioOK
+}
+
+// AudioErr reports why the audio stream could not be used once the header read
+// has finished; nil while pending, when audio is unavailable, or when it is
+// ready.
+func (s *Session) AudioErr() error {
+	s.audioMu.RLock()
+	defer s.audioMu.RUnlock()
+	return s.audioErr
+}
+
+// AudioWait waits for the asynchronous audio codec header read to resolve. It
+// returns (info, true, nil) once raw PCM audio is ready, (zero, false, nil)
+// when audio was not requested or the device cannot capture it, and (zero,
+// false, err) when the header was unusable or ctx ended first. After the
+// session was closed it returns io.EOF.
+func (s *Session) AudioWait(ctx context.Context) (AudioInfo, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := s.audioDone
+	if done == nil {
+		return AudioInfo{}, false, nil
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		return AudioInfo{}, false, ctx.Err()
+	}
+	if s.closed.Load() {
+		return AudioInfo{}, false, io.EOF
+	}
+	s.audioMu.RLock()
+	defer s.audioMu.RUnlock()
+	if s.audioErr != nil {
+		return AudioInfo{}, false, s.audioErr
+	}
+	if !s.audioOK {
+		return AudioInfo{}, false, nil
+	}
+	return s.audioInfo, true, nil
 }
 
 // watchRead arms cancellation of a blocking stream read. The first context a
@@ -451,7 +589,10 @@ func (s *Session) watchRead(ctx context.Context, conn net.Conn) (stop func() boo
 // session has no audio or the stream ends. The packet's Data aliases a buffer
 // owned by the session and is only valid until the next ReadAudio call.
 func (s *Session) ReadAudio(ctx context.Context) (AudioPacket, error) {
-	if !s.audioOK || s.audioReader == nil || s.closed.Load() {
+	s.audioMu.RLock()
+	ready, reader, conn := s.audioOK, s.audioReader, s.audioConn
+	s.audioMu.RUnlock()
+	if !ready || reader == nil || s.closed.Load() {
 		return AudioPacket{}, io.EOF
 	}
 	if ctx != nil {
@@ -460,9 +601,9 @@ func (s *Session) ReadAudio(ctx context.Context) (AudioPacket, error) {
 		}
 	}
 
-	stop := s.watchRead(ctx, s.audioConn)
+	stop := s.watchRead(ctx, conn)
 
-	pkt, buf, err := readAudioPacketBuf(s.audioReader, s.audioBuf)
+	pkt, buf, err := readAudioPacketBuf(reader, s.audioBuf)
 	s.audioBuf = buf
 	if stop != nil {
 		stop()
@@ -661,6 +802,14 @@ func (s *Session) Close() error {
 				errs = append(errs, err)
 			}
 		}
+		if s.audioDone != nil {
+			// Closing the audio socket unblocks a pending header read at once;
+			// join the reader so it cannot outlive the session.
+			select {
+			case <-s.audioDone:
+			case <-time.After(time.Second):
+			}
+		}
 
 		if s.drainDone != nil {
 			<-s.drainDone
@@ -668,13 +817,18 @@ func (s *Session) Close() error {
 
 		if s.adbClient != nil && s.port > 0 && s.serial != "" {
 			rmCtx, rmCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if err := s.adbClient.ForwardRemove(rmCtx, s.serial, fmt.Sprintf("tcp:%d", s.port)); err != nil {
-				// Do not treat missing forward as fatal if already torn down.
-				if !strings.Contains(strings.ToLower(err.Error()), "not found") {
-					errs = append(errs, err)
-				}
-			}
+			err := s.adbClient.ForwardRemove(rmCtx, s.serial, fmt.Sprintf("tcp:%d", s.port))
 			rmCancel()
+			if s.remoteSocket != "" {
+				deactivateForward(s.serial, s.port, s.remoteSocket)
+			}
+			if err != nil && !isForwardNotFound(err) {
+				// A missing forward is not fatal (already torn down); any other
+				// failure keeps the registry record so a later Start can retry.
+				errs = append(errs, err)
+			} else if s.remoteSocket != "" {
+				unregisterForward(s.serial, s.port, s.remoteSocket)
+			}
 		}
 
 		if s.procDone != nil {
