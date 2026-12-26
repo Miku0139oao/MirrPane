@@ -173,8 +173,17 @@ func Main() {
 		logFile  = flag.String("log", "", "also write the log to this file (implies -v)")
 		parent   = flag.Int("parent-pid", 0, "exit when this process exits (set by the UI)")
 		verbose  = flag.Bool("v", false, "verbose logging")
+		// Read-only diagnostics: run before the receiver lock, log truncation,
+		// runtime setup and any network listener, then exit.
+		selfCheck     = flag.Bool("self-check", false, "run read-only environment checks, print a report, and exit")
+		selfCheckJSON = flag.Bool("json", false, "with -self-check, print the report as JSON")
+		selfCheckLog  = flag.Bool("self-check-log", false, "with -self-check, also write logs/self-check.txt beside the executable")
 	)
 	flag.Parse()
+
+	if *selfCheck {
+		os.Exit(runSelfCheckCLI(os.Stdout, os.Stderr, SelfCheckOptions{}, *selfCheckJSON, *selfCheckLog))
+	}
 
 	parentGone, err := watchParent(*parent)
 	if err != nil {
@@ -230,6 +239,16 @@ func Main() {
 	cfg, err := config.Load(dataFolder, *name)
 	if err != nil {
 		fatalStartup(err.Error())
+	}
+	// A pinned broadcast interface replaces the automatically selected LAN
+	// address in the startup facts and the SRT URL. mDNS resolves the same
+	// selector independently (and reports a failure in its Status).
+	if cfg.BroadcastInterface != "" {
+		if pinnedIP, pinErr := protocol.LocalIPv4For(cfg.BroadcastInterface); pinErr != nil {
+			note("broadcast interface: %v", pinErr)
+		} else {
+			ip = pinnedIP
+		}
 	}
 	seed, err := cfg.Seed()
 	if err != nil {
@@ -413,7 +432,7 @@ func Main() {
 	srv.OnDisconnect = recv.DropSession
 	srv.OnStop = recv.DropAllSessions
 
-	adv := mdns.New(cfg.Name, *port, info)
+	adv := mdns.NewWithInterface(cfg.Name, *port, info, cfg.BroadcastInterface)
 	srv.TXTRecord = adv.TXTRecord
 	if err := srv.Serve(controlPort.ln); err != nil {
 		fatalStartup(err.Error())
@@ -438,7 +457,7 @@ func Main() {
 	// sink closed) and exits 0.
 	quit := make(chan struct{}, 1)
 	api := &http.Server{
-		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, quit, dataFolder),
+		Handler:           apiHandler(info, controlPort.port, cfg, state, sink, recv, speaker, shotsDir, android, recorder, live, srtOut, quit, dataFolder, withMDNSStatus(adv.Status)),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {

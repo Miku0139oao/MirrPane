@@ -159,6 +159,15 @@ type ReceiverState struct {
 	SRTMaxClients  int    `json:"srtMaxClients"`
 	SRTBindAddress string `json:"srtBindAddress"`
 
+	MDNSAdvertising    bool     `json:"mdnsAdvertising"`
+	MDNSWatching       bool     `json:"mdnsWatching"`
+	MDNSInterface      string   `json:"mdnsInterface"`
+	MDNSIPv4           []string `json:"mdnsIpv4"`
+	MDNSIPv6           []string `json:"mdnsIpv6"`
+	MDNSLastError      string   `json:"mdnsLastError"`
+	MDNSRetrying       bool     `json:"mdnsRetrying"`
+	BroadcastInterface string   `json:"broadcastInterface"`
+
 	// NowPlaying is the track an audio sender announced. The picture itself is
 	// fetched from /api/artwork, keyed by NowPlaying.ArtworkID.
 	NowPlaying *NowPlayingState `json:"nowPlaying,omitempty"`
@@ -1415,6 +1424,19 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 	return resp.Path, nil
 }
 
+// RecordStartOptions is the body of POST /api/record/start. AudioOnly records
+// only the soundtrack of a video session (an audio-only MP4 or MKV);
+// ForceEncode re-encodes the pictures at Quality even for a source that could
+// be copied through unchanged ("always use recording quality").
+type RecordStartOptions struct {
+	Dir         string
+	Format      string
+	Quality     string
+	Name        string
+	AudioOnly   bool
+	ForceEncode bool
+}
+
 // StartRecording begins saving the live mirror stream and returns the path
 // the recording will be saved as. dir is the folder chosen in the settings;
 // empty uses the receiver's default recordings folder beside the program.
@@ -1424,21 +1446,33 @@ func (s *Sidecar) TakeSnapshot() (string, error) {
 // the receiver's default MirrPane-{date}-{time}. The active state and the
 // final result arrive through the polled RecordingState.
 func (s *Sidecar) StartRecording(dir, format, quality, name string) (string, error) {
+	return s.StartRecordingWithOptions(RecordStartOptions{Dir: dir, Format: format, Quality: quality, Name: name})
+}
+
+// StartRecordingWithOptions is StartRecording with the audio-only and
+// force-encode options of POST /api/record/start.
+func (s *Sidecar) StartRecordingWithOptions(opt RecordStartOptions) (string, error) {
 	var resp struct {
 		Path string `json:"path"`
 	}
-	payload := map[string]string{}
-	if dir != "" {
-		payload["dir"] = dir
+	payload := map[string]any{}
+	if opt.Dir != "" {
+		payload["dir"] = opt.Dir
 	}
-	if format != "" {
-		payload["format"] = format
+	if opt.Format != "" {
+		payload["format"] = opt.Format
 	}
-	if quality != "" {
-		payload["quality"] = quality
+	if opt.Quality != "" {
+		payload["quality"] = opt.Quality
 	}
-	if name != "" {
-		payload["name"] = name
+	if opt.Name != "" {
+		payload["name"] = opt.Name
+	}
+	if opt.AudioOnly {
+		payload["audioOnly"] = true
+	}
+	if opt.ForceEncode {
+		payload["forceEncode"] = true
 	}
 	var body any
 	if len(payload) > 0 {

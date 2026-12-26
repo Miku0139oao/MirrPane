@@ -87,6 +87,11 @@ type Config struct {
 	// SRTBindAddress pins the SRT listener to one local IP address; empty
 	// listens on every interface.
 	SRTBindAddress string `json:"srtBindAddress,omitempty"`
+
+	// BroadcastInterface pins mDNS advertising to one network interface, either
+	// its decimal index ("12") or one of its IPv4 addresses ("192.168.1.20").
+	// Empty lets the receiver choose the best LAN interface automatically.
+	BroadcastInterface string `json:"broadcastInterface,omitempty"`
 }
 
 // Load reads the config from dir, creating it on first run. The defaults are
@@ -237,6 +242,16 @@ func (c *Config) fill(defaultName string) error {
 			c.SRTBindAddress = ""
 		} else {
 			c.SRTBindAddress = ip.String()
+		}
+	}
+	c.BroadcastInterface = strings.TrimSpace(c.BroadcastInterface)
+	if c.BroadcastInterface != "" {
+		if selector, err := protocol.NormalizeInterfaceSelector(c.BroadcastInterface); err == nil {
+			c.BroadcastInterface = selector
+		} else {
+			// An unusable selector falls back to automatic selection instead of
+			// failing the whole config load, like the other validated fields.
+			c.BroadcastInterface = ""
 		}
 	}
 	return nil

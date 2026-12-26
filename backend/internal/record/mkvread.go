@@ -52,21 +52,51 @@ type MKVReader struct {
 	clusterEnd int64
 	clusterTS  int64 // ticks
 	eof        bool
+	// lenient makes Next treat a truncated tail (a file cut short by a crash
+	// while the writer was flushing its last cluster) as the end of the file:
+	// every complete block before the cut is returned, a partially written
+	// block is dropped. Strict readers report the truncation as an error.
+	lenient bool
 }
 
 // OpenMKV opens path and reads the EBML header, Info and Tracks, leaving the
 // reader at the first Cluster.
 func OpenMKV(path string) (*MKVReader, error) {
+	return openMKV(path, false)
+}
+
+// OpenMKVLenient opens path like OpenMKV, but Next returns io.EOF instead of
+// an error when the file is truncated at or inside any element after the
+// header (the state a recording a crashed process left behind). A complete
+// SimpleBlock before the truncation is still returned.
+func OpenMKVLenient(path string) (*MKVReader, error) {
+	return openMKV(path, true)
+}
+
+func openMKV(path string, lenient bool) (*MKVReader, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	r := &MKVReader{f: f, br: bufio.NewReaderSize(f, 256*1024), scale: timestampScale}
+	r := &MKVReader{f: f, br: bufio.NewReaderSize(f, 256*1024), scale: timestampScale, lenient: lenient}
 	if err := r.readHeader(); err != nil {
 		f.Close()
 		return nil, err
 	}
 	return r, nil
+}
+
+// truncated turns an EOF or a short read into io.EOF when the reader is
+// lenient. It reports whether the error was consumed.
+func (r *MKVReader) truncated(err error) (bool, error) {
+	if err != io.EOF && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return false, err
+	}
+	if !r.lenient {
+		return false, err
+	}
+	r.eof = true
+	return true, io.EOF
 }
 
 // Info reports the track layout and duration read from the header.
@@ -457,6 +487,9 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 				return MKVBlock{}, io.EOF
 			}
 			if err != nil {
+				if ok, eof := r.truncated(err); ok {
+					return MKVBlock{}, eof
+				}
 				return MKVBlock{}, fmt.Errorf("record: read MKV element: %w", err)
 			}
 			if unknown {
@@ -469,6 +502,9 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 				continue
 			}
 			if err := r.discard(size); err != nil {
+				if ok, eof := r.truncated(err); ok {
+					return MKVBlock{}, eof
+				}
 				return MKVBlock{}, fmt.Errorf("record: skip MKV element: %w", err)
 			}
 			continue
@@ -481,6 +517,9 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 		}
 		id, size, unknown, err := r.readElementHeader()
 		if err != nil {
+			if ok, eof := r.truncated(err); ok {
+				return MKVBlock{}, eof
+			}
 			return MKVBlock{}, fmt.Errorf("record: read MKV cluster: %w", err)
 		}
 		if unknown {
@@ -490,6 +529,9 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 		case 0xe7: // Timestamp
 			buf, err := r.readN(size)
 			if err != nil {
+				if ok, eof := r.truncated(err); ok {
+					return MKVBlock{}, eof
+				}
 				return MKVBlock{}, err
 			}
 			if v, ok := mkvUint(buf); ok {
@@ -498,6 +540,9 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 		case 0xa3: // SimpleBlock
 			buf, err := r.readN(size)
 			if err != nil {
+				if ok, eof := r.truncated(err); ok {
+					return MKVBlock{}, eof
+				}
 				return MKVBlock{}, err
 			}
 			block, err := parseSimpleBlock(buf)
@@ -509,6 +554,9 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 			return block.block, nil
 		default:
 			if err := r.discard(size); err != nil {
+				if ok, eof := r.truncated(err); ok {
+					return MKVBlock{}, eof
+				}
 				return MKVBlock{}, fmt.Errorf("record: skip MKV cluster element: %w", err)
 			}
 		}

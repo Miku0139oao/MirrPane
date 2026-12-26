@@ -141,7 +141,15 @@ type lanCandidate struct {
 // Prefer an Ethernet/Wi-Fi gateway adapter (including external Hyper-V bridges)
 // before consulting that route. Adapter-name heuristics are the final fallback.
 func selectLAN() (net.Interface, []net.IP, bool) {
-	cands := lanCandidates()
+	return selectLANWith(lanCandidates(), defaultRouteIndex, udpProbeLocalIPv4)
+}
+
+// selectLANWith is selectLAN with the route lookup and the UDP route probe
+// injected so selection can be tested against synthetic adapter snapshots.
+// Both inputs are only consulted when no gateway adapter is a candidate.
+// routeIndex asks which adapter carries traffic to dst; probeLocal resolves the
+// local address of the default route without sending a packet.
+func selectLANWith(cands []lanCandidate, routeIndex func(net.IP) (int, bool), probeLocal func() net.IP) (net.Interface, []net.IP, bool) {
 	best := -1
 	for i := range cands {
 		c := &cands[i]
@@ -156,23 +164,23 @@ func selectLAN() (net.Interface, []net.IP, bool) {
 		return cands[best].iface, cands[best].ips, true
 	}
 	// 1.1.1.1 is used only as a route lookup target; nothing is sent to it.
-	if idx, ok := defaultRouteIndex(net.IPv4(1, 1, 1, 1)); ok {
-		for i := range cands {
-			if cands[i].iface.Index == idx && scoreInterface(cands[i].iface, cands[i].ips) > 0 {
-				return cands[i].iface, cands[i].ips, true
+	if routeIndex != nil {
+		if idx, ok := routeIndex(net.IPv4(1, 1, 1, 1)); ok {
+			for i := range cands {
+				if cands[i].iface.Index == idx && scoreInterface(cands[i].iface, cands[i].ips) > 0 {
+					return cands[i].iface, cands[i].ips, true
+				}
 			}
 		}
 	}
 
 	// Fallback for platforms without GetBestInterface: a UDP "connect" resolves
 	// the route without sending a packet; the local address names the adapter.
-	if conn, err := net.Dial("udp4", "1.1.1.1:53"); err == nil {
-		local, _ := conn.LocalAddr().(*net.UDPAddr)
-		conn.Close()
-		if local != nil && local.IP != nil {
+	if probeLocal != nil {
+		if local := probeLocal(); local != nil {
 			for i := range cands {
 				for _, ip := range cands[i].ips {
-					if ip.Equal(local.IP) && scoreInterface(cands[i].iface, cands[i].ips) > 0 {
+					if ip.Equal(local) && scoreInterface(cands[i].iface, cands[i].ips) > 0 {
 						return cands[i].iface, cands[i].ips, true
 					}
 				}

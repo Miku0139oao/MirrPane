@@ -142,6 +142,9 @@ func (a *mirrpaneApp) showMainWindow() {
 // quitFromTray ends the app from the tray menu: the close handler lets the
 // window go this time instead of hiding it again.
 func (a *mirrpaneApp) quitFromTray() {
+	if a.quitting {
+		return
+	}
 	a.quitting = true
 	if a.tray != nil {
 		a.tray.Destroy()

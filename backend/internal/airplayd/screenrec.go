@@ -94,6 +94,10 @@ type recordOptions struct {
 	source    string
 	audioOnly bool
 	withAudio bool
+	// forceEncode re-encodes decoded pictures through the H.264 encoder at
+	// the selected quality even for a session that could be copied through
+	// unchanged (Android, or an AirPlay stream at its opening keyframe).
+	forceEncode bool
 	// dir is the destination folder chosen in the settings; empty uses the
 	// default recordings folder beside the program.
 	dir string
@@ -126,16 +130,23 @@ type screenRecorder struct {
 
 	mu     sync.Mutex
 	active atomic.Bool
-	// audioPCM is the little-endian PCM scratch buffer WriteAudio fills from
-	// the samples; the writer copies them, so it is reused under mu.
-	audioPCM []byte
 	// nals is the SplitAnnexBInto scratch for WriteVideo, reused under mu.
 	nals [][]byte
-	// wmu serializes access to the record.Writer. Most writer calls already
-	// hold mu; the encoder worker writes video samples under wmu alone, so
-	// stopLocked can wait for the worker while holding mu without deadlocking.
-	// Lock order is always mu before wmu.
-	wmu sync.Mutex
+	// worker owns the recording file. Producers only enqueue timestamped
+	// items; the worker performs every file write, the flush and the close on
+	// its own goroutine, so a slow disk never stalls the frame or audio path
+	// or holds r.mu.
+	worker *recordWorker
+	// finalizeDone is closed when a stopped recording's background encoder
+	// flush and file close finish; Start waits on it so two recordings never
+	// touch the same recorder state.
+	finalizeDone chan struct{}
+	// queueMaxItems / queueMaxBytes and the two hooks are test seams: they
+	// bound the worker queue and observe or stall the worker's work.
+	queueMaxItems int
+	queueMaxBytes int
+	workerHook    func(recordWork)
+	closeHook     func()
 
 	// Stream configuration learned from the live stream. It is kept while no
 	// recording runs because AirPlay sends SPS/PPS only when the stream starts
@@ -204,9 +215,11 @@ type screenRecorder struct {
 	encGen     uint64
 	encDone    chan struct{}
 	started    time.Time
-	base       time.Time // timeline origin: the first recorded sample
-	writer     *record.Writer
+	base       time.Time           // timeline origin: the first recorded sample
 	cfg        *record.VideoConfig // configuration in force for this recording
+	// journalPath is the crash-recovery journal written when the recording is
+	// armed and removed once the recording's file is published (or converted).
+	journalPath string
 
 	lastVideoTS int64
 	lastAudioTS int64
@@ -246,10 +259,13 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval,
+	r := &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval,
 		encoderAvailable: decode.H264EncoderAvailable, hardwareUnavailable: decode.H264HardwareEncoderUnavailable,
 		convertFn:          convertRecordingToMP4,
 		workFileRetryEvery: recordWorkFileRetryEvery, workFileRetryFor: recordWorkFileRetryFor}
+	// Recover recordings a previous process left behind when it crashed.
+	r.recoverOrphans()
+	return r
 }
 
 // Start arms a recording into a new timestamped file under the recordings
@@ -266,8 +282,25 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 // will be saved as; the capture itself is written to a .mkv file of the same
 // name and converted when it stops.
 func (r *screenRecorder) Start(opt recordOptions) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	for {
+		r.mu.Lock()
+		// A stopped recording's final flush and close may still be running in
+		// the background; wait for it outside the lock before arming the next
+		// one so the two never interleave on the recorder's state.
+		if done := r.finalizeDone; done != nil {
+			r.mu.Unlock()
+			<-done
+			continue
+		}
+		path, err := r.startLocked(opt)
+		r.mu.Unlock()
+		return path, err
+	}
+}
+
+// startLocked arms a recording. The caller holds r.mu and has checked that no
+// finalize is in flight.
+func (r *screenRecorder) startLocked(opt recordOptions) (string, error) {
 	if r.active.Load() {
 		return "", errors.New("已在錄影中")
 	}
@@ -315,8 +348,17 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.source = opt.source
 	r.audioOnly = opt.audioOnly
 	r.withAudio = opt.withAudio
-	r.encode = !opt.audioOnly && opt.source == recordSourceAirPlay && r.streamPictures > 0 &&
-		r.encoderAvailable != nil && r.encoderAvailable()
+	encAvail := r.encoderAvailable != nil && r.encoderAvailable()
+	if opt.forceEncode && !opt.audioOnly && !encAvail {
+		r.path, r.workPath, r.format, r.source = "", "", "", ""
+		return "", errors.New("無法使用重新編碼：H.264 編碼器不可用")
+	}
+	// Passthrough copies the source stream unchanged. A recording is
+	// re-encoded when the caller asks for it (forceEncode: "always use the
+	// recording quality") or when an AirPlay stream is past its opening
+	// keyframe and a passthrough copy could not start on a keyframe.
+	r.encode = !opt.audioOnly && encAvail &&
+		(opt.forceEncode || (opt.source == recordSourceAirPlay && r.streamPictures > 0))
 	r.enc = nil
 	r.encGen++
 	r.encOpening = false
@@ -324,8 +366,9 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	r.picW, r.picH = 0, 0
 	r.started = start
 	r.base = time.Time{}
-	r.writer = nil
+	r.worker = nil
 	r.cfg = r.streamCfg
+	r.journalPath = ""
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
 	// The quality this recording asks for is also the preference for the next
@@ -342,6 +385,7 @@ func (r *screenRecorder) Start(opt recordOptions) (string, error) {
 	} else {
 		r.clearWarmLocked()
 	}
+	r.journalPath = r.writeJournalLocked(path, workPath, format, start)
 	r.active.Store(true)
 	mode := "passthrough"
 	if opt.audioOnly {
@@ -451,12 +495,14 @@ func (r *screenRecorder) Status() apiRecording {
 	if r.active.Load() {
 		elapsed := r.now().Sub(r.started).Milliseconds()
 		var written uint64
-		if r.writer != nil {
-			r.wmu.Lock()
-			written = r.writer.Bytes()
-			r.wmu.Unlock()
+		note := ""
+		if wk := r.worker; wk != nil {
+			written = wk.activeBytes()
+			// Starts that could not keep up with the disk are reported while
+			// the recording is still open and repeated in the final note.
+			note = wk.warning()
 		}
-		return apiRecording{Active: true, Path: r.path, ElapsedMs: elapsed, Bytes: written, Seq: r.seq}
+		return apiRecording{Active: true, Path: r.path, ElapsedMs: elapsed, Bytes: written, Note: note, Seq: r.seq}
 	}
 	if r.converting {
 		return apiRecording{
@@ -485,7 +531,6 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 
 	// The header scan reads only the parameter sets and the first coded
 	// slice: an inactive tap (or one waiting for its first IDR) never walks
@@ -494,7 +539,7 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 	if len(sps) > 0 || len(pps) > 0 {
 		changed := r.rememberParameterSets(sps, pps)
 		if r.active.Load() && !r.audioOnly {
-			if r.writer == nil {
+			if r.worker == nil {
 				// Armed and waiting for its first keyframe: the newest
 				// configuration is the one the coming IDR belongs to.
 				r.cfg = r.streamCfg
@@ -503,7 +548,9 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 				// expressed as a changed track in the open file: end the
 				// recording here with the reason, so the user can start a
 				// fresh file.
-				r.stopLocked("畫面格式變更，已自動結束錄影")
+				fin := r.stopLocked("畫面格式變更，已自動結束錄影")
+				r.mu.Unlock()
+				fin.wait()
 				return
 			}
 		} else if changed && !r.active.Load() {
@@ -517,18 +564,15 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		if picture {
 			r.maybePreopenLocked()
 		}
+		r.mu.Unlock()
 		return
 	}
-	if r.audioOnly {
+	if r.audioOnly || !picture || r.encode {
+		r.mu.Unlock()
 		return
 	}
-	if !picture {
-		return // parameter sets or delimiters only
-	}
-	if r.encode {
-		return // decoded pictures arrive through WritePicture
-	}
-	if r.writer == nil && (!keyframe || r.cfg == nil) {
+	if r.worker == nil && (!keyframe || r.cfg == nil) {
+		r.mu.Unlock()
 		return // wait for an IDR with a complete decoder configuration
 	}
 	// Only a unit that is actually written is split into NAL units and
@@ -537,27 +581,22 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 	r.nals = nals
 	sample, _, has := record.AVCCSample(nals)
 	if !has || len(sample) == 0 {
+		r.mu.Unlock()
 		return
 	}
 
-	if r.writer == nil {
-		writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
+	if r.worker == nil {
+		wk := r.startWorkerLocked(&record.VideoSpec{
 			Width:  r.cfg.Width,
 			Height: r.cfg.Height,
-			AvcC:   r.cfg.AvcC,
+			AvcC:   append([]byte(nil), r.cfg.AvcC...),
 		}, r.withAudio)
-		if err != nil {
-			r.stopLocked("無法建立錄影檔：" + err.Error())
-			return
-		}
-		r.writer = writer
 		r.base = r.now()
 		r.lastVideoTS = 0
 		r.lastAudioTS = 0
 		r.startTickerLocked()
-		if err := r.writerAddVideo(0, true, sample); err != nil {
-			r.stopLocked("寫入錄影檔失敗：" + err.Error())
-		}
+		wk.enqueue(recordWork{kind: recordWorkVideo, ts: 0, keyframe: true, data: sample})
+		r.mu.Unlock()
 		return
 	}
 
@@ -566,18 +605,32 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 		ts = r.lastVideoTS
 	}
 	r.lastVideoTS = ts
-	if err := r.writerAddVideo(ts, keyframe, sample); err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
-	}
+	r.worker.enqueue(recordWork{kind: recordWorkVideo, ts: ts, keyframe: keyframe, data: sample})
+	r.mu.Unlock()
 }
 
-// writerAddVideo appends a video block to the open recording file under the
-// writer lock. The caller holds r.mu.
-func (r *screenRecorder) writerAddVideo(ts int64, keyframe bool, sample []byte) error {
-	r.wmu.Lock()
-	defer r.wmu.Unlock()
-	// sample is a fresh AVCCSample buffer the caller hands over.
-	return r.writer.AddVideoOwned(ts, keyframe, sample)
+// startWorkerLocked starts a recording worker for the armed recording and
+// installs it as r.worker. video is nil for an audio-only recording. The
+// caller holds r.mu; the worker opens the file on its own goroutine.
+func (r *screenRecorder) startWorkerLocked(video *record.VideoSpec, withAudio bool) *recordWorker {
+	var wk *recordWorker
+	wk = newRecordWorker(r.workPath, video, withAudio, r.queueMaxItems, r.queueMaxBytes,
+		r.workerHook, r.closeHook, func(note string) { r.stopFromWorker(wk, note) })
+	r.worker = wk
+	return wk
+}
+
+// stopFromWorker ends an active recording when its recording worker failed
+// to open or write the file while the frame path was not calling in.
+func (r *screenRecorder) stopFromWorker(wk *recordWorker, note string) {
+	r.mu.Lock()
+	if !r.active.Load() || r.worker != wk {
+		r.mu.Unlock()
+		return
+	}
+	fin := r.stopLocked(note)
+	r.mu.Unlock()
+	fin.wait()
 }
 
 // rememberParameterSets updates the cached stream configuration from the
@@ -668,8 +721,9 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if frame.Width != r.picW || frame.Height != r.picH {
 		// The phone rotated or the stream resized: one Matroska track cannot
 		// change its picture size, so end here and let the user start again.
-		r.stopLocked("畫面格式變更，已自動結束錄影")
+		fin := r.stopLocked("畫面格式變更，已自動結束錄影")
 		r.mu.Unlock()
+		fin.wait()
 		return
 	}
 	enc := r.enc
@@ -711,16 +765,11 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 }
 
 // newRecordEncoder wraps enc in the worker that encodes this recording's
-// pictures and writes their samples to writer. The worker only takes wmu, so
-// stopLocked can wait for it while holding r.mu.
-func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, writer *record.Writer) *recordEncoder {
+// pictures and queues their samples to the recording worker. It never touches
+// the file itself, so neither the encode worker nor a stop waits on the disk.
+func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, wk *recordWorker) *recordEncoder {
 	var lastTS int64
 	write := func(samples []recordSample) error {
-		if len(samples) == 0 {
-			return nil
-		}
-		r.wmu.Lock()
-		defer r.wmu.Unlock()
 		for _, s := range samples {
 			ts := s.ts
 			if ts < lastTS {
@@ -728,9 +777,7 @@ func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, writer *record
 			}
 			lastTS = ts
 			// s.data is a fresh AVCCSample buffer from convertRecordPackets.
-			if err := writer.AddVideoOwned(ts, s.keyframe, s.data); err != nil {
-				return err
-			}
+			wk.enqueue(recordWork{kind: recordWorkVideo, ts: ts, keyframe: s.keyframe, data: s.data})
 		}
 		return nil
 	}
@@ -745,15 +792,17 @@ func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, writer *record
 // while the frame path was not calling in.
 func (r *screenRecorder) stopFromEncoder(w *recordEncoder, err error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.active.Load() || r.enc != w {
+		r.mu.Unlock()
 		return
 	}
-	r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	fin := r.stopLocked("寫入錄影檔失敗：" + err.Error())
+	r.mu.Unlock()
+	fin.wait()
 }
 
-// startEncoderOpenLocked opens the H.264 encoder and the recording file in
-// the background. When the open finishes, the encoder, the writer and the
+// startEncoderOpenLocked opens the H.264 encoder and the recording worker in
+// the background. When the open finishes, the encoder, the worker and the
 // timeline origin are installed under r.mu unless the recording was stopped
 // or restarted in the meantime (encGen moved on). The caller holds r.mu.
 func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32) {
@@ -768,8 +817,8 @@ func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32)
 		defer close(done)
 		enc, cfg, err := r.openH264(width, height, format, quality, 0)
 		r.mu.Lock()
-		defer r.mu.Unlock()
 		if r.encGen != gen {
+			r.mu.Unlock()
 			if enc != nil {
 				enc.Close()
 			}
@@ -777,37 +826,36 @@ func (r *screenRecorder) startEncoderOpenLocked(width, height int, format int32)
 		}
 		r.encOpening = false
 		if err != nil {
-			r.stopLocked(err.Error())
+			fin := r.stopLocked(err.Error())
+			r.mu.Unlock()
+			fin.wait()
 			return
 		}
-		writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
+		wk := r.startWorkerLocked(&record.VideoSpec{
 			Width:  cfg.Width,
 			Height: cfg.Height,
-			AvcC:   cfg.AvcC,
+			AvcC:   append([]byte(nil), cfg.AvcC...),
 		}, r.withAudio)
-		if err != nil {
-			enc.Close()
-			r.stopLocked("無法建立錄影檔：" + err.Error())
-			return
-		}
-		r.enc = r.newRecordEncoder(enc, writer)
-		r.writer = writer
+		r.enc = r.newRecordEncoder(enc, wk)
 		r.base = time.Time{}
 		r.lastVideoTS = 0
 		r.lastAudioTS = 0
 		r.startTickerLocked()
+		r.mu.Unlock()
 	}()
 }
 
 // waitEncoder blocks until the background encoder open started by WritePicture
-// finishes and the encoder worker has no picture waiting or in flight. Tests
-// use it; the frame path never waits.
+// finishes, the encoder worker has no picture waiting or in flight and the
+// recording worker has applied every queued item. Tests use it; the frame
+// path never waits.
 func (r *screenRecorder) waitEncoder() {
 	for {
 		r.mu.Lock()
 		opening := r.encOpening
 		done := r.encDone
 		enc := r.enc
+		wk := r.worker
 		r.mu.Unlock()
 		if opening {
 			if done == nil {
@@ -818,6 +866,51 @@ func (r *screenRecorder) waitEncoder() {
 		}
 		if enc != nil {
 			enc.waitIdle()
+		}
+		r.mu.Lock()
+		sameEnc := r.enc == enc
+		r.mu.Unlock()
+		if !sameEnc {
+			continue
+		}
+		if wk != nil {
+			wk.waitIdle()
+		}
+		return
+	}
+}
+
+// waitRecording blocks until the open recording's worker has opened the file
+// and applied everything queued so far (or the recording closed). Tests use
+// it to observe the open file; producers never wait.
+func (r *screenRecorder) waitRecording() {
+	if r == nil {
+		return
+	}
+	for {
+		r.mu.Lock()
+		wk := r.worker
+		enc := r.enc
+		opening := r.encOpening
+		done := r.encDone
+		r.mu.Unlock()
+		if opening {
+			if done != nil {
+				<-done
+			}
+			continue
+		}
+		if enc != nil {
+			enc.waitIdle()
+		}
+		if wk != nil {
+			wk.waitIdle()
+		}
+		r.mu.Lock()
+		changed := r.worker != wk || r.enc != enc
+		r.mu.Unlock()
+		if changed {
+			continue
 		}
 		return
 	}
@@ -962,26 +1055,21 @@ func (r *screenRecorder) openH264(width, height int, format int32, quality, gop 
 }
 
 // adoptWarmLocked hands the pre-opened encoder to the recording Start is
-// arming, when its quality matches; the recording file is created at once and
-// the first picture starts the timeline. The warm state is consumed either
-// way. The caller holds r.mu.
+// arming, when its quality matches; the recording worker opens the file at
+// once and the first picture starts the timeline. The warm state is consumed
+// either way. The caller holds r.mu.
 func (r *screenRecorder) adoptWarmLocked() error {
 	if r.warmEnc == nil || r.warmCfg == nil || r.warmQuality != r.quality {
 		r.clearWarmLocked()
 		return nil
 	}
 	cfg := r.warmCfg
-	writer, err := record.NewWriter(r.workPath, &record.VideoSpec{
+	wk := r.startWorkerLocked(&record.VideoSpec{
 		Width:  cfg.Width,
 		Height: cfg.Height,
-		AvcC:   cfg.AvcC,
+		AvcC:   append([]byte(nil), cfg.AvcC...),
 	}, r.withAudio)
-	if err != nil {
-		r.clearWarmLocked()
-		return fmt.Errorf("無法建立錄影檔：%w", err)
-	}
-	r.enc = r.newRecordEncoder(r.warmEnc, writer)
-	r.writer = writer
+	r.enc = r.newRecordEncoder(r.warmEnc, wk)
 	r.picW, r.picH = r.warmW, r.warmH
 	r.base = time.Time{}
 	r.lastVideoTS = 0
@@ -1038,32 +1126,24 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.active.Load() || !r.withAudio {
+		r.mu.Unlock()
 		return
 	}
-	need := len(samples) * 2
-	if cap(r.audioPCM) < need {
-		r.audioPCM = make([]byte, need)
-	}
-	pcm := r.audioPCM[:need]
+	pcm := make([]byte, len(samples)*2)
 	for i, s := range samples {
 		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(s))
 	}
 
 	if r.audioOnly {
-		if r.writer == nil {
-			writer, err := record.NewWriter(r.workPath, nil, true)
-			if err != nil {
-				r.stopLocked("無法建立錄影檔：" + err.Error())
-				return
-			}
-			r.writer = writer
+		if r.worker == nil {
+			r.startWorkerLocked(nil, true)
 			r.base = r.now()
 			r.lastAudioTS = 0
 			r.startTickerLocked()
 		}
-	} else if r.writer == nil || r.base.IsZero() {
+	} else if r.worker == nil || r.base.IsZero() {
+		r.mu.Unlock()
 		return // a video recording starts with its first IDR, not with audio
 	}
 
@@ -1075,12 +1155,8 @@ func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
 		ts = r.lastAudioTS
 	}
 	r.lastAudioTS = ts
-	r.wmu.Lock()
-	err := r.writer.AddAudio(ts, pcm)
-	r.wmu.Unlock()
-	if err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
-	}
+	r.worker.enqueue(recordWork{kind: recordWorkAudio, ts: ts, data: pcm})
+	r.mu.Unlock()
 }
 
 // startTickerLocked starts the wall-clock ticker that drives the writer while
@@ -1118,19 +1194,15 @@ func (r *screenRecorder) stopTickerLocked() {
 
 // tick advances the writer's wall clock while a recording is open: queued
 // blocks and the current cluster reach the file even when the source sends
-// nothing (a resting phone screen, a video-only capture).
+// nothing (a resting phone screen, a video-only capture). The tick is queued
+// like any other work, so the ticker never waits on the disk or r.mu.
 func (r *screenRecorder) tick() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.active.Load() || r.writer == nil || r.base.IsZero() {
+	if !r.active.Load() || r.worker == nil || r.base.IsZero() {
 		return
 	}
-	r.wmu.Lock()
-	err := r.writer.Tick(r.now().Sub(r.base).Milliseconds())
-	r.wmu.Unlock()
-	if err != nil {
-		r.stopLocked("寫入錄影檔失敗：" + err.Error())
-	}
+	r.worker.enqueue(recordWork{kind: recordWorkTick, ts: r.now().Sub(r.base).Milliseconds()})
 }
 
 // Stop ends a recording at the user's request. The result is reported by
@@ -1140,11 +1212,15 @@ func (r *screenRecorder) Stop() error {
 		return errors.New("錄影器不可用")
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.active.Load() {
+		r.mu.Unlock()
 		return errors.New("目前沒有在錄影")
 	}
-	r.stopLocked("")
+	fin := r.stopLocked("")
+	r.mu.Unlock()
+	// The flush and file close run on the worker; wait for them outside r.mu
+	// so Status and the producers are never blocked behind a slow disk.
+	fin.wait()
 	return nil
 }
 
@@ -1157,15 +1233,17 @@ func (r *screenRecorder) StopSource(source, note string) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if r.streamSource == source {
 		r.streamSource = ""
 		r.clearWarmLocked()
 	}
 	if !r.active.Load() || r.source != source {
+		r.mu.Unlock()
 		return
 	}
-	r.stopLocked(note)
+	fin := r.stopLocked(note)
+	r.mu.Unlock()
+	fin.wait()
 }
 
 // StopAuto ends an active recording whatever its source. It does nothing when
@@ -1175,11 +1253,13 @@ func (r *screenRecorder) StopAuto(note string) {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if !r.active.Load() {
+		r.mu.Unlock()
 		return
 	}
-	r.stopLocked(note)
+	fin := r.stopLocked(note)
+	r.mu.Unlock()
+	fin.wait()
 }
 
 // ResetStream runs at a media-ownership boundary: the open recording (if any)
@@ -1190,83 +1270,91 @@ func (r *screenRecorder) ResetStream() {
 		return
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	var fin *recordFinalize
 	if r.active.Load() {
-		r.stopLocked("")
+		fin = r.stopLocked("")
 	}
 	r.streamSPS, r.streamPPS, r.streamCfg = nil, nil, nil
 	r.streamPictures = 0
 	r.streamSource = ""
 	r.clearWarmLocked()
+	r.mu.Unlock()
+	fin.wait()
 }
 
 // Close finalizes an active recording during orderly process shutdown and
-// waits for an MP4 conversion already under way so the file is complete.
+// waits for an MP4 conversion already under way (or an orphan recovery
+// conversion) so the file is complete.
 func (r *screenRecorder) Close() {
 	r.StopAuto("")
-	r.mu.Lock()
-	r.clearWarmLocked()
-	r.mu.Unlock()
+	for {
+		r.mu.Lock()
+		done := r.finalizeDone
+		r.clearWarmLocked()
+		r.mu.Unlock()
+		if done == nil {
+			break
+		}
+		<-done
+	}
 	r.convertWG.Wait()
 }
 
-// stopLocked finalizes the open file, records the outcome and disarms. The
-// caller holds r.mu. An MP4 recording hands the finished Matroska file to a
-// background conversion; Seq advances once the conversion finishes.
-func (r *screenRecorder) stopLocked(note string) {
+// recordFinalize carries everything a stopped recording needs to flush its
+// encoder, close its file and publish the result without holding r.mu. The
+// goroutine started by stopLocked closes done when the result is published.
+type recordFinalize struct {
+	r         *screenRecorder
+	enc       *recordEncoder
+	worker    *recordWorker
+	note      string
+	elapsedMs int64
+	endMs     int64
+	hasEnd    bool
+	format    string
+	finalPath string
+	workPath  string
+	journal   string
+	done      chan struct{}
+}
+
+func (f *recordFinalize) wait() {
+	if f != nil && f.done != nil {
+		<-f.done
+	}
+}
+
+// stopLocked detaches the open recording and starts its background
+// finalization. It returns a handle whose wait waits for the result to be
+// published; the caller must release r.mu before waiting. The caller holds
+// r.mu.
+func (r *screenRecorder) stopLocked(note string) *recordFinalize {
 	if !r.active.Load() {
-		return
+		return nil
 	}
 	r.active.Store(false)
 	r.stopTickerLocked()
 	r.encGen++
 	r.encOpening = false
 
-	if enc := r.enc; enc != nil {
-		r.enc = nil
-		// The worker drains its queued pictures, flushes the encoder and
-		// writes the remaining packets before returning; it only needs wmu,
-		// which this function does not hold while waiting.
-		if err := enc.finish(); err != nil && note == "" {
-			note = "寫入錄影檔失敗：" + err.Error()
-		}
+	fin := &recordFinalize{
+		r:         r,
+		enc:       r.enc,
+		worker:    r.worker,
+		note:      note,
+		elapsedMs: r.now().Sub(r.started).Milliseconds(),
+		format:    r.format,
+		finalPath: r.path,
+		workPath:  r.workPath,
+		journal:   r.journalPath,
+		done:      make(chan struct{}),
 	}
-
-	elapsed := r.now().Sub(r.started).Milliseconds()
-	savedPath := ""
-	var savedBytes uint64
-
-	if writer := r.writer; writer != nil {
-		r.wmu.Lock()
-		if !r.base.IsZero() {
-			writer.MarkEnd(r.now().Sub(r.base).Milliseconds())
-		}
-		stats, err := writer.Close()
-		r.wmu.Unlock()
-		r.writer = nil
-		if err != nil {
-			if note == "" {
-				note = "寫入錄影檔失敗：" + err.Error()
-			} else {
-				note += "；" + err.Error()
-			}
-		}
-		if stats.Blocks > 0 {
-			savedPath = r.workPath
-			savedBytes = stats.Bytes
-			if info, statErr := os.Stat(r.workPath); statErr == nil {
-				savedBytes = uint64(info.Size())
-			}
-			if stats.DurationMs > 0 {
-				elapsed = stats.DurationMs
-			}
-		} else {
-			// No block ever reached the file: do not leave a header-only stub.
-			_ = os.Remove(r.workPath)
-		}
+	if !r.base.IsZero() {
+		fin.endMs = r.now().Sub(r.base).Milliseconds()
+		fin.hasEnd = true
 	}
-
-	format, finalPath := r.format, r.path
+	r.enc = nil
+	r.worker = nil
 	// Drop the per-recording state so nothing leaks into the next one. The
 	// cached stream configuration stays: the stream that fed this recording
 	// is still live and the next recording reuses it.
@@ -1282,32 +1370,111 @@ func (r *screenRecorder) stopLocked(note string) {
 	r.started = time.Time{}
 	r.base = time.Time{}
 	r.cfg = nil
+	r.journalPath = ""
 	r.lastVideoTS = 0
 	r.lastAudioTS = 0
 	// A stream that stays live after a recording ends pre-opens the encoder
 	// again for the next recording.
 	r.clearWarmLocked()
+	r.finalizeDone = fin.done
+	go r.finalizeRecording(fin)
+	return fin
+}
 
-	if savedPath != "" && format == recordFormatMP4 {
+// finalizeRecording drains the encoder, closes the recording file on its
+// worker and publishes the outcome. It runs off r.mu; an MP4 recording hands
+// the finished Matroska file to a background conversion and Seq advances once
+// the conversion finishes.
+func (r *screenRecorder) finalizeRecording(f *recordFinalize) {
+	defer close(f.done)
+	note := f.note
+	if f.enc != nil {
+		// The encoder worker drains its queued pictures, flushes the encoder
+		// and queues the remaining samples before returning.
+		if err := f.enc.finish(); err != nil && note == "" {
+			note = "寫入錄影檔失敗：" + err.Error()
+		}
+	}
+	elapsed := f.elapsedMs
+	savedPath := ""
+	var savedBytes uint64
+	if wk := f.worker; wk != nil {
+		wk.requestClose(f.endMs, f.hasEnd)
+		wk.wait()
+		stats, openErr, writeErr, closeErr := wk.result()
+		err := writeErr
+		if err == nil {
+			err = closeErr
+		}
+		switch {
+		case openErr != nil:
+			if note == "" {
+				note = "無法建立錄影檔：" + openErr.Error()
+			} else {
+				note += "；" + openErr.Error()
+			}
+		case err != nil:
+			if note == "" {
+				note = "寫入錄影檔失敗：" + err.Error()
+			} else {
+				note += "；" + err.Error()
+			}
+		}
+		if openErr == nil && stats.Blocks > 0 {
+			savedPath = f.workPath
+			savedBytes = stats.Bytes
+			if info, statErr := os.Stat(f.workPath); statErr == nil {
+				savedBytes = uint64(info.Size())
+			}
+			if stats.DurationMs > 0 {
+				elapsed = stats.DurationMs
+			}
+		} else if openErr == nil {
+			// No block ever reached the file: do not leave a header-only stub.
+			_ = os.Remove(f.workPath)
+		}
+		if warn := wk.warning(); warn != "" {
+			if note == "" {
+				note = warn
+			} else {
+				note += "；" + warn
+			}
+		}
+	}
+
+	format, finalPath := f.format, f.finalPath
+	convert := savedPath != "" && format == recordFormatMP4
+	if !convert {
+		if savedPath == "" && note == "" {
+			note = "沒有收到可錄製的內容"
+		}
+		// The recording is final (or empty): its journal is no longer needed.
+		r.removeJournal(f.journal)
+	}
+
+	r.mu.Lock()
+	if convert {
 		r.converting = true
 		r.convertPath = finalPath
 		r.convertElapsedMs = elapsed
 		r.convertBytes = savedBytes
 		r.convertNote = note
 		r.convertWG.Add(1)
-		go r.convertRecording(savedPath, finalPath, savedBytes, elapsed, note)
+		go r.convertRecording(savedPath, finalPath, savedBytes, elapsed, note, f.journal)
 		r.log.Printf("record: converting %s to MP4", finalPath)
-		return
+	} else {
+		r.recordSavedLocked(savedPath, savedBytes, elapsed, note)
 	}
-	if savedPath == "" && note == "" {
-		note = "沒有收到可錄製的內容"
+	if r.finalizeDone == f.done {
+		r.finalizeDone = nil
 	}
-	r.recordSavedLocked(savedPath, savedBytes, elapsed, note)
+	r.mu.Unlock()
 }
 
 // convertRecording runs the background MP4 conversion of a finished
-// Matroska recording and publishes the result.
-func (r *screenRecorder) convertRecording(mkvPath, mp4Path string, mkvBytes uint64, mkvElapsedMs int64, note string) {
+// Matroska recording and publishes the result. journalPath, when non-empty,
+// is the recording's recovery journal, removed once the result is published.
+func (r *screenRecorder) convertRecording(mkvPath, mp4Path string, mkvBytes uint64, mkvElapsedMs int64, note, journalPath string) {
 	defer r.convertWG.Done()
 	convert := r.convertFn
 	if convert == nil {
@@ -1315,15 +1482,16 @@ func (r *screenRecorder) convertRecording(mkvPath, mp4Path string, mkvBytes uint
 	}
 	stats, err := convert(mkvPath, mp4Path)
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.converting = false
 	if err != nil {
 		// Keep the Matroska recording: the user still gets a playable file.
+		r.removeJournal(journalPath)
+		r.mu.Lock()
+		r.converting = false
 		if note != "" {
 			note += "；"
 		}
 		r.recordSavedLocked(mkvPath, mkvBytes, mkvElapsedMs, note+"無法轉換為 MP4："+err.Error())
+		r.mu.Unlock()
 		return
 	}
 	if removeErr := os.Remove(mkvPath); removeErr != nil {
@@ -1333,7 +1501,11 @@ func (r *screenRecorder) convertRecording(mkvPath, mp4Path string, mkvBytes uint
 		r.log.Printf("record: could not remove %s after conversion yet (%v); retrying", mkvPath, removeErr)
 		r.removeWorkFileLater(mkvPath, removeErr)
 	}
+	r.removeJournal(journalPath)
+	r.mu.Lock()
+	r.converting = false
 	r.recordSavedLocked(mp4Path, stats.Bytes, stats.DurationMs, note)
+	r.mu.Unlock()
 }
 
 // removeWorkFileLater deletes a converted recording's Matroska work file once

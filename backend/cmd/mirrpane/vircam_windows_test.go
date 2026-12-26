@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,19 +14,24 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed/obsfeedtest"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 // newTestVircamRoots isolates the virtual camera registration tests in scratch
 // HKCU keys (one for the per-user root and one standing in for the
 // machine-wide root) so the real DirectShow registrations are never touched,
-// and removes every key they create.
+// and removes every key they create. ProgramData is redirected to a temp dir
+// as well so the machine-wide helper copies its DLL there, never into the real
+// ProgramData folder.
 func newTestVircamRoots(t *testing.T) (user, machine vircamRoot) {
 	t.Helper()
+	t.Setenv("ProgramData", t.TempDir())
 	base := fmt.Sprintf(`Software\MirrPaneTest-vircam-%d`, os.Getpid())
 	userPath := base + `\user`
 	machinePath := base + `\machine`
@@ -262,17 +268,30 @@ func TestVirtualCameraInstallDetectRemove(t *testing.T) {
 
 // The machine-wide registration (HKLM\Software\Classes in production, a
 // scratch root in tests) makes the camera visible to apps that do not read
-// the per-user class root. The elevated helper only accepts the filter module
-// itself, and the merged class view prefers an existing per-user registration
-// while machineWide still reports the machine keys.
+// the per-user class root. The elevated helper copies the bundled DLL to
+// %ProgramData%\MirrPane\virtual-camera and registers HKLM against that
+// machine-readable copy, never against a path in the user's install folder.
+// The bundled filename is still the only file the helper accepts, and the
+// merged class view prefers an existing per-user registration while
+// machineWide still reports the machine keys.
 func TestVirtualCameraMachineRegistration(t *testing.T) {
 	user, machine := newTestVircamRoots(t)
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 	writeTestDLL(t, bundled, "vcam bytes")
-	abs, err := filepath.Abs(bundled)
+	bundledAbs, err := filepath.Abs(bundled)
 	if err != nil {
 		t.Fatal(err)
+	}
+	programDataDLL, err := vircamMachineInstallPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vircamSamePath(programDataDLL, bundledAbs) {
+		t.Fatalf("machine target %q must not be the bundled path", programDataDLL)
+	}
+	if !strings.Contains(programDataDLL, filepath.Join("MirrPane", "virtual-camera")) {
+		t.Fatalf("machine target %q is not under ProgramData\\MirrPane\\virtual-camera", programDataDLL)
 	}
 
 	// The helper refuses any file that is not the filter module.
@@ -284,12 +303,29 @@ func TestVirtualCameraMachineRegistration(t *testing.T) {
 	if det := detectVircam(bundled, user, machine); det.state != vircamNotInstalled || det.registered || det.machineWide {
 		t.Fatalf("foreign DLL wrote keys: %+v", det)
 	}
+	if _, err := os.Stat(programDataDLL); !os.IsNotExist(err) {
+		t.Fatalf("foreign DLL copied to %s (err=%v)", programDataDLL, err)
+	}
 
 	if err := installVirtualCameraMachine(bundled, machine); err != nil {
 		t.Fatalf("machine install: %v", err)
 	}
-	if got := readRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, ""); got != abs {
-		t.Fatalf("machine InprocServer32 = %q, want %q", got, abs)
+	registered := readRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, "")
+	if !vircamSamePath(registered, programDataDLL) {
+		t.Fatalf("machine InprocServer32 = %q, want the ProgramData copy %q", registered, programDataDLL)
+	}
+	if vircamSamePath(registered, bundledAbs) {
+		t.Fatalf("machine InprocServer32 points into the user install folder: %q", registered)
+	}
+	copied, err := os.ReadFile(programDataDLL)
+	if err != nil || !bytes.Equal(copied, mustReadFile(t, bundled)) {
+		t.Fatalf("ProgramData copy = %d bytes (%v), want the bundled DLL bytes", len(copied), err)
+	}
+	if ok, why := daclGrantsUsersRead(t, programDataDLL); !ok {
+		t.Fatalf("ProgramData DLL ACL does not grant BUILTIN\\Users read+execute: %s", why)
+	}
+	if ok, why := daclGrantsUsersRead(t, filepath.Dir(programDataDLL)); !ok {
+		t.Fatalf("ProgramData folder ACL does not grant BUILTIN\\Users read+execute: %s", why)
 	}
 	det := detectVircam(bundled, user, machine)
 	if det.state != vircamInstalled || !det.registered || !det.machineWide {
@@ -299,23 +335,59 @@ func TestVirtualCameraMachineRegistration(t *testing.T) {
 		t.Fatalf("machine install wrote the per-user root: %v", got)
 	}
 
-	// A stale machine registration is outdated and still machine-wide.
+	// Updating the bundled DLL in place (the installer replaces it) leaves the
+	// ProgramData copy stale: the machine registration must show as outdated so
+	// the card prompts 更新, and still report machine-wide so it can be removed.
+	updated := "vcam bytes v2 longer"
+	writeTestDLL(t, bundled, updated)
+	det = detectVircam(bundled, user, machine)
+	if det.state != vircamOutdated || !det.machineWide || !det.registered {
+		t.Fatalf("stale ProgramData copy after app update = %+v, want outdated + machine-wide", det)
+	}
+	// Running the helper again copies the new bytes and rewrites the keys.
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine update: %v", err)
+	}
+	if copied, err := os.ReadFile(programDataDLL); err != nil || !bytes.Equal(copied, mustReadFile(t, bundled)) {
+		t.Fatalf("ProgramData copy after update = %d bytes (%v), want %q", len(copied), err, updated)
+	}
+	if det = detectVircam(bundled, user, machine); det.state != vircamInstalled || !det.machineWide {
+		t.Fatalf("machine update detection = %+v, want installed + machine-wide", det)
+	}
+
+	// A missing ProgramData copy is outdated too (the card offers update).
+	if err := os.Remove(programDataDLL); err != nil {
+		t.Fatal(err)
+	}
+	if det = detectVircam(bundled, user, machine); det.state != vircamOutdated || !det.machineWide {
+		t.Fatalf("missing ProgramData copy = %+v, want outdated + machine-wide", det)
+	}
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine repair: %v", err)
+	}
+
+	// A legacy machine registration pointing into a user-profile install folder
+	// (or any other stale path) is outdated until updated, even when the bytes
+	// match the bundled DLL.
 	staleDLL := filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll")
-	writeTestFile(t, staleDLL, "vcam old")
+	writeTestDLL(t, staleDLL, updated)
 	writeRegString(t, vircamCLSIDPath(machine)+`\InprocServer32`, "", staleDLL)
 	det = detectVircam(bundled, user, machine)
 	if det.state != vircamOutdated || !det.machineWide || !det.registered {
 		t.Fatalf("stale machine registration = %+v, want outdated + machine-wide", det)
 	}
 	if err := installVirtualCameraMachine(bundled, machine); err != nil {
-		t.Fatalf("machine update: %v", err)
+		t.Fatalf("machine update from stale path: %v", err)
 	}
 
 	// An existing per-user registration is the effective one in the merged
 	// class view (it shadows HKLM), even while the machine keys stay in place.
-	writeTestFile(t, staleDLL, "vcam old")
+	// The per-user root keeps pointing at the bundled DLL.
 	if err := installVirtualCamera(bundled, user); err != nil {
 		t.Fatalf("per-user install: %v", err)
+	}
+	if got := readRegString(t, vircamCLSIDPath(user)+`\InprocServer32`, ""); got != bundledAbs {
+		t.Fatalf("per-user InprocServer32 = %q, want bundled %q", got, bundledAbs)
 	}
 	writeRegString(t, vircamCLSIDPath(user)+`\InprocServer32`, "", staleDLL)
 	det = detectVircam(bundled, user, machine)
@@ -324,6 +396,9 @@ func TestVirtualCameraMachineRegistration(t *testing.T) {
 	}
 	if err := removeVirtualCamera(user); err != nil {
 		t.Fatalf("remove per-user: %v", err)
+	}
+	if _, err := os.Stat(programDataDLL); err != nil {
+		t.Fatalf("removing the per-user registration touched the ProgramData copy: %v", err)
 	}
 	if det = detectVircam(bundled, user, machine); det.state != vircamInstalled || !det.machineWide {
 		t.Fatalf("machine registration after per-user removal = %+v, want installed + machine-wide", det)
@@ -338,13 +413,211 @@ func TestVirtualCameraMachineRegistration(t *testing.T) {
 	if det.state != vircamBundledMissing || !det.registered || !det.machineWide {
 		t.Fatalf("machine registration without bundled DLL = %+v, want bundled missing + registered + machine-wide", det)
 	}
-	writeTestDLL(t, bundled, "vcam bytes")
+	writeTestDLL(t, bundled, updated)
 
 	if err := removeVirtualCamera(machine); err != nil {
 		t.Fatalf("machine remove: %v", err)
 	}
 	if det = detectVircam(bundled, user, machine); det.state != vircamNotInstalled || det.registered || det.machineWide {
 		t.Fatalf("after machine remove = %+v, want not installed", det)
+	}
+	if _, err := os.Stat(programDataDLL); !os.IsNotExist(err) {
+		t.Fatalf("machine remove left the ProgramData copy at %s (err=%v)", programDataDLL, err)
+	}
+}
+
+// The helper refuses to register machine-wide without ProgramData; the removed
+// copy takes its empty folders with it but leaves unrelated files in place.
+func TestVirtualCameraMachineCopyLifecycle(t *testing.T) {
+	user, machine := newTestVircamRoots(t)
+	installDir := t.TempDir()
+	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
+	writeTestDLL(t, bundled, "vcam bytes")
+	programDataDLL, err := vircamMachineInstallPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	programDataDir := filepath.Dir(programDataDLL)
+
+	// Without ProgramData the helper cannot choose a machine target.
+	t.Setenv("ProgramData", "")
+	if err := installVirtualCameraMachine(bundled, machine); err == nil || !strings.Contains(err.Error(), "ProgramData") {
+		t.Fatalf("machine install without ProgramData: err = %v", err)
+	}
+	if vircamInstancePresent(machine) {
+		t.Fatal("machine registration written without ProgramData")
+	}
+	t.Setenv("ProgramData", t.TempDir())
+	programDataDLL, err = vircamMachineInstallPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	programDataDir = filepath.Dir(programDataDLL)
+
+	// A stale image from a previous loaded-DLL update is cleaned on install.
+	if err := os.MkdirAll(programDataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := programDataDLL + ".old-12345"
+	if err := os.WriteFile(stale, []byte("stale image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine install: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale copy %s survived install (err=%v)", stale, err)
+	}
+
+	// A per-user removal never removes the ProgramData copy.
+	if err := installVirtualCamera(bundled, user); err != nil {
+		t.Fatalf("per-user install: %v", err)
+	}
+	if err := removeVirtualCamera(user); err != nil {
+		t.Fatalf("per-user remove: %v", err)
+	}
+	if _, err := os.Stat(programDataDLL); err != nil {
+		t.Fatalf("per-user remove deleted the ProgramData copy: %v", err)
+	}
+
+	// Other files beside the copy keep the folder alive.
+	otherFile := filepath.Join(programDataDir, "notes.txt")
+	if err := os.WriteFile(otherFile, []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeVirtualCamera(machine); err != nil {
+		t.Fatalf("machine remove: %v", err)
+	}
+	if _, err := os.Stat(programDataDLL); !os.IsNotExist(err) {
+		t.Fatalf("machine remove left the copy (err=%v)", err)
+	}
+	if got, err := os.ReadFile(otherFile); err != nil || string(got) != "keep me" {
+		t.Fatalf("unrelated file in %s was touched: %q (%v)", programDataDir, got, err)
+	}
+
+	// With the folder holding only our DLL, removal deletes the empty folders
+	// (virtual-camera and its MirrPane parent under the temp ProgramData).
+	if err := os.Remove(otherFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := installVirtualCameraMachine(bundled, machine); err != nil {
+		t.Fatalf("machine reinstall: %v", err)
+	}
+	if err := removeVirtualCamera(machine); err != nil {
+		t.Fatalf("machine remove (empty folder): %v", err)
+	}
+	if _, err := os.Stat(programDataDLL); !os.IsNotExist(err) {
+		t.Fatalf("copy survived remove (err=%v)", err)
+	}
+	if _, err := os.Stat(programDataDir); !os.IsNotExist(err) {
+		t.Fatalf("empty %s survived remove (err=%v)", programDataDir, err)
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(programDataDir))); !os.IsNotExist(err) {
+		t.Fatalf("empty MirrPane folder survived remove (err=%v)", err)
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// daclGrantsUsersRead reports whether path's DACL has an allow ACE for
+// BUILTIN\Users with read and execute access.
+func daclGrantsUsersRead(t *testing.T, path string) (bool, string) {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return false, err.Error()
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return false, err.Error()
+	}
+	users, err := windows.CreateWellKnownSid(windows.WinBuiltinUsersSid)
+	if err != nil {
+		return false, err.Error()
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil || ace == nil {
+			continue
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if sid.Equals(users) &&
+			ace.Mask&windows.FILE_GENERIC_READ == windows.FILE_GENERIC_READ &&
+			ace.Mask&windows.FILE_GENERIC_EXECUTE == windows.FILE_GENERIC_EXECUTE {
+			return true, ""
+		}
+	}
+	return false, "no BUILTIN\\Users read+execute allow ACE"
+}
+
+// vircamReplaceCopy publishes a new DLL over a target that is locked by a
+// running application by renaming the loaded image aside; a failed publish
+// restores the previous copy.
+func TestVircamReplaceCopyRenamesLoadedTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "MirrPaneVirtualCamera.dll")
+	tmp := filepath.Join(dir, "MirrPaneVirtualCamera.dll.1.tmp")
+	writeTestFile(t, target, "old image")
+	writeTestFile(t, tmp, "new image")
+
+	var calls []string
+	rename := func(oldPath, newPath string) error {
+		calls = append(calls, filepath.Base(oldPath)+"->"+filepath.Base(newPath))
+		if oldPath == tmp && newPath == target && len(calls) == 1 {
+			return errors.New("sharing violation")
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	if err := vircamReplaceCopy(tmp, target, rename); err != nil {
+		t.Fatalf("replace with locked target: %v", err)
+	}
+	if got, _ := os.ReadFile(target); string(got) != "new image" {
+		t.Fatalf("target = %q, want the new image", got)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("rename calls = %v, want failed direct rename, target moved aside, tmp renamed", calls)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("temp file %s survived: %v", tmp, err)
+	}
+	if matches, _ := filepath.Glob(target + ".old-*"); len(matches) != 0 {
+		t.Fatalf("stale image left after successful replace: %v", matches)
+	}
+
+	// Second publish fails after the old image moved aside: the old copy is
+	// restored and the error is reported.
+	target2 := filepath.Join(dir, "Second.dll")
+	tmp2 := filepath.Join(dir, "Second.dll.1.tmp")
+	writeTestFile(t, target2, "old image 2")
+	writeTestFile(t, tmp2, "new image 2")
+	alwaysFail := func(oldPath, newPath string) error {
+		if oldPath == tmp2 && newPath == target2 {
+			return errors.New("still locked")
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	err := vircamReplaceCopy(tmp2, target2, alwaysFail)
+	if err == nil || !strings.Contains(err.Error(), "寫入虛擬攝影機元件失敗") {
+		t.Fatalf("failed publish err = %v", err)
+	}
+	if got, _ := os.ReadFile(target2); string(got) != "old image 2" {
+		t.Fatalf("target after failed publish = %q, want the old image restored", got)
+	}
+	if _, err := os.Stat(tmp2); err != nil {
+		t.Fatalf("temp file %s should still exist for the caller to clean: %v", tmp2, err)
+	}
+	if matches, _ := filepath.Glob(target2 + ".old-*"); len(matches) != 0 {
+		t.Fatalf("stale image left after restored publish: %v", matches)
 	}
 }
 
@@ -578,7 +851,8 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 	}
 
 	// A registration pointing at an obsolete DLL offers an update; updating
-	// re-points it at the bundled DLL and restores 已安裝.
+	// copies the bundled DLL to ProgramData, re-points the machine keys there
+	// and restores 已安裝.
 	a.applySnapshot(Snapshot{Phase: PhaseWaiting, State: &waiting})
 	writeTestFile(t, filepath.Join(installDir, "old", "MirrPaneVirtualCamera.dll"), "vcam old")
 	inprocPath := vircamCLSIDPath(machine) + `\InprocServer32`
@@ -596,12 +870,15 @@ func TestSettingsVirtualCameraCard(t *testing.T) {
 		t.Fatalf("clicking 更新虛擬攝影機: %v", err)
 	}
 	vircamWaitIdle(t, a, drain)
-	bundledAbs, err := filepath.Abs(filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll"))
+	programDataDLL, err := vircamMachineInstallPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := readRegString(t, inprocPath, ""); got != bundledAbs {
-		t.Fatalf("InprocServer32 after update = %q, want %q", got, bundledAbs)
+	if got := readRegString(t, inprocPath, ""); !vircamSamePath(got, programDataDLL) {
+		t.Fatalf("InprocServer32 after update = %q, want the ProgramData copy %q", got, programDataDLL)
+	}
+	if copied, err := os.ReadFile(programDataDLL); err != nil || !bytes.Equal(copied, mustReadFile(t, filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll"))) {
+		t.Fatalf("ProgramData copy after card update = %d bytes (%v), want the bundled DLL", len(copied), err)
 	}
 	view.Frame()
 	if !hasExactText(view, "已安裝") {

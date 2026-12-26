@@ -34,7 +34,7 @@
 | **iPhone / iPad 無線鏡像** | 同一個 Wi-Fi 下打開控制中心「螢幕鏡像輸出」就能連；AAC-ELD 音訊經 Windows 原生 `winmm waveOut` 低延遲播放，可在「設定 → 音訊」選擇輸出裝置，支援音量、靜音與三檔抗抖動（低延遲／平衡／穩定）。 |
 | **Android 鏡像與操控** | 支援 USB 偵錯與 Android 11+ 無線偵錯，直接用滑鼠點按、拖曳、滾輪與鍵盤操作；Android 11+ 音訊同步播放。**熄屏操控**（`Ctrl+O`）可關閉手機面板繼續鏡像與操作，連線期間預設保持手機清醒。內嵌 scrcpy server 5.0.1；系統沒有 `adb` 時，可在「Android 裝置」對話框一鍵下載（下載 Google Platform Tools 並依 Google 儲存庫資訊清單驗證校驗碼）。鏡像期間可雙向同步文字剪貼簿，也可把檔案拖到視窗直接傳到手機的 `Download` 資料夾。 |
 | **螢幕錄影（MP4 / MKV）** | 工具列或 `Ctrl+R` 一鍵錄影；錄影中按鈕展開為停止計時膠囊，畫面下方顯示 `REC mm:ss`、即時大小與檔名（工具列隱藏時仍可見）。預設存成 **MP4**（H.264 + AAC-LC 256 kbps），也可改存 **MKV**（無損 PCM，需用 VLC／MPV 播放），並可選品質（高／標準／精簡）、自訂檔名範本（如 `{date:yyyy-MM-dd}-{source}`）與儲存資料夾。 |
-| **OBS 原生畫質輸出** | 隨附原生 OBS 外掛 `obs-plugin\MirrPaneOBS.dll`：在「設定 → 錄影與 OBS」一鍵安裝後，於 OBS 新增「鏡屏 MirrPane（低延遲）」來源，畫面與聲音直接從共享記憶體讀取（D3D11VA 且與 OBS 同一張顯卡時 GPU 零複製，鏡屏視窗同時顯示也不影響），不經編碼、網路或 FFmpeg 分析，延遲最低。另外鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。沒有用戶端時不編碼、不佔 CPU，且只限本機連線。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822，未加密、請僅在可信任的區域網路開啟）。 |
+| **OBS 原生畫質輸出** | 隨附原生 OBS 外掛 `obs-plugin\MirrPaneOBS.dll`：在「設定 → 錄影與 OBS」一鍵安裝後，於 OBS 新增「鏡屏 MirrPane（低延遲）」來源，畫面與聲音直接從共享記憶體讀取（D3D11VA 且與 OBS 同一張顯卡時 GPU 零複製，鏡屏視窗同時顯示也不影響），不經編碼、網路或 FFmpeg 分析，延遲最低。另外鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。沒有用戶端時不編碼、不佔 CPU，且只限本機連線。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822；可設 SRT 密碼加密、連線數上限與綁定介面）。 |
 | **虛擬攝影機（抖音直播伴侶等其他軟體）** | 內建 DirectShow 虛擬攝影機 `virtual-camera\MirrPaneVirtualCamera.dll`：在「設定 → 錄影與 OBS → 虛擬攝影機」一鍵安裝（預設寫入全系統的 `HKLM\Software\Classes`，需要系統管理員權限，抖音直播伴侶等以系統管理員身分執行的程式才看得到；首次安裝取消授權時改為只寫目前使用者的 `HKCU\Software\Classes`），抖音直播伴侶等 **64 位元** DirectShow 應用程式的攝影機來源可直接選擇「鏡屏 MirrPane」，不必經過 OBS；畫面同樣直接來自解碼後的共享記憶體，不重新編碼、不靠視窗擷取。只提供畫面（聲音請在應用程式選系統音）；同時使用 OBS 外掛時改走 CPU 複製，不影響 OBS。詳見[使用教學：虛擬攝影機](docs/guide.md#56-虛擬攝影機其他直播軟體)。 |
 | **流暢、乾淨的原生介面** | D3D11VA 硬體加速解碼（可退回軟解）、原生 MyGo 介面與零 CGO 單一 `MirrPane.exe`。工具列可一鍵隱藏（`B`；滑鼠移到畫面上緣 40 DIP 或按 `F10` 叫回），六個分頁設定視窗（一般、圖形與解碼、畫面、音訊、錄影與 OBS、系統）、記住視窗位置與尺寸、旋轉時自動調整視窗比例（可關閉）、截圖（`Ctrl+S`）自動複製到剪貼簿與完整快捷鍵一應俱全。 |
 | **好安裝、好攜帶、安心用** | 提供免管理員安裝檔與便攜版（設定存在程式資料夾，預設不寫登錄檔；只有開啟「開機時自動啟動」時寫入目前使用者的 HKCU Run 項目，以及按「安裝虛擬攝影機」時的攝影機登錄：全系統的 `HKLM\Software\Classes`（需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）），可選擇關閉視窗時縮到系統匣並隨 Windows 啟動；解除安裝時預設保留設定、日誌與截圖（可選擇一併刪除，錄影一律保留）。自動管理固定版 FFmpeg runtime（精簡版首次啟動自動下載並以 SHA-256 驗證）。支援自動檢查更新、單一實例、選用首次連線人工核准與配對信任名單。 |
@@ -286,6 +286,9 @@ MirrPane/
 | `-log` | 空字串 | 指定日誌檔並啟用詳細記錄；未指定時仍寫入 `logs/airplayd.log` |
 | `-parent-pid` | `0` | 父行程 PID（由 UI 傳入，UI 結束時自動退出） |
 | `-v` | `false` | 啟用詳細日誌輸出 |
+| `-self-check` | `false` | 唯讀系統檢查（FFmpeg／硬體編碼器／音訊裝置／adb／虛擬攝影機／OBS 外掛／連接埠／網路）；不啟動接收器、不下載也不改設定 |
+| `-json` | `false` | 搭配 `-self-check`，以 JSON 輸出檢查結果 |
+| `-self-check-log` | `false` | 搭配 `-self-check`，同時寫入 `logs\self-check.txt` |
 
 **UI 模式（`MirrPane.exe`）**：
 
@@ -298,6 +301,13 @@ MirrPane/
 | `-demo-waiting` | `false` | 搭配 `-demo`，從待機畫面開始 |
 | `-demo-devices` | `false` | 搭配 `-demo`，開啟 Android 裝置對話框並列出範例裝置 |
 | `-demo-settings` | `false` | 啟動時直接開啟設定視窗 |
+| `--version` | — | 印出版本後結束 |
+| `--show` / `--hide` | — | 控制執行中的視窗（不搶焦點） |
+| `--status` | — | 以 JSON 輸出執行中鏡屏的狀態（phase、來源、錄影、OBS 等） |
+| `--toggle-record` / `--start-record` / `--stop-record` | — | 控制執行中鏡屏的錄影 |
+| `--screenshot` / `--disconnect` / `--mute` / `--unmute` | — | 控制執行中鏡屏的截圖、中斷連線、靜音 |
+
+控制指令會讀取 `config\control.json`（僅目前使用者可讀的權杖）連到執行中的鏡屏，一次只能指定一個；未執行時回傳錯誤。範例：`MirrPane.exe --status`、`MirrPane.exe --toggle-record`。
 
 </details>
 

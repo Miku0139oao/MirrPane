@@ -60,6 +60,16 @@ type UIPrefs struct {
 	// RecordNameTemplate is the file name template for new recordings (see
 	// package recname); empty uses the default MirrPane-{date}-{time}.
 	RecordNameTemplate string `json:"recordNameTemplate"`
+	// AutoRecord starts a recording automatically when a mirror session goes
+	// live; AutoRecordMaxMinutes stops it after that many minutes (0 = no
+	// limit). Off by default.
+	AutoRecord           bool `json:"autoRecord"`
+	AutoRecordMaxMinutes int  `json:"autoRecordMaxMinutes"`
+	// RecordAudioOnly records only the audio track even for video sessions.
+	// RecordForceEncode re-encodes even passthrough recordings so the
+	// RecordQuality setting applies. Both off by default.
+	RecordAudioOnly   bool `json:"recordAudioOnly"`
+	RecordForceEncode bool `json:"recordForceEncode"`
 	// CloseToTray keeps MirrPane running in the notification area when the
 	// main window is closed; the tray icon reopens the window or quits.
 	CloseToTray bool `json:"closeToTray"`
@@ -156,8 +166,13 @@ func (p UIPrefs) Sanitize() UIPrefs {
 		p.AndroidBitRate = 0
 	}
 	p.AndroidLastAddress = sanitizeAndroidLastAddress(p.AndroidLastAddress)
+	if !slices.Contains(autoRecordMaxChoices, p.AutoRecordMaxMinutes) {
+		p.AutoRecordMaxMinutes = 0
+	}
 	return p
 }
+
+var autoRecordMaxChoices = []int{0, 15, 30, 60, 120}
 
 func sanitizeAndroidLastAddress(addr string) string {
 	addr = strings.TrimSpace(addr)
@@ -294,6 +309,18 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	if v, ok := raw["androidLastAddress"].(string); ok {
 		p.AndroidLastAddress = v
 	}
+	if v, ok := raw["autoRecord"].(bool); ok {
+		p.AutoRecord = v
+	}
+	if v, ok := asFloat(raw["autoRecordMaxMinutes"]); ok {
+		p.AutoRecordMaxMinutes = int(v)
+	}
+	if v, ok := raw["recordAudioOnly"].(bool); ok {
+		p.RecordAudioOnly = v
+	}
+	if v, ok := raw["recordForceEncode"].(bool); ok {
+		p.RecordForceEncode = v
+	}
 	if v, ok := raw["recordDir"].(string); ok {
 		p.RecordDir = v
 	}
@@ -385,6 +412,9 @@ func LoadConfigDraft(installDir string) configDraft {
 	}
 	if b, ok := raw["requireApproval"].(bool); ok {
 		draft.requireApproval = b
+	}
+	if s, ok := raw["broadcastInterface"].(string); ok {
+		draft.broadcastInterface = strings.TrimSpace(s)
 	}
 	return draft
 }

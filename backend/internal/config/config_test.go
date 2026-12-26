@@ -397,3 +397,69 @@ func TestSRTOptionsNormalization(t *testing.T) {
 		t.Fatalf("plaintext passphrase was not re-saved protected:\n%s", raw)
 	}
 }
+
+// BroadcastInterface accepts an interface index or IPv4 address, is trimmed
+// and canonicalized, and falls back to automatic selection when invalid.
+func TestBroadcastInterfaceNormalizationAndRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load fresh: %v", err)
+	}
+	if cfg.BroadcastInterface != "" {
+		t.Fatalf("fresh BroadcastInterface = %q, want empty", cfg.BroadcastInterface)
+	}
+
+	for _, tc := range []struct {
+		in, want string
+	}{
+		{"12", "12"},
+		{" 7 ", "7"},
+		{"192.168.1.20", "192.168.1.20"},
+		{" 192.168.1.20 ", "192.168.1.20"},
+		{"0", ""},
+		{"012", ""},
+		{"-1", ""},
+		{"2147483648", ""},
+		{"wifi", ""},
+		{"fe80::1", ""},
+		{"192.168.1.999", ""},
+		{"192.168.1.20%12", ""},
+		{"", ""},
+		{"   ", ""},
+	} {
+		c := &Config{BroadcastInterface: tc.in}
+		if err := c.fill("鏡屏"); err != nil {
+			t.Fatalf("fill(%q): %v", tc.in, err)
+		}
+		if c.BroadcastInterface != tc.want {
+			t.Fatalf("BroadcastInterface %q normalized to %q, want %q", tc.in, c.BroadcastInterface, tc.want)
+		}
+	}
+
+	// Valid selectors survive a JSON save/load round trip; invalid ones are
+	// dropped without failing the load.
+	cfg.BroadcastInterface = "192.168.1.20"
+	if err := cfg.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if reloaded.BroadcastInterface != "192.168.1.20" {
+		t.Fatalf("BroadcastInterface round-trip = %q, want 192.168.1.20", reloaded.BroadcastInterface)
+	}
+
+	bad := `{"name":"鏡屏","broadcastInterface":"not an interface"}`
+	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(bad), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("Load invalid selector: %v", err)
+	}
+	if loaded.BroadcastInterface != "" {
+		t.Fatalf("invalid BroadcastInterface kept %q, want empty", loaded.BroadcastInterface)
+	}
+}

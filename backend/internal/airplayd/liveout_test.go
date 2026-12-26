@@ -346,6 +346,7 @@ func TestLiveOutputPassthroughVideoAndAudio(t *testing.T) {
 	clock.advance(30 * time.Millisecond)
 	pcm := make([]int16, 4800*2)
 	live.WriteAudio(pcm, 48000, 2)
+	live.waitAudio() // the AAC worker encodes off the audio producer thread
 	asc := newFakeLiveAAC().asc
 	expectAudioConfig(t, takeLiveTag(t, sub), asc, 0)
 	wantTS := []uint32{0, 21, 42, 64, 85}
@@ -479,6 +480,7 @@ func TestLiveOutputAirPlayStartWithWaitingSubscriber(t *testing.T) {
 	sub, _ := live.addSub()
 	clock.advance(10 * time.Second)  // the user starts mirroring ten seconds later
 	live.WriteVideo(fx.aus[0], true) // opening keyframe: passthrough
+	live.waitAudio()                 // the opening burst is queued by the audio worker
 	expectMetadata(t, takeLiveTag(t, sub), true, true)
 	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
 	// Every copy is the opening keyframe, its timestamp one millisecond after
@@ -719,6 +721,7 @@ func TestLiveOutputAudioOnlyStream(t *testing.T) {
 	sub, _ := live.addSub()
 	pcm := make([]int16, 4800*2) // 100 ms at t=0
 	live.WriteAudio(pcm, 48000, 2)
+	live.waitAudio()
 	expectMetadata(t, takeLiveTag(t, sub), false, true)
 	expectAudioConfig(t, takeLiveTag(t, sub), newFakeLiveAAC().asc, 0)
 	for i, ts := range []uint32{0, 21, 42, 64} {
@@ -729,6 +732,7 @@ func TestLiveOutputAudioOnlyStream(t *testing.T) {
 	// (85…170 ms) and the new PCM adds one more at 192 ms.
 	clock.advance(200 * time.Millisecond)
 	live.WriteAudio(make([]int16, 1024*2), 48000, 2)
+	live.waitAudio()
 	for i, ts := range []uint32{85, 106, 128, 149, 170, 192} {
 		expectAudioTag(t, takeLiveTag(t, sub), ts, 4+i)
 	}
@@ -748,6 +752,7 @@ func TestLiveOutputResetStreamContinuesTimeline(t *testing.T) {
 	takeLiveTag(t, sub) // config
 	takeLiveTag(t, sub) // keyframe
 	live.WriteAudio(make([]int16, 2048*2), 48000, 2)
+	live.waitAudio()
 	takeLiveTag(t, sub) // audio config
 	takeLiveTag(t, sub) // audio frame 0
 	takeLiveTag(t, sub) // audio frame 1
@@ -769,6 +774,7 @@ func TestLiveOutputResetStreamContinuesTimeline(t *testing.T) {
 
 	clock.advance(20 * time.Millisecond)
 	live.WriteAudio(make([]int16, 2048*2), 48000, 2)
+	live.waitAudio()
 	// The timeline restarted at the reset (1000 ms); the gap to 1020 ms is
 	// filled with silence, so the first frame lands back at 1000 ms and the
 	// next one 21 ms later — never earlier than the previous audio.
@@ -831,6 +837,7 @@ func TestLiveOutputMidStreamEncode(t *testing.T) {
 	// Audio is encoded on the same wall clock while the tap encodes.
 	clock.advance(100 * time.Millisecond)
 	live.WriteAudio(make([]int16, 4800*2), 48000, 2)
+	live.waitAudio()
 	audioCfg := takeLiveTag(t, sub)
 	if audioCfg.typ != 8 || audioCfg.data[0] != 0xAF || audioCfg.data[1] != 0x00 || !bytes.Equal(audioCfg.data[2:], newFakeLiveAAC().asc) {
 		t.Fatalf("encode-mode audio sequence header = % x", audioCfg.data)
@@ -1338,6 +1345,7 @@ func TestLiveOutputFLVPlaysWithFFmpeg(t *testing.T) {
 	var buf bytes.Buffer
 	buf.Write(record.FLVFileHeader(true, true))
 	drain := func() {
+		live.waitAudio()
 		for {
 			select {
 			case b, open := <-sub.ch:
@@ -1518,6 +1526,7 @@ func TestLiveOutputResetWhileEncoding(t *testing.T) {
 	}
 	wantTS := uint32(clock.now().Sub(live.base).Milliseconds())
 	live.WriteVideo(fx.aus[0], true)
+	live.waitAudio() // the opening burst is queued by the audio worker
 	expectMetadata(t, takeLiveTag(t, sub), true, true)
 	expectVideoConfig(t, takeLiveTag(t, sub), cfg.AvcC)
 	expectVideoTag(t, takeLiveTag(t, sub), wantTS, true)
@@ -1556,6 +1565,7 @@ func TestLiveOutputMidStreamConfigChange(t *testing.T) {
 	keyWithNewConfig := packAnnexB(newSPS, newPPS, nals[len(nals)-1])
 	clock.advance(16 * time.Millisecond)
 	live.WriteVideo(keyWithNewConfig, true)
+	live.waitAudio() // let the audio worker emit the silence fill from the keyframe tick
 	cfgTag := takeLiveTag(t, sub)
 	if cfgTag.typ != 9 || cfgTag.data[1] != 0 {
 		t.Fatalf("expected the new sequence header, got % x", cfgTag.data[:5])
@@ -1570,6 +1580,7 @@ func TestLiveOutputMidStreamConfigChange(t *testing.T) {
 	// Pictures after the new keyframe use the new configuration and flow again.
 	clock.advance(16 * time.Millisecond)
 	live.WriteVideo(fx.aus[1], true)
+	live.waitAudio()
 	expectVideoTag(t, takeLiveTag(t, sub), 48, false)
 	expectAudioTag(t, takeLiveTag(t, sub), 21, 1)
 	expectNoLiveTag(t, sub)
@@ -1585,6 +1596,7 @@ func TestLiveOutputLongAudioGapRestartsTimeline(t *testing.T) {
 	pcm := make([]int16, 4800*2)
 	clock.advance(100 * time.Millisecond)
 	live.WriteAudio(pcm, 48000, 2)
+	live.waitAudio()
 	drain := func() []liveTag {
 		var tags []liveTag
 		for len(sub.ch) > 0 {
@@ -1598,6 +1610,7 @@ func TestLiveOutputLongAudioGapRestartsTimeline(t *testing.T) {
 
 	clock.advance(5 * time.Second)
 	live.WriteAudio(pcm, 48000, 2)
+	live.waitAudio()
 	tags := drain()
 	if len(tags) != 4 {
 		t.Fatalf("5 s gap produced %d tags, want 4 audio frames (timeline restarted, no silence burst)", len(tags))
@@ -1618,6 +1631,7 @@ func TestLiveOutputDropDuringSilenceDoesNotPanic(t *testing.T) {
 	for i := 0; i < 400 && live.Clients() > 0 && len(sub.ch) < liveSubscriberBuffer-6; i++ {
 		clock.advance(100 * time.Millisecond)
 		live.WriteAudio(pcm, 48000, 2)
+		live.waitAudio()
 	}
 	if live.Clients() != 1 {
 		t.Fatalf("consumer dropped while filling the queue: %d clients", live.Clients())
@@ -1626,6 +1640,7 @@ func TestLiveOutputDropDuringSilenceDoesNotPanic(t *testing.T) {
 	// silence backfill and the last subscriber is dropped there.
 	clock.advance(500 * time.Millisecond)
 	live.WriteAudio(pcm, 48000, 2)
+	live.waitAudio()
 	if live.Clients() != 0 {
 		t.Fatalf("slow consumer survived the overflow: %d clients", live.Clients())
 	}
@@ -1672,6 +1687,7 @@ func TestLiveOutputFLVDecodesInProcess(t *testing.T) {
 	}
 	var tags []liveTag
 	collect := func() {
+		live.waitAudio()
 		for len(sub.ch) > 0 {
 			tags = append(tags, decodeLiveTag(t, <-sub.ch))
 		}
@@ -1794,6 +1810,7 @@ func TestLiveOutputSilenceAudioTrackWithoutSourceAudio(t *testing.T) {
 	// become two AAC frames.
 	clock.advance(50 * time.Millisecond)
 	live.WriteVideo(fx.aus[1], true)
+	live.waitAudio()
 	expectVideoTag(t, takeLiveTag(t, sub), 50, false)
 	expectAudioConfig(t, takeLiveTag(t, sub), newFakeLiveAAC().asc, 0)
 	expectAudioTag(t, takeLiveTag(t, sub), 0, 0)
@@ -1820,6 +1837,7 @@ func TestLiveOutputAudioResumesAfterSilenceFill(t *testing.T) {
 
 	clock.advance(50 * time.Millisecond)
 	live.WriteVideo(fx.aus[1], true)
+	live.waitAudio()
 	takeVideoTag(t, sub) // video tag at 50 ms
 	expectAudioConfig(t, takeLiveTag(t, sub), newFakeLiveAAC().asc, 0)
 	expectAudioTag(t, takeLiveTag(t, sub), 0, 0)
@@ -1829,15 +1847,18 @@ func TestLiveOutputAudioResumesAfterSilenceFill(t *testing.T) {
 	// below the gap threshold, so the samples follow the silence directly.
 	clock.advance(20 * time.Millisecond)
 	live.WriteAudio(make([]int16, 1024*2), 48000, 2)
+	live.waitAudio()
 	expectAudioTag(t, takeLiveTag(t, sub), 42, 2)
 
 	// A picture 30 ms later does not inject silence: real audio owns the
 	// timeline again.
 	clock.advance(30 * time.Millisecond)
 	live.WriteVideo(fx.aus[1], true)
+	live.waitAudio()
 	expectVideoTag(t, takeLiveTag(t, sub), 100, false)
 	expectNoLiveTag(t, sub)
 	live.WriteAudio(make([]int16, 1024*2), 48000, 2)
+	live.waitAudio()
 	expectAudioTag(t, takeLiveTag(t, sub), 64, 3)
 	expectNoLiveTag(t, sub)
 }

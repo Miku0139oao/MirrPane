@@ -230,6 +230,81 @@ func TestReadMKVUnclosedFile(t *testing.T) {
 	}
 }
 
+// TestReadMKVLenientTruncatedTail reads a recording whose last cluster was cut
+// short (a crash while the writer flushed it). The strict reader rejects the
+// tail; the lenient reader returns every complete block before the cut and
+// ends cleanly with io.EOF.
+func TestReadMKVLenientTruncatedTail(t *testing.T) {
+	cfg, samples, keys := tinyFixture(t)
+	path := filepath.Join(t.TempDir(), "open.mkv")
+	w, err := NewWriter(path, &VideoSpec{Width: cfg.Width, Height: cfg.Height, AvcC: cfg.AvcC}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	for i, sample := range samples {
+		if err := w.AddVideo(int64(i*33), keys[i], sample); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Tick(1 << 30); err != nil {
+		t.Fatal(err)
+	}
+	waitWriterOnDisk(t, w, path)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cut the last block short: its complete predecessors must survive.
+	cutLen := len(raw) - 5
+	cutPath := filepath.Join(t.TempDir(), "cut.mkv")
+	if err := os.WriteFile(cutPath, raw[:cutLen], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	strict, err := OpenMKV(cutPath)
+	if err != nil {
+		t.Fatalf("OpenMKV(cut): %v", err)
+	}
+	strictBlocks := 0
+	var strictErr error
+	for {
+		if _, strictErr = strict.Next(); strictErr != nil {
+			break
+		}
+		strictBlocks++
+	}
+	strict.Close()
+	if strictErr == io.EOF {
+		t.Fatalf("strict reader accepted the truncated tail after %d blocks", strictBlocks)
+	}
+
+	lenient, err := OpenMKVLenient(cutPath)
+	if err != nil {
+		t.Fatalf("OpenMKVLenient(cut): %v", err)
+	}
+	defer lenient.Close()
+	var got [][]byte
+	for {
+		b, err := lenient.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("lenient Next: %v", err)
+		}
+		got = append(got, b.Data)
+	}
+	if len(got) < 1 || len(got) > strictBlocks || len(got) >= len(samples) {
+		t.Fatalf("lenient read %d blocks (strict %d of %d samples), want the complete blocks before the cut", len(got), strictBlocks, len(samples))
+	}
+	for i := range got {
+		if string(got[i]) != string(samples[i]) {
+			t.Fatalf("lenient block %d differs from the sample", i)
+		}
+	}
+}
+
 // TestReadMKVRejectsGarbage makes sure a file that is not an EBML recording
 // produces an ordinary error instead of a panic or a hang.
 func TestReadMKVRejectsGarbage(t *testing.T) {

@@ -163,6 +163,13 @@ type liveOutput struct {
 	warmSince time.Time
 
 	// Audio timeline in 48 kHz stereo samples, counted from the tap's base.
+	// The AAC encoder and the timeline are owned by audioW (one ordered worker
+	// goroutine, see liveaudio.go); the fields below are mirrored under mu for
+	// the status/inspection paths and the opening burst's AudioSpecificConfig.
+	audioW           *liveAudioWorker
+	audioGen         uint64
+	audioSeq         uint64
+	audioASC         []byte
 	aac              liveAACEncoder
 	audioPadding     int64
 	audioBaseSamples int64 // timeline sample index at which aac started
@@ -301,6 +308,12 @@ type liveSubscriber struct {
 	// (Android passthrough).
 	burstTS     int64
 	burstFrames int
+	// audioSeq is the last audio work sequence number at the moment the
+	// subscriber started. Audio tags generated from work enqueued before the
+	// subscriber started are not sent to it, so a late joiner never receives
+	// audio that the synchronous encoder would have emitted before its first
+	// picture.
+	audioSeq uint64
 }
 
 // inBurst reports whether the consumer is inside its opening keyframe burst
@@ -320,7 +333,7 @@ func newLiveOutput(logger *log.Logger) *liveOutput {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &liveOutput{
+	o := &liveOutput{
 		log:                 logger,
 		now:                 time.Now,
 		encoderAvailable:    decode.H264EncoderAvailable,
@@ -340,6 +353,8 @@ func newLiveOutput(logger *log.Logger) *liveOutput {
 			return enc, cfg, nil
 		},
 	}
+	o.audioW = newLiveAudioWorker(o)
+	return o
 }
 
 // SetURL records the endpoint announced to the UI.
@@ -407,6 +422,7 @@ func (o *liveOutput) SetSource(source string, audioOnly, withAudio bool) {
 	o.withAudio = withAudio || audioOnly
 	o.audioTrack = true
 	o.aacFailed = false
+	var openDone chan struct{}
 	if len(o.subs) > 0 {
 		if o.base.IsZero() {
 			o.startTapLocked()
@@ -424,8 +440,14 @@ func (o *liveOutput) SetSource(source string, audioOnly, withAudio bool) {
 		}
 		o.recomputeEncodeLocked()
 		o.maybeRequestAndroidKeyframeLocked(o.tapTSLocked())
+		// Open the AAC encoder ahead of the first picture so the opening
+		// burst can carry the audio sequence header without waiting.
+		openDone = o.requestAudioOpenLocked()
 	}
 	o.mu.Unlock()
+	if openDone != nil {
+		<-openDone
+	}
 }
 
 // SourceEnded announces that source no longer owns the display. A stream that
@@ -502,19 +524,43 @@ func (o *liveOutput) timelineSamplesLocked() int64 {
 	return ts * (48000 / 1000)
 }
 
-// resetAudioLocked drops the AAC encoder and restarts the audio timeline at
-// origin samples. The caller holds o.mu.
-func (o *liveOutput) resetAudioLocked(origin int64) {
-	if o.aac != nil {
-		o.aac.Close()
-		o.aac = nil
+// enqueueAudioLocked queues one ordered audio work item for the audio worker
+// under the current stream generation. The caller holds o.mu.
+func (o *liveOutput) enqueueAudioLocked(item liveAudioItem) {
+	o.audioSeq++
+	item.seq = o.audioSeq
+	item.gen = o.audioGen
+	if o.audioW == nil {
+		return
 	}
+	o.audioW.enqueue(item)
+}
+
+// resetAudioLocked moves the audio timeline to origin samples and closes the
+// AAC encoder (on the audio worker, in order with any queued work). The
+// caller holds o.mu.
+func (o *liveOutput) resetAudioLocked(origin int64) {
+	o.audioGen++
+	o.audioSeq++
+	o.aac = nil
+	o.audioASC = nil
 	o.audioStarted = false
 	o.audioNext = origin
 	o.audioBaseSamples = 0
 	o.audioPadding = 0
 	o.lastAudioTS = 0
 	o.lastAudioAt = time.Time{}
+	if o.audioW != nil {
+		o.audioW.enqueue(liveAudioItem{op: liveAudioReset, gen: o.audioGen, seq: o.audioSeq, target: origin})
+	}
+}
+
+// waitAudio blocks until the audio worker has encoded and queued every item
+// produced so far. Tests use it; producers and the frame path never wait.
+func (o *liveOutput) waitAudio() {
+	if o != nil && o.audioW != nil {
+		o.audioW.waitIdle()
+	}
 }
 
 // startTapLocked begins tapping the stream for the first subscriber. The
@@ -845,12 +891,28 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 		return
 	}
 	o.prepareAudioLocked(ts)
-	// The audio sequence header goes out right after the first copy so a
-	// player's probe sees the audio track's parameters at once, without
-	// waiting for the first AAC frame.
-	var asc []byte
-	if o.aac != nil {
-		asc = o.aac.ExtraData()
+	// The burst's copies and silence fill are ordered together on the audio
+	// worker: its AAC frames must stay interleaved with the copies because a
+	// player's FLV probe finishes on the copies once it has the audio
+	// parameters and a first audio frame. Encoding runs on the worker, off
+	// o.mu and off the frame path; sendOpening queues the prepared tags in the
+	// same order the synchronous path used.
+	o.enqueueAudioLocked(liveAudioItem{
+		op:     liveAudioOpening,
+		ts:     ts,
+		sample: append([]byte(nil), sample...),
+		cfg:    cfg,
+	})
+}
+
+// sendOpening queues the opening burst's metadata, sequence headers, repeated
+// keyframe copies and the pre-encoded silence packets in their stream order.
+// Called on the audio worker; takes o.mu to queue tags.
+func (o *liveOutput) sendOpening(gen, seq uint64, ts int64, sample []byte, cfg *record.VideoConfig, asc []byte, base, padding int64, steps map[int][]decode.EncodedPacket, finalPackets []decode.EncodedPacket) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed || gen != o.audioGen {
+		return
 	}
 	// The tags are built once and shared by every waiting subscriber: they are
 	// immutable once queued.
@@ -881,6 +943,9 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 		sub.started = true
 		sub.burstTS = ts
 		sub.burstFrames = 0
+		// Audio items enqueued after this opening burst carry higher sequence
+		// numbers and reach this subscriber; pre-burst audio does not.
+		sub.audioSeq = seq - 1
 		o.videoStarted = true
 		if openingTags == nil {
 			openingTags = make([][]byte, liveOpeningCopies)
@@ -901,15 +966,12 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 				sub.aacSent = true
 				sub.aac = asc
 			}
-			// Interleave the silence fill so the audio timeline keeps pace with
-			// the copies: the first AAC frame (after the encoder's priming and
-			// one frame, 2048 samples, about 43 ms) is emitted during the
-			// copies, so a probe that waits for the audio parameters as well as
-			// its 40 video frames still finishes on the copies. The fill is
-			// fed in batches of four copies (the tick fills up to its target
-			// either way), so a join makes a dozen encoder calls instead of 48.
-			if i%4 == 0 {
-				o.audioTickLocked(ts + int64(i))
+			// Interleave the pre-encoded silence fill at the same points the
+			// picture-clock ticks used to encode it: the first AAC frame
+			// lands during the copies, so a probe that waits for audio as well
+			// as its 40 video frames still finishes on the copies.
+			if pkts := steps[i]; len(pkts) > 0 {
+				o.sendPreparedAudioLocked(gen, seq, asc, base, padding, pkts)
 			}
 		}
 		if sub.burstFrames > 0 {
@@ -921,8 +983,8 @@ func (o *liveOutput) broadcastOpeningLocked(ts int64, sample []byte, cfg *record
 	if last > o.lastVideoTS {
 		o.lastVideoTS = last
 	}
-	if o.videoStarted {
-		o.audioTickLocked(o.lastVideoTS)
+	if o.videoStarted && len(finalPackets) > 0 {
+		o.sendPreparedAudioLocked(gen, seq, asc, base, padding, finalPackets)
 	}
 }
 
@@ -1284,6 +1346,7 @@ func (o *liveOutput) broadcastVideoLocked(ts int64, keyframe bool, nals [][]byte
 			sub.started = true
 			sub.burstTS = ts
 			sub.burstFrames = 0
+			sub.audioSeq = o.audioSeq
 		} else if !sub.avcSent || !bytes.Equal(sub.avc, cfg.AvcC) {
 			if !keyframe {
 				continue // wait for the keyframe the new configuration opens
@@ -1334,57 +1397,42 @@ func (o *liveOutput) metadataLocked(cfg *record.VideoConfig) record.FLVMetadata 
 	return meta
 }
 
-// prepareAudioLocked makes sure the stream's audio track starts at the given
-// picture timestamp: the AAC encoder is opened at that point of the timeline
-// (or the track is turned off when it cannot be opened). The caller holds
-// o.mu.
+// prepareAudioLocked asks the audio worker to open the stream's audio track
+// at the given picture timestamp (the track is turned off on the worker when
+// the encoder cannot be opened). The opening itself runs off o.mu and off the
+// video producer thread. The caller holds o.mu.
 func (o *liveOutput) prepareAudioLocked(ts int64) {
 	if o.audioOnly || !o.audioTrack || o.source == "" {
 		return
 	}
-	if o.aac != nil {
+	if o.aac != nil && o.audioStarted {
 		return
 	}
-	target := ts * (48000 / 1000)
-	if target > o.audioNext {
-		o.audioNext = target
-	}
-	if !o.ensureAACLocked() {
-		return
-	}
-	o.audioStarted = true
+	o.enqueueAudioLocked(liveAudioItem{op: liveAudioPrepare, ts: ts, target: ts * (48000 / 1000)})
 }
 
-// ensureAACLocked opens the AAC encoder when the stream carries an audio track
-// and none is open. A failure turns the audio track off for the rest of the
-// tap instead of retrying on every block. The caller holds o.mu.
-func (o *liveOutput) ensureAACLocked() bool {
-	if !o.audioTrack || o.aacFailed {
-		return false
+// requestAudioOpenLocked queues an encoder pre-open for a consumer that just
+// connected (or a source that just went live with consumers attached) and
+// returns a channel closed when the attempt has finished, or nil when nothing
+// was queued. The caller releases o.mu before waiting so the open never runs
+// under the lock or on the frame path.
+func (o *liveOutput) requestAudioOpenLocked() chan struct{} {
+	if o.audioTrack == false || o.aacFailed || o.aac != nil || o.source == "" || o.audioW == nil {
+		return nil
 	}
-	if o.aac != nil {
-		return true
-	}
-	enc, err := o.newAAC()
-	if err != nil {
-		o.log.Printf("live: AAC encoder: %v", err)
-		o.withAudio = false
-		o.audioTrack = false
-		o.aacFailed = true
-		return false
-	}
-	o.aac = enc
-	o.audioPadding = int64(enc.InitialPadding())
-	o.audioBaseSamples = o.audioNext
-	return true
+	o.audioSeq++
+	done := make(chan struct{})
+	o.audioW.enqueue(liveAudioItem{op: liveAudioOpen, gen: o.audioGen, seq: o.audioSeq, done: done})
+	return done
 }
 
 // audioTickLocked keeps the stream's audio track moving with the picture
 // clock while the source sends no audio (before AirPlay's audio stream
-// starts, or for a video-only source): silence is encoded up to the picture's
-// timestamp. While real audio is arriving (within liveAudioHold) WriteAudio
-// owns the timeline and nothing is injected here, so real samples are never
-// replaced by silence. The caller holds o.mu.
+// starts, or for a video-only source): the audio worker encodes silence up to
+// the picture's timestamp, in order with the rest of the audio work. While
+// real audio is arriving (within liveAudioHold) WriteAudio owns the timeline
+// and nothing is injected here, so real samples are never replaced by
+// silence. The caller holds o.mu.
 func (o *liveOutput) audioTickLocked(ts int64) {
 	if o.audioOnly || !o.audioTrack || !o.videoStarted || o.source == "" || len(o.subs) == 0 {
 		return
@@ -1392,31 +1440,15 @@ func (o *liveOutput) audioTickLocked(ts int64) {
 	if !o.lastAudioAt.IsZero() && o.now().Sub(o.lastAudioAt) < liveAudioHold {
 		return
 	}
-	o.prepareAudioLocked(ts)
-	if o.aac == nil {
-		return
-	}
-	target := ts * (48000 / 1000)
-	if target <= o.audioNext {
-		return
-	}
-	if target-o.audioNext > liveAudioMaxGapSamples {
-		// The picture clock jumped far ahead (a stalled source that resumed):
-		// restart the timeline at the picture instead of encoding a burst.
-		o.resetAudioLocked(target)
-		o.prepareAudioLocked(ts)
-		return
-	}
-	if err := o.silenceLocked(target - o.audioNext); err != nil {
-		o.log.Printf("live: AAC encode: %v", err)
-	}
+	o.enqueueAudioLocked(liveAudioItem{op: liveAudioTick, ts: ts, target: ts * (48000 / 1000)})
 }
 
 // WriteAudio feeds decoded 48 kHz stereo PCM (interleaved signed 16-bit) to
-// the tap. The PCM is placed on a continuous sample timeline by its wall
-// clock: leading and inter-chunk gaps are filled with silence so the AAC
-// track stays in step with the picture. A chunk shorter than two samples is
-// ignored.
+// the tap. The chunk is queued (copied) for the audio worker, which places it
+// on a continuous sample timeline by its wall clock: leading and inter-chunk
+// gaps are filled with silence so the AAC track stays in step with the
+// picture, and long pauses restart the timeline. A chunk shorter than two
+// samples is ignored.
 func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 	if o == nil || len(samples) < 2 || len(samples)%2 != 0 || sampleRate != 48000 || channels != 2 {
 		return
@@ -1439,77 +1471,42 @@ func (o *liveOutput) WriteAudio(samples []int16, sampleRate, channels int) {
 	}
 	o.lastAudioTS = ts
 	o.lastAudioAt = o.now()
-	target := ts * (48000 / 1000)
-	// A pause longer than liveAudioMaxGapSamples restarts the audio timeline
-	// at the current wall clock instead of encoding seconds of silence in one
-	// burst; shorter gaps (and a late first block) are filled with silence so
-	// the AAC timeline stays in step with the picture.
-	if target > o.audioNext+liveAudioMaxGapSamples {
-		o.resetAudioLocked(target)
-	}
-	if !o.ensureAACLocked() {
-		return
-	}
-	if !o.audioStarted {
-		o.audioStarted = true
-		if target > o.audioNext {
-			if err := o.silenceLocked(target - o.audioNext); err != nil {
-				o.log.Printf("live: AAC encode: %v", err)
-				return
-			}
-		}
-	} else if target > o.audioNext+recordAudioGapSamples {
-		if err := o.silenceLocked(target - o.audioNext); err != nil {
-			o.log.Printf("live: AAC encode: %v", err)
-			return
-		}
-	}
-	if o.aac == nil {
-		return // the last subscriber was dropped while filling silence
-	}
-	o.audioNext += int64(len(samples) / 2)
-	packets, err := o.aac.Encode(samples)
-	if err != nil {
-		o.log.Printf("live: AAC encode: %v", err)
-		return
-	}
-	o.broadcastAudioLocked(packets)
+	pcm := append([]int16(nil), samples...)
+	o.enqueueAudioLocked(liveAudioItem{op: liveAudioPCM, ts: ts, target: ts * (48000 / 1000), pcm: pcm})
 }
 
-// liveSilencePCM is the 100 ms digital-silence block silenceLocked feeds the
-// AAC encoder. It is read-only and shared: Encode copies its input.
+// liveSilencePCM is the 100 ms digital-silence block the audio worker feeds
+// the AAC encoder. It is read-only and shared: Encode copies its input.
 var liveSilencePCM = make([]int16, 4800*2)
 
-// silenceLocked feeds n samples of digital silence to the AAC encoder so the
-// timeline stays continuous. The caller holds o.mu.
-func (o *liveOutput) silenceLocked(n int64) error {
-	const chunk = 4800 // 100 ms; must match len(liveSilencePCM)/2
-	for n > 0 {
-		if o.aac == nil {
-			return nil // the last subscriber was dropped mid-fill
-		}
-		c := min(n, int64(chunk))
-		o.audioNext += c
-		packets, err := o.aac.Encode(liveSilencePCM[:c*2])
-		if err != nil {
-			return err
-		}
-		o.broadcastAudioLocked(packets)
-		n -= c
-	}
-	return nil
-}
-
-// broadcastAudioLocked sends AAC frames to the subscribers. A video stream's
-// subscribers receive audio only once their picture has started; an
-// audio-only session starts them on its first audio frame. The caller holds
-// o.mu.
-func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
-	if len(packets) == 0 || o.aac == nil {
+// broadcastAudio sends AAC frames produced from the audio work item seq on
+// stream generation gen to the subscribers, building each FLV tag once. A
+// video stream's subscribers receive audio only once their picture has
+// started and only for work enqueued after that; an audio-only session starts
+// them on its first audio frame. It runs on the audio worker and takes o.mu
+// to queue tags.
+func (o *liveOutput) broadcastAudio(gen, seq uint64, asc []byte, base, padding int64, packets []decode.EncodedPacket) {
+	if len(packets) == 0 || len(asc) == 0 {
 		return
 	}
-	asc := o.aac.ExtraData()
-	base, padding := o.audioBaseSamples, o.audioPadding
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.closed || gen != o.audioGen || o.aac == nil {
+		return
+	}
+	o.sendPreparedAudioLocked(gen, seq, asc, base, padding, packets)
+}
+
+// sendPreparedAudioLocked builds the FLV audio tags for packets once and
+// queues them for every started subscriber whose audio sequence allows it. A
+// video stream's subscribers receive audio only once their picture has started
+// and only for work enqueued after that; an audio-only session starts them on
+// its first audio frame. gen must still be the current audio generation. The
+// caller holds o.mu.
+func (o *liveOutput) sendPreparedAudioLocked(gen, seq uint64, asc []byte, base, padding int64, packets []decode.EncodedPacket) {
+	if len(packets) == 0 || len(asc) == 0 || o.closed || gen != o.audioGen || o.aac == nil {
+		return
+	}
 	pts := func(p decode.EncodedPacket) uint32 {
 		sample := base + p.PTS + padding
 		if sample < 0 {
@@ -1538,6 +1535,10 @@ func (o *liveOutput) broadcastAudioLocked(packets []decode.EncodedPacket) {
 				sub.metaSent = true
 			}
 			sub.started = true
+			sub.audioSeq = seq - 1
+		}
+		if seq <= sub.audioSeq {
+			continue // work enqueued before the subscriber started
 		}
 		if !sub.aacSent || !bytes.Equal(sub.aac, asc) {
 			if cfgTag == nil {
@@ -1626,12 +1627,31 @@ func (o *liveOutput) addSubTagged(srt bool) (*liveSubscriber, bool) {
 	}
 	o.recomputeEncodeLocked()
 	// A consumer that connects while an AirPlay stream is still at its opening
-	// keyframe is started from copies of that keyframe.
-	if !sub.encoded && o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures == 1 &&
-		len(o.openingSample) > 0 && o.streamCfg != nil {
-		o.broadcastOpeningLocked(o.videoTSLocked(), o.openingSample, o.streamCfg)
+	// keyframe is started from copies of that keyframe. Its audio sequence
+	// header is queued right after the first copy, so the AAC encoder is asked
+	// to open first; the wait happens outside o.mu and off the frame path.
+	opening := !sub.encoded && o.source == recordSourceAirPlay && !o.audioOnly && o.streamPictures == 1 &&
+		len(o.openingSample) > 0 && o.streamCfg != nil
+	openDone := o.requestAudioOpenLocked()
+	if !opening {
+		o.maybeRequestAndroidKeyframeLocked(o.tapTSLocked())
+		n := len(o.subs)
+		o.mu.Unlock()
+		if openDone != nil {
+			<-openDone
+		}
+		o.log.Printf("live: consumer connected (%d total)", n)
+		return sub, true
 	}
-	o.maybeRequestAndroidKeyframeLocked(o.tapTSLocked())
+	o.mu.Unlock()
+	if openDone != nil {
+		<-openDone
+	}
+	o.mu.Lock()
+	if _, ok := o.subs[sub]; ok {
+		o.broadcastOpeningLocked(o.videoTSLocked(), o.openingSample, o.streamCfg)
+		o.maybeRequestAndroidKeyframeLocked(o.tapTSLocked())
+	}
 	n := len(o.subs)
 	o.mu.Unlock()
 	o.log.Printf("live: consumer connected (%d total)", n)
@@ -1750,23 +1770,28 @@ func (o *liveOutput) Close() {
 		return
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.closed {
+		o.mu.Unlock()
 		return
 	}
 	o.closed = true
+	o.audioGen++
 	o.invalidateEncoderOpenLocked()
 	for sub := range o.subs {
 		delete(o.subs, sub)
 		close(sub.ch)
 	}
 	o.retireEncoderLocked()
-	if o.aac != nil {
-		o.aac.Close()
-		o.aac = nil
-	}
+	o.aac = nil
+	o.audioASC = nil
 	o.encode = false
 	o.warm = false
+	o.mu.Unlock()
+	// The audio worker may be encoding an item that takes o.mu to broadcast;
+	// wait for it after releasing the lock.
+	if o.audioW != nil {
+		o.audioW.close()
+	}
 }
 
 // listenLive binds the live stream's loopback listener. It prefers the

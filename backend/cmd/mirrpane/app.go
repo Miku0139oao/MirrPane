@@ -25,6 +25,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/adb"
+	"github.com/Miku0139oao/MirrPane/backend/internal/airplayd"
 	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
 	"github.com/Miku0139oao/MirrPane/backend/internal/yuv"
@@ -179,6 +180,9 @@ type mirrpaneApp struct {
 	// pointer, so returning focus to the bar from a keyboard menu keeps it up
 	// while a pointer-focused button still lets it auto-hide.
 	lastInputWasKey bool
+	// autoRecorded reports that the active recording was started by the
+	// auto-record preference, so elapsed-time limits and cleanup apply.
+	autoRecorded bool
 
 	// configDraft collects the restart-required settings from the settings UI.
 	configDraft   configDraft
@@ -188,6 +192,7 @@ type mirrpaneApp struct {
 	// focus movement selects the tab, while programmatic settingsTab changes
 	// (tests, shortcuts) are not overridden by the existing pointer focus.
 	settingsRailFocus int
+	recAdvancedOpen   bool
 	// Trusted-device management in the System tab (collapsed until opened).
 	showTrusted      bool
 	trustedSenders   []TrustedSender
@@ -205,6 +210,9 @@ type mirrpaneApp struct {
 	srtBindAddress string
 	srtLoaded      bool
 	srtOptionBusy  bool
+	// Read-only environment self-check shown in the System tab.
+	selfCheckBusy   bool
+	selfCheckReport *airplayd.SelfCheckReport
 	// Audio output device selector (settings → 音訊). The list is fetched
 	// from the receiver each time the settings dialog opens or the audio tab
 	// is shown; audioDeviceChoice is the device name the receiver reported as
@@ -366,14 +374,15 @@ type prefChange struct {
 // configDraft holds the config.json values edited in the settings modal, which
 // take effect only after the sidecar restarts.
 type configDraft struct {
-	name            string
-	resKey          string
-	maxFps          int
-	decoderMode     string
-	colorRange      string
-	scaleFilter     string
-	audioBuffer     string
-	requireApproval bool
+	name               string
+	resKey             string
+	maxFps             int
+	decoderMode        string
+	colorRange         string
+	scaleFilter        string
+	audioBuffer        string
+	requireApproval    bool
+	broadcastInterface string
 }
 
 // toastAction is a queued toast with one action button that opens a folder.
@@ -507,6 +516,9 @@ func (a *mirrpaneApp) forwardInput(in AndroidInput) {
 }
 
 func (a *mirrpaneApp) attachWindow(win *mygo.Window) {
+	a.snapMu.Lock()
+	a.attachedWin = win
+	a.snapMu.Unlock()
 	a.win = win
 
 	win.OnEnterFullScreen(func() {
@@ -752,10 +764,7 @@ func (a *mirrpaneApp) uiWindow() *mygo.Window {
 	a.snapMu.Lock()
 	win := a.attachedWin
 	a.snapMu.Unlock()
-	if win != nil {
-		return win
-	}
-	return a.win
+	return win
 }
 
 func (a *mirrpaneApp) attachPendingWindow(win *mygo.Window) (Snapshot, bool) {
@@ -840,6 +849,7 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		a.AudioBuffer != b.AudioBuffer ||
 		a.RequireApproval != b.RequireApproval ||
 		!equalPendingSender(a.PendingSender, b.PendingSender) ||
+		!equalPendingSenders(a.PendingSenders, b.PendingSenders) ||
 		!equalAndroidState(a.Android, b.Android) ||
 		!equalRecordingState(a.Recording, b.Recording) ||
 		a.ObsURL != b.ObsURL ||
@@ -850,6 +860,10 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		a.SRTPort != b.SRTPort ||
 		a.SRTClients != b.SRTClients ||
 		a.SRTError != b.SRTError ||
+		a.MDNSAdvertising != b.MDNSAdvertising ||
+		a.MDNSRetrying != b.MDNSRetrying ||
+		a.MDNSInterface != b.MDNSInterface ||
+		a.MDNSLastError != b.MDNSLastError ||
 		!equalNowPlaying(a.NowPlaying, b.NowPlaying) {
 		return true
 	}
@@ -891,6 +905,18 @@ func equalPendingSender(a, b *PendingSender) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+func equalPendingSenders(a, b []PendingSender) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func equalAndroidState(a, b *AndroidState) bool {
@@ -1048,6 +1074,26 @@ func (a *mirrpaneApp) applySnapshot(snap Snapshot) {
 			a.recordingEndedToast(cur)
 		}
 	}
+	// Auto-record: start once when a session becomes live, stop after the
+	// configured limit, and forget the automatic flag when the session ends.
+	if !a.demo && snap.Phase == PhaseLive && prevPhase != PhaseLive {
+		if a.prefs.AutoRecord && !a.recordingActive() && !a.recordingConverting() {
+			a.autoRecorded = true
+			a.toggleRecording()
+		} else {
+			a.autoRecorded = false
+		}
+	}
+	if a.autoRecorded && snap.State != nil && snap.State.Recording != nil {
+		rec := snap.State.Recording
+		if rec.Active && a.prefs.AutoRecordMaxMinutes > 0 && rec.ElapsedMs >= int64(a.prefs.AutoRecordMaxMinutes)*60*1000 {
+			a.autoRecorded = false
+			a.toggleRecording()
+		}
+	}
+	if a.autoRecorded && snap.Phase != PhaseLive && !a.recordingActive() && !a.recordingConverting() {
+		a.autoRecorded = false
+	}
 	if snap.State != nil && snap.State.Android != nil {
 		switch snap.State.Android.Phase {
 		case "connecting":
@@ -1204,8 +1250,17 @@ func (a *mirrpaneApp) toggleRecording() {
 	format := a.recordingFormat()
 	quality := a.recordingQuality()
 	name := a.recordingNameTemplate()
+	audioOnly := a.prefs.RecordAudioOnly
+	forceEncode := a.prefs.RecordForceEncode
 	go func() {
-		path, err := a.sidecar.StartRecording(dir, format, quality, name)
+		path, err := a.sidecar.StartRecordingWithOptions(RecordStartOptions{
+			Dir:         dir,
+			Format:      format,
+			Quality:     quality,
+			Name:        name,
+			AudioOnly:   audioOnly,
+			ForceEncode: forceEncode,
+		})
 		if err != nil {
 			a.toastAsync("開始錄影失敗：" + err.Error())
 			return
@@ -2575,6 +2630,7 @@ func configDraftFromState(st *ReceiverState) configDraft {
 		draft.audioBuffer = st.AudioBuffer
 	}
 	draft.requireApproval = st.RequireApproval
+	draft.broadcastInterface = st.BroadcastInterface
 	draft.name = st.Name
 	return draft
 }
@@ -2665,6 +2721,9 @@ func (draft configDraft) changes(original configDraft) map[string]any {
 	if draft.requireApproval != original.requireApproval {
 		patch["requireApproval"] = draft.requireApproval
 	}
+	if iface := strings.TrimSpace(draft.broadcastInterface); iface != strings.TrimSpace(original.broadcastInterface) {
+		patch["broadcastInterface"] = iface
+	}
 	return patch
 }
 
@@ -2678,7 +2737,8 @@ func (draft configDraft) tabDirty(original configDraft, tab int) bool {
 			draft.maxFps != original.maxFps ||
 			draft.decoderMode != original.decoderMode ||
 			draft.colorRange != original.colorRange ||
-			draft.scaleFilter != original.scaleFilter
+			draft.scaleFilter != original.scaleFilter ||
+			strings.TrimSpace(draft.broadcastInterface) != strings.TrimSpace(original.broadcastInterface)
 	case 3:
 		return draft.audioBuffer != original.audioBuffer
 	default:
@@ -3037,6 +3097,15 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 						})
 						ui.Textf(c, "%d × %d · %d fps", st.TargetWidth, st.TargetHeight, st.MaxFPS).
 							Font(fontMono).FontSize(12.5).TextColor(colMuted).FontFeatures("tnum").SingleLine()
+						if st.MDNSRetrying || st.MDNSLastError != "" {
+							msg := "mDNS 廣播重試中…"
+							if st.MDNSLastError != "" {
+								msg = "mDNS 廣播失敗，重試中：" + st.MDNSLastError
+							}
+							ui.Text(c, msg).FontSize(12).TextColor(colWarn).SingleLine().TruncateMiddle().Tooltip(msg)
+						} else if st.MDNSInterface != "" {
+							ui.Text(c, "mDNS 廣播介面："+st.MDNSInterface).FontSize(12).TextColor(colFaint).SingleLine()
+						}
 					} else {
 						// Before the receiver reports the port it bound, name the
 						// AirPlay convention port it prefers.
@@ -3044,14 +3113,14 @@ func (a *mirrpaneApp) consoleRail(c *ui.Context, statusColor ui.Color, st *Recei
 						if st != nil && st.Port != 0 {
 							port = st.Port
 						}
-						hint := "mDNS 自動廣播就緒中"
+						hint := "等待接收器啟動並開始 mDNS 廣播"
 						if a.snap.Phase == PhaseFailed {
 							hint = "可重試啟動或檢視記錄"
 							if a.snap.Runtime {
 								hint = "可重新啟動或檢視記錄"
 							}
 						}
-						ui.Textf(c, "連接埠 %d · mDNS 廣播", port).Font(fontMono).FontSize(12.5).FontWeight(600).
+						ui.Textf(c, "連接埠 %d", port).Font(fontMono).FontSize(12.5).FontWeight(600).
 							TextColor(colInk).FontFeatures("tnum").SingleLine()
 						ui.Text(c, hint).FontSize(12.5).TextColor(colMuted).SingleLine()
 					}
@@ -3123,6 +3192,22 @@ func (a *mirrpaneApp) buildWaitingScreen(c *ui.Context) {
 			if p := st.PendingSender; p != nil {
 				statusPill(c, "等待核准連線", colWarn)
 				a.buildApprovalCard(c, p, min(float32(500), stackW))
+				if len(st.PendingSenders) > 1 {
+					others := st.PendingSenders[1:]
+					ui.Column(c).Width(min(float32(500), stackW)).Gap(4).Children(func() {
+						ui.Textf(c, "另有 %d 個待核准裝置（較新的請求優先）", len(others)).
+							FontSize(12.5).TextColor(colMuted)
+						for _, o := range others {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Text(c, nonEmpty(o.Label, nonEmpty(o.Remote, "未知裝置"))).
+									FontSize(12.5).TextColor(colInk).SingleLine().Grow(1)
+								ui.Text(c, shortFingerprint(o.Fingerprint)).Font(fontMono).FontSize(12).
+									TextColor(colFaint).FontFeatures("tnum")
+								ui.Textf(c, "%d 秒前", o.AgeSeconds).FontSize(12).TextColor(colFaint)
+							})
+						}
+					})
+				}
 				return
 			}
 			a.buildConnectCard(c, st, availW, stackW)
@@ -3421,7 +3506,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 		// A persistent status region keeps the session accessible when the
 		// toolbar auto-hides; the visible overlay disappears, but the screen
 		// reader still hears sender, resolution and frame rate changes.
-		ui.Box(c).Key("live-status").Role(ui.RoleStatus).Label(liveStatusSummary(st, interrupted)).
+		ui.Box(c.Key("live-status")).Role(ui.RoleStatus).Label(liveStatusSummary(st, interrupted)).
 			Absolute().Top(0).Left(0).Width(1).Height(1).Opacity(0).IgnoreInput(true)
 		if media && !interrupted {
 			ui.Box(c).Fill().HandleInput(handleInput)
@@ -4461,6 +4546,23 @@ func friendlyTrustTime(raw string) string {
 		return raw[:16]
 	}
 	return raw
+}
+
+// runSelfCheck executes the read-only environment check on a worker and
+// publishes the report to the System tab.
+func (a *mirrpaneApp) runSelfCheck() {
+	if a.selfCheckBusy {
+		return
+	}
+	a.selfCheckBusy = true
+	dir := a.installDir
+	go func() {
+		report := airplayd.SelfCheck(airplayd.SelfCheckOptions{InstallDir: dir})
+		a.dispatchUI(func() {
+			a.selfCheckBusy = false
+			a.selfCheckReport = &report
+		})
+	}()
 }
 
 // failNeedsConfigRepair reports a startup failure caused by a malformed
@@ -5765,6 +5867,12 @@ func (a *mirrpaneApp) buildSettingsGraphics(c *ui.Context) {
 			&filterIdx, scaleLabels...) {
 			a.configDraft.scaleFilter = scaleFilters[filterIdx]
 		}
+		settingRow(c, "mDNS 廣播介面", "介面索引（例如 12）或 IPv4（例如 192.168.1.10）；留空自動選擇",
+			func(d ui.Element) {
+				describe(ui.TextInput(c.Key("set-broadcast-if"), &a.configDraft.broadcastInterface).
+					Width(236).Font(fontMono).FontSize(12.5).Label("mDNS 廣播介面").
+					Placeholder("自動"), d)
+			})
 	})
 }
 
@@ -6328,9 +6436,47 @@ func (a *mirrpaneApp) buildSettingsSystem(c *ui.Context) {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
 			if softButton(c, "set-diag", icons.logs, "匯出診斷包", false, a.exportDiagnostics) {
 			}
-			ui.Text(c, "將日誌、環境與硬體狀態整理成 ZIP（不含配對金鑰與密碼），方便回報問題。").
+			if softButton(c, "set-self-check", icons.check, "系統檢查", false, a.runSelfCheck) {
+			}
+			ui.Text(c, "將日誌、環境與硬體狀態整理成 ZIP（不含配對金鑰與密碼），方便回報問題；系統檢查會確認 FFmpeg、硬體編碼器、音訊裝置、adb、虛擬攝影機、OBS 外掛、連接埠與網路介面。").
 				FontSize(12.5).TextColor(colMuted).Grow(1)
 		})
+		if a.selfCheckBusy {
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
+				ui.Spinner(c)
+				ui.Text(c, "正在執行系統檢查…").FontSize(12.5).TextColor(colMuted)
+			})
+		} else if r := a.selfCheckReport; r != nil {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+				ui.Textf(c, "系統檢查：%d 正常、%d 警告、%d 失敗、%d 略過", r.Summary.OK, r.Summary.Warn, r.Summary.Fail, r.Summary.Skip).
+					FontSize(12.5).FontWeight(600).TextColor(colInk)
+				ui.Spacer(c)
+				if softButton(c, "self-check-copy", icons.copy, "複製完整報告", false, func() {
+					var b strings.Builder
+					airplayd.FormatSelfCheck(&b, *r)
+					c.WriteClipboard(b.String())
+					c.Toast("已複製系統檢查報告")
+				}) {
+				}
+			})
+			for _, it := range r.Items {
+				if it.Status == airplayd.SelfCheckOK {
+					continue
+				}
+				col := colWarn
+				label := "警告"
+				if it.Status == airplayd.SelfCheckFail {
+					col, label = colDanger, "失敗"
+				} else if it.Status == airplayd.SelfCheckSkip {
+					col, label = colMuted, "略過"
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
+					ui.Text(c, label).FontSize(12).FontWeight(600).TextColor(col).Width(32).Shrink(0)
+					ui.Text(c, it.Name).FontSize(12.5).TextColor(colInk).Shrink(0)
+					ui.Text(c, it.Detail).FontSize(12).TextColor(colMuted).Grow(1)
+				})
+			}
+		}
 	})
 }
 
@@ -6448,6 +6594,44 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					if softButton(c, "set-rec-choose", nil, "變更…", false, a.chooseRecordingsDir) {
 					}
 				})
+			})
+			settingsDisclosure(c, "set-rec-advanced", "進階錄影選項（自動錄影・純音訊・重新編碼）", &a.recAdvancedOpen, func() {
+				autoRec := a.prefs.AutoRecord
+				if switchRow(c, "set-auto-rec", "連線即自動錄影",
+					"AirPlay 或 Android 鏡像連線後自動開始錄影；連線結束時自動停止", &autoRec) {
+					next := a.prefs
+					next.AutoRecord = autoRec
+					a.savePrefs(next)
+				}
+				if a.prefs.AutoRecord {
+					ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(16).Children(func() {
+						ui.Column(c).Grow(1).Gap(2).Children(func() {
+							ui.Text(c, "最長錄影時間").FontSize(13.5).FontWeight(500).TextColor(colInk)
+							ui.Text(c, "超過設定時間會自動停止並儲存").FontSize(12.5).TextColor(colMuted)
+						})
+						idx := indexOfInt(autoRecordMaxChoices, a.prefs.AutoRecordMaxMinutes)
+						if segmentedControl(c, "set-auto-rec-max", &idx, "不限制", "15 分", "30 分", "60 分", "120 分").
+							Label("最長錄影時間").Changed() {
+							next := a.prefs
+							next.AutoRecordMaxMinutes = autoRecordMaxChoices[idx]
+							a.savePrefs(next)
+						}
+					})
+				}
+				audioOnlyRec := a.prefs.RecordAudioOnly
+				if switchRow(c, "set-rec-audio-only", "只錄聲音（不錄畫面）",
+					"影片工作階段也只輸出純音訊的 MP4／MKV；下次錄影生效", &audioOnlyRec) {
+					next := a.prefs
+					next.RecordAudioOnly = audioOnlyRec
+					a.savePrefs(next)
+				}
+				forceEncode := a.prefs.RecordForceEncode
+				if switchRow(c, "set-rec-force-encode", "一律使用錄影品質重新編碼",
+					"連 AirPlay 開頭與 Android 直通也重新編碼，讓品質設定生效（較耗 CPU／GPU）；下次錄影生效", &forceEncode) {
+					next := a.prefs
+					next.RecordForceEncode = forceEncode
+					a.savePrefs(next)
+				}
 			})
 		}).Padding(14, 18).Gap(12)
 

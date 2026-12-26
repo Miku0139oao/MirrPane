@@ -163,6 +163,18 @@ type apiState struct {
 	SRTEncrypted   bool   `json:"srtEncrypted,omitempty"`
 	SRTMaxClients  int    `json:"srtMaxClients,omitempty"`
 	SRTBindAddress string `json:"srtBindAddress,omitempty"`
+
+	// mDNS advertising state as last reported by the advertiser watchdog.
+	MDNSAdvertising bool     `json:"mdnsAdvertising,omitempty"`
+	MDNSWatching    bool     `json:"mdnsWatching,omitempty"`
+	MDNSInterface   string   `json:"mdnsInterface,omitempty"`
+	MDNSIPv4        []string `json:"mdnsIpv4,omitempty"`
+	MDNSIPv6        []string `json:"mdnsIpv6,omitempty"`
+	MDNSLastError   string   `json:"mdnsLastError,omitempty"`
+	MDNSRetrying    bool     `json:"mdnsRetrying,omitempty"`
+	// BroadcastInterface is the configured mDNS/network interface selector
+	// (interface index or IPv4; empty = automatic).
+	BroadcastInterface string `json:"broadcastInterface,omitempty"`
 }
 
 // apiNowPlaying mirrors receiver.NowPlayingInfo for the UI.

@@ -59,7 +59,7 @@
 
 - **不支援 AirPlay 2、HEVC、HDR**：目前是 AirPlay 1 風格的 H.264 螢幕鏡像、SDR、最高宣告 60 fps；原因見上方「HEVC／HDR／高更新率」。
 - **AirPlay 只能鏡像顯示**：無法從電腦操作 iPhone／iPad；滑鼠鍵盤操控只適用於 Android。
-- **Android 文字輸入僅轉送導覽鍵**：方向鍵、Enter、Backspace、Delete、Tab、Esc 以外，英文字母與中文 IME 尚未支援，需要打字時請直接用手機輸入。
+- **Android 文字輸入**：支援 `F2` 輸入框與 `Ctrl+Shift+V` 貼上到焦點欄位；短英數字直接注入，中文與長文字透過手機剪貼簿貼上，少數 App（銀行、遊戲或部分 WebView 登入頁）可能忽略注入或封鎖貼上。
 - **一次只能連一個來源**：AirPlay 與 Android 互斥，不支援多裝置同時投屏。
 
 ### 已知效能限制（已知行為或規劃改善）

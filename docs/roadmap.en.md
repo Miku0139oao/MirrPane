@@ -59,7 +59,7 @@ These are the large wishlist items and where each stands (what is supported, the
 
 - **No AirPlay 2, HEVC or HDR**: mirroring is AirPlay 1-style H.264, SDR, with an advertised maximum of 60 fps; see “HEVC / HDR / high refresh rates” above.
 - **AirPlay is display-only**: you cannot control an iPhone or iPad from the PC; mouse and keyboard control applies to Android only.
-- **Android text input forwards navigation keys only**: letters and IME input are not supported yet; type directly on the phone when needed.
+- **Android text input**: `F2` opens a text box and `Ctrl+Shift+V` pastes into the focused field; short ASCII is injected directly while Chinese and longer text is pasted through the phone clipboard. Some apps (banking, games, certain WebView login forms) may ignore injected text or block pasting.
 - **One source at a time**: AirPlay and Android are mutually exclusive, and multiple simultaneous devices are not supported.
 
 ### Known performance limitations (known behaviour or planned improvements)

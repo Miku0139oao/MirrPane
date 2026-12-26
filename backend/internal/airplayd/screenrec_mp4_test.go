@@ -62,6 +62,7 @@ func TestScreenRecorderMP4ConvertsAfterStop(t *testing.T) {
 	pcm := make([]int16, 1920)
 	r.WriteAudio(pcm, 48000, 2)
 	*clock = clock.Add(20 * time.Millisecond)
+	r.waitRecording() // let the recording worker apply the queued samples
 	// While recording, the capture is the Matroska file; the MP4 appears only
 	// when the conversion runs.
 	if fi, err := os.Stat(mkvPath); err != nil || fi.Size() == 0 {

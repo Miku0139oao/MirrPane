@@ -677,6 +677,7 @@ func TestScreenRecorderAirPlayStartsFromCachedConfig(t *testing.T) {
 	// starts the file.
 	*clock = clock.Add(33 * time.Millisecond)
 	r.WriteVideo(fx.idrOnly, true)
+	r.waitRecording() // the worker opens the file on its own goroutine
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the cached configuration did not start the file on the next IDR: %v", err)
 	}
@@ -732,6 +733,7 @@ func TestScreenRecorderTickFlushesQuietSource(t *testing.T) {
 	}
 	t.Cleanup(func() { r.StopAuto("") })
 	r.WriteVideo(fx.aus[0], true) // IDR at t=0; nothing else ever arrives
+	r.waitRecording()
 	if rec := parseRecordingFile(t, path); len(rec.blocks) != 0 {
 		t.Fatalf("blocks reached the file before the interleave window: %+v", rec.blocks)
 	}
@@ -886,6 +888,7 @@ func TestScreenRecorderTickerFlushesQuietSource(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	r.WriteVideo(fx.aus[0], true) // IDR at t=0; nothing else arrives
+	r.waitRecording()
 	headerOnly, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("recording file: %v", err)
@@ -1059,9 +1062,10 @@ func TestScreenRecorderPreopensEncoderForMidStreamRecording(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if r.enc == nil || r.writer == nil {
+	if r.enc == nil || r.worker == nil {
 		t.Fatal("Start did not adopt the pre-opened encoder")
 	}
+	r.waitRecording()
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the adopted encoder did not create the file: %v", err)
 	}
@@ -1162,6 +1166,7 @@ func TestScreenRecorderWarmEncoderUsesConfiguredQuality(t *testing.T) {
 	if r.enc == nil || r.warmEnc != nil {
 		t.Fatal("Start did not adopt the pre-opened encoder")
 	}
+	r.waitRecording()
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the adopted encoder did not create the file: %v", err)
 	}

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -49,9 +50,14 @@ var errVircamNotModule = errors.New("不是虛擬攝影機元件")
 // or HKLM\Software\Classes (machine-wide). Tests point the roots at scratch
 // HKCU keys through mirrpaneApp.vircamClassesPath and
 // vircamMachineClassesPath.
+//
+// machine marks the machine-wide root: its InprocServer32 must point at the
+// machine-readable ProgramData copy of the filter DLL, never at a path inside
+// a user profile, because every account loads the DLL from that path.
 type vircamRoot struct {
-	hive registry.Key
-	path string
+	hive    registry.Key
+	path    string
+	machine bool
 }
 
 // vircamUserRoot is the per-user class root; classes overrides it in tests.
@@ -66,9 +72,32 @@ func vircamUserRoot(classes string) vircamRoot {
 // tests (a scratch HKCU key, so the tests need no administrator rights).
 func vircamMachineRoot(classes string) vircamRoot {
 	if classes != "" {
-		return vircamRoot{hive: registry.CURRENT_USER, path: classes}
+		return vircamRoot{hive: registry.CURRENT_USER, path: classes, machine: true}
 	}
-	return vircamRoot{hive: registry.LOCAL_MACHINE, path: vircamDefaultClasses}
+	return vircamRoot{hive: registry.LOCAL_MACHINE, path: vircamDefaultClasses, machine: true}
+}
+
+// vircamMachineInstallPath is the machine-wide copy of the filter DLL:
+// %ProgramData%\MirrPane\virtual-camera\MirrPaneVirtualCamera.dll. The
+// elevated helper copies the bundled DLL there and registers HKLM against this
+// path, so the camera stays usable for every account and survives a user
+// moving or removing their own per-user installation folder.
+func vircamMachineInstallPath() (string, error) {
+	dir := strings.TrimSpace(os.Getenv("ProgramData"))
+	if dir == "" {
+		return "", fmt.Errorf("找不到 ProgramData 目錄")
+	}
+	return filepath.Join(dir, "MirrPane", "virtual-camera", vircamModule+".dll"), nil
+}
+
+// vircamExpectedDLL is the DLL path a registration root should point at: the
+// bundled DLL for the per-user root, the machine-readable ProgramData copy for
+// the machine-wide root.
+func vircamExpectedDLL(bundled string, root vircamRoot) (string, error) {
+	if !root.machine {
+		return bundled, nil
+	}
+	return vircamMachineInstallPath()
 }
 
 func vircamCLSIDPath(root vircamRoot) string {
@@ -192,10 +221,12 @@ func vircamSamePath(a, b string) bool {
 	return strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
 }
 
-// vircamScopeState evaluates one registration root without looking at the
-// bundled DLL: not installed when neither key exists, outdated when the keys
-// are incomplete, point at another DLL, or carry values this build does not
-// write, and installed otherwise.
+// vircamScopeState evaluates one registration root without checking the DLL's
+// protocol (detectVircam does that once): not installed when neither key
+// exists, outdated when the keys are incomplete, point at the wrong DLL, carry
+// values this build does not write, or — for the machine-wide root — the
+// ProgramData copy is missing or differs from the bundled DLL (an app update),
+// and installed otherwise.
 func vircamScopeState(bundled string, root vircamRoot) vircamState {
 	dllPath, hasDLL := vircamRegisteredDLL(root)
 	hasInstance := vircamInstancePresent(root)
@@ -207,10 +238,18 @@ func vircamScopeState(bundled string, root vircamRoot) vircamState {
 		// install/update button, which writes every key again.
 		return vircamOutdated
 	}
-	if !vircamSamePath(dllPath, bundled) {
-		// Another path (for example an older portable folder that may since
-		// have been deleted): offer 更新 even when the DLL bytes happen to
-		// match, so the registration points at this copy.
+	expected, err := vircamExpectedDLL(bundled, root)
+	if err != nil || !vircamSamePath(dllPath, expected) {
+		// Another path (for example an older portable folder, or a legacy
+		// machine registration pointing into a user's install folder): offer
+		// 更新 even when the DLL bytes happen to match, so the registration
+		// points at this build's target.
+		return vircamOutdated
+	}
+	if root.machine && !vircamMachineCopyCurrent(expected, bundled) {
+		// The ProgramData copy is missing or stale relative to the bundled DLL
+		// (for example after an app update): the machine registration must be
+		// refreshed by the elevated helper.
 		return vircamOutdated
 	}
 	if !vircamRegistrationComplete(root) {
@@ -220,6 +259,30 @@ func vircamScopeState(bundled string, root vircamRoot) vircamState {
 		return vircamOutdated
 	}
 	return vircamInstalled
+}
+
+// vircamMachineCopyCurrent reports whether the ProgramData copy still carries
+// exactly the bundled DLL's bytes. The copy is small (a few hundred KiB), and
+// detection is cached by file metadata, so the comparison only runs when the
+// signature changed.
+func vircamMachineCopyCurrent(copyPath, bundled string) bool {
+	copyInfo, err := os.Stat(copyPath)
+	if err != nil || !copyInfo.Mode().IsRegular() || copyInfo.Size() == 0 {
+		return false
+	}
+	bundledInfo, err := os.Stat(bundled)
+	if err != nil || !bundledInfo.Mode().IsRegular() || bundledInfo.Size() != copyInfo.Size() {
+		return false
+	}
+	copyData, err := os.ReadFile(copyPath)
+	if err != nil {
+		return false
+	}
+	bundledData, err := os.ReadFile(bundled)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(copyData, bundledData)
 }
 
 // detectVircam inspects the bundled DLL and both registration roots. The
@@ -285,9 +348,14 @@ func installVirtualCamera(bundled string, user vircamRoot) error {
 
 // installVirtualCameraMachine writes the machine-wide registration under
 // HKLM\Software\Classes. It runs inside the elevated helper process (see
-// vircamMachineHelperMain), so it only touches HKLM: the signed-in user's
-// per-user keys are removed by the calling process afterwards, because the
-// helper may run as a different administrator account.
+// vircamMachineHelperMain), so it only touches HKLM and ProgramData: the
+// signed-in user's per-user keys are removed by the calling process
+// afterwards, because the helper may run as a different administrator account.
+//
+// The bundled DLL is copied to %ProgramData%\MirrPane\virtual-camera first and
+// HKLM is registered against that machine-readable copy, never against the
+// bundled path inside a user's installation folder (which other accounts
+// cannot rely on and which disappears when that user uninstalls or moves it).
 func installVirtualCameraMachine(bundled string, machine vircamRoot) error {
 	// The helper runs with administrator rights on a path taken from its
 	// command line; only ever register the filter module itself. The name is
@@ -299,14 +367,190 @@ func installVirtualCameraMachine(bundled string, machine vircamRoot) error {
 	if err != nil {
 		return err
 	}
+	target, err := vircamMachineInstallPath()
+	if err != nil {
+		return err
+	}
 	wasInstalled := vircamScopeState(bundled, machine) == vircamInstalled
-	if err := writeVirtualCameraKeys(machine, dllPath); err != nil {
+	if err := vircamInstallMachineCopy(dllPath, target); err != nil {
+		if !wasInstalled {
+			_ = removeVirtualCamera(machine)
+		}
+		return err
+	}
+	if err := writeVirtualCameraKeys(machine, target); err != nil {
 		if !wasInstalled {
 			_ = removeVirtualCamera(machine)
 		}
 		return err
 	}
 	return nil
+}
+
+// vircamInstallMachineCopy replaces target with a copy of bundled. The data
+// is written to a temporary file in the same folder, granted read access for
+// BUILTIN\Users (0x1200A9 = read + execute) before it is published, and
+// renamed into place; the folder is given the matching inheritable DACL. A copy
+// that a running application still has loaded is moved aside so the new file
+// can take the registered path (Windows allows renaming a loaded image).
+func vircamInstallMachineCopy(bundled, target string) error {
+	data, err := os.ReadFile(bundled)
+	if err != nil {
+		return fmt.Errorf("讀取虛擬攝影機元件失敗：%w", err)
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("建立 %s 失敗：%w", dir, err)
+	}
+	if err := vircamSetMachineReadACL(dir, true); err != nil {
+		return fmt.Errorf("設定 %s 讀取權限失敗：%w", dir, err)
+	}
+	vircamCleanupOldCopies(dir)
+	tmp, err := os.CreateTemp(dir, vircamModule+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("建立暫存檔失敗：%w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	_, writeErr := tmp.Write(data)
+	closeErr := tmp.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return fmt.Errorf("寫入暫存檔失敗：%w", err)
+	}
+	if err := vircamSetMachineReadACL(tmpName, false); err != nil {
+		return fmt.Errorf("設定元件讀取權限失敗：%w", err)
+	}
+	if err := vircamReplaceCopy(tmpName, target, os.Rename); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// vircamSetMachineReadACL sets a protected DACL on path: SYSTEM,
+// Administrators and the installing account keep full control, and
+// BUILTIN\Users gets read + execute (0x1200A9) so every account can map the
+// filter DLL. Directories get an inheritable (OICI) DACL. Filesystems without
+// ACL support are tolerated.
+func vircamSetMachineReadACL(path string, directory bool) error {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("token user: %w", err)
+	}
+	flags := ""
+	if directory {
+		flags = "OICI"
+	}
+	ace := func(rights, sid string) string {
+		return fmt.Sprintf("(A;%s;%s;;;%s)", flags, rights, sid)
+	}
+	// SYSTEM is always the owner of a service-run helper; avoid duplicate ACEs.
+	extra := ""
+	switch sid := user.User.Sid.String(); sid {
+	case "S-1-5-18", "S-1-5-32-544":
+	default:
+		extra = ace("FA", sid)
+	}
+	sddl := "D:P" + ace("FA", "SY") + ace("FA", "BA") + extra + ace("0x1200A9", "BU")
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil, nil, dacl, nil)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, windows.ERROR_NOT_SUPPORTED) || errors.Is(err, windows.ERROR_INVALID_FUNCTION) || errors.Is(err, windows.ERROR_CALL_NOT_IMPLEMENTED) {
+		return nil
+	}
+	return err
+}
+
+// vircamReplaceCopy renames tmp over target. When target is locked (a running
+// application has the filter loaded) an in-place replace fails, but the loaded
+// image can be renamed aside; the fresh copy then takes the registered path.
+// rename is injected so the fallback can be tested without a loaded DLL.
+func vircamReplaceCopy(tmp, target string, rename func(oldpath, newpath string) error) error {
+	if err := rename(tmp, target); err == nil {
+		return nil
+	}
+	aside := fmt.Sprintf("%s.old-%d", target, time.Now().UnixNano())
+	if err := rename(target, aside); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return rename(tmp, target)
+		}
+		return fmt.Errorf("更新虛擬攝影機元件失敗（檔案可能正被使用）：%w", err)
+	}
+	if err := rename(tmp, target); err != nil {
+		if restoreErr := rename(aside, target); restoreErr != nil {
+			return fmt.Errorf("寫入虛擬攝影機元件失敗：%w（舊檔保留於 %s）", err, aside)
+		}
+		return fmt.Errorf("寫入虛擬攝影機元件失敗：%w", err)
+	}
+	// The old image disappears once the applications using it exit; it is
+	// removed by a later install when it is no longer locked.
+	_ = os.Remove(aside)
+	return nil
+}
+
+// vircamCleanupOldCopies removes stale images left by an earlier copy of a
+// loaded DLL. Locked files are skipped and retried on a later install.
+func vircamCleanupOldCopies(dir string) {
+	matches, err := filepath.Glob(filepath.Join(dir, vircamModule+".dll.old-*"))
+	if err != nil {
+		return
+	}
+	for _, path := range matches {
+		if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+			_ = os.Remove(path)
+		}
+	}
+}
+
+// vircamRemoveMachineCopy deletes the ProgramData copy (and any stale images)
+// left by the machine-wide registration. Directories are removed only when
+// they become empty, so unrelated files under the folder are preserved. A
+// copy still loaded by an application is moved aside instead, freeing the
+// registered path; it is best effort and does not fail the removal.
+func vircamRemoveMachineCopy() error {
+	target, err := vircamMachineInstallPath()
+	if err != nil {
+		return nil // no ProgramData folder: nothing was ever copied there
+	}
+	var firstErr error
+	if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		aside := fmt.Sprintf("%s.old-%d", target, time.Now().UnixNano())
+		if renameErr := os.Rename(target, aside); renameErr != nil {
+			firstErr = err
+		}
+	}
+	if matches, err := filepath.Glob(target + ".old-*"); err == nil {
+		for _, path := range matches {
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				_ = os.Remove(path)
+			}
+		}
+	}
+	dir := filepath.Dir(target)
+	if strings.EqualFold(filepath.Base(dir), "virtual-camera") {
+		_ = os.Remove(dir)
+		parent := filepath.Dir(dir)
+		if strings.EqualFold(filepath.Base(parent), "MirrPane") {
+			_ = os.Remove(parent)
+		}
+	}
+	return firstErr
 }
 
 func writeVirtualCameraKeys(root vircamRoot, dllPath string) error {
@@ -351,7 +595,9 @@ func writeVirtualCameraKeys(root vircamRoot, dllPath string) error {
 
 // removeVirtualCamera deletes this device's registration under one root.
 // Missing keys are ignored, so removing twice is harmless, and other devices
-// under the video input device category are never touched.
+// under the video input device category are never touched. Removing the
+// machine-wide root also deletes the ProgramData DLL copy the helper installed;
+// the per-user root only removes the HKCU keys and leaves ProgramData alone.
 func removeVirtualCamera(root vircamRoot) error {
 	instanceParent := root.path + `\CLSID\` + vircamCategoryCLSID + `\Instance`
 	paths := []string{
@@ -372,6 +618,13 @@ func removeVirtualCamera(root vircamRoot) error {
 			continue
 		}
 		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	// Only drop the machine copy once the HKLM keys are gone: if removing a key
+	// failed, keep the copy the surviving registration points at.
+	if root.machine && firstErr == nil {
+		if err := vircamRemoveMachineCopy(); err != nil {
 			firstErr = err
 		}
 	}

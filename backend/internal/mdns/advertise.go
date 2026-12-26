@@ -22,10 +22,53 @@ type serviceServer interface {
 }
 
 // lanInterface includes the addresses because an adapter can retain its index
-// across a DHCP renewal or Wi-Fi reconnect. ipv4 is the sorted IPv4 address set.
+// across a DHCP renewal or Wi-Fi reconnect. ipv4 is the sorted IPv4 address set
+// and ipv6 the sorted global-unicast IPv6 address set, each comma-joined.
 type lanInterface struct {
 	iface net.Interface
 	ipv4  string
+	ipv6  string
+}
+
+// Status is a point-in-time snapshot of mDNS advertising for the UI and
+// diagnostics. It is safe to call at any time, including before Start and
+// after Stop.
+type Status struct {
+	// Advertising is true while the _airplay._tcp service is registered. A
+	// failed _raop._tcp registration does not clear it; see RAOPError.
+	Advertising bool `json:"advertising"`
+	// Watching is true while the watchdog is armed (Start was called and Stop
+	// has not returned). A failed refresh keeps it true: the watchdog retries.
+	Watching bool `json:"watching"`
+	// Interface, InterfaceIndex, IPv4 and IPv6 describe the adapter the
+	// watchdog last resolved. While Advertising is true this is the adapter the
+	// services are registered on. They are empty when no usable interface
+	// exists yet or after Stop.
+	Interface      string   `json:"interface,omitempty"`
+	InterfaceIndex int      `json:"interfaceIndex,omitempty"`
+	IPv4           []string `json:"ipv4"`
+	IPv6           []string `json:"ipv6"`
+	// AirPlay is _airplay._tcp (screen mirroring, required); RAOP is
+	// _raop._tcp (audio service, best effort).
+	AirPlay bool `json:"airplay"`
+	RAOP    bool `json:"raop"`
+	// LastError is the most recent failed refresh (interface lookup or
+	// _airplay._tcp registration). It is cleared by the next successful
+	// refresh.
+	LastError string `json:"lastError,omitempty"`
+	// RAOPError is the last _raop._tcp registration error. The AirPlay service
+	// can be advertising while RAOP retries (or stays unavailable).
+	RAOPError string `json:"raopError,omitempty"`
+	// Retrying is true while the watchdog is armed and the last refresh
+	// failed. The watchdog retries on its next tick, periodically or when the
+	// OS reports an interface change.
+	Retrying bool `json:"retrying"`
+	// ConsecutiveFailures counts failed refreshes since the last success;
+	// Attempts counts refreshes since Start.
+	ConsecutiveFailures int       `json:"consecutiveFailures"`
+	Attempts            int       `json:"attempts"`
+	LastAttempt         time.Time `json:"lastAttempt,omitzero"`
+	LastSuccess         time.Time `json:"lastSuccess,omitzero"`
 }
 
 // Advertiser publishes the _airplay._tcp and _raop._tcp records.
@@ -39,16 +82,27 @@ type Advertiser struct {
 
 	// Dependencies are set before Start; tests need neither real adapters nor
 	// multicast sockets, and can shorten the polling interval.
-	resolveInterface func() (lanInterface, error)
+	resolveInterface func(selector string) (lanInterface, error)
 	register         func(string, string, string, int, []string, []net.Interface) (serviceServer, error)
 	watchInterface   func() (<-chan struct{}, func())
 	watchInterval    time.Duration
 
-	name    string
-	port    int
-	device  protocol.DeviceInfo
-	pinPW   bool
-	counter int
+	name     string
+	port     int
+	device   protocol.DeviceInfo
+	selector string
+	pinPW    bool
+	counter  int
+
+	// lastLAN is the adapter the last refresh resolved, kept even when
+	// registration failed so Status can report what was attempted.
+	lastLAN             lanInterface
+	lastError           string
+	raopError           string
+	attempts            int
+	consecutiveFailures int
+	lastAttempt         time.Time
+	lastSuccess         time.Time
 
 	// airplay and raopTXT are the exact key sets published, kept so the control
 	// endpoint can answer /info?txtAirPlay with what a sender would have read.
@@ -56,10 +110,21 @@ type Advertiser struct {
 	raopTXT []string
 }
 
-// New creates an advertiser. port is the HTTP control port the receiver listens on.
+// New creates an advertiser that selects the LAN interface automatically.
+// port is the HTTP control port the receiver listens on.
 func New(name string, port int, device protocol.DeviceInfo) *Advertiser {
+	return NewWithInterface(name, port, device, "")
+}
+
+// NewWithInterface creates an advertiser pinned to the interface named by
+// selector: "" selects automatically, otherwise a positive interface index or
+// an IPv4 address on that adapter (see protocol.NormalizeInterfaceSelector).
+// An invalid or unusable selector does not fail construction: the watchdog
+// stays armed, leaves advertising off and reports why in Status.LastError until
+// the selector becomes valid.
+func NewWithInterface(name string, port int, device protocol.DeviceInfo, selector string) *Advertiser {
 	return &Advertiser{
-		name: name, port: port, device: device,
+		name: name, port: port, device: device, selector: selector,
 		resolveInterface: resolveLANInterface,
 		register:         registerService,
 		watchInterface:   watchInterfaceChanges,
@@ -73,20 +138,27 @@ func registerService(instance, service, domain string, port int, txt []string, i
 	return zeroconf.Register(instance, service, domain, port, txt, ifaces)
 }
 
-func resolveLANInterface() (lanInterface, error) {
-	lan, ips4, ok := protocol.LANInterfaceIPv4()
-	if !ok {
-		return lanInterface{}, fmt.Errorf("mdns: no multicast-capable LAN interface with a usable IPv4 address")
+func resolveLANInterface(selector string) (lanInterface, error) {
+	lan, ips4, err := protocol.ResolveLANInterface(selector)
+	if err != nil {
+		return lanInterface{}, fmt.Errorf("mdns: %w", err)
 	}
 	var ips []string
 	for _, ip := range ips4 {
-		ips = append(ips, ip.To4().String())
+		if v4 := ip.To4(); v4 != nil {
+			ips = append(ips, v4.String())
+		}
 	}
 	if len(ips) == 0 {
 		return lanInterface{}, fmt.Errorf("mdns: LAN interface %q lost its IPv4 address", lan.Name)
 	}
 	sort.Strings(ips)
-	return lanInterface{iface: lan, ipv4: strings.Join(ips, ",")}, nil
+	var ips6 []string
+	for _, ip := range protocol.UsableIPv6(lan) {
+		ips6 = append(ips6, ip.String())
+	}
+	sort.Strings(ips6)
+	return lanInterface{iface: lan, ipv4: strings.Join(ips, ","), ipv6: strings.Join(ips6, ",")}, nil
 }
 
 // SetPinEnabled toggles whether the TXT records claim a password is required.
@@ -108,6 +180,15 @@ func (a *Advertiser) Start() error {
 	if a.stop != nil {
 		return nil
 	}
+	// A fresh Start begins a new attempt history; a repeated Start while the
+	// watchdog is armed keeps the current state.
+	a.lastLAN = lanInterface{}
+	a.lastError = ""
+	a.raopError = ""
+	a.attempts = 0
+	a.consecutiveFailures = 0
+	a.lastAttempt = time.Time{}
+	a.lastSuccess = time.Time{}
 	if err := a.refreshLocked(); err != nil {
 		log.Printf("mdns: initial registration failed (will retry): %v", err)
 	}
@@ -151,14 +232,36 @@ func (a *Advertiser) watch(stop <-chan struct{}, done chan<- struct{}, interval 
 }
 
 // refreshLocked reconciles the two services against one LAN snapshot. A failed
-// lookup or registration leaves them stopped so the next tick can retry.
+// lookup or registration leaves them stopped so the next tick can retry. The
+// attempt counters and last error drive Status.
 func (a *Advertiser) refreshLocked() error {
-	lan, err := a.resolveInterface()
+	a.attempts++
+	a.lastAttempt = time.Now()
+	err := a.refreshOnceLocked()
 	if err != nil {
-		a.stopServicesLocked()
+		a.consecutiveFailures++
+		a.lastError = err.Error()
 		return err
 	}
-	if a.server != nil && a.lan.iface.Index == lan.iface.Index && a.lan.ipv4 == lan.ipv4 {
+	a.consecutiveFailures = 0
+	a.lastError = ""
+	a.lastSuccess = time.Now()
+	return nil
+}
+
+// refreshOnceLocked resolves the interface and registers or re-registers the
+// services. A failed lookup or registration leaves them stopped so the next
+// tick can retry.
+func (a *Advertiser) refreshOnceLocked() error {
+	lan, err := a.resolveInterface(a.selector)
+	if err != nil {
+		a.stopServicesLocked()
+		a.lastLAN = lanInterface{}
+		return err
+	}
+	a.lastLAN = lan
+	if a.server != nil && a.lan.iface.Index == lan.iface.Index && a.lan.ipv4 == lan.ipv4 && a.lan.ipv6 == lan.ipv6 {
+		a.lan = lan
 		a.startRAOPLocked(lan.iface)
 		return nil
 	}
@@ -257,7 +360,9 @@ func (a *Advertiser) startRAOPLocked(iface net.Interface) {
 		[]net.Interface{iface},
 	); err == nil {
 		a.raop = raopSrv
+		a.raopError = ""
 	} else {
+		a.raopError = err.Error()
 		log.Printf("mdns: _raop._tcp registration skipped: %v", err)
 	}
 }
@@ -309,6 +414,7 @@ func (a *Advertiser) Stop() {
 	}
 	// Retain done so concurrent Stop calls also wait for this watchdog.
 	done := a.done
+	a.lastLAN = lanInterface{}
 	a.stopServicesLocked()
 	a.mu.Unlock()
 	if done != nil {
@@ -326,6 +432,39 @@ func (a *Advertiser) stopServicesLocked() {
 		a.server = nil
 	}
 	a.lan = lanInterface{}
+	a.raopError = ""
+}
+
+// Status returns a snapshot of the advertiser for the UI and diagnostics.
+// It is safe before Start and after Stop.
+func (a *Advertiser) Status() Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st := Status{
+		Advertising:         a.server != nil,
+		Watching:            a.stop != nil,
+		Interface:           a.lastLAN.iface.Name,
+		InterfaceIndex:      a.lastLAN.iface.Index,
+		IPv4:                splitAddresses(a.lastLAN.ipv4),
+		IPv6:                splitAddresses(a.lastLAN.ipv6),
+		AirPlay:             a.server != nil,
+		RAOP:                a.raop != nil,
+		LastError:           a.lastError,
+		RAOPError:           a.raopError,
+		ConsecutiveFailures: a.consecutiveFailures,
+		Attempts:            a.attempts,
+		LastAttempt:         a.lastAttempt,
+		LastSuccess:         a.lastSuccess,
+	}
+	st.Retrying = st.Watching && st.ConsecutiveFailures > 0
+	return st
+}
+
+func splitAddresses(s string) []string {
+	if s == "" {
+		return []string{}
+	}
+	return strings.Split(s, ",")
 }
 
 // String reports the current advertised state for the logs.

@@ -24,7 +24,10 @@ const recordAudioGapSamples = 48000 / 20
 // once it is complete, so a failed conversion never leaves a broken .mp4
 // behind; the Matroska file stays untouched for the caller to remove.
 func convertRecordingToMP4(mkvPath, mp4Path string) (record.Stats, error) {
-	r, err := record.OpenMKV(mkvPath)
+	// A recording recovered after a crash may be cut off mid-cluster; the
+	// lenient reader returns every complete block before the cut and treats
+	// the truncated tail as the end of the stream.
+	r, err := record.OpenMKVLenient(mkvPath)
 	if err != nil {
 		return record.Stats{}, err
 	}

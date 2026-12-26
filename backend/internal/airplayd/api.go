@@ -16,6 +16,7 @@ import (
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/audioout"
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
+	"github.com/Miku0139oao/MirrPane/backend/internal/mdns"
 	"github.com/Miku0139oao/MirrPane/backend/internal/protocol"
 	"github.com/Miku0139oao/MirrPane/backend/internal/receiver"
 	"github.com/Miku0139oao/MirrPane/backend/internal/recname"
@@ -29,7 +30,16 @@ const apiPendingLabelRunes = 64
 
 // resolveAPIOptions splits the trailing variadic argument of apiHandler into
 // the config folder and an optional explicit token.
-func resolveAPIOptions(extra []any) (dir, token string) {
+type apiMDNSOption struct {
+	status func() mdns.Status
+}
+
+// withMDNSStatus exposes the advertiser's live state in /api/state.
+func withMDNSStatus(fn func() mdns.Status) apiMDNSOption {
+	return apiMDNSOption{status: fn}
+}
+
+func resolveAPIOptions(extra []any) (dir, token string, mdnsStatus func() mdns.Status) {
 	dirSet, tokenSet := false, false
 	for _, value := range extra {
 		switch v := value.(type) {
@@ -39,6 +49,8 @@ func resolveAPIOptions(extra []any) (dir, token string) {
 			}
 		case apiTokenOption:
 			token, tokenSet = v.token, true
+		case apiMDNSOption:
+			mdnsStatus = v.status
 		}
 	}
 	if !tokenSet {
@@ -50,7 +62,7 @@ func resolveAPIOptions(extra []any) (dir, token string) {
 			token = APIToken()
 		}
 	}
-	return dir, token
+	return dir, token, mdnsStatus
 }
 
 // sanitizePendingSender bounds and cleans one receiver snapshot before it is
@@ -347,7 +359,7 @@ func apiHandler(
 	extra ...any,
 ) http.Handler {
 	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
-	dir, token := resolveAPIOptions(extra)
+	dir, token, mdnsStatus := resolveAPIOptions(extra)
 	audioDevices := newAudioDeviceAPI(cfg, dir, speaker)
 	srtAPI := newSRTAPI(cfg, dir, srtOut, ipCache.get)
 	mux := http.NewServeMux()
@@ -505,6 +517,19 @@ func apiHandler(
 			body.SRTEncrypted = s.Encrypted
 			body.SRTMaxClients = s.MaxClients
 			body.SRTBindAddress = s.BindAddress
+		}
+		if mdnsStatus != nil {
+			ms := mdnsStatus()
+			body.MDNSAdvertising = ms.Advertising
+			body.MDNSWatching = ms.Watching
+			body.MDNSInterface = ms.Interface
+			body.MDNSIPv4 = append([]string(nil), ms.IPv4...)
+			body.MDNSIPv6 = append([]string(nil), ms.IPv6...)
+			body.MDNSLastError = ms.LastError
+			body.MDNSRetrying = ms.Retrying
+		}
+		if cfg != nil {
+			body.BroadcastInterface = cfg.BroadcastInterface
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1047,15 +1072,21 @@ func apiHandler(
 		// chosen in the settings, {"format": "mkv"} keeps the lossless
 		// Matroska file instead of converting to MP4, {"quality": "small"}
 		// picks the H.264 quality target for re-encoded recordings (high by
-		// default) and {"name": "clip-{date}"} sets the file name template
-		// (see package recname; empty uses MirrPane-{date}-{time}); an empty
-		// body uses the receiver's default recordings folder, the MP4 format,
-		// high quality and the default name.
+		// default), {"name": "clip-{date}"} sets the file name template
+		// (see package recname; empty uses MirrPane-{date}-{time}),
+		// {"audioOnly": true} records only the soundtrack of a video session
+		// (an audio track alone in MP4 or MKV) and {"forceEncode": true} makes
+		// a recording that could be copied through unchanged re-encode the
+		// pictures at the selected quality ("always use recording quality");
+		// an empty body uses the receiver's default recordings folder, the MP4
+		// format, high quality, passthrough where possible and the default name.
 		var req struct {
-			Dir     string `json:"dir"`
-			Format  string `json:"format"`
-			Quality string `json:"quality"`
-			Name    string `json:"name"`
+			Dir         string `json:"dir"`
+			Format      string `json:"format"`
+			Quality     string `json:"quality"`
+			Name        string `json:"name"`
+			AudioOnly   bool   `json:"audioOnly"`
+			ForceEncode bool   `json:"forceEncode"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
@@ -1081,14 +1112,16 @@ func apiHandler(
 			format:       strings.ToLower(strings.TrimSpace(req.Format)),
 			quality:      strings.ToLower(strings.TrimSpace(req.Quality)),
 			nameTemplate: recname.SanitizeTemplate(req.Name),
+			forceEncode:  req.ForceEncode,
 		}
 		if liveAirplay {
 			opt.source = recordSourceAirPlay
-			opt.audioOnly = reason == "audio"
+			opt.audioOnly = reason == "audio" || req.AudioOnly
 			opt.withAudio = true
 		} else {
 			opt.source = recordSourceAndroid
-			opt.withAudio = androidState.Audio
+			opt.audioOnly = req.AudioOnly
+			opt.withAudio = androidState.Audio || req.AudioOnly
 		}
 		path, err := rec.Start(opt)
 		if err != nil {
