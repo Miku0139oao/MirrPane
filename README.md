@@ -34,8 +34,8 @@
 | **iPhone / iPad 無線鏡像** | 同一個 Wi-Fi 下打開控制中心「螢幕鏡像輸出」就能連；AAC-ELD 音訊經 Windows 原生 `winmm waveOut` 低延遲播放，可在「設定 → 音訊」選擇輸出裝置，支援音量、靜音與三檔抗抖動（低延遲／平衡／穩定）。 |
 | **Android 鏡像與操控** | 支援 USB 偵錯與 Android 11+ 無線偵錯，直接用滑鼠點按、拖曳、滾輪與鍵盤操作；Android 11+ 音訊同步播放。**熄屏操控**（`Ctrl+O`）可關閉手機面板繼續鏡像與操作，連線期間預設保持手機清醒。內嵌 scrcpy server 5.0.1；系統沒有 `adb` 時，可在「Android 裝置」對話框一鍵下載（下載 Google Platform Tools 並依 Google 儲存庫資訊清單驗證校驗碼）。鏡像期間可雙向同步文字剪貼簿，也可把檔案拖到視窗直接傳到手機的 `Download` 資料夾。 |
 | **螢幕錄影（MP4 / MKV）** | 工具列或 `Ctrl+R` 一鍵錄影；錄影中按鈕展開為停止計時膠囊，畫面下方顯示 `REC mm:ss`、即時大小與檔名（工具列隱藏時仍可見）。預設存成 **MP4**（H.264 + AAC-LC 256 kbps），也可改存 **MKV**（無損 PCM，需用 VLC／MPV 播放），並可選品質（高／標準／精簡）、自訂檔名範本（如 `{date:yyyy-MM-dd}-{source}`）與儲存資料夾。 |
-| **OBS 原生畫質輸出** | 隨附原生 OBS 外掛 `obs-plugin\MirrPaneOBS.dll`：在「設定 → 錄影與 OBS」一鍵安裝後，於 OBS 新增「鏡屏 MirrPane（低延遲）」來源，畫面與聲音直接從共享記憶體讀取（D3D11VA 且與 OBS 同一張顯卡時 GPU 零複製，鏡屏視窗同時顯示也不影響），不經編碼、網路或 FFmpeg 分析，延遲最低。另外鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。沒有用戶端時不編碼、不佔 CPU，且只限本機連線。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822；可設 SRT 密碼加密、連線數上限與綁定介面）。 |
-| **虛擬攝影機（抖音直播伴侶等其他軟體）** | 內建 DirectShow 虛擬攝影機 `virtual-camera\MirrPaneVirtualCamera.dll`：在「設定 → 錄影與 OBS → 虛擬攝影機」一鍵安裝（預設寫入全系統的 `HKLM\Software\Classes`，需要系統管理員權限，抖音直播伴侶等以系統管理員身分執行的程式才看得到；首次安裝取消授權時改為只寫目前使用者的 `HKCU\Software\Classes`），抖音直播伴侶等 **64 位元** DirectShow 應用程式的攝影機來源可直接選擇「鏡屏 MirrPane」，不必經過 OBS；畫面同樣直接來自解碼後的共享記憶體，不重新編碼、不靠視窗擷取。只提供畫面（聲音請在應用程式選系統音）；同時使用 OBS 外掛時改走 CPU 複製，不影響 OBS。詳見[使用教學：虛擬攝影機](docs/guide.md#56-虛擬攝影機其他直播軟體)。 |
+| **OBS 原生畫質輸出** | 隨附原生 OBS 外掛 `obs-plugin\MirrPaneOBS.dll`：在「設定 → 錄影與 OBS」一鍵安裝後，於 OBS 新增「鏡屏 MirrPane（低延遲）」來源，畫面與聲音直接從共享記憶體讀取（D3D11VA 且與 OBS 同一張顯卡時 GPU 零複製，鏡屏視窗同時顯示也不影響），不經編碼、網路或 FFmpeg 分析，延遲最低。另外鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。只限本機連線。沒有人觀看（OBS、SRT 播放器都未連線）時，即時輸出本身不編碼、不送資料；不過預設開啟的「即時重播」緩衝會在 AirPlay 鏡像期間持續以硬體 H.264 編碼器重新編碼（Android 直通不受影響；沒有硬體編碼器或關閉即時重播時完全不編碼，見[使用教學 5.5](docs/guide.md#55-obs-輸出原生畫質)）。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822；可設 SRT 密碼加密、連線數上限與綁定介面）。 |
+| **虛擬攝影機（抖音直播伴侶等其他軟體）** | 內建 DirectShow 虛擬攝影機 `virtual-camera\MirrPaneVirtualCamera.dll`：在「設定 → 錄影與 OBS → 虛擬攝影機」一鍵安裝（預設寫入全系統的 `HKLM\Software\Classes`，需要系統管理員權限，抖音直播伴侶等以系統管理員身分執行的程式才看得到；首次安裝取消授權時改為只寫目前使用者的 `HKCU\Software\Classes`），抖音直播伴侶等 **64 位元** DirectShow 應用程式的攝影機來源可直接選擇「鏡屏 MirrPane」，不必經過 OBS；畫面同樣直接來自解碼後的共享記憶體，不重新編碼、不靠視窗擷取。只提供畫面（聲音請在應用程式選系統音）；虛擬攝影機使用獨立的 `Local\MirrPaneVCam` 共享記憶體區段（NV12 預先縮放），同時使用 OBS 外掛時外掛仍走 GPU 零複製、互不影響（只有仍讀取 OBS 區段的舊版濾鏡才改走 CPU 複製）。詳見[使用教學：虛擬攝影機](docs/guide.md#56-虛擬攝影機其他直播軟體)。 |
 | **流暢、乾淨的原生介面** | D3D11VA 硬體加速解碼（可退回軟解）、原生 MyGo 介面與零 CGO 單一 `MirrPane.exe`。介面提供繁體中文（預設）與 English，可在「設定 → 一般 → 語言」即時切換，不需重新啟動。工具列可一鍵隱藏（`B`；滑鼠移到畫面上緣 40 DIP 或按 `F10` 叫回），六個分頁設定視窗（一般、圖形與解碼、畫面、音訊、錄影與 OBS、系統）、記住視窗位置與尺寸、旋轉時自動調整視窗比例（可關閉）、截圖（`Ctrl+S`）自動複製到剪貼簿與完整快捷鍵一應俱全。 |
 | **好安裝、好攜帶、安心用** | 提供免管理員安裝檔與便攜版（設定存在程式資料夾，預設不寫登錄檔；只有開啟「開機時自動啟動」時寫入目前使用者的 HKCU Run 項目，以及按「安裝虛擬攝影機」時的攝影機登錄：全系統的 `HKLM\Software\Classes`（需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）），可選擇關閉視窗時縮到系統匣並隨 Windows 啟動；解除安裝時預設保留設定、日誌與截圖（可選擇一併刪除，錄影一律保留）。自動管理固定版 FFmpeg runtime（精簡版首次啟動自動下載並以 SHA-256 驗證）。支援自動檢查更新、單一實例、選用首次連線人工核准與配對信任名單。 |
 
@@ -136,7 +136,7 @@
 </picture>
 
 - **單一執行檔、兩個行程**：桌面介面（MyGo）與 AirPlay 接收器皆在同一個 `MirrPane.exe`（`CGO_ENABLED=0`）。UI 啟動時以 `--airplayd` 自我重新執行（self re-exec）啟動接收器子行程，接收器會隨 UI 結束而退出。
-- **共享記憶體影格管線**：後端透過 `purego` 動態綁定 FFmpeg DLL，解碼後的 RGBA 影格直接寫入 `Local\MirrPaneFrames-<pid>`（3-slot mailbox + 事件喚醒，手動執行 `--airplayd` 時預設 `Local\MirrPaneFrames`）。最小化或閒置超過一秒時暫停下載、轉換與發佈（保留參考幀解碼與 1 Hz 探測幀）。
+- **共享記憶體影格管線**：後端透過 `purego` 動態綁定 FFmpeg DLL，解碼後的影格以 NV12 平面寫入 `Local\MirrPaneFrames-<pid>`（OBS 外掛走 GPU 零複製時則發布 DXGI 共享紋理並另以下載的 NV12 供應 UI；RGBA 僅在退回 CPU 路徑時使用；3-slot mailbox + 事件喚醒，手動執行 `--airplayd` 時預設 `Local\MirrPaneFrames`）。最小化或閒置超過一秒時暫停下載、轉換與發佈（保留參考幀解碼與 1 Hz 探測幀）。
 - **低延遲音訊與量測**：AAC-ELD 音訊經 Windows `winmm waveOut` 播放，環形緩衝會在高水位時平滑追上目標延遲；接收器的 `state` 狀態（經 stdio JSON-RPC 取得）提供 fps、解碼／GPU 下載／色彩轉換／發佈的均值與 p95、採用進度與音訊緩衝指標。
 - **錄影與 OBS 串流**：純 Go Matroska（MKV）／MP4 封裝器，標頭立即寫出、叢集即時落盤；OBS 輸出以本機 HTTP-FLV 提供，可支援多個用戶端，慢用戶端會自動斷開重連關鍵影格，與螢幕錄影互不干擾。
 - **Android 支援**：內嵌固定版 [scrcpy](https://github.com/Genymobile/scrcpy) server 5.0.1（Apache-2.0），透過系統 `adb` 通訊。
@@ -154,27 +154,39 @@ MirrPane/
 ├── backend/                    # Go 後端 (module: github.com/Miku0139oao/MirrPane/backend)
 │   ├── cmd/
 │   │   ├── ffmpeg-setup/       # FFmpeg 共享 DLL 下載、驗證與安裝工具
-│   │   └── mirrpane/           # 原生 MyGo 桌面 UI 與 self re-exec
+│   │   ├── mirrpane/           # 原生 MyGo 桌面 UI 與 self re-exec
+│   │   ├── mirrpane-setup/     # MyGo 原生安裝精靈（內嵌 payload）
+│   │   ├── mirrpane-unsetup/   # MyGo 原生解除安裝程式（unins000.exe）
+│   │   └── native-dll-check/   # 預編譯原生 DLL 的共享記憶體協定版本檢查
 │   ├── internal/
 │   │   ├── adb/                # Android Platform Tools (adb) 程序與裝置探索
 │   │   ├── airplayd/           # 接收器行程主程式（--airplayd、錄影與 HTTP-FLV liveout）
+│   │   ├── airplayrpc/         # UI 與接收器之間的 stdio JSON-RPC 控制通道
 │   │   ├── audio/              # 音訊串流接收、解密與 AAC-ELD 解碼調度
 │   │   ├── audioout/           # Windows winmm waveOut 音訊輸出與抗抖動緩衝
 │   │   ├── config/             # config.json 讀寫管理
 │   │   ├── decode/             # purego FFmpeg DLL 綁定、視訊與音訊解碼封裝
+│   │   ├── dmap/               # AirPlay DAAP/DMAP 中繼資料解析
 │   │   ├── fairplay/           # FairPlay 金鑰交換與解密實作
 │   │   ├── ffmpeg/             # FFmpeg 執行環境偵測、下載、驗證與快取管理
 │   │   ├── framefeed/          # UI 讀取共享記憶體影格的 reader
 │   │   ├── frames/             # 影格傳遞與共享記憶體格式
 │   │   ├── mdns/               # AirPlay mDNS / Bonjour 廣播與裝置發現
 │   │   ├── mirror/             # AirPlay 螢幕鏡像串流接收與 Annex-B 處理
+│   │   ├── mpegts/             # MPEG-TS 封裝（SRT 輸出）
+│   │   ├── obsfeed/            # OBS 外掛與虛擬攝影機的共享記憶體饋送
 │   │   ├── pairing/            # AirPlay pair-setup / pair-verify 配對協定
+│   │   ├── platformtools/      # Android Platform Tools 下載與驗證
 │   │   ├── protocol/           # AirPlay 裝置資訊、功能宣告與區網介面選擇
 │   │   ├── receiver/           # 接收器核心調度
+│   │   ├── recname/            # 錄影檔名範本展開
 │   │   ├── record/             # 純 Go Matroska (MKV)／MP4 封裝與 H.264 解析
 │   │   ├── rtsp/               # AirPlay RTSP 控制端點與封包解析
 │   │   ├── scrcpy/             # Android scrcpy v5.0.1 用戶端與內嵌 server jar
-│   │   └── trust/              # 配對裝置信任名單儲存
+│   │   ├── setup/              # 安裝／解除安裝引擎（解壓、程序關閉、捷徑、登錄）
+│   │   ├── trust/              # 配對裝置信任名單儲存
+│   │   ├── updatecheck/        # GitHub Releases 版本查詢與挑選
+│   │   └── yuv/                # CPU 端 YCbCr→RGBA 色彩轉換
 │   ├── go.mod
 │   └── go.sum
 ├── assets/                     # 專案標誌、Windows 圖示與系統架構圖
@@ -260,7 +272,7 @@ MirrPane/
 
 6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端，預設使用 `native-dlls.lock` 鎖定的預編譯原生 DLL（取不到時才退回以 MSVC 從原始碼建置）後打包，因此只改 Go 或文件不會觸發 MSVC；原生原始碼變更時由 Native DLLs workflow 建置、自我測試並發佈新的預編譯包。CI 接著以純 Go + MyGo 建置安裝檔與解除安裝程式並執行 `scripts\test-installer.ps1` 煙霧測試（隔離的靜默安裝／更新／解除安裝）。Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。想重跑 Go 效能基準，可執行 `.\scripts\run-benchmarks.ps1`（預設 `-benchmem -count=5`，輸出 Markdown／JSON 至 `dist\benchmarks\`，見[效能基準](docs/benchmarks.md#自行重跑基準測試)）。
 
-7. **發佈**：推送 `v<version>` 標籤（需與 `VERSION` 相同）會觸發 Release workflow，建置並發佈正式版。測試版改推送 `v<version>-beta.<n>` 標籤（例如 `v0.10.12-beta.1`，`VERSION` 保持下一個正式版號 `0.10.12`）：會發佈為 GitHub Pre-release，不會成為 Latest，正式版的更新提示也不會看到；同一個 `VERSION` 可連續發 `-beta.1`、`-beta.2`…，不佔用正式版版號。
+7. **發佈**：推送 `v<version>` 標籤（需與 `VERSION` 相同）會觸發 Release workflow，建置並發佈正式版。測試版改推送 `v<version>-beta.<n>` 標籤（例如 `v0.10.12-beta.1`，`VERSION` 保持下一個正式版號 `0.10.12`）：會發佈為 GitHub Pre-release，不會成為 Latest，預設的更新提示也不會看到（在「設定 → 一般」開啟「接收測試版」後才會納入更新檢查）；同一個 `VERSION` 可連續發 `-beta.1`、`-beta.2`…，不佔用正式版版號。
 
 </details>
 
@@ -334,9 +346,9 @@ MirrPane/
 
 - **配對與信任名單**：接收器核對傳送端配對公鑰，新裝置預設首次使用即信任並存於 `config\trusted_senders.json`（[實作](backend/internal/trust/store.go)）。可在設定開啟「首次連線需人工核准」（或 `config.json` 設 `"requireApproval": true`），亦可隨時清除信任裝置。
 - **金鑰保護**：Windows 以 DPAPI 保護接收器配對金鑰種子，並以檔案權限限制設定與信任名單存取。
-- **本機服務防護**：UI 與接收器的控制通道走父子行程間的 stdin/stdout 管線（換行分隔 JSON-RPC），不開任何網路埠，只有持有管線的 UI 能控制接收器；OBS 的 HTTP-FLV 串流僅監聽 `127.0.0.1` 並拒絕非本機請求。
+- **本機服務防護**：UI 與接收器的控制通道走父子行程間的 stdin/stdout 管線（換行分隔 JSON-RPC），只有持有管線的 UI 能控制接收器；OBS 的 HTTP-FLV 串流僅監聽 `127.0.0.1` 並拒絕非本機請求。UI 本身另有一個供命令列控制（`--status` 等）使用的迴圈介面 HTTP 監聽（`127.0.0.1` 隨機埠，每次啟動的隨機權杖存於僅目前使用者可讀的 `config\control.json`，只接受帶正確權杖的本機 `POST /control`），區網無法連線。
 - **Android 與更新**：Android 只透過本機 `adb` 與所選裝置通訊，並驗證序號與無線位址格式；自動檢查更新只讀取 GitHub 公開版本資訊，不上傳任何本機資料，可隨時關閉。
-- **便攜與快取**：便攜版設定、偏好與金鑰皆留在程式資料夾；例外是 MyGo 於首次啟動建立在 `%LOCALAPPDATA%\MyGo\ShaderCache` 的著色器快取、按「安裝 OBS 外掛」時寫入 `%ProgramData%\obs-studio\plugins\MirrPaneOBS\` 的外掛 DLL、按「安裝虛擬攝影機」時寫入的 DirectShow 登錄（全系統 `HKLM\Software\Classes`，需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）；若開啟「開機時自動啟動」，會寫入目前使用者（HKCU）的 Run 項目。
+- **便攜與快取**：便攜版設定、偏好與金鑰皆留在程式資料夾；例外是 MyGo 於首次啟動建立在 `%LOCALAPPDATA%\MyGo\ShaderCache` 的著色器快取、按「安裝 OBS 外掛」時寫入 `%ProgramData%\obs-studio\plugins\MirrPaneOBS\` 的外掛 DLL、按「安裝虛擬攝影機」時複製到 `%ProgramData%\MirrPane\virtual-camera\` 的濾鏡 DLL 與寫入的 DirectShow 登錄（全系統 `HKLM\Software\Classes`，需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）；若開啟「開機時自動啟動」，會寫入目前使用者（HKCU）的 Run 項目。
 
 </details>
 

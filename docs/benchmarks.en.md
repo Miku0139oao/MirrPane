@@ -66,12 +66,12 @@ These numbers come from the commit messages of the 2026-12-22 to 2026-12-23 perf
 | Audio startup cushion | Steady-state buffered audio 38.6 ms → 29.6 ms | Idle start still waits for two device buffers (20 ms) of data; the time cushion drops from 20 ms to 10 ms |
 | Android connect waiting for the scrcpy server | ~35 ms less on average (70–90 ms worst case) | Backoff cap 100 ms → 25 ms, attempt budget raised to 400 to keep the ~10 s total |
 | OBS plugin status check (settings tab open) | Two 112 KB DLL reads per second → metadata stats only | The DLLs are re-read only when size or modification time changes |
-| Receiver start to API ready / mDNS advertising | ~0.31–0.47 s → ~0.04–0.06 s | The D3D11VA decoder opens in the background; the first access unit waits for it before decoding |
+| Receiver start to control channel ready (ready event) / mDNS advertising | ~0.31–0.47 s → ~0.04–0.06 s | The D3D11VA decoder opens in the background; the first access unit waits for it before decoding |
 | GPU zero-copy shared textures (after a stream ends) | 84–190 MiB VRAM freed (1440p–4K) | Both picture rings' textures are released after a 2 s grace period |
 | Android window open / refresh | ~44 ms saved | `adb devices -l` and `adb mdns services` run concurrently |
 | Colour adjustment (NV12, 4K) | ~12 ms/frame → 8.2 ms/frame | The colour matrix is fused into the NV12→RGB conversion (bit-exact), converter tables are cached and row workers reused (`BenchmarkNV12ToRGBAAdjusted4K`) |
 | FLV opening-keyframe burst | ~30 MB allocated → ~15 MB | Single-allocation video tags; the silence fill ticks every fourth copy |
-| Android pointer-move burst (64 moves) | ~15–25 ms → one HTTP request | Consecutive queued moves are collapsed to the newest position; presses and releases keep their order |
+| Android pointer-move burst (64 moves) | ~15–25 ms → one android.input request | Consecutive queued moves are collapsed to the newest position; presses and releases keep their order |
 
 ## Performance work (v0.10.12)
 
@@ -106,7 +106,7 @@ The table lists only well-known, relatively stable public facts to help you choo
 
 | Tool | Platform | What it receives | Licence / open source | Mouse & keyboard control | Built-in recording | OBS output |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **MirrPane (鏡屏)** | Windows 10/11 x64 | AirPlay screen mirroring (iPhone/iPad) + Android (ADB / scrcpy) | GPL-3.0, open source | Full control for Android (mouse, wheel, keyboard); AirPlay is display-only | MP4 (H.264 + AAC) / MKV (lossless PCM) | Local HTTP-FLV native quality (OBS Media Source); plus a frameless video-only window for Window Capture and OBS Virtual Camera |
+| **MirrPane (鏡屏)** | Windows 10/11 x64 | AirPlay screen mirroring (iPhone/iPad) + Android (ADB / scrcpy) | GPL-3.0, open source | Full control for Android (mouse, wheel, keyboard); AirPlay is display-only | MP4 (H.264 + AAC) / MKV (lossless PCM) | Native OBS plugin (shared memory, GPU zero-copy, lowest latency); local HTTP-FLV (OBS Media Source) and SRT output; built-in DirectShow virtual camera; plus a frameless video-only window for Window Capture |
 | **UxPlay** | Linux, macOS, Windows (build it yourself), BSD | AirPlay screen mirroring and audio | GPL-3.0, open source | No (receiver/display only) | None built in | No native output (OBS Window Capture) |
 | **scrcpy** | Windows, macOS, Linux | Android (USB or wireless ADB) | Apache-2.0, open source | Yes (mouse, keyboard, copy-paste, etc.) | Yes (command line `--record`, MP4/MKV) | None built in (OBS Window Capture; on Linux can pair with v4l2loopback and similar virtual cameras) |
 | **QtScrcpy** | Windows, macOS, Linux | Android (GUI built on scrcpy) | Apache-2.0, open source | Yes (custom key mapping, multiple devices) | Yes (built-in recording) | None built in |
@@ -116,7 +116,7 @@ Notes:
 
 - MirrPane's columns are confirmed from this project's code and docs; the other tools follow their official documentation.
 - AirPlay itself has no mouse/keyboard return channel, so every AirPlay receiver is display-only for iPhone/iPad.
-- OBS Window Capture receives a window-scaled picture; for original quality MirrPane recommends a Media Source (see [User Guide 5.5](guide.en.md#55-obs-output-native-quality)).
+- OBS Window Capture receives a window-scaled picture; for original quality MirrPane recommends the native OBS plugin or a Media Source (see [User Guide 5.5](guide.en.md#55-obs-output-native-quality)).
 - This page has no performance numbers for the other tools and makes no latency or quality ranking.
 
 ## Rerunning the benchmarks

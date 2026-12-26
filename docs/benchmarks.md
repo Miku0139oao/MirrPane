@@ -66,12 +66,12 @@ v0.10.5 的目標是讓「接收 → 畫面」與「接收 → OBS 即時輸出�
 | 音訊啟動緩衝 | 穩定狀態緩衝音訊 38.6 ms → 29.6 ms | 閒置後啟動仍等兩顆裝置緩衝（20 ms）的資料，時間緩衝 20 ms → 10 ms |
 | Android 連線等待 scrcpy 伺服器 | 平均約省 35 ms（最壞 70–90 ms） | 退避上限 100 ms → 25 ms，嘗試次數提高到 400 次維持約 10 秒預算 |
 | OBS 外掛狀態檢查（設定頁開啟時） | 每秒重讀兩份 112 KB DLL → 只 stat 中繼資料 | 大小或修改時間變動才重新讀取比對 |
-| 接收器啟動到 API 就緒／mDNS 廣播 | 約 0.31–0.47 秒 → 約 0.04–0.06 秒 | D3D11VA 解碼器在背景開啟，第一個 access unit 等待就緒後解碼 |
+| 接收器啟動到控制通道就緒（ready 事件）／mDNS 廣播 | 約 0.31–0.47 秒 → 約 0.04–0.06 秒 | D3D11VA 解碼器在背景開啟，第一個 access unit 等待就緒後解碼 |
 | GPU 零複製共享貼圖（串流結束後） | 回收 84–190 MiB VRAM（1440p–4K） | 結束後 2 秒寬限期釋放兩個畫面環的所有貼圖 |
 | Android 視窗開啟／重新整理 | 約省 44 ms | `adb devices -l` 與 `adb mdns services` 改為並行 |
 | 色彩調整（NV12，4K） | 約 12 ms／幀 → 8.2 ms／幀 | 色彩矩陣融合進 NV12→RGB 轉換（位元精確）、快取轉換表、重用列工作執行緒（`BenchmarkNV12ToRGBAAdjusted4K`） |
 | FLV 開場關鍵影格 burst | 配置約 30 MB → 約 15 MB | 影片標籤單次配置；補靜音改每 4 個副本 tick 一次 |
-| Android 突發指標移動（64 筆） | 約 15–25 ms → 一次 HTTP 請求 | 送出前把連續的移動事件合併為最新位置，按鍵與放開維持順序 |
+| Android 突發指標移動（64 筆） | 約 15–25 ms → 一次 android.input 請求 | 送出前把連續的移動事件合併為最新位置，按鍵與放開維持順序 |
 
 ## 效能優化（v0.10.12）
 
@@ -106,7 +106,7 @@ v0.10.5 的目標是讓「接收 → 畫面」與「接收 → OBS 即時輸出�
 
 | 工具 | 平台 | 接收內容 | 授權／開源 | 滑鼠鍵盤操控 | 內建錄影 | OBS 輸出 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **鏡屏 MirrPane** | Windows 10／11 x64 | AirPlay 螢幕鏡像（iPhone／iPad）＋ Android（ADB／scrcpy） | GPL-3.0，開源 | Android 可完整操控（滑鼠、滾輪、鍵盤）；AirPlay 僅鏡像顯示 | MP4（H.264 + AAC）／MKV（無損 PCM） | 本機 HTTP-FLV 原生畫質（OBS 媒體來源）；另有無框純畫面視窗供視窗擷取，可接 OBS 虛擬攝影機 |
+| **鏡屏 MirrPane** | Windows 10／11 x64 | AirPlay 螢幕鏡像（iPhone／iPad）＋ Android（ADB／scrcpy） | GPL-3.0，開源 | Android 可完整操控（滑鼠、滾輪、鍵盤）；AirPlay 僅鏡像顯示 | MP4（H.264 + AAC）／MKV（無損 PCM） | 原生 OBS 外掛（共享記憶體、GPU 零複製，延遲最低）；本機 HTTP-FLV（OBS 媒體來源）與 SRT 輸出；內建 DirectShow 虛擬攝影機；另有無框純畫面視窗供視窗擷取 |
 | **UxPlay** | Linux、macOS、Windows（需自行建置）、BSD | AirPlay 螢幕鏡像與音訊 | GPL-3.0，開源 | 無（僅接收顯示） | 無內建 | 無原生輸出（可用 OBS 視窗擷取） |
 | **scrcpy** | Windows、macOS、Linux | Android（USB 或無線 ADB） | Apache-2.0，開源 | 可（滑鼠、鍵盤、複製貼上等） | 可（命令列 `--record`，MP4／MKV） | 無內建（OBS 視窗擷取；Linux 可搭配 v4l2loopback 等虛擬攝影機） |
 | **QtScrcpy** | Windows、macOS、Linux | Android（以 scrcpy 為核心的圖形介面） | Apache-2.0，開源 | 可（含自訂鍵盤映射、多裝置） | 可（內建錄影） | 無內建 |
@@ -116,7 +116,7 @@ v0.10.5 的目標是讓「接收 → 畫面」與「接收 → OBS 即時輸出�
 
 - MirrPane 的欄位由本專案程式碼與文件確認；其餘工具以各專案官方說明為準。
 - AirPlay 本身不提供滑鼠鍵盤回控，因此所有 AirPlay 接收端都只能顯示 iPhone／iPad 畫面。
-- OBS 的「視窗擷取」拿到的是經過視窗縮放的畫面；需要原始畫質時，鏡屏建議使用媒體來源（見[使用教學 5.5](guide.md#55-obs-輸出原生畫質)）。
+- OBS 的「視窗擷取」拿到的是經過視窗縮放的畫面；需要原始畫質時，鏡屏建議使用原生 OBS 外掛或媒體來源（見[使用教學 5.5](guide.md#55-obs-輸出原生畫質)）。
 - 本頁沒有其他工具的效能量測數字，也不做延遲或畫質的排名。
 
 ## 自行重跑基準測試

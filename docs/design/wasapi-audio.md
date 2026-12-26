@@ -6,12 +6,12 @@ Status: evaluation, no code change. The shipping backend stays waveOut.
 
 `internal/audioout` plays 48 kHz stereo s16 PCM through winmm `waveOut`:
 
-- one 10 ms device buffer per header, up to eight headers (80 ms) queued;
+- one 10 ms device buffer per header, up to eight headers (80 ms) queued in the balanced profile (low 7, stable 10);
 - a ring buffer with gentle drift correction, crossfade trims and a low/balanced/stable profile;
 - a pump thread promoted to MMCSS "Pro Audio" (or `THREAD_PRIORITY_TIME_CRITICAL` when AvSetMmThreadCharacteristics is unavailable);
-- endpoint supervision by probing the wave mapper every two seconds, plus rejected writes and stalled headers; the device is reopened with backoff.
+- endpoint supervision by probing the wave mapper every two seconds while idle and every 250 ms while audio is being fed, plus rejected writes and stalled headers; the device is reopened with backoff.
 
-It is reliable, needs no DLL beyond system winmm/avrt, and has survived real 2K/60 mirroring load. Its limits are structural: polling for endpoint changes (up to 2 s), no per-device event stream, and no way to ask for a shorter engine period than the shared-mode 10 ms.
+It is reliable, needs no DLL beyond system winmm/avrt, and has survived real 2K/60 mirroring load. Its limits are structural: polling for endpoint changes (up to 250 ms while playing, 2 s idle), no per-device event stream, and no way to ask for a shorter engine period than the shared-mode 10 ms.
 
 ## Why consider an event-driven WASAPI backend
 
@@ -37,7 +37,7 @@ internal/audioout
 - **Format.** Request the mix format with `AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY` and offer 48 kHz stereo s16; Windows converts to the endpoint's float mix format. No resampler of our own.
 - **Event-driven loop.** `SetEventHandle` + `WaitForSingleObject`; on each wake, fill the render client's available frames from the ring in one `GetBuffer/ReleaseBuffer`. No polling tick. Keep the MMCSS promotion.
 - **Low-latency mode.** Try `IAudioClient3::InitializeSharedAudioStream` with the minimum period; if it fails, fall back to `IAudioClient::Initialize` at the default period. Never exclusive mode by default: it locks the device and breaks other apps' audio.
-- **Hot-plug.** Register `IMMNotificationClient`; on default-device or removal events, stop and reopen. Keep the current 2 s probe as a safety net for drivers that do not notify.
+- **Hot-plug.** Register `IMMNotificationClient`; on default-device or removal events, stop and reopen. Keep the current wave-mapper probe (250 ms while playing, 2 s idle) as a safety net for drivers that do not notify.
 
 ## Risks and mitigations
 

@@ -65,8 +65,10 @@ imports `obs.dll` only when OBS loads it. The script also builds and runs the C
 self-test (`test\test_shm.c`) against a fake section.
 
 Output: `obs-plugin\build\MirrPaneOBS.dll` (statically linked CRT, depends on
-`obs.dll` and `KERNEL32.dll` only). `package.ps1` stages it into the release
-archives and CI builds it before packaging.
+`obs.dll` and `KERNEL32.dll` only). By default `package.ps1` fetches the prebuilt
+DLL pinned in `native-dlls.lock` with `scripts\native-dlls.ps1` and stages it into
+the release archives (CI falls back to this script's build only when the pinned
+package cannot be fetched); `build.ps1` is the local rebuild entry point.
 
 ## Layout
 
