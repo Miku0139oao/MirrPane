@@ -28,13 +28,13 @@
 
 ## 0.10.14 新增
 
-以下是 0.10.14 的主要變更（測試版自 v0.10.14-beta.1 推出，完整變更見 [v0.10.14-beta.7 版本說明](https://github.com/Miku0139oao/MirrPane/releases/tag/v0.10.14-beta.7)）：
+以下是 0.10.14 的主要變更（測試版自 v0.10.14-beta.1 推出；完整變更見 [GitHub Releases 上的各測試版版本說明](https://github.com/Miku0139oao/MirrPane/releases)）：
 
-- **虛擬攝影機與原生元件**：虛擬攝影機改讀專用共享記憶體區段 `Local\MirrPaneVCam`（與 OBS 外掛互不影響，OBS 外掛仍走 GPU 零複製），接收端依攝影機宣告的尺寸與格式預先縮放並以 NV12 直通；修正 Discord 以 Smart Tee 建立擷取圖時無法使用虛擬攝影機的問題（`NotifyAllocator` 與 `QueryAccept`）；OBS 外掛與虛擬攝影機改由 Native DLLs workflow 預先建置並鎖定 SHA-256，只改 Go 或文件時 CI 不再觸發 MSVC 建置。
+- **虛擬攝影機與原生元件**：虛擬攝影機改讀專用共享記憶體區段 `Local\MirrPaneVCam`（與 OBS 外掛互不影響，OBS 外掛仍走 GPU 零複製），接收端依攝影機要求的尺寸預先縮放並以 NV12 直通（濾鏡再轉成協商的 YUY2／RGB24）；修正 Discord 以 Smart Tee 建立擷取圖時無法使用虛擬攝影機的問題（`NotifyAllocator` 與 `QueryAccept`）；OBS 外掛與虛擬攝影機改由 Native DLLs workflow 預先建置並鎖定 SHA-256，只改 Go 或文件時 CI 不再觸發 MSVC 建置。
 - **錄影與串流**：錄影改由獨立 worker 執行磁碟寫入；以 journal 自動復原當機或更新前未正常結束的錄影；新增只錄聲音、一律使用錄影品質重新編碼、連線即自動錄影；MP4 擷取時即時編碼 AAC；全新「即時重播緩衝」（15／30／60 秒，`Ctrl+Shift+R` 立即存檔）；SRT 可設密碼加密（DPAPI 保護）、最多連線數與綁定介面 IP。
 - **Android**：`F2` 文字輸入框與 `Ctrl+Shift+V` 貼上、拖放 APK 直接安裝、鏡像品質設定、自動重新連線、輸入事件批次合併、IPv6 無線偵錯與記住上次無線位址、`adb` 下載支援續傳／重試／取消。
 - **介面與更新**：英文介面（設定 → 一般 → 語言）；一鍵更新（下載 `setup.exe`、SHA-256 驗證、靜默安裝並重新啟動）與「接收測試版」頻道；背景更新通知；虛擬攝影機移除與 OBS 外掛安裝改在背景執行。
-- **控制通道**：UI 與接收器改以 stdin/stdout 的 stdio JSON-RPC 溝通，移除迴圈介面的 HTTP 控制 API、隨機權杖與 `-api-port`；OBS 即時輸出的 HTTP-FLV 與 SRT 不變。
+- **控制通道**：UI 與接收器改以 stdin/stdout 的 stdio JSON-RPC 溝通，移除接收器的迴圈介面 HTTP 控制 API（`/api/*`）、其隨機權杖與 `-api-port`；OBS 即時輸出的 HTTP-FLV、SRT 與 UI 既有的命令列控制監聽（`127.0.0.1`、`config\control.json` 權杖）不變。
 - **安裝程式**：改以純 Go + MyGo 重寫安裝精靈與解除安裝程式（不再使用 Inno Setup）；更新時以事件請同資料夾的鏡屏照常結束、被載入的虛擬攝影機 DLL 改名讓位；相容 `/VERYSILENT`、`/SILENT`、`/SUPPRESSMSGBOXES`、`/DIR=`、`/TASKS=`、`/LOG=`、`/DELETEUSERDATA`、`/LANG=` 等參數；安裝檔約 26 MB。
 
 ## 規劃中（近期）
