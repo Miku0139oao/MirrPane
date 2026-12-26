@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/updatecheck"
 )
@@ -101,3 +104,61 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { retu
 type readerNopCloser struct{ *strings.Reader }
 
 func (readerNopCloser) Close() error { return nil }
+
+// The download reports progress while it copies, not only when it finishes:
+// the settings card's percentage follows the bytes as they arrive.
+func TestDownloadReportsProgressDuringCopy(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "MirrPane-0.10.15-setup.exe")
+	body := strings.Repeat("0123456789", 64)
+	sum := sha256.Sum256([]byte(body))
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Body:          &anyNopCloser{iotest.OneByteReader(strings.NewReader(body))},
+			ContentLength: int64(len(body)),
+			Header:        make(http.Header),
+			Request:       req,
+		}, nil
+	})}
+	dl := updateDownload{
+		version: "0.10.15",
+		exeURL:  "https://github.com/Miku0139oao/MirrPane/releases/download/v0.10.15/MirrPane-0.10.15-setup.exe",
+		digest:  hex.EncodeToString(sum[:]),
+		name:    "MirrPane-0.10.15-setup.exe",
+	}
+	var calls []int64
+	if err := downloadAndVerifyUpdate(context.Background(), client, dl, dest, func(done, total int64) {
+		if total != int64(len(body)) {
+			t.Errorf("progress total = %d, want %d", total, len(body))
+		}
+		calls = append(calls, done)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) < 10 {
+		t.Fatalf("progress calls = %v, want progressive updates", calls)
+	}
+	if !slices.IsSorted(calls) || calls[len(calls)-1] != int64(len(body)) {
+		t.Fatalf("progress calls not increasing to the total: %v", calls)
+	}
+}
+
+// The in-app updater runs Setup headless, relaunches the app on success, keeps
+// a log, and leaves /SUPPRESSMSGBOXES out so a failure shows the installer's
+// error box.
+func TestUpdateInstallArgs(t *testing.T) {
+	a := &mirrpaneApp{installDir: `C:\Users\ada\AppData\Local\Programs\MirrPane`}
+	got := a.updateInstallArgs()
+	want := []string{
+		"/VERYSILENT", "/NORESTART", "/RELAUNCH",
+		`/LOG=C:\Users\ada\AppData\Local\Programs\MirrPane\logs\updates\install.log`,
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("updateInstallArgs = %q, want %q", got, want)
+	}
+}
+
+type anyNopCloser struct{ io.Reader }
+
+func (anyNopCloser) Close() error { return nil }

@@ -196,7 +196,8 @@ func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl update
 		return err
 	}
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxUpdateDownloadBytes+1))
+	pr := &updateProgressReader{r: io.LimitReader(resp.Body, maxUpdateDownloadBytes+1), total: resp.ContentLength, fn: progress}
+	written, copyErr := io.Copy(io.MultiWriter(f, h), pr)
 	closeErr := f.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmp)
@@ -223,6 +224,27 @@ func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl update
 		return err
 	}
 	return nil
+}
+
+// updateProgressReader reports download progress after every read, so the
+// settings card's percentage advances during the copy instead of staying at
+// 0% until the installer is fully written.
+type updateProgressReader struct {
+	r     io.Reader
+	total int64
+	done  int64
+	fn    func(done, total int64)
+}
+
+func (p *updateProgressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.done += int64(n)
+		if p.fn != nil {
+			p.fn(p.done, p.total)
+		}
+	}
+	return n, err
 }
 
 // startUpdateInstall downloads, verifies and runs the installer for the
@@ -275,8 +297,19 @@ func (a *mirrpaneApp) startUpdateInstall() {
 	}()
 }
 
+// updateInstallArgs is the installer command line for an in-app update: run
+// headless, and on success start the installed app again (/RELAUNCH, because
+// this process quits first so Setup can replace the files). /LOG= leaves a
+// readable record, and /SUPPRESSMSGBOXES is deliberately left out so a failed
+// silent install shows the installer's error box instead of closing MirrPane
+// with no explanation.
+func (a *mirrpaneApp) updateInstallArgs() []string {
+	logPath := filepath.Join(a.installDir, "logs", "updates", "install.log")
+	return []string{"/VERYSILENT", "/NORESTART", "/RELAUNCH", "/LOG=" + logPath}
+}
+
 func (a *mirrpaneApp) launchUpdateInstaller(path string) error {
-	cmd := execCommand(path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+	cmd := execCommand(path, a.updateInstallArgs()...)
 	cmd.Dir = filepath.Dir(path)
 	return cmd.Start()
 }
