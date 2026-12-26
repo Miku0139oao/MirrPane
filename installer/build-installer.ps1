@@ -1,25 +1,33 @@
 # Builds the per-user Windows installer (MirrPane-<version>-setup.exe).
 #
-# The payload is the packaged portable folder produced by package.ps1, so run
-# that first. Inno Setup 6's command-line compiler (ISCC.exe) is required; the
-# CI and Release workflows install the pinned Inno Setup 6.7.3 with
-# scripts\install-inno-setup.ps1, and a local machine can get it with
-#   winget install --id JRSoftware.InnoSetup -e
-# (Inno Setup 6.7.x is required; 6.7.3 is the tested pin).
+# The installer and its uninstaller (unins000.exe) are pure-Go MyGo programs
+# in backend/cmd/mirrpane-setup and backend/cmd/mirrpane-unsetup. No external
+# installer toolchain (Inno Setup etc.) is needed: only the Go toolchain and
+# the packaged portable folder produced by package.ps1.
+#
+# What this script does:
+#   1. builds the uninstaller (mygo_noinspector nethttpomithttp2, windowsgui),
+#   2. zips the packaged payload folder plus unins000.exe into
+#      backend/cmd/mirrpane-setup/payload.zip (removed again on exit),
+#   3. builds the installer with the payload embedded (-tags installer_payload)
+#      and publishes MirrPane-<version>-setup.exe and its .sha256 sidecar.
 #
 # Usage:
-#   .\installer\build-installer.ps1 -Version <version> [-SourceDir <dir>] [-Iscc <path>]
+#   .\installer\build-installer.ps1 -Version <version> [-SourceDir <dir>] [-OutputDir <dir>] [-OutputBaseFilename <name>]
 #
-# For the isolated installer smoke test (scripts\test-installer.ps1) the same
-# script can emit a test-only installer into another folder, with a separate
-# output file name and extra ISPP defines (AppId, AppName, RunValueName,
-# VcamClsid, ...):
+# Identity overrides for the isolated smoke test (scripts\test-installer.ps1)
+# are passed as -Define Name=Value and baked in through -ldflags -X, so a test
+# installer never touches a real MirrPane installation's registry keys,
+# shortcuts or update events. Supported names: AppId, AppName, RunValueName,
+# VcamClsid, VcamInstanceClsid, LegacyUpdateQuitEvent, TestInstaller.
 #   .\installer\build-installer.ps1 -Version 0.0.0-ci -SourceDir <dir> `
-#       -OutputDir <dir> -OutputBaseFilename <name> -Define AppId=...,AppName=...
+#       -OutputDir <dir> -OutputBaseFilename <name> -Define AppId={...},AppName=...
 
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$SourceDir = "",
+    # Accepted for compatibility with older command lines; Inno Setup is no
+    # longer used, so the value is ignored.
     [string]$Iscc = "",
     [string]$OutputDir = "",
     [string]$OutputBaseFilename = "",
@@ -28,6 +36,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+$backend = Join-Path $root 'backend'
 
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "invalid release version: $Version" }
 if ([string]::IsNullOrWhiteSpace($SourceDir)) { $SourceDir = Join-Path $root "dist\鏡屏-$Version" }
@@ -43,42 +52,119 @@ if ([string]::IsNullOrWhiteSpace($OutputBaseFilename)) { $OutputBaseFilename = "
 if ($OutputBaseFilename -notmatch '^[A-Za-z0-9._-]+$') {
     throw "invalid output base filename: $OutputBaseFilename (letters, digits, dot, underscore and hyphen only)"
 }
-foreach ($item in $Define) {
-    if ($item -notmatch '^[A-Za-z_][A-Za-z0-9_]*=[^\r\n]*$') {
-        throw "invalid ISPP define: $item (expected Name=Value)"
-    }
-    if ($item -match '^[A-Za-z_][A-Za-z0-9_]*=(AppVersion|SourceDir|OutputBaseFilename)=') {
-        throw "ISPP define overrides a parameter-controlled value: $item"
-    }
-}
-
-if ([string]::IsNullOrWhiteSpace($Iscc)) {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $Iscc = $candidate; break }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($Iscc) -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
-    throw 'ISCC.exe (Inno Setup 6) not found; run scripts\install-inno-setup.ps1, install it with winget install --id JRSoftware.InnoSetup -e, or pass -Iscc'
-}
 if (-not (Test-Path -LiteralPath $OutputDir)) { New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null }
 
-$isccArgs = @(
-    "/DAppVersion=$Version"
-    "/DSourceDir=$SourceDir"
-    "/DOutputBaseFilename=$OutputBaseFilename"
-    "/O$OutputDir"
-)
-foreach ($item in $Define) { $isccArgs += "/D$item" }
-$isccArgs += (Join-Path $PSScriptRoot 'MirrPane.iss')
-& $Iscc @isccArgs
-if ($LASTEXITCODE -ne 0) { throw "Inno Setup compiler failed with exit code $LASTEXITCODE" }
+# Map the supported identity overrides onto the ldflags -X variables of
+# internal/setup (see identity.go).
+$identityVars = @{
+    AppId                 = 'AppID'
+    AppName               = 'AppName'
+    RunValueName          = 'RunValueName'
+    VcamClsid             = 'VcamClsid'
+    VcamInstanceClsid     = 'VcamInstanceClsid'
+    LegacyUpdateQuitEvent = 'LegacyUpdateQuitEvent'
+    TestInstaller         = 'TestInstaller'
+}
+$setupPackage = 'github.com/Miku0139oao/MirrPane/backend/internal/setup'
+$ldParts = @('-s', '-w', '-H', 'windowsgui', "-X main.appVersion=$Version")
+foreach ($item in $Define) {
+    if ($item -notmatch '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        throw "invalid define: $item (expected Name=Value)"
+    }
+    $name = $Matches[1]
+    $value = $Matches[2]
+    if (-not $identityVars.ContainsKey($name)) {
+        throw "unsupported define: $name (supported: $($identityVars.Keys -join ', '))"
+    }
+    if ($value -match "[\s']") {
+        throw "invalid value for ${name}: whitespace and single quotes are not allowed in identity overrides"
+    }
+    $ldParts += '-X'
+    $ldParts += "$setupPackage.$($identityVars[$name])=$value"
+}
+$ldflags = $ldParts -join ' '
 
-$setup = Join-Path $OutputDir "$OutputBaseFilename.exe"
+function New-PayloadZip {
+    # Reproducible archive of the packaged folder plus the uninstaller: entries
+    # sorted by relative path, one fixed timestamp (same convention as
+    # package.ps1). User-data folders a local dist folder may hold are never
+    # packed into the installer.
+    param([string]$Source, [string]$ExtraFile, [string]$ExtraName, [string]$Destination)
+    Add-Type -AssemblyName System.IO.Compression
+    $prefix = [IO.Path]::GetFullPath($Source).TrimEnd('\', '/') + '\'
+    $entries = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    $skipTop = @('config', 'logs', 'screenshots', 'recordings')
+    foreach ($file in @(Get-ChildItem -LiteralPath $Source -Recurse -File -Force)) {
+        $relative = $file.FullName.Substring($prefix.Length).Replace('\', '/')
+        $top = ($relative -split '/')[0]
+        if ($skipTop -contains $top) { continue }
+        if ($relative -ieq $ExtraName) { throw "payload already contains $relative" }
+        $entries[$relative] = $file.FullName
+    }
+    $entries[$ExtraName] = $ExtraFile
+    $fixedTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+    $stream = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew)
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            foreach ($entry in $entries.GetEnumerator()) {
+                $zipEntry = $archive.CreateEntry($entry.Key, [IO.Compression.CompressionLevel]::SmallestSize)
+                $zipEntry.LastWriteTime = $fixedTime
+                $input = [IO.File]::OpenRead($entry.Value)
+                try {
+                    $output = $zipEntry.Open()
+                    try { $input.CopyTo($output) }
+                    finally { $output.Dispose() }
+                }
+                finally { $input.Dispose() }
+            }
+        }
+        finally { $archive.Dispose() }
+    }
+    finally { $stream.Dispose() }
+}
+
+$payloadZip = Join-Path $backend 'cmd\mirrpane-setup\payload.zip'
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("mirrpane-installer-build-{0}" -f [guid]::NewGuid().ToString('N'))
+$setupOut = Join-Path $OutputDir "$OutputBaseFilename.exe"
+$previousCGO = $env:CGO_ENABLED
+$previousGOFLAGS = $env:GOFLAGS
+try {
+    if (Test-Path -LiteralPath $payloadZip) {
+        throw "payload.zip already exists at $payloadZip; another build-installer.ps1 run may be in progress"
+    }
+    New-Item -ItemType Directory -Path $tempRoot -Force | Out-Null
+    $uninstaller = Join-Path $tempRoot 'unins000.exe'
+
+    Push-Location $backend
+    try {
+        $env:CGO_ENABLED = '0'
+        $env:GOFLAGS = '-mod=readonly'
+
+        & go build -trimpath -tags 'mygo_noinspector nethttpomithttp2' -ldflags $ldflags -o $uninstaller ./cmd/mirrpane-unsetup
+        if ($LASTEXITCODE -ne 0) { throw "uninstaller build failed with exit code $LASTEXITCODE" }
+        if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) { throw "uninstaller build produced no file: $uninstaller" }
+
+        New-PayloadZip -Source $SourceDir -ExtraFile $uninstaller -ExtraName 'unins000.exe' -Destination $payloadZip
+
+        $setupTemp = Join-Path $tempRoot "$OutputBaseFilename.exe"
+        & go build -trimpath -tags 'installer_payload mygo_noinspector nethttpomithttp2' -ldflags $ldflags -o $setupTemp ./cmd/mirrpane-setup
+        if ($LASTEXITCODE -ne 0) { throw "installer build failed with exit code $LASTEXITCODE" }
+        if (-not (Test-Path -LiteralPath $setupTemp -PathType Leaf)) { throw "installer build produced no file: $setupTemp" }
+        Move-Item -LiteralPath $setupTemp -Destination $setupOut -Force
+    }
+    finally {
+        Pop-Location
+    }
+}
+finally {
+    $env:CGO_ENABLED = $previousCGO
+    $env:GOFLAGS = $previousGOFLAGS
+    if (Test-Path -LiteralPath $payloadZip) { Remove-Item -LiteralPath $payloadZip -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+$setup = $setupOut
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) { throw "installer missing at $setup" }
 $hash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
 # LF (not Set-Content's CRLF) so sha256sum -c accepts the sidecar as-is.

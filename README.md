@@ -179,7 +179,7 @@ MirrPane/
 │   └── go.sum
 ├── assets/                     # 專案標誌、Windows 圖示與系統架構圖
 ├── docs/                       # 使用教學、路線圖、效能基準（繁中／英文）與截圖
-├── installer/                  # Inno Setup 安裝檔腳本、繁中語言檔與建置腳本
+├── installer/                  # 安裝檔建置腳本（MyGo 安裝程式與解除安裝程式見 backend/cmd/mirrpane-setup、mirrpane-unsetup）
 ├── native-dlls.lock            # 預編譯 OBS 外掛與虛擬攝影機 DLL 的版本與 SHA-256 鎖定
 ├── obs-plugin/                 # 原生 OBS 外掛（C，libobs 共享記憶體來源）
 ├── virtual-camera/             # DirectShow 虛擬攝影機（C++，共享記憶體來源濾波器）
@@ -242,9 +242,9 @@ MirrPane/
    .\package.ps1 -Lite    # 精簡便攜包：dist\MirrPane-<version>-win64-lite.zip
    ```
 
-   `-Version 0.0.0-test1` 可產生獨立測試版。`-RebuildNative` 會忽略預編譯包，改以本機 MSVC 從原始碼重建兩個 DLL 再打包（協定版本不符時直接失敗）。`installer\build-installer.ps1 -Version <version>` 會以 Inno Setup 6 產生 `MirrPane-<version>-setup.exe`；CI 與 Release 使用 `scripts\install-inno-setup.ps1` 安裝並驗證固定版 6.7.3（本機可用 `winget install --id JRSoftware.InnoSetup -e`）。`scripts\test-installer.ps1` 會用同一份 `MirrPane.iss` 產生隔離的測試用安裝檔，在暫存資料夾驗證靜默安裝、更新、鎖定 DLL 與解除安裝（不碰真實安裝）。
+   `-Version 0.0.0-test1` 可產生獨立測試版。`-RebuildNative` 會忽略預編譯包，改以本機 MSVC 從原始碼重建兩個 DLL 再打包（協定版本不符時直接失敗）。`installer\build-installer.ps1 -Version <version>` 會以純 Go + MyGo 建置 `MirrPane-<version>-setup.exe`（內嵌封裝內容與 MyGo 解除安裝程式，不需要額外的安裝工具）。`scripts\test-installer.ps1` 會以同一份原始碼產生隔離的測試用安裝檔，在暫存資料夾驗證靜默安裝、更新、鎖定 DLL 與解除安裝（不碰真實安裝）。
 
-   便攜 zip 的項目依路徑排序且使用固定時間戳，因此相同版本、相同鎖定相依建置出的壓縮檔與 SHA-256 一致（安裝檔仍會依 Inno Setup 建置產物而不同）。打包會在獨立 `dist\.staging` 資料夾內進行，不覆寫執行中的資料夾；重新打包既有資料夾時會保留 `config\`、`logs\`、`screenshots\` 與未知使用者檔案，並備份舊安裝至 `dist\.staging\previous-*`。`-SkipBuild` 僅為相容舊命令保留，仍會執行快取建置。
+   便攜 zip 的項目依路徑排序且使用固定時間戳，因此相同版本、相同鎖定相依建置出的壓縮檔與 SHA-256 一致（安裝檔內嵌的 Go 建置產物仍可能不同）。打包會在獨立 `dist\.staging` 資料夾內進行，不覆寫執行中的資料夾；重新打包既有資料夾時會保留 `config\`、`logs\`、`screenshots\` 與未知使用者檔案，並備份舊安裝至 `dist\.staging\previous-*`。`-SkipBuild` 僅為相容舊命令保留，仍會執行快取建置。
 
 5. **重拍文件截圖（選用）**：
 
@@ -258,7 +258,7 @@ MirrPane/
 
    Demo 模式不啟動接收器，可與執行中的鏡屏並存。
 
-6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端，預設使用 `native-dlls.lock` 鎖定的預編譯原生 DLL（取不到時才退回以 MSVC 從原始碼建置）後打包，因此只改 Go 或文件不會觸發 MSVC；原生原始碼變更時由 Native DLLs workflow 建置、自我測試並發佈新的預編譯包。CI 接著以固定版 Inno Setup 建置安裝檔並執行 `scripts\test-installer.ps1` 煙霧測試（隔離的靜默安裝／更新／解除安裝）。Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。想重跑 Go 效能基準，可執行 `.\scripts\run-benchmarks.ps1`（預設 `-benchmem -count=5`，輸出 Markdown／JSON 至 `dist\benchmarks\`，見[效能基準](docs/benchmarks.md#自行重跑基準測試)）。
+6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端，預設使用 `native-dlls.lock` 鎖定的預編譯原生 DLL（取不到時才退回以 MSVC 從原始碼建置）後打包，因此只改 Go 或文件不會觸發 MSVC；原生原始碼變更時由 Native DLLs workflow 建置、自我測試並發佈新的預編譯包。CI 接著以純 Go + MyGo 建置安裝檔與解除安裝程式並執行 `scripts\test-installer.ps1` 煙霧測試（隔離的靜默安裝／更新／解除安裝）。Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。想重跑 Go 效能基準，可執行 `.\scripts\run-benchmarks.ps1`（預設 `-benchmem -count=5`，輸出 Markdown／JSON 至 `dist\benchmarks\`，見[效能基準](docs/benchmarks.md#自行重跑基準測試)）。
 
 7. **發佈**：推送 `v<version>` 標籤（需與 `VERSION` 相同）會觸發 Release workflow，建置並發佈正式版。測試版改推送 `v<version>-beta.<n>` 標籤（例如 `v0.10.12-beta.1`，`VERSION` 保持下一個正式版號 `0.10.12`）：會發佈為 GitHub Pre-release，不會成為 Latest，正式版的更新提示也不會看到；同一個 `VERSION` 可連續發 `-beta.1`、`-beta.2`…，不佔用正式版版號。
 

@@ -18,6 +18,7 @@ import (
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed/obsfeedtest"
+	"github.com/Miku0139oao/MirrPane/backend/internal/setup"
 	"github.com/egoist/mygo/ui"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -1084,7 +1085,6 @@ func TestVirtualCameraConstantsMatchFilter(t *testing.T) {
 		return string(data)
 	}
 	cpp := read("..", "..", "..", "virtual-camera", "src", "mirrpane_vircam.cpp")
-	iss := read("..", "..", "..", "installer", "MirrPane.iss")
 
 	if !strings.Contains(cpp, `kFriendlyName[] = L"`+vircamFriendlyName+`"`) {
 		t.Errorf("mirrpane_vircam.cpp friendly name does not match %q", vircamFriendlyName)
@@ -1138,17 +1138,19 @@ func TestVirtualCameraConstantsMatchFilter(t *testing.T) {
 		t.Errorf("mirrpane_vircam.cpp kFilterData = %d bytes %x, want %d bytes %x", len(got), got, len(vircamFilterData), vircamFilterData)
 	}
 
-	// The installer defines the two COM class IDs (overridable for isolated
-	// smoke tests) and uses them for both per-user cleanup registry entries.
-	for _, want := range []string{
-		`#define VcamClsid "` + strings.Trim(vircamCLSID, "{}") + `"`,
-		`#define VcamInstanceClsid "` + strings.Trim(vircamCategoryCLSID, "{}") + `"`,
-		`Software\Classes\CLSID\{#VcamClsidInno}`,
-		`Software\Classes\CLSID\{#VcamInstanceClsidInno}\Instance\{#VcamClsidInno}`,
-	} {
-		if !strings.Contains(iss, want) {
-			t.Errorf("installer/MirrPane.iss does not contain %q", want)
-		}
+	// The installer engine carries the two COM class IDs (overridable for
+	// isolated smoke tests) for its per-user cleanup registry entries.
+	if setup.VcamClsid != strings.Trim(vircamCLSID, "{}") {
+		t.Errorf("internal/setup VcamClsid = %q, want %q", setup.VcamClsid, strings.Trim(vircamCLSID, "{}"))
+	}
+	if setup.VcamInstanceClsid != strings.Trim(vircamCategoryCLSID, "{}") {
+		t.Errorf("internal/setup VcamInstanceClsid = %q, want %q", setup.VcamInstanceClsid, strings.Trim(vircamCategoryCLSID, "{}"))
+	}
+	if got, want := setup.VcamClsidKeyPath(), `Software\Classes\CLSID\`+vircamCLSID; got != want {
+		t.Errorf("setup.VcamClsidKeyPath() = %q, want %q", got, want)
+	}
+	if got, want := setup.VcamInstanceKeyPath(), `Software\Classes\CLSID\`+vircamCategoryCLSID+`\Instance\`+vircamCLSID; got != want {
+		t.Errorf("setup.VcamInstanceKeyPath() = %q, want %q", got, want)
 	}
 }
 

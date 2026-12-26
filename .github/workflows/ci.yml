@@ -118,11 +118,13 @@ jobs:
           }
           $mygo = "github.com/egoist/mygo/cmd/mygo@v$($Matches[1])"
           Write-Host "using $mygo"
-          go run $mygo vet ./cmd/mirrpane
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = go run $mygo migrate-ui ./cmd/mirrpane
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($out) { Write-Host $out; throw 'mygo migrate-ui reported files to migrate' }
+          foreach ($pkg in './cmd/mirrpane', './cmd/mirrpane-setup', './cmd/mirrpane-unsetup') {
+            go run $mygo vet $pkg
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $out = go run $mygo migrate-ui $pkg
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($out) { Write-Host $out; throw "mygo migrate-ui reported files to migrate in $pkg" }
+          }
 
       - name: Package portable build
         shell: pwsh
@@ -136,10 +138,6 @@ jobs:
           } else {
             .\package.ps1 -Version "0.0.0-ci"
           }
-
-      - name: Install pinned Inno Setup
-        shell: pwsh
-        run: .\scripts\install-inno-setup.ps1
 
       - name: Build installer
         shell: pwsh

@@ -1,5 +1,6 @@
 # Build & release outputs
 dist/
+backend/cmd/mirrpane-setup/payload.zip
 backend/*.exe
 backend/*.dll
 backend/COPYING

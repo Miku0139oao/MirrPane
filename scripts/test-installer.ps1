@@ -1,8 +1,10 @@
-# End-to-end smoke test for the Windows installer (installer\MirrPane.iss).
+# End-to-end smoke test for the Windows installer (backend\cmd\mirrpane-setup
+# and backend\cmd\mirrpane-unsetup, built by installer\build-installer.ps1).
 #
-# Builds an isolated TEST installer from the same MirrPane.iss with a unique
-# AppId, application name, startup value name and virtual-camera class ID, then
-# installs, upgrades and uninstalls it silently into a temporary folder. Only
+# Builds isolated TEST installers from the same installer sources with a unique
+# AppId, application name, startup value name and virtual-camera class ID baked
+# in through -Define, then installs, upgrades and uninstalls them silently into
+# a temporary folder. Only
 # the test's own HKCU keys, Start Menu shortcut and temporary files are touched;
 # no existing MirrPane installation, real virtual-camera registration, HKCU Run
 # value, HKLM key or user data is read or modified, and no real MirrPane GUI is
@@ -24,17 +26,15 @@
 #     keeps recordings
 #
 # Usage:
-#   .\scripts\test-installer.ps1 [-SourceDir <packaged folder>] [-Version 0.0.0-ci]
-#                                [-Iscc <ISCC.exe>] [-KeepTemp]
+#   .\scripts\test-installer.ps1 [-SourceDir <packaged folder>] [-Version 0.0.0-ci] [-KeepTemp]
 #
 # SourceDir defaults to dist\鏡屏-<Version> produced by package.ps1. In CI the
 # job runs package.ps1 -Version 0.0.0-ci first and then calls this script.
-# Exits 0 with a SKIP message when ISCC.exe or the packaged payload is missing.
+# Exits 0 with a SKIP message when the packaged payload is missing.
 
 param(
     [string]$Version = '0.0.0-ci',
     [string]$SourceDir = '',
-    [string]$Iscc = '',
     [switch]$KeepTemp
 )
 
@@ -54,24 +54,9 @@ foreach ($required in 'MirrPane.exe', 'ffmpeg\avcodec-63.dll', 'virtual-camera\M
     }
 }
 
-if ([string]::IsNullOrWhiteSpace($Iscc)) {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-        (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $Iscc = $candidate; break }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($Iscc) -or -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
-    Write-Host 'SKIP: ISCC.exe (Inno Setup 6) not found; install it (scripts\install-inno-setup.ps1) to run the installer smoke test'
-    exit 0
-}
-
 $id = [guid]::NewGuid().ToString('N').Substring(0, 12)
 $appGuid = [guid]::NewGuid().ToString().ToUpperInvariant()
-$appIdDefine = "{{$appGuid}"
+$appIdDefine = "{$appGuid}"
 $appName = "MirrPaneTest-$id"
 $runValueName = "MirrPaneTest-$id"
 $vcamClsid = [guid]::NewGuid().ToString().ToUpperInvariant()
@@ -129,6 +114,14 @@ function Wait-FileGone([string]$Path, [int]$TimeoutSeconds = 15) {
     }
     return -not (Test-Path -LiteralPath $Path)
 }
+function Wait-Until([scriptblock]$Condition, [int]$TimeoutSeconds = 15) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while (-not (& $Condition)) {
+        if ([DateTime]::UtcNow -ge $deadline) { return $false }
+        Start-Sleep -Milliseconds 100
+    }
+    return $true
+}
 function Wait-EventExists([string]$Name, [int]$TimeoutMs = 15000) {
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMs)
     do {
@@ -138,7 +131,7 @@ function Wait-EventExists([string]$Name, [int]$TimeoutMs = 15000) {
     throw "event $Name was not created in time"
 }
 
-# Path-scoped update event. Must mirror UpdateQuitEventName in MirrPane.iss and
+# Path-scoped update event. Must mirror setup.UpdateQuitEventName (internal/setup) and
 # the Go app: backslash-normalized directory, trailing backslash stripped (not
 # the drive root), ASCII-only lowercasing, UTF-16LE bytes, FNV-1a 32-bit,
 # lowercase 8 hex digits.
@@ -271,9 +264,9 @@ static class Program {
         throw "csc.exe failed to build the test helper ($LASTEXITCODE)"
     }
 
-    # Build the isolated test installer from the real MirrPane.iss with unique
-    # identity values. Two builds: v1 (SourceDir) and v2 (copy with a changed
-    # virtual camera DLL so the upgrade is observable).
+    # Build the isolated test installer from the real installer sources with
+    # unique identity values. Two builds: v1 (SourceDir) and v2 (copy with a
+    # changed virtual camera DLL so the upgrade is observable).
     $commonDefines = @(
         "AppId=$appIdDefine"
         "AppName=$appName"
@@ -286,7 +279,7 @@ static class Program {
     $v1Base = "MirrPane-test-$id-setup"
     $v2Base = "MirrPane-test-$id-v2-setup"
     Write-Host 'building isolated test installers'
-    & $buildInstaller -Version $Version -SourceDir $SourceDir -Iscc $Iscc -OutputDir $outDir -OutputBaseFilename $v1Base -Define $commonDefines
+    & $buildInstaller -Version $Version -SourceDir $SourceDir -OutputDir $outDir -OutputBaseFilename $v1Base -Define $commonDefines
     Copy-Item -LiteralPath $SourceDir -Destination $payloadV2 -Recurse -Force
     $vcamV1 = Join-Path $SourceDir 'virtual-camera\MirrPaneVirtualCamera.dll'
     $vcamV2 = Join-Path $payloadV2 'virtual-camera\MirrPaneVirtualCamera.dll'
@@ -296,7 +289,7 @@ static class Program {
     [IO.File]::AppendAllText($vcamV2, "`nMirrPane installer test v2`n", [Text.Encoding]::ASCII)
     $vcamV2Hash = Get-Sha256 $vcamV2
     Assert-True ($vcamV1Hash -cne $vcamV2Hash) 'v2 payload has a different virtual camera DLL'
-    & $buildInstaller -Version $Version -SourceDir $payloadV2 -Iscc $Iscc -OutputDir $outDir -OutputBaseFilename $v2Base -Define $commonDefines
+    & $buildInstaller -Version $Version -SourceDir $payloadV2 -OutputDir $outDir -OutputBaseFilename $v2Base -Define $commonDefines
     $setupV1 = Join-Path $outDir "$v1Base.exe"
     $setupV2 = Join-Path $outDir "$v2Base.exe"
 
@@ -417,9 +410,13 @@ static class Program {
     Write-Host 'uninstalling silently (default: keep settings)'
     $code = Invoke-Exe $unins @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$uninstallLog")
     Assert-Equal ([string]$code) '0' 'silent uninstall exit code'
+    # The original unins000.exe copies itself to %TEMP% and exits; the copy
+    # does the work. Wait until the copy has removed the uninstaller and the
+    # Add/Remove Programs entry before checking the rest.
+    Assert-True (Wait-FileGone $unins 20) 'uninstall removed unins000.exe'
+    Assert-True (Wait-Until { -not (Test-Path -LiteralPath $uninstallKey) } 20) 'uninstall removed the HKCU uninstall entry'
     Stop-TrackedProcess $uninstallHelper 0
     Assert-True (Wait-FileGone $helperInstalled 20) 'uninstall removed MirrPane.exe after closing it'
-    Assert-True (Wait-FileGone $unins 20) 'uninstall removed unins000.exe'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'virtual-camera\MirrPaneVirtualCamera.dll'))) 'uninstall freed the live virtual camera DLL path'
     if ($uninstallLocked) {
         $leftovers = @(Get-ChildItem -LiteralPath (Join-Path $installDir 'virtual-camera') -ErrorAction SilentlyContinue)
@@ -441,7 +438,6 @@ static class Program {
     Assert-True (-not (Test-Path -LiteralPath $shortcutPath)) 'uninstall removed the Start Menu shortcut'
     Assert-True (-not (Test-Path -LiteralPath $testVcamKey)) 'uninstall removed the HKCU virtual camera class key'
     Assert-True (-not (Test-Path -LiteralPath $testInstanceKey)) 'uninstall removed the HKCU virtual camera instance key'
-    Assert-True (-not (Test-Path -LiteralPath $uninstallKey)) 'uninstall removed the HKCU uninstall entry'
     $runAfter = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue
     Assert-True (-not ($runAfter.PSObject.Properties.Name -contains $runValueName)) 'uninstall removed the HKCU Run value'
     Stop-TrackedProcess $decoy
@@ -457,13 +453,14 @@ static class Program {
     Set-Content -LiteralPath $shotsMarker -Value 'png2' -Encoding ascii
     $code = Invoke-Exe (Join-Path $installDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DELETEUSERDATA', "/LOG=$uninstallDeleteLog")
     Assert-Equal ([string]$code) '0' '/DELETEUSERDATA silent uninstall exit code'
+    Assert-True (Wait-FileGone (Join-Path $installDir 'unins000.exe') 20) '/DELETEUSERDATA uninstall removed unins000.exe'
+    Assert-True (Wait-Until { -not (Test-Path -LiteralPath $uninstallKey) } 20) '/DELETEUSERDATA uninstall removed the HKCU uninstall entry'
     Assert-True (Wait-FileGone (Join-Path $installDir 'MirrPane.exe') 20) '/DELETEUSERDATA uninstall removed program files'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'config'))) '/DELETEUSERDATA removed config'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'logs'))) '/DELETEUSERDATA removed logs'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'screenshots'))) '/DELETEUSERDATA removed screenshots'
     Assert-True (Test-Path -LiteralPath $recordingsMarker) '/DELETEUSERDATA kept recordings'
     Assert-True (Test-Path -LiteralPath $unknownMarker) '/DELETEUSERDATA kept unknown user files'
-    Assert-True (-not (Test-Path -LiteralPath $uninstallKey)) '/DELETEUSERDATA uninstall removed the HKCU uninstall entry'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'virtual-camera'))) 'uninstall removed the virtual-camera folder when nothing was locked'
 
     Write-Host ''

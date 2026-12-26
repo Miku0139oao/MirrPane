@@ -5,7 +5,7 @@ package main
 import "testing"
 
 // TestScopedUpdateQuitEventMatchesInstaller pins the FNV-1a algorithm shared
-// with installer/MirrPane.iss and scripts/test-installer.ps1.
+// with internal/setup and scripts/test-installer.ps1.
 func TestScopedUpdateQuitEventMatchesInstaller(t *testing.T) {
 	cases := map[string]string{
 		`C:\Users\Example\AppData\Local\Programs\MirrPane`: `Local\MirrPane.UpdateQuit-9d6ecebb`,

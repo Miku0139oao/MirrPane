@@ -179,7 +179,7 @@ MirrPane/
 │   └── go.sum
 ├── assets/                     # Logo, Windows icon, and architecture diagrams
 ├── docs/                       # User guides, roadmap, benchmarks (zh-TW / en), and screenshots
-├── installer/                  # Inno Setup installer script, Traditional Chinese language file, and build script
+├── installer/                  # installer build script (the MyGo setup wizard and uninstaller live in backend/cmd/mirrpane-setup and mirrpane-unsetup)
 ├── native-dlls.lock            # Pinned prebuilt OBS plugin and virtual camera DLL version and SHA-256
 ├── obs-plugin/                 # Native OBS plugin (C, libobs shared-memory source)
 ├── virtual-camera/             # DirectShow virtual camera (C++, shared-memory source filter)
@@ -242,9 +242,9 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
    .\package.ps1 -Lite    # Lite portable: dist\MirrPane-<version>-win64-lite.zip
    ```
 
-   Use `-Version 0.0.0-test1` for an isolated test build. `-RebuildNative` ignores the prebuilt package and rebuilds both DLLs from source with local MSVC before packaging (fails when the protocol version does not match). `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with Inno Setup 6; CI and Release install the pinned 6.7.3 through `scripts\install-inno-setup.ps1` (locally, `winget install --id JRSoftware.InnoSetup -e` also works). `scripts\test-installer.ps1` compiles an isolated test installer from the same `MirrPane.iss` and checks silent install, upgrade, a locked DLL, and uninstall in a temporary folder without touching a real installation.
+   Use `-Version 0.0.0-test1` for an isolated test build. `-RebuildNative` ignores the prebuilt package and rebuilds both DLLs from source with local MSVC before packaging (fails when the protocol version does not match). `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with pure Go + MyGo (the packaged folder and the MyGo uninstaller are embedded; no external installer toolchain is needed). `scripts\test-installer.ps1` builds isolated test installers from the same sources and checks silent install, upgrade, a locked DLL, and uninstall in a temporary folder without touching a real installation.
 
-   Portable zip entries are sorted by path and carry fixed timestamps, so rebuilding the same version with the same pinned dependencies produces the same archive bytes and SHA-256 (the installer still varies with Inno Setup's output). Packaging builds in a unique `dist\.staging` directory and never overwrites a running folder; re-packaging preserves `config\`, `logs\`, `screenshots\`, and unknown user files, backing up the previous install to `dist\.staging\previous-*`. `-SkipBuild` is accepted for backwards compatibility and still runs cached builds.
+   Portable zip entries are sorted by path and carry fixed timestamps, so rebuilding the same version with the same pinned dependencies produces the same archive bytes and SHA-256 (the installer still varies with the embedded Go build). Packaging builds in a unique `dist\.staging` directory and never overwrites a running folder; re-packaging preserves `config\`, `logs\`, `screenshots\`, and unknown user files, backing up the previous install to `dist\.staging\previous-*`. `-SkipBuild` is accepted for backwards compatibility and still runs cached builds.
 
 5. **Refresh documentation screenshots (optional)**:
 
@@ -258,7 +258,7 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 
    Demo mode skips starting the receiver so it can run alongside a live MirrPane window.
 
-6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0` using the prebuilt native DLLs pinned in `native-dlls.lock` (falling back to an MSVC source build only when they cannot be fetched), so Go-only or docs-only changes never trigger MSVC; native source changes are built, self-tested and published as a new prebuilt package by the Native DLLs workflow. CI then builds the installer with the pinned Inno Setup version and runs `scripts\test-installer.ps1` (isolated silent install/upgrade/uninstall smoke test). Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary. To rerun the Go benchmarks, run `.\scripts\run-benchmarks.ps1` (defaults to `-benchmem -count=5`, writing Markdown/JSON to `dist\benchmarks\`; see [Benchmarks](docs/benchmarks.en.md#rerunning-the-benchmarks)).
+6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0` using the prebuilt native DLLs pinned in `native-dlls.lock` (falling back to an MSVC source build only when they cannot be fetched), so Go-only or docs-only changes never trigger MSVC; native source changes are built, self-tested and published as a new prebuilt package by the Native DLLs workflow. CI then builds the installer and uninstaller with pure Go + MyGo and runs `scripts\test-installer.ps1` (isolated silent install/upgrade/uninstall smoke test). Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary. To rerun the Go benchmarks, run `.\scripts\run-benchmarks.ps1` (defaults to `-benchmem -count=5`, writing Markdown/JSON to `dist\benchmarks\`; see [Benchmarks](docs/benchmarks.en.md#rerunning-the-benchmarks)).
 
 7. **Releases**: pushing a `v<version>` tag (matching `VERSION`) triggers the Release workflow, which builds and publishes an official release. Test builds push a `v<version>-beta.<n>` tag instead (for example `v0.10.12-beta.1`, with `VERSION` holding the upcoming official version `0.10.12`): they publish as a GitHub Pre-release, never become Latest, and are never offered by the in-app update check. One `VERSION` can carry any number of `-beta.1`, `-beta.2`… tags without spending official version numbers.
 

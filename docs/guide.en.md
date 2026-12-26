@@ -26,13 +26,13 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 
 1. Download `MirrPane-<version>-setup.exe` from [Releases](https://github.com/Miku0139oao/MirrPane/releases/latest).
 2. Run it. The installer is **per-user**, needs no administrator rights, and installs to
-   `%LOCALAPPDATA%\Programs\MirrPane`. The wizard is available in Traditional Chinese and English (chosen from the Windows display language; Traditional Chinese is the default for other languages).
+   `%LOCALAPPDATA%\Programs\MirrPane`. Both the wizard and the uninstaller are native pure-Go MyGo windows (the same UI framework as the app), available in Traditional Chinese and English (chosen from the Windows display language; Traditional Chinese is the default for other languages).
 3. It adds a Start Menu shortcut and, optionally, a desktop shortcut.
 4. To remove it, open **Settings → Apps → Installed apps**, find MirrPane and uninstall. The uninstaller first closes MirrPane running from the install folder and asks whether to keep settings, logs and screenshots (**kept by default**; recordings are always kept). See section 9, Uninstalling.
 
 #### Silent install and uninstall (advanced)
 
-Both the installer and the uninstaller are standard Inno Setup programs and accept command-line switches for batch or automated use:
+Both the installer and the uninstaller accept Inno-compatible command-line switches for batch or automated use:
 
 ```powershell
 # Silent install (no progress window or prompts); /DIR sets the install folder and is optional
