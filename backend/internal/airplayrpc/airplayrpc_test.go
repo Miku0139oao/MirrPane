@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -383,5 +384,73 @@ func TestReadFrameLineHandlesCRLFAndTruncation(t *testing.T) {
 	}
 	if _, err := readFrameLine(bufio.NewReader(strings.NewReader(strings.Repeat("x", 100))), 32); !errors.Is(err, ErrLineTooLarge) {
 		t.Fatalf("oversized readFrameLine err = %v, want ErrLineTooLarge", err)
+	}
+}
+
+// A receiver that stops reading its stdin fills the pipe. Timed-out calls
+// must return through their context without leaving a blocked goroutine per
+// call behind, and the client must work again once the receiver drains.
+func TestBlockedWriterDoesNotLeakCallGoroutines(t *testing.T) {
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	defer func() {
+		_ = c2sW.Close()
+		_ = c2sR.Close()
+		_ = s2cW.Close()
+		_ = s2cR.Close()
+	}()
+	client := NewClient(c2sW, s2cR, nil)
+	defer client.Close()
+	// Let goroutines left by earlier tests finish before counting.
+	time.Sleep(20 * time.Millisecond)
+	base := runtime.NumGoroutine()
+
+	// Nobody reads c2sR yet, so the single writer goroutine blocks on the
+	// first write and the rest of the requests queue up.
+	const attempts = writeQueueSize + 20
+	for i := 0; i < attempts; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		err := client.Call(ctx, "state", nil, nil)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled Call %d = %v, want deadline exceeded", i, err)
+		}
+	}
+	time.Sleep(20 * time.Millisecond)
+	if got := runtime.NumGoroutine(); got > base+3 { // reader + writer, at most
+		t.Fatalf("goroutines after %d stalled calls = %d, base %d", attempts, got, base)
+	}
+
+	// Unblock the pipe and answer every request like a slow receiver. The
+	// responses to the abandoned calls are ignored by id; a fresh call works.
+	go func() {
+		sc := bufio.NewScanner(c2sR)
+		sc.Buffer(make([]byte, 64<<10), MaxLineBytes)
+		for sc.Scan() {
+			var req frame
+			if json.Unmarshal(sc.Bytes(), &req) != nil || req.ID == 0 {
+				continue
+			}
+			line, _ := json.Marshal(frame{ID: req.ID, Result: json.RawMessage(`"ok"`)})
+			if _, err := s2cW.Write(append(line, '\n')); err != nil {
+				return
+			}
+		}
+	}()
+	var out string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		err := client.Call(ctx, "state", nil, &out)
+		cancel()
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Call after the receiver resumed: %v", err)
+		}
+	}
+	if out != "ok" {
+		t.Fatalf("result = %q, want ok", out)
 	}
 }

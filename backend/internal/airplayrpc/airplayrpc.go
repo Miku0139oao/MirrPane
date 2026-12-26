@@ -310,6 +310,18 @@ var ErrClosed = errors.New("airplayrpc: connection closed")
 // must not block: long work belongs on another goroutine.
 type EventHandler func(event string, data json.RawMessage)
 
+// writeQueueSize bounds the requests waiting for the writer goroutine. It is
+// far above any legitimate burst; a full queue means the receiver stopped
+// reading its stdin, and calls time out through their context instead of
+// piling up goroutines.
+const writeQueueSize = 64
+
+// writeRequest is one encoded request handed to the client's single writer.
+type writeRequest struct {
+	line []byte
+	done chan error
+}
+
 // Client sends requests to a Server over w (the child's stdin) and reads
 // responses and events from r (the child's stdout).
 type Client struct {
@@ -317,8 +329,8 @@ type Client struct {
 	maxLine int
 	onEvent EventHandler
 
-	writeMu sync.Mutex
-	nextID  atomic.Uint64
+	writes chan writeRequest
+	nextID atomic.Uint64
 
 	pendingMu sync.Mutex
 	pending   map[uint64]chan frame
@@ -329,17 +341,50 @@ type Client struct {
 	err       error
 }
 
-// NewClient starts a client and its reader goroutine. onEvent may be nil.
+// NewClient starts a client and its reader and writer goroutines. onEvent may
+// be nil.
 func NewClient(w io.Writer, r io.Reader, onEvent EventHandler) *Client {
 	c := &Client{
 		w:       w,
 		maxLine: MaxLineBytes,
 		onEvent: onEvent,
+		writes:  make(chan writeRequest, writeQueueSize),
 		pending: make(map[uint64]chan frame),
 		done:    make(chan struct{}),
 	}
+	go c.writeLoop()
 	go c.readLoop(r)
 	return c
+}
+
+// writeLoop is the only goroutine that writes to the child's stdin. A pipe
+// write cannot be cancelled, so a write that blocks on a receiver no longer
+// reading its stdin stalls this goroutine alone: Call enqueues into the
+// bounded queue and gives up through its context, instead of starting a
+// goroutine per call that would stay blocked on a lock until the child exits.
+func (c *Client) writeLoop() {
+	for {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
+		select {
+		case <-c.done:
+			return
+		case req := <-c.writes:
+			_, err := c.w.Write(req.line)
+			if err != nil {
+				// A failed write leaves the pipe unusable: fail the whole client
+				// the way a closed read side does, so this caller and every
+				// pending and later call end with the write error.
+				c.fail(fmt.Errorf("airplayrpc: write: %w", err))
+				req.done <- err
+				return
+			}
+			req.done <- nil
+		}
+	}
 }
 
 func (c *Client) readLoop(r io.Reader) {
@@ -455,46 +500,37 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	c.pending[id] = ch
 	c.pendingMu.Unlock()
 
-	writeDone := make(chan error, 1)
-	go func() {
-		c.writeMu.Lock()
-		_, err := c.w.Write(line)
-		c.writeMu.Unlock()
-		writeDone <- err
-	}()
-
-	waitResponse := func() (frame, error) {
-		select {
-		case f := <-ch:
-			return f, nil
-		case <-c.done:
-			c.removePending(id)
-			return frame{}, c.terminalErr()
-		case <-ctx.Done():
-			c.removePending(id)
-			return frame{}, ctx.Err()
-		}
-	}
-
+	written := make(chan error, 1)
 	select {
-	case f := <-ch:
-		return decodeResponse(f, out)
-	case err := <-writeDone:
-		if err != nil {
-			c.removePending(id)
-			return fmt.Errorf("airplayrpc: write: %w", err)
-		}
-		f, err := waitResponse()
-		if err != nil {
-			return err
-		}
-		return decodeResponse(f, out)
+	case c.writes <- writeRequest{line: line, done: written}:
 	case <-c.done:
 		c.removePending(id)
 		return c.terminalErr()
 	case <-ctx.Done():
 		c.removePending(id)
 		return ctx.Err()
+	}
+
+	// writeCh is nil once the write succeeded, leaving only the response,
+	// connection and context cases active.
+	writeCh := written
+	for {
+		select {
+		case f := <-ch:
+			return decodeResponse(f, out)
+		case err := <-writeCh:
+			writeCh = nil
+			if err != nil {
+				c.removePending(id)
+				return fmt.Errorf("airplayrpc: write: %w", err)
+			}
+		case <-c.done:
+			c.removePending(id)
+			return c.terminalErr()
+		case <-ctx.Done():
+			c.removePending(id)
+			return ctx.Err()
+		}
 	}
 }
 
