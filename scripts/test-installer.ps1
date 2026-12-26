@@ -80,6 +80,7 @@ $vcamInstanceClsid = '860BB310-5D01-11D0-BD3B-00A0C911CE86'
 # signals a real running MirrPane that listens on Local\MirrPane.UpdateQuit.
 $legacyEventName = "Local\MirrPaneTest.UpdateQuit.$id"
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$runKeyExisted = Test-Path -LiteralPath $runKey
 $uninstallRoot = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
 $classesRoot = 'HKCU:\Software\Classes\CLSID'
 $instanceParent = Join-Path $classesRoot "{$vcamInstanceClsid}\Instance"
@@ -301,6 +302,7 @@ static class Program {
 
     # --- seed user state that install must not modify -------------------------
     $runSentinel = '"C:\sentinel\MirrPane.exe" --autostart'
+    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
     New-ItemProperty -Path $runKey -Name $runValueName -Value $runSentinel -PropertyType String -Force | Out-Null
     New-Item -Force -Path (Join-Path $testVcamKey 'InprocServer32') | Out-Null
     Set-ItemProperty -Path (Join-Path $testVcamKey 'InprocServer32') -Name '(default)' -Value (Join-Path $installDir 'virtual-camera\MirrPaneVirtualCamera.dll')
@@ -382,7 +384,8 @@ static class Program {
         Assert-True ($oldImages.Count -eq 0) 'unlocked previous virtual camera DLL removed after upgrade'
     }
     Assert-Equal (Get-Sha256 (Join-Path $installDir 'MirrPane.exe')) (Get-Sha256 (Join-Path $SourceDir 'MirrPane.exe')) 'upgrade restored the payload executable'
-    Assert-Equal ([string](Get-Content -LiteralPath $configMarker -Raw)) '{"device":"keep-me"}' 'upgrade preserved config'    Assert-True (Test-Path -LiteralPath $logsMarker) 'upgrade preserved logs'
+    Assert-Equal ([string](Get-Content -LiteralPath $configMarker -Raw)) '{"device":"keep-me"}' 'upgrade preserved config'
+    Assert-True (Test-Path -LiteralPath $logsMarker) 'upgrade preserved logs'
     Assert-True (Test-Path -LiteralPath $shotsMarker) 'upgrade preserved screenshots'
     Assert-True (Test-Path -LiteralPath $recordingsMarker) 'upgrade preserved recordings'
     Assert-True (Test-Path -LiteralPath $unknownMarker) 'upgrade preserved unknown user files'
@@ -487,6 +490,12 @@ finally {
             $runProps = Get-ItemProperty -LiteralPath $runKey -ErrorAction SilentlyContinue
             if ($runProps -and ($runProps.PSObject.Properties.Name -contains $runValueName)) {
                 Remove-ItemProperty -LiteralPath $runKey -Name $runValueName -ErrorAction SilentlyContinue
+            }
+        }
+        if (-not $runKeyExisted -and (Test-Path -LiteralPath $runKey)) {
+            $runKeyItem = Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue
+            if ($runKeyItem -and $runKeyItem.ValueCount -eq 0 -and $runKeyItem.SubKeyCount -eq 0) {
+                Remove-Item -LiteralPath $runKey -Force -ErrorAction SilentlyContinue
             }
         }
     } catch { Write-Warning "cleanup: HKCU Run value: $($_.Exception.Message)" }

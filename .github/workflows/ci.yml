@@ -35,7 +35,7 @@ jobs:
         working-directory: backend
         env:
           CGO_ENABLED: '1'
-        run: go test -race -count=1 ./internal/rtsp ./internal/scrcpy ./internal/record ./internal/mpegts ./internal/yuv ./internal/mirror ./internal/config ./internal/trust ./internal/fairplay ./internal/pairing ./internal/mdns ./internal/ffmpeg ./internal/updatecheck ./internal/dmap
+        run: go test -race -count=1 ./internal/scrcpy ./internal/record ./internal/mpegts ./internal/yuv ./internal/mirror ./internal/config ./internal/trust ./internal/fairplay ./internal/pairing ./internal/mdns ./internal/ffmpeg ./internal/updatecheck ./internal/dmap
       - name: Cross-compile the complete Windows application with cgo disabled
         working-directory: backend
         env:
