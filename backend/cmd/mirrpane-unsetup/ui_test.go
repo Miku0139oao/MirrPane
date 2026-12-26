@@ -778,6 +778,13 @@ func TestHandoffArgs(t *testing.T) {
 	if got := handoffArgs(`C:\Apps\MirrPane`, []string{"/SILENT"}, ""); len(got) != 3 || got[0] != `--uninstall-dir=C:\Apps\MirrPane` || got[1] != "--uninstall-handoff" || got[2] != "/SILENT" {
 		t.Errorf("handoffArgs without log = %q", got)
 	}
+	// Caller-supplied internal switches are dropped: they cannot override the
+	// injected install folder or trigger another handoff.
+	filtered := handoffArgs(`C:\Apps\MirrPane`, []string{"--uninstall-dir=D:\\Other", "--uninstall-handoff", "/SILENT"}, "")
+	wantFiltered := []string{`--uninstall-dir=C:\Apps\MirrPane`, "--uninstall-handoff", "/SILENT"}
+	if !reflect.DeepEqual(filtered, wantFiltered) {
+		t.Errorf("handoffArgs with caller internal switches = %q, want %q", filtered, wantFiltered)
+	}
 	if len(raw) != 5 || raw[0] != "/VERYSILENT" {
 		t.Errorf("handoffArgs modified the caller's slice: %q", raw)
 	}

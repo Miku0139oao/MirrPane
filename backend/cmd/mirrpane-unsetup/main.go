@@ -71,8 +71,20 @@ func run(args []string) int {
 		log.Printf("Could not locate the uninstaller executable: %v", err)
 		return 1
 	}
+	// --uninstall-dir= and --uninstall-handoff are internal to the handoff:
+	// only the copy running from %TEMP% may use them. Anywhere else they are
+	// ignored, so a caller cannot point the uninstaller at another folder and a
+	// copy cannot be made to hand off to itself again.
+	if !pathWithinDir(exe, os.TempDir()) {
+		opts.UninstallDir = ""
+		opts.Handoff = false
+	}
 	if opts.UninstallDir == "" {
 		return handOff(exe, opts, log)
+	}
+	if opts.Handoff && (setup.PathsEqual(opts.UninstallDir, os.TempDir()) || pathWithinDir(exe, opts.UninstallDir)) {
+		log.Printf("Refusing to uninstall the temporary folder that holds the uninstaller: %s.", opts.UninstallDir)
+		return 1
 	}
 	return runTempCopy(exe, opts, log)
 }
@@ -113,7 +125,13 @@ func handOff(exe string, opts setup.Options, log *setup.Logger) int {
 			code = 1
 		}
 	}
-	cleanupOriginalUninstaller(exe, appDir)
+	if code == 0 {
+		// Only a completed uninstall frees the install folder. On a cancelled
+		// (2) or failed (1) run the original unins000.exe stays where it is so
+		// the user can retry, and the Add/Remove Programs entry keeps pointing
+		// at it.
+		cleanupOriginalUninstaller(exe, appDir)
+	}
 	return code
 }
 
@@ -182,7 +200,14 @@ func handoffSysProcAttr(hide bool) *syscall.SysProcAttr {
 func handoffArgs(appDir string, raw []string, logPath string) []string {
 	args := make([]string, 0, len(raw)+3)
 	args = append(args, "--uninstall-dir="+setup.NormalizeDir(appDir), "--uninstall-handoff")
-	args = append(args, raw...)
+	for _, a := range raw {
+		// Internal switches are injected above; a caller's own --uninstall-*
+		// arguments are dropped so they cannot override them.
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a)), "--uninstall-") {
+			continue
+		}
+		args = append(args, a)
+	}
 	if logPath != "" {
 		args = append(args, "/LOG="+logPath)
 	}
@@ -335,9 +360,15 @@ func runWindow(exe string, opts setup.Options, appDir, lang string, start window
 		win.OnClose(func(e *mygo.CloseEvent) {
 			// The window stays open while the engine works; once it has
 			// finished, the title bar's close button ends the process like
-			// the page's own Close button.
+			// the page's own Close button. Closing the prompt page without
+			// choosing is a cancel and reports exit code 2.
 			if w.running {
 				e.PreventDefault()
+				return
+			}
+			if w.page == pagePrompt && !w.canceled {
+				w.canceled = true
+				log.Printf("Uninstall cancelled by the user.")
 			}
 		})
 		if start.startNow {

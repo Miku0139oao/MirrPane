@@ -93,6 +93,11 @@ func newWizard(opts setup.Options, lang, version string, payload []byte, payload
 	if lang != "english" {
 		lang = "chinesetraditional"
 	}
+	dir := setup.InstallDirFor(opts)
+	// On an upgrade without /TASKS= the previous installation's desktopicon
+	// task is carried forward (see setup.HasPreviousDesktopTask), so the box
+	// starts ticked when the shortcut is already there.
+	shortcut := opts.HasTask("desktopicon") || (len(opts.Tasks) == 0 && setup.HasPreviousDesktopTask(dir))
 	w := &wizard{
 		opts:       opts,
 		lang:       lang,
@@ -102,8 +107,8 @@ func newWizard(opts setup.Options, lang, version string, payload []byte, payload
 		log:        log,
 		msg:        messages(lang),
 		silent:     silent,
-		dir:        setup.InstallDirFor(opts),
-		shortcut:   opts.HasTask("desktopicon"),
+		dir:        dir,
+		shortcut:   shortcut,
 		launch:     true,
 		quit:       func() { mygo.App.Quit() },
 	}
@@ -125,6 +130,11 @@ func (w *wizard) setLanguage(lang string) {
 	}
 	w.lang = lang
 	w.msg = messages(lang)
+	// The native window title was fixed when the window was created; follow
+	// the new language too (SetTitle runs directly on the UI thread).
+	if w.win != nil {
+		w.win.SetTitle(w.windowTitle())
+	}
 }
 
 // newSilentWizard builds a /SILENT run: the progress-only window starts the
@@ -523,7 +533,9 @@ func (w *wizard) installOptions() setup.Options {
 	if w.shortcut {
 		opts.Tasks = []string{"desktopicon"}
 	} else {
-		opts.Tasks = nil
+		// An explicit exclusion: it stops Install from carrying the previous
+		// installation's desktopicon task forward when the box was unchecked.
+		opts.Tasks = []string{"!desktopicon"}
 	}
 	return opts
 }
@@ -572,10 +584,19 @@ func (w *wizard) startInstall() {
 			// OnClose guard that holds the window open while installing.
 			w.page = pageDone
 			if w.silent {
+				w.relaunchAfterSilentInstall()
 				w.quit()
 			}
 		})
 	}()
+}
+
+// relaunchAfterSilentInstall starts the installed app when a /SILENT install
+// was given /RELAUNCH (/VERYSILENT handles /RELAUNCH in installVerySilent).
+func (w *wizard) relaunchAfterSilentInstall() {
+	if w.silent && w.opts.Relaunch {
+		relaunchInstalled(w.opts, w.log)
+	}
 }
 
 // complete is Finish on the done page and closing the window there: start the

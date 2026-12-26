@@ -114,7 +114,16 @@ func Install(opts Options, version, lang string, payload []byte, log *Logger, re
 	}
 
 	report(ProgressEvent{Stage: "post", Fraction: 0.90})
-	desktopCreated, err := CreateShortcuts(appDir, opts.HasTask("desktopicon"), log)
+	desktop := opts.HasTask("desktopicon")
+	if len(opts.Tasks) == 0 && HasPreviousDesktopTask(appDir) {
+		// Like Inno Setup's UsePreviousTasks: an upgrade without /TASKS= keeps
+		// the previous installation's desktop shortcut task, so the shortcut
+		// that stays on the desktop also stays recorded for the uninstaller.
+		// An explicit list (including the wizard's "!desktopicon" when the box
+		// is unchecked) decides on its own.
+		desktop = true
+	}
+	desktopCreated, err := CreateShortcuts(appDir, desktop, log)
 	if err != nil {
 		log.Printf("error: %v", err)
 		rollback(false, false)
@@ -301,18 +310,21 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 	report(UninstallProgress{Stage: "prune", Fraction: 0.90})
 	finalPrune(appDir, log)
 
+	if len(failed) > 0 {
+		// Keep the Add/Remove Programs entry (and with it the uninstaller
+		// path) so the uninstall can be retried once the locked file is free.
+		list := strings.Join(failed, ", ")
+		err := userErr(ErrKeyDeleteFailed, list, "Some installed files could not be deleted: %s", list)
+		log.Printf("Uninstall finished with files left behind; the uninstall entry is kept for a retry: %v", err)
+		report(UninstallProgress{Stage: "done", Fraction: 1})
+		return err
+	}
 	// The Add/Remove Programs entry is removed last: once it is gone the
 	// uninstall is complete, which the smoke test and Windows Settings use as
 	// the completion signal.
 	DeleteUninstallEntry(log)
 
 	report(UninstallProgress{Stage: "done", Fraction: 1})
-	if len(failed) > 0 {
-		list := strings.Join(failed, ", ")
-		err := userErr(ErrKeyDeleteFailed, list, "Some installed files could not be deleted: %s", list)
-		log.Printf("Uninstall finished with files left behind: %v", err)
-		return err
-	}
 	log.Printf("Uninstall complete.")
 	return nil
 }

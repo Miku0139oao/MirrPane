@@ -489,8 +489,8 @@ static class Program {
     $innoValues = @{
         'Inno Setup: Setup Version'  = '6.7.3'
         'Inno Setup: Selected Tasks' = 'desktopicon'
-        'Inno Setup: App Path'       = "$innoDir"
-        'InstallLocation'            = "$innoDir"
+        'Inno Setup: App Path'       = ($innoDir + '\')
+        'InstallLocation'            = ($innoDir + '\')
         'DisplayName'                = 'old display name'
     }
     foreach ($name in $innoValues.Keys) {

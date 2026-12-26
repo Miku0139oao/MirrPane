@@ -129,6 +129,35 @@ func deleteKeyTree(root registry.Key, path string) error {
 	return registry.DeleteKey(root, path)
 }
 
+// HasPreviousDesktopTask reports whether the installation already in appDir
+// had the desktop shortcut task: the previous manifest recorded desktopicon,
+// or (for a folder installed by the Inno Setup 0.10.13 installer, before its
+// Add/Remove Programs values are rewritten) Inno's "Inno Setup: Selected
+// Tasks" lists desktopicon and appDir is the recorded install location.
+func HasPreviousDesktopTask(appDir string) bool {
+	if m, err := LoadManifest(ManifestPath(appDir)); err == nil && m.HasTask("desktopicon") {
+		return true
+	}
+	if !PathsEqual(appDir, previousInstallDir()) {
+		return false
+	}
+	key, err := registry.OpenKey(registry.CURRENT_USER, UninstallKeyPath(), registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer key.Close()
+	val, _, err := key.GetStringValue("Inno Setup: Selected Tasks")
+	if err != nil {
+		return false
+	}
+	for _, part := range strings.Split(val, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), "desktopicon") {
+			return true
+		}
+	}
+	return false
+}
+
 // MachineVcamRegistered reports whether the machine-wide (HKLM) virtual
 // camera registration exists. Isolated test builds never probe it.
 func MachineVcamRegistered() bool {

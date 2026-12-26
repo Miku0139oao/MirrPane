@@ -421,10 +421,11 @@ func TestWizardOptionsDefaults(t *testing.T) {
 	if !w2.shortcut || !w2.installOptions().HasTask("desktopicon") {
 		t.Fatal("/TASKS=desktopicon was not carried into the wizard")
 	}
-	// Unchecking drops the task list rather than keeping the command line's.
+	// Unchecking replaces the task list with an explicit exclusion, so an
+	// upgrade without /TASKS= does not carry the old desktopicon forward.
 	w2.shortcut = false
-	if w2.installOptions().HasTask("desktopicon") || w2.installOptions().Tasks != nil {
-		t.Fatalf("unchecked shortcut kept tasks: %v", w2.installOptions().Tasks)
+	if opts := w2.installOptions(); opts.HasTask("desktopicon") || len(opts.Tasks) != 1 || opts.Tasks[0] != "!desktopicon" {
+		t.Fatalf("unchecked shortcut tasks = %v, want [!desktopicon]", opts.Tasks)
 	}
 }
 
@@ -764,5 +765,32 @@ func TestRelaunchInstalled(t *testing.T) {
 	relaunchInstalled(opts, setup.OpenLogger(""))
 	if gotExe != filepath.Join(dir, setup.AppExe) || gotDir != dir {
 		t.Fatalf("launchApp(%q, %q), want %q in %q", gotExe, gotDir, setup.AppExe, dir)
+	}
+}
+
+// /SILENT honours /RELAUNCH like /VERYSILENT: the app starts again after a
+// successful install only when the switch was given.
+func TestRelaunchAfterSilentInstall(t *testing.T) {
+	orig := launchApp
+	defer func() { launchApp = orig }()
+	calls := 0
+	launchApp = func(exe, dir string) error { calls++; return nil }
+	dir := filepath.Join(t.TempDir(), "MirrPane")
+	mk := func(args ...string) *wizard {
+		return newSilentWizard(setup.ParseOptions(args), "english", "1.0.0", []byte("zip"), nil, setup.OpenLogger(""))
+	}
+	w := mk("/SILENT", "/RELAUNCH", "/DIR="+dir)
+	w.relaunchAfterSilentInstall()
+	if calls != 1 {
+		t.Fatalf("relaunch calls after /SILENT /RELAUNCH = %d, want 1", calls)
+	}
+	mk("/SILENT", "/DIR="+dir).relaunchAfterSilentInstall()
+	if calls != 1 {
+		t.Fatalf("/SILENT without /RELAUNCH launched the app: calls = %d", calls)
+	}
+	interactive := newWizard(setup.ParseOptions([]string{"/RELAUNCH", "/DIR=" + dir}), "english", "1.0.0", []byte("zip"), nil, setup.OpenLogger(""), false)
+	interactive.relaunchAfterSilentInstall()
+	if calls != 1 {
+		t.Fatalf("interactive wizard relaunched through the silent path: calls = %d", calls)
 	}
 }

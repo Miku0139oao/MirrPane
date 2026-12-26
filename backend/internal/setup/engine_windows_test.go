@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -210,11 +212,12 @@ func TestInstallUpgradeUninstallEngine(t *testing.T) {
 	_ = fmt.Sprint()
 }
 
-// A fresh install with /TASKS=* creates the desktop shortcut, records it in
-// the manifest, writes the cleaned install location and removes every value
-// the old Inno Setup installer left in the Add/Remove Programs entry
-// (including the four unprefixed version DWORDs). Uninstall removes both
-// shortcuts.
+// A fresh install over a seeded Inno Setup 0.10.13 layout inherits the
+// desktopicon task from Inno's "Inno Setup: Selected Tasks" (no /TASKS= is
+// given), creates the desktop shortcut, records it in the manifest, writes the
+// cleaned install location and removes every value the old Inno Setup
+// installer left in the Add/Remove Programs entry (including the four
+// unprefixed version DWORDs). Uninstall removes both shortcuts.
 func TestInstallDesktopTaskAndInnoARPUpgrade(t *testing.T) {
 	isolateIdentity(t)
 	appDir := filepath.Join(t.TempDir(), "MirrPane")
@@ -255,7 +258,7 @@ func TestInstallDesktopTaskAndInnoARPUpgrade(t *testing.T) {
 	writeFile("unins000.exe", "old inno uninstaller")
 	writeFile("MirrPane.exe", "old exe")
 
-	opts := ParseOptions([]string{"/VERYSILENT", "/DIR=" + appDir, "/TASKS=*"})
+	opts := ParseOptions([]string{"/VERYSILENT", "/DIR=" + appDir})
 	if err := Install(opts, "0.10.14-test", "english", syntheticPayload(t, "vcam-v1"), nil, nil); err != nil {
 		t.Fatalf("Install over Inno layout: %v", err)
 	}
@@ -325,5 +328,96 @@ func TestInstallWithoutDesktopTaskLeavesDesktopAlone(t *testing.T) {
 	}
 	if data, err := os.ReadFile(desk); err != nil || string(data) != "user-made" {
 		t.Errorf("uninstall removed a desktop shortcut it did not create (data %q, err %v)", data, err)
+	}
+}
+
+// An upgrade without /TASKS= keeps the desktopicon task recorded by the
+// previous installation, so the desktop shortcut stays recorded for the
+// uninstaller. An explicit !desktopicon (the wizard's unchecked box) is an
+// opt-out and is not carried forward.
+func TestUpgradeKeepsDesktopTask(t *testing.T) {
+	isolateIdentity(t)
+	appDir := filepath.Join(t.TempDir(), "app")
+	install := func(extra ...string) {
+		t.Helper()
+		args := append([]string{"/VERYSILENT", "/DIR=" + appDir}, extra...)
+		if err := Install(ParseOptions(args), "0.10.14-test", "english", syntheticPayload(t, "vcam-v1"), nil, nil); err != nil {
+			t.Fatalf("Install(%v): %v", extra, err)
+		}
+	}
+	desk := filepath.Join(UserDesktopDir(), AppName+".lnk")
+	install("/TASKS=desktopicon")
+	if _, err := os.Stat(desk); err != nil {
+		t.Fatalf("desktop shortcut missing: %v", err)
+	}
+	// The in-app updater upgrades without /TASKS=.
+	install()
+	if m, err := LoadManifest(ManifestPath(appDir)); err != nil || !m.HasTask("desktopicon") {
+		t.Fatalf("upgrade dropped the desktopicon task: %+v, %v", m, err)
+	}
+	if _, err := os.Stat(desk); err != nil {
+		t.Fatalf("desktop shortcut gone after upgrade: %v", err)
+	}
+	// The interactive wizard's unchecked box passes !desktopicon.
+	install("/TASKS=!desktopicon")
+	if m, err := LoadManifest(ManifestPath(appDir)); err != nil || m.HasTask("desktopicon") {
+		t.Fatalf("explicit !desktopicon was not honoured: %+v, %v", m, err)
+	}
+	if err := Uninstall(appDir, "0.10.14-test", ParseOptions([]string{"/VERYSILENT", "/DIR=" + appDir}), false, nil, nil); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if _, err := os.Stat(desk); err != nil {
+		t.Fatalf("explicit opt-out should leave the desktop shortcut for the user: %v", err)
+	}
+	_ = os.Remove(desk)
+}
+
+// When a release file cannot be removed the uninstall reports deleteFailed
+// and keeps the Add/Remove Programs entry (with it the uninstaller path) so
+// the uninstall can be retried once the file is free.
+func TestUninstallKeepsEntryWhenFileLocked(t *testing.T) {
+	isolateIdentity(t)
+	appDir := filepath.Join(t.TempDir(), "app")
+	installOpts := ParseOptions([]string{"/VERYSILENT", "/DIR=" + appDir})
+	if err := Install(installOpts, "0.10.14-test", "english", syntheticPayload(t, "vcam-v1"), nil, nil); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	exePath := filepath.Join(appDir, AppExe)
+	p, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The temp copy's options: --uninstall-handoff leaves unins000.exe to the
+	// original process, as in a real uninstall.
+	opts := ParseOptions([]string{"/VERYSILENT", "--uninstall-handoff", "/DIR=" + appDir})
+	// A handle with no sharing keeps MirrPane.exe undeletable, standing in for
+	// a MirrPane running elevated (which Setup cannot close) or another
+	// process holding a release file.
+	locked, err := windows.CreateFile(p, windows.GENERIC_READ, 0, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatalf("lock %s: %v", exePath, err)
+	}
+	defer windows.CloseHandle(locked)
+
+	err = Uninstall(appDir, "0.10.14-test", opts, false, nil, nil)
+	var userErr *UserError
+	if !errors.As(err, &userErr) || userErr.Key != ErrKeyDeleteFailed || !strings.Contains(userErr.Arg, AppExe) {
+		t.Fatalf("Uninstall with locked exe = %v, want deleteFailed naming %s", err, AppExe)
+	}
+	if _, err := registry.OpenKey(registry.CURRENT_USER, UninstallKeyPath(), registry.QUERY_VALUE); err != nil {
+		t.Fatalf("uninstall entry removed despite leftover files: %v", err)
+	}
+	if _, err := os.Stat(UninstallerPath(appDir)); err != nil {
+		t.Fatalf("uninstaller removed despite failure: %v", err)
+	}
+
+	// With the lock gone the retry completes and removes the entry.
+	windows.CloseHandle(locked)
+	locked = 0
+	if err := Uninstall(appDir, "0.10.14-test", opts, false, nil, nil); err != nil {
+		t.Fatalf("retry Uninstall: %v", err)
+	}
+	if _, err := registry.OpenKey(registry.CURRENT_USER, UninstallKeyPath(), registry.QUERY_VALUE); err == nil {
+		t.Fatal("uninstall entry still present after successful retry")
 	}
 }
