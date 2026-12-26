@@ -119,6 +119,22 @@ v0.10.5 的目標是讓「接收 → 畫面」與「接收 → OBS 即時輸出�
 - OBS 的「視窗擷取」拿到的是經過視窗縮放的畫面；需要原始畫質時，鏡屏建議使用媒體來源（見[使用教學 5.5](guide.md#55-obs-輸出原生畫質)）。
 - 本頁沒有其他工具的效能量測數字，也不做延遲或畫質的排名。
 
+## 自行重跑基準測試
+
+`scripts\run-benchmarks.ps1` 會記錄機器與工具鏈資訊、重跑倉庫內現有的 Go 基準測試（`go test -run '^$' -bench . -benchmem -count=5`，以 `-json` 擷取），並輸出三份檔案：
+
+```powershell
+.\scripts\run-benchmarks.ps1                                   # 預設：-benchmem -count=5，全部基準測試
+.\scripts\run-benchmarks.ps1 -Count 3 -Bench 'BenchmarkMuxer'  # 只跑符合名稱的基準測試
+.\scripts\run-benchmarks.ps1 -Packages './internal/record,./internal/yuv' -OutputDir .\benchmarks
+```
+
+- 預設輸出到 `dist\benchmarks\benchmark-<時間>.md`（中位數表格與環境資訊）、`.json`（結構化結果與每次樣本）與 `.raw.jsonl`（完整的 `go test -json` 輸出）。
+- 可調參數：`-Count`（預設 5）、`-Bench`（預設 `.`）、`-Packages`、`-Benchtime`、`-Timeout`、`-OutputDir`、`-FfmpegDir`。
+- 解碼相關基準測試需要 FFmpeg 執行期；未指定 `-FfmpegDir`／`MIRRPANE_FFMPEG_DIR` 時，腳本會呼叫 `scripts\fetch-ffmpeg.ps1 -Pinned` 取得並驗證固定版執行期。
+- 數據是單一機器的量測，適合比較同一台電腦上不同 commit 的變化；換機器或電源模式後不宜直接與上表數字比較。需要硬體編碼器或缺少執行期的項目會被跳過或失敗，詳見 `.raw.jsonl`。
+- 各基準測試的意義（例如 `BenchmarkMuxerVideo`、`BenchmarkNV12ToRGBABands4K`、`BenchmarkD3D11SharedTexture2K`）見上方各節說明。
+
 ## 自行觀察效能
 
 - 在鏡像中按 `I` 開啟效能 HUD，可看目前 fps、解碼延遲（平均／p95）、音訊緩衝與掉幀。

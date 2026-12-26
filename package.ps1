@@ -31,14 +31,17 @@
 # cache already reuses unchanged work; -SkipBuild is accepted for compatibility
 # with older command lines but no longer skips the (cached) builds.
 #
-# The zip is written from the clean staging tree. The archive, its checksum,
-# and the unpacked folder are prepared aside and then published as one set: if
-# any step fails (including a locked existing .sha256 or .zip), the previous
-# complete set is restored. A lock file serializes concurrent runs. An existing
-# unpacked install is moved aside (never deleted when it holds user data), the
-# clean stage is renamed into place, and its config, logs, screenshots, and
-# unknown files (including additions inside a pre-merge backend\ folder) are
-# carried over.
+# The zip is written from the clean staging tree. Entries are sorted by their
+# relative path and stamped with one fixed timestamp, so packaging the same
+# inputs (same commit, same pinned FFmpeg and native DLLs) produces the same
+# archive bytes and SHA-256; the checksum is still computed from the written
+# file as usual. The archive, its checksum, and the unpacked folder are
+# prepared aside and then published as one set: if any step fails (including a
+# locked existing .sha256 or .zip), the previous complete set is restored. A
+# lock file serializes concurrent runs. An existing unpacked install is moved
+# aside (never deleted when it holds user data), the clean stage is renamed
+# into place, and its config, logs, screenshots, and unknown files (including
+# additions inside a pre-merge backend\ folder) are carried over.
 
 param(
     [string]$Version = "",
@@ -177,6 +180,47 @@ function Assert-NoRunningInstall([string]$Directory) {
         $names = ($running | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ', '
         throw "refusing to replace $Directory while it is in use by $names; stop the app and any app using the virtual camera (such as a streaming program), or package a different -Version"
     }
+}
+
+function New-ReproducibleZip([string]$Source, [string]$Destination) {
+    # Build the archive ourselves instead of ZipFile.CreateFromDirectory: that
+    # helper stores file modification times and directory traversal order, so
+    # two builds of identical files produced different archives. A sorted entry
+    # list and one fixed timestamp make the output a pure function of the
+    # staged file names and contents.
+    Add-Type -AssemblyName System.IO.Compression
+    $prefix = [IO.Path]::GetFullPath($Source).TrimEnd('\', '/') + '\'
+    $entries = [System.Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Source -Recurse -File -Force)) {
+        $relative = $file.FullName.Substring($prefix.Length).Replace('\', '/')
+        $entries[$relative] = $file.FullName
+    }
+    # Fixed DOS timestamp (2000-01-01 00:00:00, stored as a local-clock value
+    # independent of the machine's time zone; the same convention as
+    # scripts/native-dlls.ps1 uses for the prebuilt DLL archive).
+    $fixedTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
+    $stream = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew)
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            foreach ($entry in $entries.GetEnumerator()) {
+                # SmallestSize is deflate level 9 (Compress-Archive's Optimal
+                # stops at level 6), which saves about 0.2 MB on MirrPane.exe
+                # alone.
+                $zipEntry = $archive.CreateEntry($entry.Key, [IO.Compression.CompressionLevel]::SmallestSize)
+                $zipEntry.LastWriteTime = $fixedTime
+                $input = [IO.File]::OpenRead($entry.Value)
+                try {
+                    $output = $zipEntry.Open()
+                    try { $input.CopyTo($output) }
+                    finally { $output.Dispose() }
+                }
+                finally { $input.Dispose() }
+            }
+        }
+        finally { $archive.Dispose() }
+    }
+    finally { $stream.Dispose() }
 }
 
 function Copy-UserContent([string]$Source, [string]$Destination) {
@@ -456,9 +500,8 @@ MyGo 的著色器快取位於 %LOCALAPPDATA%\MyGo\ShaderCache。
     # replaced until every piece exists, so a failure here leaves the previous
     # complete output set untouched.
     $tempZip = Join-Path $stagingParent ("MirrPane-$Version-win64-{0}.zip" -f [guid]::NewGuid().ToString('N'))
-    # SmallestSize is deflate level 9 (Compress-Archive's Optimal stops at
-    # level 6), which saves about 0.2 MB on MirrPane.exe alone.
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $tempZip, [IO.Compression.CompressionLevel]::SmallestSize, $false)
+    # Reproducible layout: sorted entries, fixed timestamps (see the function).
+    New-ReproducibleZip $stage $tempZip
     $hash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
     $zipSize = (Get-Item -LiteralPath $tempZip).Length / 1MB
     $tempSha = Join-Path $stagingParent ("MirrPane-$Version-win64-{0}.sha256" -f [guid]::NewGuid().ToString('N'))

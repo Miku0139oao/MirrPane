@@ -37,7 +37,7 @@
 | **OBS 原生畫質輸出** | 隨附原生 OBS 外掛 `obs-plugin\MirrPaneOBS.dll`：在「設定 → 錄影與 OBS」一鍵安裝後，於 OBS 新增「鏡屏 MirrPane（低延遲）」來源，畫面與聲音直接從共享記憶體讀取（D3D11VA 且與 OBS 同一張顯卡時 GPU 零複製，鏡屏視窗同時顯示也不影響），不經編碼、網路或 FFmpeg 分析，延遲最低。另外鏡像期間在 `127.0.0.1` 提供 HTTP-FLV 串流（預設 `http://127.0.0.1:47821/live.flv`），OBS 用「媒體來源」即可拿到原始 H.264 + AAC-LC（192 kbps），不必靠視窗擷取二次縮放壓縮；另有無框的「純畫面視窗」供 OBS 視窗擷取（也可搭配 OBS 虛擬攝影機）。沒有用戶端時不編碼、不佔 CPU，且只限本機連線。另可在「設定 → 錄影與 OBS」開啟 SRT 輸出（實驗性，MPEG-TS 經 UDP 47822，未加密、請僅在可信任的區域網路開啟）。 |
 | **虛擬攝影機（抖音直播伴侶等其他軟體）** | 內建 DirectShow 虛擬攝影機 `virtual-camera\MirrPaneVirtualCamera.dll`：在「設定 → 錄影與 OBS → 虛擬攝影機」一鍵安裝（預設寫入全系統的 `HKLM\Software\Classes`，需要系統管理員權限，抖音直播伴侶等以系統管理員身分執行的程式才看得到；首次安裝取消授權時改為只寫目前使用者的 `HKCU\Software\Classes`），抖音直播伴侶等 **64 位元** DirectShow 應用程式的攝影機來源可直接選擇「鏡屏 MirrPane」，不必經過 OBS；畫面同樣直接來自解碼後的共享記憶體，不重新編碼、不靠視窗擷取。只提供畫面（聲音請在應用程式選系統音）；同時使用 OBS 外掛時改走 CPU 複製，不影響 OBS。詳見[使用教學：虛擬攝影機](docs/guide.md#56-虛擬攝影機其他直播軟體)。 |
 | **流暢、乾淨的原生介面** | D3D11VA 硬體加速解碼（可退回軟解）、原生 MyGo 介面與零 CGO 單一 `MirrPane.exe`。工具列可一鍵隱藏（`B`；滑鼠移到畫面上緣 40 DIP 或按 `F10` 叫回），六個分頁設定視窗（一般、圖形與解碼、畫面、音訊、錄影與 OBS、系統）、記住視窗位置與尺寸、旋轉時自動調整視窗比例（可關閉）、截圖（`Ctrl+S`）自動複製到剪貼簿與完整快捷鍵一應俱全。 |
-| **好安裝、好攜帶、安心用** | 提供免管理員安裝檔與便攜版（設定存在程式資料夾，預設不寫登錄檔；只有開啟「開機時自動啟動」時寫入目前使用者的 HKCU Run 項目，以及按「安裝虛擬攝影機」時的攝影機登錄：全系統的 `HKLM\Software\Classes`（需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）），可選擇關閉視窗時縮到系統匣並隨 Windows 啟動。自動管理固定版 FFmpeg runtime（精簡版首次啟動自動下載並以 SHA-256 驗證）。支援自動檢查更新、單一實例、選用首次連線人工核准與配對信任名單。 |
+| **好安裝、好攜帶、安心用** | 提供免管理員安裝檔與便攜版（設定存在程式資料夾，預設不寫登錄檔；只有開啟「開機時自動啟動」時寫入目前使用者的 HKCU Run 項目，以及按「安裝虛擬攝影機」時的攝影機登錄：全系統的 `HKLM\Software\Classes`（需要系統管理員權限；首次安裝取消時改寫目前使用者的 `HKCU\Software\Classes`）），可選擇關閉視窗時縮到系統匣並隨 Windows 啟動；解除安裝時預設保留設定、日誌與截圖（可選擇一併刪除，錄影一律保留）。自動管理固定版 FFmpeg runtime（精簡版首次啟動自動下載並以 SHA-256 驗證）。支援自動檢查更新、單一實例、選用首次連線人工核准與配對信任名單。 |
 
 > 關於錄影與 OBS 的編碼細節：Android 鏡像與在 AirPlay 首張畫面前開始的錄影會**直接直通原始 H.264**，不重新編碼；由於 iPhone 只在開始或旋轉時送出關鍵影格，從 AirPlay 串流中途開始的錄影會以 Windows Media Foundation 重新編碼（品質可選高／標準／精簡）。OBS 即時輸出方面，Android 維持原始直通；AirPlay 在播放器先連上時也是原始直通（開頭關鍵影格重送 48 次，讓 OBS 分析完立刻起播，不必等編碼器），較晚連上或重新連線的播放器才由已在背景預先開啟的高品質編碼器補送關鍵影格。MP4 錄影停止後會在背景完成轉換，若轉換失敗會保留 `.mkv` 原檔並提示原因。
 
@@ -52,8 +52,8 @@
       <br><sub><b>Android 裝置</b> — USB 狀態一覽與無線偵錯配對</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/images/settings.png" alt="設定視窗：包含一般、圖形與解碼、畫面、音訊、錄影與 OBS 五個分頁">
-      <br><sub><b>設定視窗</b> — 一般、圖形與解碼、畫面、音訊、錄影與 OBS 五個分頁</sub>
+      <img src="docs/images/settings.png" alt="設定視窗：一般、圖形與解碼、畫面、音訊、錄影與 OBS、系統六個分頁（截圖取自 v0.10.3，當時尚無系統分頁）">
+      <br><sub><b>設定視窗</b> — 一般、圖形與解碼、畫面、音訊、錄影與 OBS、系統六個分頁（截圖為 v0.10.3）</sub>
     </td>
   </tr>
 </table>
@@ -85,7 +85,7 @@
 
 | 版本 | 檔案 | 適合情境 |
 | :--- | :--- | :--- |
-| **Windows 安裝檔（建議）** | [`MirrPane-0.10.13-setup.exe`][setup] | 大多數使用者。免管理員權限，安裝到 `%LOCALAPPDATA%\Programs\MirrPane`，附開始功能表捷徑與解除安裝項目。 |
+| **Windows 安裝檔（建議）** | [`MirrPane-0.10.13-setup.exe`][setup] | 大多數使用者。免管理員權限，安裝到 `%LOCALAPPDATA%\Programs\MirrPane`，附開始功能表捷徑與解除安裝項目；解除安裝預設保留設定（可選擇刪除）。 |
 | **便攜完整版** | [`MirrPane-0.10.13-win64.zip`][win64] | 免安裝、預設不寫登錄檔。已內附 FFmpeg runtime，解壓即可離線啟動。 |
 | **便攜精簡版** | [`MirrPane-0.10.13-win64-lite.zip`][lite] | 檔案最小（約 8 MB）。首次啟動會自動連網下載並以 SHA-256 驗證固定版 FFmpeg runtime，之後可離線使用。 |
 
@@ -179,9 +179,11 @@ MirrPane/
 │   └── go.sum
 ├── assets/                     # 專案標誌、Windows 圖示與系統架構圖
 ├── docs/                       # 使用教學、路線圖、效能基準（繁中／英文）與截圖
+├── installer/                  # Inno Setup 安裝檔腳本、繁中語言檔與建置腳本
+├── native-dlls.lock            # 預編譯 OBS 外掛與虛擬攝影機 DLL 的版本與 SHA-256 鎖定
 ├── obs-plugin/                 # 原生 OBS 外掛（C，libobs 共享記憶體來源）
 ├── virtual-camera/             # DirectShow 虛擬攝影機（C++，共享記憶體來源濾波器）
-├── scripts/                    # FFmpeg 下載、ABI 產生、圖示、授權與截圖腳本
+├── scripts/                    # FFmpeg 下載、ABI 產生、圖示、授權、安裝檔建置／測試、效能基準與截圖腳本
 ├── third_party/                # 第三方相依與 FFmpeg ABI 維護說明
 ├── LICENSE                     # GPL-3.0 授權文件
 ├── VERSION                     # 發行版本來源（package.ps1 預設讀取）
@@ -240,9 +242,9 @@ MirrPane/
    .\package.ps1 -Lite    # 精簡便攜包：dist\MirrPane-<version>-win64-lite.zip
    ```
 
-   `-Version 0.0.0-test1` 可產生獨立測試版。`-RebuildNative` 會忽略預編譯包，改以本機 MSVC 從原始碼重建兩個 DLL 再打包（協定版本不符時直接失敗）。`installer\build-installer.ps1 -Version <version>` 會以 Inno Setup 6（`winget install --id JRSoftware.InnoSetup -e`）產生 `MirrPane-<version>-setup.exe`。
+   `-Version 0.0.0-test1` 可產生獨立測試版。`-RebuildNative` 會忽略預編譯包，改以本機 MSVC 從原始碼重建兩個 DLL 再打包（協定版本不符時直接失敗）。`installer\build-installer.ps1 -Version <version>` 會以 Inno Setup 6 產生 `MirrPane-<version>-setup.exe`；CI 與 Release 使用 `scripts\install-inno-setup.ps1` 安裝並驗證固定版 6.7.3（本機可用 `winget install --id JRSoftware.InnoSetup -e`）。`scripts\test-installer.ps1` 會用同一份 `MirrPane.iss` 產生隔離的測試用安裝檔，在暫存資料夾驗證靜默安裝、更新、鎖定 DLL 與解除安裝（不碰真實安裝）。
 
-   打包會在獨立 `dist\.staging` 資料夾內進行，不覆寫執行中的資料夾；重新打包既有資料夾時會保留 `config\`、`logs\`、`screenshots\` 與未知使用者檔案，並備份舊安裝至 `dist\.staging\previous-*`。`-SkipBuild` 僅為相容舊命令保留，仍會執行快取建置。
+   便攜 zip 的項目依路徑排序且使用固定時間戳，因此相同版本、相同鎖定相依建置出的壓縮檔與 SHA-256 一致（安裝檔仍會依 Inno Setup 建置產物而不同）。打包會在獨立 `dist\.staging` 資料夾內進行，不覆寫執行中的資料夾；重新打包既有資料夾時會保留 `config\`、`logs\`、`screenshots\` 與未知使用者檔案，並備份舊安裝至 `dist\.staging\previous-*`。`-SkipBuild` 僅為相容舊命令保留，仍會執行快取建置。
 
 5. **重拍文件截圖（選用）**：
 
@@ -256,7 +258,7 @@ MirrPane/
 
    Demo 模式不啟動接收器，可與執行中的鏡屏並存。
 
-6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端，預設使用 `native-dlls.lock` 鎖定的預編譯原生 DLL（取不到時才退回以 MSVC 從原始碼建置）後打包，因此只改 Go 或文件不會觸發 MSVC；原生原始碼變更時由 Native DLLs workflow 建置、自我測試並發佈新的預編譯包。Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。
+6. **CI 驗證**：Windows CI 以 `CGO_ENABLED=0` 建置並測試 UI 與後端，預設使用 `native-dlls.lock` 鎖定的預編譯原生 DLL（取不到時才退回以 MSVC 從原始碼建置）後打包，因此只改 Go 或文件不會觸發 MSVC；原生原始碼變更時由 Native DLLs workflow 建置、自我測試並發佈新的預編譯包。CI 接著以固定版 Inno Setup 建置安裝檔並執行 `scripts\test-installer.ps1` 煙霧測試（隔離的靜默安裝／更新／解除安裝）。Linux CI 執行協定與加密單元測試（含 FairPlay 1024 組參考測試資料比對）並交叉編譯 Windows 執行檔。想重跑 Go 效能基準，可執行 `.\scripts\run-benchmarks.ps1`（預設 `-benchmem -count=5`，輸出 Markdown／JSON 至 `dist\benchmarks\`，見[效能基準](docs/benchmarks.md#自行重跑基準測試)）。
 
 7. **發佈**：推送 `v<version>` 標籤（需與 `VERSION` 相同）會觸發 Release workflow，建置並發佈正式版。測試版改推送 `v<version>-beta.<n>` 標籤（例如 `v0.10.12-beta.1`，`VERSION` 保持下一個正式版號 `0.10.12`）：會發佈為 GitHub Pre-release，不會成為 Latest，正式版的更新提示也不會看到；同一個 `VERSION` 可連續發 `-beta.1`、`-beta.2`…，不佔用正式版版號。
 

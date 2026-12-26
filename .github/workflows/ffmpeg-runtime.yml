@@ -20,25 +20,69 @@ env:
   # four DLLs plus LICENSE.txt and COPYING at the top level, exactly how
   # runtime.go's extract() expects a shared build.
   ASSET_NAME: MirrPane-ffmpeg-N-129166-gae9f4540cb-20261223-win64.zip
+  # Pinned MSYS2 MINGW64 packages used for the build. The Pin step installs the
+  # exact package files from repo.msys2.org (which keeps every published
+  # package) and fails if the installed versions differ, so a newer MSYS2
+  # snapshot cannot silently change the compiler behind a published runtime.
+  # To move to a new toolchain, bump these values and the package URLs in the
+  # Pin step together, then publish a new runtime tag.
+  MSYS2_GCC_VERSION: 16.2.0-8
+  MSYS2_NASM_VERSION: 3.02-1
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up MSYS2
-        uses: msys2/setup-msys2@v2
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
         with:
           msystem: MINGW64
-          update: false
+          # Update the package database so the pinned package files below do not
+          # conflict with stale dependencies from the base image.
+          update: true
           install: >-
             git
             make
             sed
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-nasm
+
+      - name: Pin the MSYS2 toolchain versions
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          gcc_version="$MSYS2_GCC_VERSION"
+          nasm_version="$MSYS2_NASM_VERSION"
+          pkgbase="https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64"
+          # Install the exact package files because pacman -S cannot pin
+          # versions. The gcc split packages and nasm are downgraded/reinstalled
+          # together so their exact inter-dependencies (libgcc, libstdc++, ...)
+          # stay consistent.
+          pacman -U --noconfirm \
+            "$pkgbase-cc-libs-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-libgcc-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-libstdc++-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-libatomic-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-libgomp-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-libquadmath-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-gcc-libs-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-gcc-$gcc_version-any.pkg.tar.zst" \
+            "$pkgbase-nasm-$nasm_version-any.pkg.tar.zst"
+          installed_gcc="$(pacman -Q mingw-w64-x86_64-gcc | awk '{print $2}')"
+          installed_nasm="$(pacman -Q mingw-w64-x86_64-nasm | awk '{print $2}')"
+          if [ "$installed_gcc" != "$gcc_version" ]; then
+            echo "MSYS2 gcc is $installed_gcc, expected pinned $gcc_version" >&2
+            exit 1
+          fi
+          if [ "$installed_nasm" != "$nasm_version" ]; then
+            echo "MSYS2 nasm is $installed_nasm, expected pinned $nasm_version" >&2
+            exit 1
+          fi
+          gcc --version | head -n 1
+          nasm -v
 
       - name: Build the minimal FFmpeg runtime
         shell: msys2 {0}
@@ -48,7 +92,7 @@ jobs:
           bash scripts/ffmpeg-runtime/build.sh
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
@@ -124,7 +168,7 @@ jobs:
           Configure: --arch=x86_64 --target-os=mingw32 --disable-everything --disable-programs --disable-doc --disable-network --disable-autodetect --disable-avdevice --disable-avfilter --disable-avformat --enable-d3d11va --enable-decoder=h264 --enable-decoder=aac --enable-parser=h264 --enable-hwaccel=h264_d3d11va --enable-hwaccel=h264_d3d11va2 --enable-mediafoundation --enable-encoder=h264_mf --enable-encoder=aac --enable-shared --disable-static --enable-w32threads --extra-ldflags=-static-libgcc
           Components: H.264 decoder and parser (D3D11VA and software), Media Foundation H.264 encoder (h264_mf), AAC decoder, native AAC encoder, swscale, swresample
           License: LGPL version 2.1 or later (see COPYING)
-          Toolchain: MSYS2 MINGW64 (mingw-w64-x86_64-gcc, nasm), built $([DateTime]::UtcNow.ToString('yyyy-MM-dd'))
+          Toolchain: MSYS2 MINGW64 (mingw-w64-x86_64-gcc $env:MSYS2_GCC_VERSION, nasm $env:MSYS2_NASM_VERSION), built $([DateTime]::UtcNow.ToString('yyyy-MM-dd'))
           "@
           # Write with LF (Set-Content emits CRLF on Windows) so sha256sum -c
           # and other POSIX tools accept the published checksum file.

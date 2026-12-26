@@ -119,6 +119,22 @@ Notes:
 - OBS Window Capture receives a window-scaled picture; for original quality MirrPane recommends a Media Source (see [User Guide 5.5](guide.en.md#55-obs-output-native-quality)).
 - This page has no performance numbers for the other tools and makes no latency or quality ranking.
 
+## Rerunning the benchmarks
+
+`scripts\run-benchmarks.ps1` records the machine and toolchain, reruns the repository's existing Go benchmarks (`go test -run '^$' -bench . -benchmem -count=5`, captured with `-json`), and writes three files:
+
+```powershell
+.\scripts\run-benchmarks.ps1                                   # default: -benchmem -count=5, all benchmarks
+.\scripts\run-benchmarks.ps1 -Count 3 -Bench 'BenchmarkMuxer'  # only benchmarks whose name matches
+.\scripts\run-benchmarks.ps1 -Packages './internal/record,./internal/yuv' -OutputDir .\benchmarks
+```
+
+- Output defaults to `dist\benchmarks\benchmark-<timestamp>.md` (median table and environment info), `.json` (structured results and every sample), and `.raw.jsonl` (the complete `go test -json` stream).
+- Options: `-Count` (default 5), `-Bench` (default `.`), `-Packages`, `-Benchtime`, `-Timeout`, `-OutputDir`, `-FfmpegDir`.
+- Decode benchmarks need the FFmpeg runtime; when neither `-FfmpegDir` nor `MIRRPANE_FFMPEG_DIR` is set, the script fetches and verifies the pinned runtime through `scripts\fetch-ffmpeg.ps1 -Pinned`.
+- These are single-machine numbers: use them to compare commits on the same PC, not directly against the tables above from another machine or power profile. Benchmarks that need a hardware encoder or the runtime are skipped or fail; check `.raw.jsonl`.
+- What each benchmark measures (for example `BenchmarkMuxerVideo`, `BenchmarkNV12ToRGBABands4K`, `BenchmarkD3D11SharedTexture2K`) is described in the sections above.
+
 ## Observing performance yourself
 
 - Press `I` while mirroring to open the performance HUD: current fps, decode latency (average / p95), audio buffer and dropped frames.

@@ -26,9 +26,28 @@ MirrPane turns a Windows PC into an **AirPlay screen-mirroring receiver for iPho
 
 1. Download `MirrPane-<version>-setup.exe` from [Releases](https://github.com/Miku0139oao/MirrPane/releases/latest).
 2. Run it. The installer is **per-user**, needs no administrator rights, and installs to
-   `%LOCALAPPDATA%\Programs\MirrPane`.
+   `%LOCALAPPDATA%\Programs\MirrPane`. The wizard is available in Traditional Chinese and English (chosen from the Windows display language; Traditional Chinese is the default for other languages).
 3. It adds a Start Menu shortcut and, optionally, a desktop shortcut.
-4. To remove it, open **Settings → Apps → Installed apps**, find MirrPane and uninstall.
+4. To remove it, open **Settings → Apps → Installed apps**, find MirrPane and uninstall. The uninstaller first closes MirrPane running from the install folder and asks whether to keep settings, logs and screenshots (**kept by default**; recordings are always kept). See section 9, Uninstalling.
+
+#### Silent install and uninstall (advanced)
+
+Both the installer and the uninstaller are standard Inno Setup programs and accept command-line switches for batch or automated use:
+
+```powershell
+# Silent install (no progress window or prompts); /DIR sets the install folder and is optional
+.\MirrPane-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\MirrPane"
+# Add /TASKS="desktopicon" for a desktop shortcut; /LOG="install.log" writes a detailed log
+
+# Silent uninstall: keeps settings, logs, screenshots and recordings
+& "$env:LOCALAPPDATA\Programs\MirrPane\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+
+# Also delete settings, logs and screenshots (recordings are always kept)
+& "$env:LOCALAPPDATA\Programs\MirrPane\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DELETEUSERDATA
+```
+
+- With `/VERYSILENT`, `/SILENT` or `/SUPPRESSMSGBOXES`, the uninstaller does not ask whether to keep settings and always **keeps** settings, logs and screenshots; add `/DELETEUSERDATA` to delete them.
+- The installer and uninstaller only close MirrPane running from the install folder; portable or demo copies in other folders are left alone.
 
 ### 2.2 Portable builds (no installation)
 
@@ -468,22 +487,30 @@ It downloads the FFmpeg runtime (about 2 MB) and verifies its SHA-256; a network
 
 MirrPane checks for new releases shortly after launch and every 12 hours after that (turn it off under Settings → General → Updates). When a newer version exists, that section shows "a newer version vX.Y.Z is available":
 
-- **Get it**: opens the release page. With the installer, download the new `MirrPane-<version>-setup.exe` and install it over the current version (the installer closes a running MirrPane automatically, and apps using the virtual camera do not need to be closed) — settings and trusted devices are kept. Portable users close MirrPane and any app using the virtual camera, then extract the new zip over the old folder.
+- **Get it**: opens the release page. With the installer, download the new `MirrPane-<version>-setup.exe` and install it over the current version (the installer closes MirrPane running from the install folder automatically, and apps using the virtual camera do not need to be closed) — settings and trusted devices are kept. Portable users close MirrPane and any app using the virtual camera, then extract the new zip over the old folder.
 - **Skip this version**: hides the announcement for that version only; later releases still show.
 - **Check now**: one manual query.
 
-The check reads only GitHub's public release metadata and uploads nothing local; without a network it fails silently and retries next round. Every download ships a `.sha256` sidecar you can verify with `sha256sum -c`.
+The check reads only GitHub's public release metadata and uploads nothing local; without a network it fails silently and retries next round. Every download ships a `.sha256` sidecar. On Windows, compute the SHA-256 in PowerShell and compare it with the first column of the `.sha256` file:
+
+```powershell
+(Get-FileHash .\MirrPane-<version>-win64.zip -Algorithm SHA256).Hash.ToLower()
+Get-Content .\MirrPane-<version>-win64.zip.sha256
+```
+
+In Git Bash or another POSIX shell you can also run `sha256sum -c MirrPane-<version>-win64.zip.sha256` from the folder containing the download.
 
 ### Updating manually
 
-- **Update**: run the newer installer over the old one (settings in `config\` are kept). The installer closes a running MirrPane automatically (including when it is set to minimize to the notification area on close). Apps that are using the virtual camera (Discord, browsers, OBS and so on) do not need to be closed: the installer moves the loaded `virtual-camera\MirrPaneVirtualCamera.dll` aside and puts the new one in place, and those apps use the new DLL after they restart. For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`, `recordings\`). Close MirrPane and any app using the virtual camera (a streaming program, for example) before overwriting, or `virtual-camera\MirrPaneVirtualCamera.dll` stays locked.
+- **Update**: run the newer installer over the old one (settings in `config\` are kept). The installer closes MirrPane running from the install folder automatically (including when it is set to minimize to the notification area on close; portable or demo copies in other folders are not touched). Apps that are using the virtual camera (Discord, browsers, OBS and so on) do not need to be closed: the installer moves the loaded `virtual-camera\MirrPaneVirtualCamera.dll` aside and puts the new one in place, and those apps use the new DLL after they restart. For the portable build, extract to a new folder or overwrite the program files (keep `config\`, `logs\`, `screenshots\`, `recordings\`). Close MirrPane and any app using the virtual camera (a streaming program, for example) before overwriting, or `virtual-camera\MirrPaneVirtualCamera.dll` stays locked.
 
 ### Uninstalling
 
-- **Uninstall (installer)**: Settings → Apps → Installed apps → MirrPane → Uninstall; you can remove settings and logs with it.
+- **Uninstall (installer)**: Settings → Apps → Installed apps → MirrPane → Uninstall. The uninstaller first closes MirrPane running from the install folder (only `MirrPane.exe` in that folder; portable or demo copies elsewhere are not touched). If the folder holds settings, logs or screenshots, it asks whether to keep them: **kept by default** (so a later reinstall keeps them); choosing to delete removes `config\`, `logs\` and `screenshots\`. **Recordings are always kept** (`recordings\` or a custom recording folder), and unknown files are left in place. Silent uninstalls (`/VERYSILENT`, `/SILENT` or `/SUPPRESSMSGBOXES`) do not ask and keep them by default; add `/DELETEUSERDATA` to delete settings without prompting (see 2.1).
+- If an app (Discord, a browser, streaming software and so on) still has the virtual camera DLL loaded during uninstall, the uninstall does not fail: the loaded `virtual-camera\MirrPaneVirtualCamera.dll` is renamed to `MirrPaneVirtualCamera.dll.old-uninstall-<version>` in the same folder, and can be deleted once the apps using it have closed or restarted.
 - **Portable**: delete the folder; back up `config\` first if you want to keep settings.
 - **OBS plugin**: if you pressed 安裝 OBS 外掛, the DLL lives in `%ProgramData%\obs-studio\plugins\MirrPaneOBS\`; neither uninstalling nor deleting the app folder removes it. Delete the whole `MirrPaneOBS` folder when you no longer need it.
-- **Virtual camera**: press **移除** under Settings → Recording & OBS → Virtual camera first (removing a machine-wide registration needs administrator rights). The installer's uninstall removes the current user's registry entries but not the machine-wide `HKLM` registration; for the portable build press **移除** before deleting the folder.
+- **Virtual camera**: press **移除** under Settings → Recording & OBS → Virtual camera first (removing a machine-wide registration needs administrator rights). The installer's uninstall removes the current user's `HKCU` entries; if a machine-wide `HKLM` registration exists, the uninstaller tries to remove it too by running `MirrPane.exe --mirrpane-vircam-remove` through a UAC prompt (if you decline or the executable is already gone, the registration remains; reinstall and press 移除, or remove it manually). For the portable build press **移除** before deleting the folder — once the folder is gone, the app cannot remove the `HKLM` registration.
 
 ---
 

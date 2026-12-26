@@ -49,17 +49,20 @@ $testExe = Join-Path $build 'test_shm.exe'
 
 Push-Location $build
 try {
-    & lib.exe /nologo "/def:$(Join-Path $src 'mirrpane_obs.def')" /machine:x64 "/out:$obsLib"
+    # /Brepro drops source paths, timestamps and PDB GUIDs from the binaries, so
+    # rebuilding the same sources yields identical DLLs (the prebuilt archive
+    # fingerprint and the release build rely on reproducible outputs).
+    & lib.exe /nologo /Brepro "/def:$(Join-Path $src 'mirrpane_obs.def')" /machine:x64 "/out:$obsLib"
     if ($LASTEXITCODE -ne 0) { throw 'lib.exe failed to create the obs.dll import library' }
 
-    & cl.exe /nologo /LD /O2 /W3 /std:c11 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $include /I $src `
+    & cl.exe /nologo /Brepro /LD /O2 /W3 /std:c11 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $include /I $src `
         (Join-Path $src 'mirrpane_obs.c') (Join-Path $src 'mirrpane_shm.c') $obsLib `
-        "/Fe:$dll" "/Fo:$pluginObj\"
+        "/Fe:$dll" "/Fo:$pluginObj\" /link /Brepro
     if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build the plugin' }
 
-    & cl.exe /nologo /O2 /W3 /std:c11 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $src `
+    & cl.exe /nologo /Brepro /O2 /W3 /std:c11 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $src `
         (Join-Path $root 'test\test_shm.c') (Join-Path $src 'mirrpane_shm.c') `
-        "/Fe:$testExe" "/Fo:$testObj\"
+        "/Fe:$testExe" "/Fo:$testObj\" /link /Brepro
     if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build the self-test' }
 
     if (-not $SkipTest) {

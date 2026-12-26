@@ -50,21 +50,24 @@ $shmLib = @('strmiids.lib', 'ole32.lib', 'oleaut32.lib', 'advapi32.lib', 'winmm.
 
 Push-Location $build
 try {
-    & cl.exe /nologo /c /O2 /W3 /std:c11 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $shmSrc `
+    # /Brepro drops source paths, timestamps and PDB GUIDs from the binaries, so
+    # rebuilding the same sources yields identical DLLs (the prebuilt archive
+    # fingerprint and the release build rely on reproducible outputs).
+    & cl.exe /nologo /Brepro /c /O2 /W3 /std:c11 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $shmSrc `
         (Join-Path $shmSrc 'mirrpane_shm.c') "/Fo:$shmObj\"
     if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build mirrpane_shm.c' }
 
-    & cl.exe /nologo /LD /O2 /W3 /std:c++17 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $src /I $shmSrc `
+    & cl.exe /nologo /Brepro /LD /O2 /W3 /std:c++17 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /I $src /I $shmSrc `
         (Join-Path $src 'mirrpane_vircam.cpp') (Join-Path $src 'vircam_format.cpp') `
         (Join-Path $shmObj 'mirrpane_shm.obj') `
         "/Fe:$dll" "/Fo:$obj\" `
-        /link "/DEF:$(Join-Path $src 'mirrpane_vircam.def')" @shmLib
+        /link /Brepro "/DEF:$(Join-Path $src 'mirrpane_vircam.def')" @shmLib
     if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build the virtual camera filter' }
 
-    & cl.exe /nologo /O2 /W3 /std:c++17 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DMIRRPANE_VIRCAM_NO_DLLMAIN /I $src /I $shmSrc `
+    & cl.exe /nologo /Brepro /O2 /W3 /std:c++17 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DMIRRPANE_VIRCAM_NO_DLLMAIN /I $src /I $shmSrc `
         (Join-Path $root 'test\test_vircam.cpp') (Join-Path $src 'mirrpane_vircam.cpp') (Join-Path $src 'vircam_format.cpp') `
         (Join-Path $shmObj 'mirrpane_shm.obj') @shmLib `
-        "/Fe:$testExe" "/Fo:$testObj\"
+        "/Fe:$testExe" "/Fo:$testObj\" /link /Brepro
     if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build the virtual camera self-test' }
 
     if (-not $SkipTest) {

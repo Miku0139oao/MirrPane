@@ -33,7 +33,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           fetch-tags: true
@@ -109,13 +109,13 @@ jobs:
           throw "release $tag is already published (assets: $names). Published assets are immutable; bump VERSION and push a new tag, or delete this release deliberately before retrying."
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
 
       - name: Cache FFmpeg win64 runtime
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: third_party/ffmpeg
           key: ffmpeg-runtime-win64-abi63-${{ hashFiles('scripts/fetch-ffmpeg.ps1', 'backend/internal/ffmpeg/runtime.go') }}
@@ -123,6 +123,10 @@ jobs:
       - name: Detect or download verified FFmpeg runtime
         shell: pwsh
         run: .\scripts\fetch-ffmpeg.ps1 -Pinned
+
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: .\scripts\install-inno-setup.ps1
 
       - name: Fetch the pinned prebuilt native DLLs
         if: ${{ !inputs.rebuild_native }}
@@ -162,17 +166,9 @@ jobs:
             .\package.ps1 -Version $ver -Lite
           }
 
-          # Inno Setup 6 builds the per-user installer. Chocolatey installs it
-          # to Program Files (x86); build-installer.ps1 finds ISCC.exe there.
-          $iscc = @(
-            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
-          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-          if (-not $iscc) {
-            choco install innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
-          }
+          # Inno Setup 6.7.3 (installed by the pinned step above) builds the
+          # per-user installer; build-installer.ps1 finds ISCC.exe in the
+          # usual per-user or Program Files locations.
           .\installer\build-installer.ps1 -Version $ver
 
           $artifacts = @(
@@ -235,15 +231,22 @@ jobs:
             "$base-setup.exe",
             "$base-setup.exe.sha256"
           )
+          # A retry reuses the draft left by an earlier failed run. Its assets
+          # may be stale, missing or have different bytes (the portable zip is
+          # reproducible, Setup.exe is not guaranteed to be), so replace every
+          # expected asset on the draft instead of failing on a digest mismatch. This is safe only because only drafts reach this point:
+          # the guard step refuses published releases, the release is verified
+          # to still be a draft before every upload, and it is published only
+          # after every asset below has the digest of this tagged build.
           foreach ($name in $names) {
             $file = Join-Path dist $name
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "packaged file is missing: $file" }
             $expected = 'sha256:' + (Get-FileHash -LiteralPath $file).Hash.ToLowerInvariant()
+            gh release upload $tag $file --clobber
+            if ($LASTEXITCODE -ne 0) { throw "uploading $name to draft $tag failed" }
+            $release = gh api $releaseApi | ConvertFrom-Json
+            if (-not $release.draft) { throw "release $tag is no longer a draft after uploading $name" }
             $assets = @($release.assets | Where-Object { $_.name -ceq $name })
-            if ($assets.Count -eq 0) {
-              gh release upload $tag $file
-              $release = gh api $releaseApi | ConvertFrom-Json
-              $assets = @($release.assets | Where-Object { $_.name -ceq $name })
-            }
             if ($assets.Count -ne 1) { throw "expected one $name on the draft" }
             $digest = $assets[0].digest
             if (-not $digest) {

@@ -37,7 +37,7 @@ No companion app on your phone, no ads, no clunky setup. Open MirrPane and your 
 | **Native-Quality OBS Output** | Ships a native OBS plugin, `obs-plugin\MirrPaneOBS.dll`: install it with one click in Settings → Recording & OBS, then add the source **鏡屏 MirrPane（低延遲）** in OBS to receive the picture and sound straight from shared memory (GPU zero-copy when D3D11VA and OBS share the display adapter, even while the MirrPane window also shows the picture), with no encoding, network stream or FFmpeg probing — the lowest latency available. While mirroring it also serves a local HTTP-FLV stream on `127.0.0.1` (default `http://127.0.0.1:47821/live.flv`). Point an OBS Media Source at it to receive original H.264 + AAC-LC (192 kbps) instead of re-capturing a scaled window. A frameless video-only window is also available for OBS Window Capture (and can feed OBS Virtual Camera too). Zero encoding when no client is connected, and strictly loopback-only. Settings → Recording & OBS can also enable an SRT output (experimental; MPEG-TS on UDP 47822, unencrypted — trusted LANs only). |
 | **Virtual Camera (Douyin Live Companion and other apps)** | Built-in DirectShow virtual camera `virtual-camera\MirrPaneVirtualCamera.dll`: install it with one click in Settings → Recording & OBS → Virtual camera (by default it writes the machine-wide `HKLM\Software\Classes` registration through an administrator prompt, which apps running elevated such as 抖音直播伴侶 require; if you decline on a first install, it falls back to the current user's `HKCU\Software\Classes`), and **64-bit** DirectShow apps such as 抖音直播伴侶 can pick **鏡屏 MirrPane** straight from their camera source list without OBS. Pictures come from the same decoded shared memory with no re-encoding and no window capture. Video only (choose system audio in the app); while the OBS plugin is also in use MirrPane switches to CPU-copied frames, so OBS keeps working. See [User Guide: Virtual camera](docs/guide.en.md#56-virtual-camera-other-streaming-apps). |
 | **Fast, Clean Native UI** | D3D11VA hardware decoding (with software fallback), native MyGo UI, and a single CGO-free `MirrPane.exe`. Hide the toolbar in one click (`B`; hover within 40 DIP of the top edge or press `F10` to bring it back), with a six-tab Settings window (General, Graphics &amp; decoding, Picture, Audio, Recording &amp; OBS, and System), remembered window placement and size, automatic window aspect adjustment on rotation (can be turned off), snapshots (`Ctrl+S`) copied to the clipboard, and full keyboard shortcuts. |
-| **Simple Install & Peace of Mind** | Choose a per-user installer or portable archives (settings stay in the app folder; no registry keys by default, only the HKCU Run entry when Launch at sign-in is enabled and the camera registration written when you press 安裝虛擬攝影機: machine-wide under `HKLM\Software\Classes` through an administrator prompt, or the current user's `HKCU\Software\Classes` if you decline a first install), with optional minimize-to-tray on close and launch at sign-in. Pinned FFmpeg runtime management auto-downloads and SHA-256-verifies on first launch for the lite build. Includes update checks, single-instance locking, optional manual approval, and a trusted-device list. |
+| **Simple Install & Peace of Mind** | Choose a per-user installer or portable archives (settings stay in the app folder; no registry keys by default, only the HKCU Run entry when Launch at sign-in is enabled and the camera registration written when you press 安裝虛擬攝影機: machine-wide under `HKLM\Software\Classes` through an administrator prompt, or the current user's `HKCU\Software\Classes` if you decline a first install), with optional minimize-to-tray on close and launch at sign-in. Uninstalling keeps settings, logs, and screenshots by default (you can choose to delete them; recordings are always kept). Pinned FFmpeg runtime management auto-downloads and SHA-256-verifies on first launch for the lite build. Includes update checks, single-instance locking, optional manual approval, and a trusted-device list. |
 
 > A quick note on encoding: Android video and AirPlay recordings started before the first picture **pass the original H.264 through unchanged**. Because iPhones only send keyframes when mirroring starts or rotates, mid-stream AirPlay recording re-encodes with Windows Media Foundation (selectable 高 / 標準 / 精簡 quality). On the live output (OBS / SRT), Android stays a passthrough; an AirPlay stream stays passthrough too for players already connected when mirroring starts (the opening keyframe is repeated 48 times so playback starts as soon as OBS finishes analysing, with no encoder wait), and only players that join later or reconnect are served by the pre-opened high-quality encoder, so a fresh keyframe can be sent on demand. MP4 recording converts in the background after you stop and keeps the `.mkv` file with a notice if conversion fails.
 
@@ -52,8 +52,8 @@ No companion app on your phone, no ads, no clunky setup. Open MirrPane and your 
       <br><sub><b>Android Devices</b> — USB status list and wireless debugging pairing</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/images/settings.png" alt="Settings window with General, Graphics and decoding, Picture, Audio, and Recording &amp; OBS tabs">
-      <br><sub><b>Settings</b> — General, Graphics &amp; decoding, Picture, Audio, and Recording &amp; OBS</sub>
+      <img src="docs/images/settings.png" alt="Settings window with six tabs: General, Graphics and decoding, Picture, Audio, Recording &amp; OBS, and System (screenshot from v0.10.3, before the System tab was added)">
+      <br><sub><b>Settings</b> — General, Graphics &amp; decoding, Picture, Audio, Recording &amp; OBS, and System: six tabs (screenshot from v0.10.3)</sub>
     </td>
   </tr>
 </table>
@@ -85,7 +85,7 @@ Mirror in three steps:
 
 | Build | File | Best For |
 | :--- | :--- | :--- |
-| **Windows Installer (Recommended)** | [`MirrPane-0.10.13-setup.exe`][setup] | Most users. Per-user install to `%LOCALAPPDATA%\Programs\MirrPane` with no admin rights, a Start Menu shortcut, and an uninstall entry. |
+| **Windows Installer (Recommended)** | [`MirrPane-0.10.13-setup.exe`][setup] | Most users. Per-user install to `%LOCALAPPDATA%\Programs\MirrPane` with no admin rights, a Start Menu shortcut, and an uninstall entry; uninstalling keeps settings by default (you can choose to delete them). |
 | **Portable, Full** | [`MirrPane-0.10.13-win64.zip`][win64] | Zero install, writes no registry keys by default. Bundles the FFmpeg runtime so it runs offline straight after extracting. |
 | **Portable, Lite** | [`MirrPane-0.10.13-win64-lite.zip`][lite] | Smallest download (~8 MB). Automatically fetches and SHA-256-verifies the pinned FFmpeg runtime on first launch, then runs offline. |
 
@@ -179,9 +179,11 @@ MirrPane/
 │   └── go.sum
 ├── assets/                     # Logo, Windows icon, and architecture diagrams
 ├── docs/                       # User guides, roadmap, benchmarks (zh-TW / en), and screenshots
+├── installer/                  # Inno Setup installer script, Traditional Chinese language file, and build script
+├── native-dlls.lock            # Pinned prebuilt OBS plugin and virtual camera DLL version and SHA-256
 ├── obs-plugin/                 # Native OBS plugin (C, libobs shared-memory source)
 ├── virtual-camera/             # DirectShow virtual camera (C++, shared-memory source filter)
-├── scripts/                    # FFmpeg fetch, ABI gen, icon, license, and capture scripts
+├── scripts/                    # FFmpeg fetch, ABI gen, icon, license, installer build/test, benchmark, and capture scripts
 ├── third_party/                # Third-party notices and FFmpeg ABI maintenance docs
 ├── LICENSE                     # GPL-3.0 license
 ├── VERSION                     # Release version read by package.ps1
@@ -240,9 +242,9 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
    .\package.ps1 -Lite    # Lite portable: dist\MirrPane-<version>-win64-lite.zip
    ```
 
-   Use `-Version 0.0.0-test1` for an isolated test build. `-RebuildNative` ignores the prebuilt package and rebuilds both DLLs from source with local MSVC before packaging (fails when the protocol version does not match). `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with Inno Setup 6 (`winget install --id JRSoftware.InnoSetup -e`).
+   Use `-Version 0.0.0-test1` for an isolated test build. `-RebuildNative` ignores the prebuilt package and rebuilds both DLLs from source with local MSVC before packaging (fails when the protocol version does not match). `installer\build-installer.ps1 -Version <version>` builds `MirrPane-<version>-setup.exe` with Inno Setup 6; CI and Release install the pinned 6.7.3 through `scripts\install-inno-setup.ps1` (locally, `winget install --id JRSoftware.InnoSetup -e` also works). `scripts\test-installer.ps1` compiles an isolated test installer from the same `MirrPane.iss` and checks silent install, upgrade, a locked DLL, and uninstall in a temporary folder without touching a real installation.
 
-   Packaging builds in a unique `dist\.staging` directory and never overwrites a running folder; re-packaging preserves `config\`, `logs\`, `screenshots\`, and unknown user files, backing up the previous install to `dist\.staging\previous-*`. `-SkipBuild` is accepted for backwards compatibility and still runs cached builds.
+   Portable zip entries are sorted by path and carry fixed timestamps, so rebuilding the same version with the same pinned dependencies produces the same archive bytes and SHA-256 (the installer still varies with Inno Setup's output). Packaging builds in a unique `dist\.staging` directory and never overwrites a running folder; re-packaging preserves `config\`, `logs\`, `screenshots\`, and unknown user files, backing up the previous install to `dist\.staging\previous-*`. `-SkipBuild` is accepted for backwards compatibility and still runs cached builds.
 
 5. **Refresh documentation screenshots (optional)**:
 
@@ -256,7 +258,7 @@ Requirements: **Go `1.27.3+`** (`go.mod` selects the toolchain via `GOTOOLCHAIN=
 
    Demo mode skips starting the receiver so it can run alongside a live MirrPane window.
 
-6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0` using the prebuilt native DLLs pinned in `native-dlls.lock` (falling back to an MSVC source build only when they cannot be fetched), so Go-only or docs-only changes never trigger MSVC; native source changes are built, self-tested and published as a new prebuilt package by the Native DLLs workflow. Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary.
+6. **CI validation**: Windows CI builds, tests, and packages with `CGO_ENABLED=0` using the prebuilt native DLLs pinned in `native-dlls.lock` (falling back to an MSVC source build only when they cannot be fetched), so Go-only or docs-only changes never trigger MSVC; native source changes are built, self-tested and published as a new prebuilt package by the Native DLLs workflow. CI then builds the installer with the pinned Inno Setup version and runs `scripts\test-installer.ps1` (isolated silent install/upgrade/uninstall smoke test). Linux CI runs protocol and crypto tests (including a 1,024-case FairPlay reference corpus) and cross-compiles the Windows binary. To rerun the Go benchmarks, run `.\scripts\run-benchmarks.ps1` (defaults to `-benchmem -count=5`, writing Markdown/JSON to `dist\benchmarks\`; see [Benchmarks](docs/benchmarks.en.md#rerunning-the-benchmarks)).
 
 7. **Releases**: pushing a `v<version>` tag (matching `VERSION`) triggers the Release workflow, which builds and publishes an official release. Test builds push a `v<version>-beta.<n>` tag instead (for example `v0.10.12-beta.1`, with `VERSION` holding the upcoming official version `0.10.12`): they publish as a GitHub Pre-release, never become Latest, and are never offered by the in-app update check. One `VERSION` can carry any number of `-beta.1`, `-beta.2`… tags without spending official version numbers.
 

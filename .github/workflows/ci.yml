@@ -16,8 +16,8 @@ jobs:
   pure-go-core:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
@@ -42,17 +42,17 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: backend/go.mod
           cache-dependency-path: backend/go.sum
 
       - name: Cache FFmpeg win64 runtime
         id: ffmpeg-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: third_party/ffmpeg
           key: ffmpeg-runtime-win64-abi63-${{ hashFiles('scripts/fetch-ffmpeg.ps1', 'backend/internal/ffmpeg/runtime.go') }}
@@ -104,11 +104,18 @@ jobs:
         working-directory: backend
         run: |
           $ErrorActionPreference = 'Stop'
-          # Pinned to the mygo version in go.mod; run through go run so go.mod
-          # needs no tool directive.
-          go run github.com/egoist/mygo/cmd/mygo@v0.11.1 vet ./cmd/mirrpane
+          # Take the mygo version from go.mod so the check tool can never drift
+          # from the library the UI is built against. Run through go run so
+          # go.mod needs no tool directive.
+          $gomod = Get-Content -LiteralPath 'go.mod' -Raw
+          if ($gomod -notmatch '(?m)^\s*github\.com/egoist/mygo\s+v([0-9][^\s]*)\s*$') {
+            throw 'cannot read github.com/egoist/mygo version from backend/go.mod'
+          }
+          $mygo = "github.com/egoist/mygo/cmd/mygo@v$($Matches[1])"
+          Write-Host "using $mygo"
+          go run $mygo vet ./cmd/mirrpane
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $out = go run github.com/egoist/mygo/cmd/mygo@v0.11.1 migrate-ui ./cmd/mirrpane
+          $out = go run $mygo migrate-ui ./cmd/mirrpane
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($out) { Write-Host $out; throw 'mygo migrate-ui reported files to migrate' }
 
@@ -125,23 +132,22 @@ jobs:
             .\package.ps1 -Version "0.0.0-ci"
           }
 
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: .\scripts\install-inno-setup.ps1
+
       - name: Build installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $iscc = @(
-            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
-            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
-          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-          if (-not $iscc) {
-            choco install innosetup --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed: $LASTEXITCODE" }
-          }
           .\installer\build-installer.ps1 -Version "0.0.0-ci"
 
+      - name: Run installer smoke test
+        shell: pwsh
+        run: .\scripts\test-installer.ps1 -Version "0.0.0-ci"
+
       - name: Upload CI package artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MirrPane-win64-ci
           path: |

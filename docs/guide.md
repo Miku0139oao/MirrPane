@@ -27,8 +27,28 @@
 1. 從 [Releases](https://github.com/Miku0139oao/MirrPane/releases/latest) 下載 `MirrPane-<版本>-setup.exe`。
 2. 直接執行。安裝程式是**使用者層級**，不需要管理員權限，會安裝到：
    `%LOCALAPPDATA%\Programs\MirrPane`
+   安裝精靈提供繁體中文與英文介面（依 Windows 顯示語言自動選擇，其他語言預設為繁體中文）。
 3. 安裝完成後會建立開始功能表捷徑，也可以在安裝時勾選桌面捷徑。
-4. 要移除時，到「設定 → 應用程式 → 已安裝的應用程式」找到「鏡屏 MirrPane」解除安裝即可。
+4. 要移除時，到「設定 → 應用程式 → 已安裝的應用程式」找到「鏡屏 MirrPane」解除安裝。解除安裝會先關閉安裝資料夾中的鏡屏，並詢問是否保留設定、日誌與截圖（**預設保留**；錄影檔一律保留）。詳見第 9 節〈解除安裝〉。
+
+#### 無互動安裝與解除安裝（進階）
+
+安裝程式與解除安裝程式都是標準的 Inno Setup 安裝檔，可用參數在批次或自動化環境操作：
+
+```powershell
+# 無互動安裝（不顯示進度視窗與提示）；/DIR 指定安裝資料夾，可省略
+.\MirrPane-<版本>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\MirrPane"
+# 需要桌面捷徑時加上 /TASKS="desktopicon"；/LOG="install.log" 可輸出詳細記錄
+
+# 無互動解除安裝：預設保留設定、日誌、截圖與錄影
+& "$env:LOCALAPPDATA\Programs\MirrPane\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+
+# 一併刪除設定、日誌與截圖（錄影檔一律保留）
+& "$env:LOCALAPPDATA\Programs\MirrPane\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DELETEUSERDATA
+```
+
+- `/VERYSILENT`、`/SILENT` 或 `/SUPPRESSMSGBOXES` 下，解除安裝不會跳出「是否保留設定」的詢問，一律**保留**設定、日誌與截圖；要刪除請加 `/DELETEUSERDATA`。
+- 安裝程式只會關閉安裝資料夾中的鏡屏，不會關閉其他資料夾的便攜版或 Demo；解除安裝亦同。
 
 ### 2.2 便攜版（免安裝）
 
@@ -467,22 +487,30 @@ AirPlay 預設使用 7000；被占用時鏡屏會自動改用其他埠，但手�
 
 鏡屏會自動檢查新版本：啟動後不久、之後每 12 小時向 GitHub Releases 查詢一次（可在「設定 → 一般 → 更新」關閉）。有新版本時，該區塊會顯示「有新版本 vX.Y.Z 可用」：
 
-- **前往下載**：開啟該版本的頁面。安裝版下載新的 `MirrPane-<版本>-setup.exe` 直接安裝覆蓋即可（安裝程式會自動關閉鏡屏；正在使用虛擬攝影機的程式不必關閉），設定與信任裝置會保留；便攜版先結束鏡屏並關閉正在使用虛擬攝影機的應用程式，再以新的 zip 解壓覆蓋原資料夾。
+- **前往下載**：開啟該版本的頁面。安裝版下載新的 `MirrPane-<版本>-setup.exe` 直接安裝覆蓋即可（安裝程式會自動關閉安裝資料夾中的鏡屏；正在使用虛擬攝影機的程式不必關閉），設定與信任裝置會保留；便攜版先結束鏡屏並關閉正在使用虛擬攝影機的應用程式，再以新的 zip 解壓覆蓋原資料夾。
 - **略過此版本**：不再提示這個版本；之後推出的新版本仍會提示。
 - **立即檢查**：手動查詢一次。
 
-檢查只讀取 GitHub 的公開版本資訊，不會上傳任何本機資料；沒有網路時會靜默略過，下一輪再試。每個下載檔都附 `.sha256`，可先用 `sha256sum -c` 驗證。
+檢查只讀取 GitHub 的公開版本資訊，不會上傳任何本機資料；沒有網路時會靜默略過，下一輪再試。每個下載檔都附 `.sha256` 校驗檔。在 Windows 上可用 PowerShell 計算 SHA-256 後與 `.sha256` 檔第一欄比對：
+
+```powershell
+(Get-FileHash .\MirrPane-<版本>-win64.zip -Algorithm SHA256).Hash.ToLower()
+Get-Content .\MirrPane-<版本>-win64.zip.sha256
+```
+
+若在 Git Bash 等 POSIX 環境，也可以在檔案所在資料夾執行 `sha256sum -c MirrPane-<版本>-win64.zip.sha256`。
 
 ### 手動更新
 
-- **更新**：下載新版安裝檔直接安裝（會保留 `config\` 與設定）。安裝程式會自動關閉執行中的鏡屏（包括設定為關閉視窗時縮到系統匣的情況）；正在使用虛擬攝影機的程式（例如 Discord、瀏覽器、OBS）不需要關閉，安裝程式會把被載入的 `virtual-camera\MirrPaneVirtualCamera.dll` 改名保留並放上新版，這些程式重新啟動後即使用新版。便攜版解壓到**新資料夾**或覆蓋程式檔（保留 `config\`、`logs\`、`screenshots\`、`recordings\`）；覆蓋前請先結束鏡屏，並關閉正在使用虛擬攝影機的應用程式（例如直播軟體），否則 `virtual-camera\MirrPaneVirtualCamera.dll` 被占用會無法覆蓋。
+- **更新**：下載新版安裝檔直接安裝（會保留 `config\` 與設定）。安裝程式只會關閉安裝資料夾中的鏡屏（包括設定為關閉視窗時縮到系統匣的情況；其他資料夾的便攜版或 Demo 不受影響）；正在使用虛擬攝影機的程式（例如 Discord、瀏覽器、OBS）不需要關閉，安裝程式會把被載入的 `virtual-camera\MirrPaneVirtualCamera.dll` 改名保留並放上新版，這些程式重新啟動後即使用新版。便攜版解壓到**新資料夾**或覆蓋程式檔（保留 `config\`、`logs\`、`screenshots\`、`recordings\`）；覆蓋前請先結束鏡屏，並關閉正在使用虛擬攝影機的應用程式（例如直播軟體），否則 `virtual-camera\MirrPaneVirtualCamera.dll` 被占用會無法覆蓋。
 
 ### 解除安裝
 
-- **解除安裝（安裝版）**：設定 → 應用程式 → 已安裝的應用程式 → 鏡屏 MirrPane → 解除安裝。可一併刪除設定與日誌。
+- **解除安裝（安裝版）**：設定 → 應用程式 → 已安裝的應用程式 → 鏡屏 MirrPane → 解除安裝。解除安裝程式會先關閉安裝資料夾中的鏡屏（僅限該資料夾的 `MirrPane.exe`，不影響其他位置的便攜版或 Demo）。若安裝資料夾有設定、日誌或截圖，會詢問是否保留：**預設保留**（方便日後重新安裝沿用）；選擇刪除時會一併移除 `config\`、`logs\` 與 `screenshots\`。**錄影檔一律保留**（`recordings\` 或自訂的錄影資料夾），其他未知檔案也會保留。`/VERYSILENT`、`/SILENT` 或 `/SUPPRESSMSGBOXES` 等無互動解除安裝不會詢問，預設保留；要非互動刪除設定請加上 `/DELETEUSERDATA`（見 2.1 節）。
+- 若解除安裝時有程式（例如 Discord、瀏覽器或直播軟體）仍載入虛擬攝影機 DLL，解除安裝不會因此失敗：被載入的 `virtual-camera\MirrPaneVirtualCamera.dll` 會改名為 `MirrPaneVirtualCamera.dll.old-uninstall-<版本>` 留在原資料夾，等使用它的程式關閉或重新啟動後即可手動刪除。
 - **便攜版**：直接刪除資料夾；若要保留設定，先備份 `config\`。
 - **OBS 外掛**：若曾按「安裝 OBS 外掛」，DLL 位於 `%ProgramData%\obs-studio\plugins\MirrPaneOBS\`，解除安裝或刪除資料夾都不會移除它；不再使用時請手動刪除整個 `MirrPaneOBS` 資料夾。
-- **虛擬攝影機**：請先在「設定 → 錄影與 OBS → 虛擬攝影機」按「移除」（全系統登錄需要系統管理員權限）。安裝版解除安裝時會一併移除目前使用者的登錄項目，但不會移除全系統的 `HKLM` 登錄；便攜版請先按「移除」再刪除資料夾。
+- **虛擬攝影機**：請先在「設定 → 錄影與 OBS → 虛擬攝影機」按「移除」（全系統登錄需要系統管理員權限）。安裝版解除安裝時會移除目前使用者的 `HKCU` 登錄項目；若存在全系統的 `HKLM` 登錄，解除安裝會嘗試透過 UAC 執行 `MirrPane.exe --mirrpane-vircam-remove` 一併移除（取消授權或程式檔已不存在時會保留登錄，可重新安裝後再按「移除」或手動清除）。便攜版請先按「移除」再刪除資料夾，刪除後就無法再用程式移除 `HKLM` 登錄。
 
 ---
 
