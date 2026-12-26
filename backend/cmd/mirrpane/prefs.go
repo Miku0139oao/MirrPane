@@ -17,7 +17,10 @@ import (
 // UIPrefs holds the desktop settings stored in config/ui_prefs.json.
 type UIPrefs struct {
 	// Appearance is "system", "light" or "dark": which palette the app uses.
-	Appearance     string  `json:"appearance"`
+	Appearance string `json:"appearance"`
+	// Language is the interface language: "zh-Hant" (the default) or "en".
+	// Unknown saved values fall back to Traditional Chinese.
+	Language       string  `json:"language"`
 	FilterQuality  string  `json:"filterQuality"`
 	Brightness     float64 `json:"brightness"`
 	Contrast       float64 `json:"contrast"`
@@ -47,6 +50,12 @@ type UIPrefs struct {
 	// AndroidLastAddress remembers the last wireless debugging endpoint the
 	// user connected to, so the connect field is prefilled on the next launch.
 	AndroidLastAddress string `json:"androidLastAddress"`
+	// AndroidLastSerial remembers the last connected device serial for
+	// optional automatic reconnection.
+	AndroidLastSerial string `json:"androidLastSerial"`
+	// AndroidAutoReconnect automatically reconnects the last Android device
+	// when it reappears (USB or wireless debugging); off by default.
+	AndroidAutoReconnect bool `json:"androidAutoReconnect"`
 	// RecordDir is the folder chosen for recordings; empty uses the default
 	// recordings folder beside the program.
 	RecordDir string `json:"recordDir"`
@@ -70,6 +79,10 @@ type UIPrefs struct {
 	// RecordQuality setting applies. Both off by default.
 	RecordAudioOnly   bool `json:"recordAudioOnly"`
 	RecordForceEncode bool `json:"recordForceEncode"`
+	// ReplayEnabled keeps a bounded rolling buffer of the live stream so the
+	// last ReplaySeconds can be saved on demand; on by default.
+	ReplayEnabled bool `json:"replayEnabled"`
+	ReplaySeconds int  `json:"replaySeconds"`
 	// CloseToTray keeps MirrPane running in the notification area when the
 	// main window is closed; the tray icon reopens the window or quits.
 	CloseToTray bool `json:"closeToTray"`
@@ -103,6 +116,7 @@ var (
 func DefaultUIPrefs() UIPrefs {
 	return UIPrefs{
 		Appearance:           "system",
+		Language:             languageZhHant,
 		FilterQuality:        "medium",
 		Brightness:           0.0,
 		Contrast:             1.0,
@@ -121,6 +135,8 @@ func DefaultUIPrefs() UIPrefs {
 		RecordQuality:        "high",
 		AutoResizeOnRotate:   true,
 		Notifications:        true,
+		ReplayEnabled:        true,
+		ReplaySeconds:        30,
 	}
 }
 
@@ -129,6 +145,7 @@ func (p UIPrefs) Sanitize() UIPrefs {
 	if !slices.Contains(allowedAppearances, p.Appearance) {
 		p.Appearance = "system"
 	}
+	p.Language = sanitizeLanguage(p.Language)
 	if !slices.Contains(allowedFilterQualities, p.FilterQuality) {
 		p.FilterQuality = "medium"
 	}
@@ -166,13 +183,20 @@ func (p UIPrefs) Sanitize() UIPrefs {
 		p.AndroidBitRate = 0
 	}
 	p.AndroidLastAddress = sanitizeAndroidLastAddress(p.AndroidLastAddress)
+	p.AndroidLastSerial = sanitizeAndroidLastSerial(p.AndroidLastSerial)
 	if !slices.Contains(autoRecordMaxChoices, p.AutoRecordMaxMinutes) {
 		p.AutoRecordMaxMinutes = 0
+	}
+	if !slices.Contains(replaySecondsChoices, p.ReplaySeconds) {
+		p.ReplaySeconds = 30
 	}
 	return p
 }
 
-var autoRecordMaxChoices = []int{0, 15, 30, 60, 120}
+var (
+	autoRecordMaxChoices = []int{0, 15, 30, 60, 120}
+	replaySecondsChoices = []int{15, 30, 60}
+)
 
 func sanitizeAndroidLastAddress(addr string) string {
 	addr = strings.TrimSpace(addr)
@@ -185,6 +209,19 @@ func sanitizeAndroidLastAddress(addr string) string {
 		}
 	}
 	return addr
+}
+
+func sanitizeAndroidLastSerial(serial string) string {
+	serial = strings.TrimSpace(serial)
+	if serial == "" || len(serial) > 128 {
+		return ""
+	}
+	for _, r := range serial {
+		if r <= ' ' || r == 0x7f || r == '\\' || r == '/' {
+			return ""
+		}
+	}
+	return serial
 }
 
 var (
@@ -245,6 +282,9 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["appearance"].(string); ok && slices.Contains(allowedAppearances, v) {
 		p.Appearance = v
+	}
+	if v, ok := raw["language"].(string); ok && slices.Contains(allowedLanguages, v) {
+		p.Language = v
 	}
 	if v, ok := raw["filterQuality"].(string); ok && slices.Contains(allowedFilterQualities, v) {
 		p.FilterQuality = v
@@ -309,6 +349,12 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	if v, ok := raw["androidLastAddress"].(string); ok {
 		p.AndroidLastAddress = v
 	}
+	if v, ok := raw["androidLastSerial"].(string); ok {
+		p.AndroidLastSerial = v
+	}
+	if v, ok := raw["androidAutoReconnect"].(bool); ok {
+		p.AndroidAutoReconnect = v
+	}
 	if v, ok := raw["autoRecord"].(bool); ok {
 		p.AutoRecord = v
 	}
@@ -320,6 +366,12 @@ func UIPrefsFromMap(raw map[string]any) UIPrefs {
 	}
 	if v, ok := raw["recordForceEncode"].(bool); ok {
 		p.RecordForceEncode = v
+	}
+	if v, ok := raw["replayEnabled"].(bool); ok {
+		p.ReplayEnabled = v
+	}
+	if v, ok := asFloat(raw["replaySeconds"]); ok {
+		p.ReplaySeconds = int(v)
 	}
 	if v, ok := raw["recordDir"].(string); ok {
 		p.RecordDir = v

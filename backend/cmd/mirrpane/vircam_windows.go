@@ -44,7 +44,7 @@ var vircamFilterData = []byte{
 
 // errVircamNotModule reports a bundled path whose file name is not the filter
 // module, which the elevated helper refuses to register.
-var errVircamNotModule = errors.New("不是虛擬攝影機元件")
+var errVircamNotModule error = translatedError{"不是虛擬攝影機元件"}
 
 // vircamRoot is one class-registration root: HKCU\Software\Classes (per-user)
 // or HKLM\Software\Classes (machine-wide). Tests point the roots at scratch
@@ -85,7 +85,7 @@ func vircamMachineRoot(classes string) vircamRoot {
 func vircamMachineInstallPath() (string, error) {
 	dir := strings.TrimSpace(os.Getenv("ProgramData"))
 	if dir == "" {
-		return "", fmt.Errorf("找不到 ProgramData 目錄")
+		return "", errors.New(tr("找不到 ProgramData 目錄"))
 	}
 	return filepath.Join(dir, "MirrPane", "virtual-camera", vircamModule+".dll"), nil
 }
@@ -304,7 +304,7 @@ func detectVircam(bundled string, user, machine vircamRoot) vircamDetection {
 		det.state = vircamBundledMissing
 		return det
 	}
-	if err := checkNativeDLL(bundled, "隨附的虛擬攝影機元件"); err != nil {
+	if err := checkNativeDLL(bundled, tr("隨附的虛擬攝影機元件")); err != nil {
 		// A component built for another protocol could never match the section
 		// header: report it as incompatible instead of offering an install
 		// that would register a filter which silently shows nothing.
@@ -361,7 +361,7 @@ func installVirtualCameraMachine(bundled string, machine vircamRoot) error {
 	// command line; only ever register the filter module itself. The name is
 	// checked before the file is read.
 	if !strings.EqualFold(filepath.Base(bundled), vircamModule+".dll") {
-		return fmt.Errorf("%w：%s", errVircamNotModule, filepath.Base(bundled))
+		return fmt.Errorf(tr("%w：%s"), errVircamNotModule, filepath.Base(bundled))
 	}
 	dllPath, err := vircamBundledDLL(bundled)
 	if err != nil {
@@ -396,19 +396,19 @@ func installVirtualCameraMachine(bundled string, machine vircamRoot) error {
 func vircamInstallMachineCopy(bundled, target string) error {
 	data, err := os.ReadFile(bundled)
 	if err != nil {
-		return fmt.Errorf("讀取虛擬攝影機元件失敗：%w", err)
+		return fmt.Errorf(tr("讀取虛擬攝影機元件失敗：%w"), err)
 	}
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("建立 %s 失敗：%w", dir, err)
+		return fmt.Errorf(tr("建立 %s 失敗：%w"), dir, err)
 	}
 	if err := vircamSetMachineReadACL(dir, true); err != nil {
-		return fmt.Errorf("設定 %s 讀取權限失敗：%w", dir, err)
+		return fmt.Errorf(tr("設定 %s 讀取權限失敗：%w"), dir, err)
 	}
 	vircamCleanupOldCopies(dir)
 	tmp, err := os.CreateTemp(dir, vircamModule+".*.tmp")
 	if err != nil {
-		return fmt.Errorf("建立暫存檔失敗：%w", err)
+		return fmt.Errorf(tr("建立暫存檔失敗：%w"), err)
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -420,10 +420,10 @@ func vircamInstallMachineCopy(bundled, target string) error {
 	_, writeErr := tmp.Write(data)
 	closeErr := tmp.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
-		return fmt.Errorf("寫入暫存檔失敗：%w", err)
+		return fmt.Errorf(tr("寫入暫存檔失敗：%w"), err)
 	}
 	if err := vircamSetMachineReadACL(tmpName, false); err != nil {
-		return fmt.Errorf("設定元件讀取權限失敗：%w", err)
+		return fmt.Errorf(tr("設定元件讀取權限失敗：%w"), err)
 	}
 	if err := vircamReplaceCopy(tmpName, target, os.Rename); err != nil {
 		return err
@@ -490,13 +490,13 @@ func vircamReplaceCopy(tmp, target string, rename func(oldpath, newpath string) 
 		if errors.Is(err, os.ErrNotExist) {
 			return rename(tmp, target)
 		}
-		return fmt.Errorf("更新虛擬攝影機元件失敗（檔案可能正被使用）：%w", err)
+		return fmt.Errorf(tr("更新虛擬攝影機元件失敗（檔案可能正被使用）：%w"), err)
 	}
 	if err := rename(tmp, target); err != nil {
 		if restoreErr := rename(aside, target); restoreErr != nil {
-			return fmt.Errorf("寫入虛擬攝影機元件失敗：%w（舊檔保留於 %s）", err, aside)
+			return fmt.Errorf(tr("寫入虛擬攝影機元件失敗：%w（舊檔保留於 %s）"), err, aside)
 		}
-		return fmt.Errorf("寫入虛擬攝影機元件失敗：%w", err)
+		return fmt.Errorf(tr("寫入虛擬攝影機元件失敗：%w"), err)
 	}
 	// The old image disappears once the applications using it exit; it is
 	// removed by a later install when it is no longer locked.
@@ -781,30 +781,30 @@ func vircamRunElevated(machineInstall bool, dll string) error {
 		if errors.Is(callErr, windows.ERROR_CANCELLED) {
 			return errVircamCancelled
 		}
-		return fmt.Errorf("無法啟動系統管理員權限的安裝程式：%w", callErr)
+		return fmt.Errorf(tr("無法啟動系統管理員權限的安裝程式：%w"), callErr)
 	}
 	if info.hProcess == 0 {
-		return fmt.Errorf("無法取得系統管理員權限的安裝程式")
+		return errors.New(tr("無法取得系統管理員權限的安裝程式"))
 	}
 	defer windows.CloseHandle(info.hProcess)
 	wait, err := windows.WaitForSingleObject(info.hProcess, 120000)
 	if err != nil {
-		return fmt.Errorf("等待系統管理員權限的安裝程式失敗：%w", err)
+		return fmt.Errorf(tr("等待系統管理員權限的安裝程式失敗：%w"), err)
 	}
 	if wait == uint32(windows.WAIT_TIMEOUT) {
-		return fmt.Errorf("等待系統管理員權限的安裝程式逾時")
+		return errors.New(tr("等待系統管理員權限的安裝程式逾時"))
 	}
 	var code uint32
 	if err := windows.GetExitCodeProcess(info.hProcess, &code); err != nil {
-		return fmt.Errorf("無法讀取系統管理員權限的安裝程式結果：%w", err)
+		return fmt.Errorf(tr("無法讀取系統管理員權限的安裝程式結果：%w"), err)
 	}
 	switch code {
 	case vircamHelperOK:
 		return nil
 	case vircamHelperBadDLL:
-		return fmt.Errorf("找不到隨附的虛擬攝影機檔案")
+		return errors.New(tr("找不到隨附的虛擬攝影機檔案"))
 	default:
-		return fmt.Errorf("系統管理員權限的安裝程式執行失敗（代碼 %d）", code)
+		return fmt.Errorf(tr("系統管理員權限的安裝程式執行失敗（代碼 %d）"), code)
 	}
 }
 

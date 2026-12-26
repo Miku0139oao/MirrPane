@@ -134,6 +134,15 @@ type ReceiverState struct {
 	// builds that expose it.
 	Recording *RecordingState `json:"recording,omitempty"`
 
+	// Instant replay readiness from the receiver's ring buffer:
+	// ReplayEnabled is whether buffering is on, ReplayAvailable whether a save
+	// can start now, ReplayBufferedSeconds the usable history length (capped
+	// at 60 s) and ReplaySaving whether a save is currently writing/converting.
+	ReplayEnabled         bool    `json:"replayEnabled"`
+	ReplayAvailable       bool    `json:"replayAvailable"`
+	ReplayBufferedSeconds float64 `json:"replayBufferedSeconds"`
+	ReplaySaving          bool    `json:"replaySaving"`
+
 	// ObsURL is the localhost FLV live stream carrying the native stream (for
 	// OBS's Media Source) and ObsClients is how many consumers are connected.
 	// ObsURL is empty when the listener could not be started.
@@ -1307,6 +1316,14 @@ func (s *Sidecar) AndroidInput(in AndroidInput) error {
 	return s.requestJSON(http.MethodPost, "/api/android/input", in, nil, 4*time.Second)
 }
 
+// AndroidInputBatch forwards an ordered batch of pointer, key or navigation
+// messages in one request, as {"events":[...]}. The receiver applies them in
+// order and stops at the first event the device controller rejects, returning
+// that error; events applied before it stay applied.
+func (s *Sidecar) AndroidInputBatch(events []AndroidInput) error {
+	return s.requestJSON(http.MethodPost, "/api/android/input", map[string]any{"events": events}, nil, 4*time.Second)
+}
+
 // AndroidDisplayPower blanks or restores the phone panel while the session
 // keeps mirroring and accepting input. The resulting state arrives through
 // the polled AndroidState.DisplayOff.
@@ -1507,6 +1524,65 @@ func (s *Sidecar) StopRecording() error {
 // cannot wait long (window teardown, receiver restart).
 func (s *Sidecar) stopRecording(timeout time.Duration) error {
 	err := s.requestJSON(http.MethodPost, "/api/record/stop", nil, nil, timeout)
+	s.triggerPoll()
+	return err
+}
+
+// ReplaySaveOptions is the body of POST /api/replay/save. Seconds is the
+// window to keep (1..60; 0 uses the receiver default of 30). Dir is the
+// destination folder (empty uses the receiver's recordings folder; when set it
+// must be an absolute path). Format is "mp4" (the default) or "mkv". Quality
+// is "high" (the default), "standard" or "small", the H.264 target of
+// re-encoded (AirPlay) replay streams. Name is the file name template (empty
+// uses MirrPane-{date}-{time}); see package recname.
+type ReplaySaveOptions struct {
+	Seconds int    `json:"seconds,omitempty"`
+	Dir     string `json:"dir,omitempty"`
+	Format  string `json:"format,omitempty"`
+	Quality string `json:"quality,omitempty"`
+	Name    string `json:"name,omitempty"`
+}
+
+// ReplaySaveResult is the answer of POST /api/replay/save. Path is the final
+// playable file: the MP4 normally, or the complete Matroska file when an MP4
+// conversion failed (then Format is "mkv" and Note explains why). Format is
+// the container actually produced, DurationSeconds the saved clip length and
+// Bytes its size.
+type ReplaySaveResult struct {
+	Path            string  `json:"path"`
+	Format          string  `json:"format,omitempty"`
+	DurationSeconds float64 `json:"durationSeconds,omitempty"`
+	Bytes           uint64  `json:"bytes,omitempty"`
+	Note            string  `json:"note,omitempty"`
+}
+
+// replaySaveTimeout bounds POST /api/replay/save. A 60 s clip is written to
+// Matroska and, for MP4, remuxed with its PCM soundtrack encoded to AAC, which
+// takes a couple of seconds on a normal machine; the margin covers a slow disk.
+const replaySaveTimeout = 60 * time.Second
+
+// SaveReplay asks the receiver to save the last opt.Seconds of the live mirror
+// stream as a recording file. It returns the final playable path; the receiver
+// rejects the request when no live stream is active, the ring holds too little
+// history for the requested window, or another save is already running.
+func (s *Sidecar) SaveReplay(opt ReplaySaveOptions) (ReplaySaveResult, error) {
+	var res ReplaySaveResult
+	err := s.requestJSON(http.MethodPost, "/api/replay/save", opt, &res, replaySaveTimeout)
+	s.triggerPoll()
+	if err != nil {
+		return ReplaySaveResult{}, err
+	}
+	if res.Path == "" {
+		return ReplaySaveResult{}, errors.New("replay response missing path")
+	}
+	return res, nil
+}
+
+// SetReplayEnabled turns the receiver's instant-replay ring buffer on or off.
+// Disabling drops the buffer and stops the AirPlay re-encode path, so no
+// encoding cost is paid while replay is off.
+func (s *Sidecar) SetReplayEnabled(enabled bool) error {
+	err := s.postJSON("/api/replay/enable", map[string]bool{"enabled": enabled}, nil)
 	s.triggerPoll()
 	return err
 }

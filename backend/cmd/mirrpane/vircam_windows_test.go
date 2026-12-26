@@ -751,6 +751,7 @@ func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
 	if err := view.Click("移除"); err != nil {
 		t.Fatalf("clicking 移除: %v", err)
 	}
+	waitFor(t, "virtual camera removal to finish", func() bool { return !a.vircamBusy })
 	if vircamInstancePresent(user) {
 		t.Fatal("device Instance key survived remove")
 	}

@@ -371,6 +371,10 @@ func Main() {
 	// mDNS advertising do not need it. The first access unit waits for it in
 	// frameSink.Handle; a failed open is reported once the API is up.
 	recorder := newScreenRecorder(log.Default(), filepath.Join(filepath.Dir(dataFolder), "recordings"))
+	// Instant replay is on by default in the shipped receiver; the ring only
+	// buffers while a live session exists, and the AirPlay re-encode path uses
+	// the hardware encoder only while an AirPlay session is live.
+	recorder.SetReplayEnabled(true)
 	defer recorder.Close()
 	live := newLiveOutput(log.Default())
 	defer live.Close()
@@ -398,6 +402,9 @@ func Main() {
 	android := newAndroidManager(log.Default(), sink, state, speaker, recorder, live, obsPub)
 	defer android.Stop()
 	live.requestKeyframe = android.RequestKeyframe
+	// Android has no periodic-keyframe control on its own terms: the replay
+	// ring asks scrcpy for a fresh keyframe when its newest anchor ages out.
+	recorder.SetReplayKeyframeRequester(android.RequestKeyframe)
 
 	var running atomic.Pointer[receiver.Receiver]
 	wiring := &receiverWiring{

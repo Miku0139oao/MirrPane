@@ -259,6 +259,14 @@ func (w *MP4Writer) AddAudio(ptsSamples int64, durationSamples int, frame []byte
 	return w.err
 }
 
+// AddAACFrame queues one AAC frame at media sample ptsSamples for
+// durationSamples samples. It is the aacFrameWriter method the recorder's
+// capture-time AAC encoder and the PCM converter drive, shared with the
+// Matroska work-file writer.
+func (w *MP4Writer) AddAACFrame(ptsSamples int64, durationSamples int, frame []byte) error {
+	return w.AddAudio(ptsSamples, durationSamples, frame)
+}
+
 // MarkEnd records the wall-clock end of the capture so the last video sample
 // is held until then, as the Matroska writer's duration does.
 func (w *MP4Writer) MarkEnd(tsMs int64) {

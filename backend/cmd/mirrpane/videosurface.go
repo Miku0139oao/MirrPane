@@ -235,13 +235,13 @@ func (a *mirrpaneApp) clearVideoPicture() {
 // screen box would take the presses meant for the toolbar drawn over the
 // picture.
 func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) ui.Element {
-	label := "鏡像畫面"
+	label := tr("鏡像畫面")
 	if st := a.snap.State; st != nil {
 		if st.Sender != "" {
-			label += "：" + st.Sender
+			label += tr("：") + st.Sender
 		}
 		if st.Width > 0 && st.Height > 0 {
-			label += "，" + fmt.Sprintf("%d×%d", st.Width, st.Height)
+			label += tr("，") + fmt.Sprintf("%d×%d", st.Width, st.Height)
 		}
 	}
 	surf := ui.Box(c).Fill().Role(ui.RoleImage).Label(label).Draw(func(p *ui.Painter, r ui.Rect) {

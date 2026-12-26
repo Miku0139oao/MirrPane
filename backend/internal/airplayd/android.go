@@ -1008,8 +1008,14 @@ func (m *androidManager) SetDisplayPower(on bool) error {
 	return nil
 }
 
-// Input injection. The UI sends one message per pointer or key event; the
-// controller serialises them onto the scrcpy control socket.
+// Input injection. The UI sends pointer or key events, either one per request
+// or as an ordered batch; the controller serialises them onto the scrcpy
+// control socket.
+
+// maxAndroidInputBatch caps the events one POST /api/android/input batch may
+// carry, so a runaway UI batch cannot hold the API handler or the control
+// socket indefinitely.
+const maxAndroidInputBatch = 64
 
 type androidInput struct {
 	// Kind is one of touch | scroll | key | text | paste | clipboard | back |
@@ -1130,6 +1136,19 @@ func (m *androidManager) Input(in androidInput) error {
 		return ctrl.Rotate()
 	}
 	return fmt.Errorf("未知的輸入類型 %q", in.Kind)
+}
+
+// InputBatch applies a batch of input events in order, without any delay
+// between them, and stops at the first event the session rejects. Events
+// already applied stay applied; the error names the failing position so the UI
+// can tell how much of the batch reached the device.
+func (m *androidManager) InputBatch(events []androidInput) error {
+	for i, in := range events {
+		if err := m.Input(in); err != nil {
+			return fmt.Errorf("第 %d 個輸入事件失敗：%w", i+1, err)
+		}
+	}
+	return nil
 }
 
 var (

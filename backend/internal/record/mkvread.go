@@ -10,11 +10,22 @@ import (
 	"os"
 )
 
-// MKVAudioSpec describes the PCM audio track of a recording.
+// MKVAudioSpec describes the audio track of a recording: the lossless PCM
+// track of an MKV recording or the AAC track of an MP4 work file.
 type MKVAudioSpec struct {
+	Codec      AudioCodec
 	SampleRate int
 	Channels   int
-	BitDepth   int
+	// BitDepth is the PCM sample width (16); zero for AAC.
+	BitDepth int
+	// AudioSpecificConfig is the AAC decoder configuration (CodecPrivate).
+	AudioSpecificConfig []byte
+	// EncoderDelay is the AAC encoder's priming in samples, decoded from the
+	// track's CodecDelay (nanoseconds).
+	EncoderDelay int
+	// FrameSamples is the number of samples a full AAC frame decodes to,
+	// decoded from the track's DefaultDuration; zero for PCM.
+	FrameSamples int
 }
 
 // MKVInfo describes the tracks and duration of an MKV recording.
@@ -26,10 +37,17 @@ type MKVInfo struct {
 
 // MKVBlock is one media block of an MKV recording.
 type MKVBlock struct {
-	Track  byte // 1 = video (length-prefixed AVC sample), 2 = audio (s16le PCM)
+	Track  byte // 1 = video (length-prefixed AVC sample), 2 = audio
 	TimeMs int64
 	Key    bool
 	Data   []byte
+	// AudioPTS and AudioDuration describe an AAC audio block: the frame
+	// decodes to AudioDuration samples starting at sample AudioPTS on the
+	// track's media timeline, where sample 0 is the first AAC frame (which
+	// carries the encoder priming the track's EncoderDelay announces). Both
+	// are zero for PCM blocks.
+	AudioPTS      int64
+	AudioDuration int
 }
 
 // maxMKVElement bounds the element payloads the reader buffers in memory
@@ -37,9 +55,10 @@ type MKVBlock struct {
 const maxMKVElement = 64 << 20
 
 // MKVReader reads back the files Writer produces: the track layout from the
-// header, then every SimpleBlock in file order. It exists for converting a
+// header, then every media block in file order. It exists for converting a
 // finished recording to another container (MP4); the Matroska subset is the
-// one Writer emits (no lacing, video track 1, audio track 2).
+// one Writer emits (no lacing, video track 1, audio track 2 as PCM
+// SimpleBlocks or AAC frames as SimpleBlocks and BlockGroups).
 type MKVReader struct {
 	f    *os.File
 	br   *bufio.Reader
@@ -57,6 +76,9 @@ type MKVReader struct {
 	// every complete block before the cut is returned, a partially written
 	// block is dropped. Strict readers report the truncation as an error.
 	lenient bool
+	// aacPTS is the media sample position of the next AAC frame, accumulated
+	// from the frames read so far (sample 0 is the first frame).
+	aacPTS int64
 }
 
 // OpenMKV opens path and reads the EBML header, Info and Tracks, leaving the
@@ -331,6 +353,8 @@ func (r *MKVReader) parseTrackEntry(body []byte) error {
 	var codec string
 	var priv []byte
 	var width, height uint64
+	var codecDelay, defaultDuration uint64
+	var haveCodecDelay, haveDefaultDuration bool
 	audio := MKVAudioSpec{SampleRate: 48000, Channels: 2, BitDepth: 16}
 	for len(body) > 0 {
 		id, size, hdr, ok := mkvChildHeader(body)
@@ -346,6 +370,14 @@ func (r *MKVReader) parseTrackEntry(body []byte) error {
 			codec = string(child)
 		case 0x63a2: // CodecPrivate
 			priv = append([]byte(nil), child...)
+		case 0x56aa: // CodecDelay, nanoseconds
+			if v, ok := mkvUint(child); ok {
+				codecDelay, haveCodecDelay = v, true
+			}
+		case 0x23e383: // DefaultDuration, nanoseconds
+			if v, ok := mkvUint(child); ok {
+				defaultDuration, haveDefaultDuration = v, true
+			}
 		case 0xe0: // Video
 			if err := mkvWalk(child, func(id uint32, b []byte) {
 				switch id {
@@ -385,10 +417,40 @@ func (r *MKVReader) parseTrackEntry(body []byte) error {
 		}
 		r.info.Video = &VideoSpec{Width: int(width), Height: int(height), AvcC: priv}
 	case 2:
-		if codec != "A_PCM/INT/LIT" {
+		switch codec {
+		case "A_PCM/INT/LIT":
+			audio.Codec = AudioPCM
+			r.info.Audio = &audio
+		case "A_AAC":
+			if len(priv) == 0 {
+				return errors.New("record: AAC track has no AudioSpecificConfig")
+			}
+			if audio.SampleRate <= 0 || audio.Channels <= 0 {
+				return fmt.Errorf("record: unsupported MKV AAC format (%d Hz, %d channels)", audio.SampleRate, audio.Channels)
+			}
+			frameSamples := 1024
+			if haveDefaultDuration && defaultDuration > 0 {
+				if v := int(math.Round(float64(defaultDuration) * float64(audio.SampleRate) / 1e9)); v > 0 {
+					frameSamples = v
+				}
+			}
+			delay := 0
+			if haveCodecDelay && codecDelay > 0 {
+				if v := int(math.Round(float64(codecDelay) * float64(audio.SampleRate) / 1e9)); v > 0 {
+					delay = v
+				}
+			}
+			r.info.Audio = &MKVAudioSpec{
+				Codec:               AudioAAC,
+				SampleRate:          audio.SampleRate,
+				Channels:            audio.Channels,
+				AudioSpecificConfig: priv,
+				EncoderDelay:        delay,
+				FrameSamples:        frameSamples,
+			}
+		default:
 			return fmt.Errorf("record: unsupported MKV audio track (%s)", codec)
 		}
-		r.info.Audio = &audio
 	}
 	return nil
 }
@@ -452,6 +514,17 @@ func mkvUint(b []byte) (uint64, bool) {
 	var v uint64
 	for _, c := range b {
 		v = v<<8 | uint64(c)
+	}
+	return v, true
+}
+
+func mkvSint(b []byte) (int64, bool) {
+	if len(b) == 0 || len(b) > 8 {
+		return 0, false
+	}
+	v := int64(int8(b[0]))
+	for _, c := range b[1:] {
+		v = v<<8 | int64(c)
 	}
 	return v, true
 }
@@ -537,7 +610,7 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 			if v, ok := mkvUint(buf); ok {
 				r.clusterTS = int64(v)
 			}
-		case 0xa3: // SimpleBlock
+		case 0xa3, 0xa0: // SimpleBlock, BlockGroup
 			buf, err := r.readN(size)
 			if err != nil {
 				if ok, eof := r.truncated(err); ok {
@@ -545,13 +618,18 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 				}
 				return MKVBlock{}, err
 			}
-			block, err := parseSimpleBlock(buf)
+			var block parsedBlock
+			if id == 0xa3 {
+				block, err = parseSimpleBlock(buf)
+			} else {
+				// A BlockGroup carries a Block plus optional timing elements:
+				// DiscardPadding trims a short AAC frame's trailing padding.
+				block, err = parseBlockGroup(buf)
+			}
 			if err != nil {
 				return MKVBlock{}, err
 			}
-			ticks := r.clusterTS + block.relTicks
-			block.block.TimeMs = ticks * int64(r.scale) / timestampScale
-			return block.block, nil
+			return r.finishBlock(block), nil
 		default:
 			if err := r.discard(size); err != nil {
 				if ok, eof := r.truncated(err); ok {
@@ -564,8 +642,88 @@ func (r *MKVReader) Next() (MKVBlock, error) {
 }
 
 type parsedBlock struct {
-	block    MKVBlock
-	relTicks int64
+	block              MKVBlock
+	relTicks           int64
+	discardNs          int64 // DiscardPadding (ns); positive trims the end of the block
+	blockDurationTicks int64 // BlockDuration in Track Ticks, 0 when absent
+}
+
+// finishBlock stamps a parsed block with its absolute millisecond timestamp
+// and, for an AAC frame, its sample position and decoded duration on the
+// track's media timeline.
+func (r *MKVReader) finishBlock(pb parsedBlock) MKVBlock {
+	b := pb.block
+	ticks := r.clusterTS + pb.relTicks
+	b.TimeMs = ticks * int64(r.scale) / timestampScale
+	if b.Track == 2 && r.info.Audio != nil && r.info.Audio.Codec == AudioAAC {
+		frame := r.info.Audio.FrameSamples
+		rate := float64(r.info.Audio.SampleRate)
+		dur := frame
+		switch {
+		case pb.discardNs > 0:
+			// Trailing padding of a short frame: full frame minus the
+			// discarded samples.
+			pad := int(math.Round(float64(pb.discardNs) * rate / 1e9))
+			dur = frame - pad
+		case pb.blockDurationTicks > 0:
+			ns := float64(pb.blockDurationTicks) * float64(r.scale)
+			dur = int(math.Round(ns * rate / 1e9))
+		}
+		if dur < 1 {
+			dur = 1
+		}
+		if dur > frame {
+			dur = frame
+		}
+		b.AudioPTS = r.aacPTS
+		b.AudioDuration = dur
+		r.aacPTS += int64(dur)
+	}
+	return b
+}
+
+// parseBlockGroup decodes the children of a BlockGroup: the Block (the same
+// layout as a SimpleBlock payload without a keyframe flag) and the optional
+// DiscardPadding and BlockDuration timing elements.
+func parseBlockGroup(buf []byte) (parsedBlock, error) {
+	var out parsedBlock
+	var discardNs, blockDuration int64
+	var found bool
+	for len(buf) > 0 {
+		id, size, hdr, ok := mkvChildHeader(buf)
+		if !ok || size > uint64(len(buf)-hdr) {
+			return parsedBlock{}, errors.New("record: malformed MKV block group")
+		}
+		child := buf[hdr : hdr+int(size)]
+		buf = buf[hdr+int(size):]
+		switch id {
+		case 0xa1: // Block
+			pb, err := parseSimpleBlock(child)
+			if err != nil {
+				return parsedBlock{}, err
+			}
+			// The keyframe flag bit is not used in a Block inside a
+			// BlockGroup (blocks are keyframes unless a ReferenceBlock is
+			// present).
+			pb.block.Key = false
+			out = pb
+			found = true
+		case 0x75a2: // DiscardPadding, signed nanoseconds
+			if v, ok := mkvSint(child); ok {
+				discardNs = v
+			}
+		case 0x9b: // BlockDuration, Track Ticks
+			if v, ok := mkvUint(child); ok {
+				blockDuration = int64(v)
+			}
+		}
+	}
+	if !found {
+		return parsedBlock{}, errors.New("record: MKV block group has no block")
+	}
+	out.discardNs = discardNs
+	out.blockDurationTicks = blockDuration
+	return out, nil
 }
 
 // parseSimpleBlock decodes a SimpleBlock payload: track number, int16

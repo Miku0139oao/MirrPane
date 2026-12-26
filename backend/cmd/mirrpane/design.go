@@ -634,13 +634,13 @@ func (a *mirrpaneApp) idleChrome(c *ui.Context) {
 		if iconButton(c, "chrome-fs", icons.fullscreen, fullscreenLabel(a.fullscreen), a.fullscreen, false).KeyShortcuts(0, ui.KeyF11).Clicked() {
 			a.toggleFullScreen()
 		}
-		if iconButton(c, "chrome-logs", icons.logs, "日誌 (Ctrl+L)", false, false).KeyShortcuts(ui.Ctrl, ui.KeyL).Clicked() {
+		if iconButton(c, "chrome-logs", icons.logs, tr("日誌 (Ctrl+L)"), false, false).KeyShortcuts(ui.Ctrl, ui.KeyL).Clicked() {
 			a.openLogs()
 		}
-		if iconButton(c, "chrome-help", icons.help, "快捷鍵一覽 (F1)", a.showShortcuts, false).KeyShortcuts(0, ui.KeyF1).Clicked() {
+		if iconButton(c, "chrome-help", icons.help, tr("快捷鍵一覽 (F1)"), a.showShortcuts, false).KeyShortcuts(0, ui.KeyF1).Clicked() {
 			a.openShortcuts()
 		}
-		if iconButton(c, "chrome-settings", icons.settings, "設定 (Ctrl+K)", false, false).KeyShortcuts(ui.Ctrl, ui.KeyK).Clicked() {
+		if iconButton(c, "chrome-settings", icons.settings, tr("設定 (Ctrl+K)"), false, false).KeyShortcuts(ui.Ctrl, ui.KeyK).Clicked() {
 			a.openSettings()
 		}
 	})
@@ -709,7 +709,7 @@ func masthead(c *ui.Context, subtitle string) {
 	ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
 		brandTile(c, 40)
 		ui.Column(c).Gap(2).Children(func() {
-			ui.Text(c, "鏡屏").Font(fontDisplay).FontSize(19).Bold().
+			ui.Text(c, tr("鏡屏")).Font(fontDisplay).FontSize(19).Bold().
 				TextColor(colInk).LetterSpacing(0.4).SingleLine()
 			ui.Text(c, subtitle).FontSize(12.5).TextColor(colFaint).SingleLine()
 		})

@@ -14,7 +14,7 @@ import (
 
 func TestNewPreferencesRoundTripAndSanitize(t *testing.T) {
 	def := DefaultUIPrefs()
-	if !def.Notifications || def.GlobalShortcuts || def.AutoRecord || def.BetaUpdates {
+	if !def.Notifications || def.GlobalShortcuts || def.AutoRecord || def.BetaUpdates || !def.ReplayEnabled || def.ReplaySeconds != 30 || def.Language != "zh-Hant" {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 	p := UIPrefsFromMap(map[string]any{
@@ -22,18 +22,20 @@ func TestNewPreferencesRoundTripAndSanitize(t *testing.T) {
 		"autoRecordMaxMinutes": 30, "betaUpdates": true,
 		"androidMaxSize": 1280, "androidMaxFps": 30, "androidBitRate": 4000000,
 		"androidLastAddress": "192.168.1.50:5555",
+		"replayEnabled":      true, "replaySeconds": 60, "language": "en",
 	})
 	if !p.GlobalShortcuts || !p.AutoRecord || p.AutoRecordMaxMinutes != 30 || !p.BetaUpdates ||
 		p.AndroidMaxSize != 1280 || p.AndroidMaxFPS != 30 || p.AndroidBitRate != 4000000 ||
-		p.AndroidLastAddress != "192.168.1.50:5555" {
+		p.AndroidLastAddress != "192.168.1.50:5555" || !p.ReplayEnabled || p.ReplaySeconds != 60 || p.Language != "en" {
 		t.Fatalf("round trip lost fields: %+v", p)
 	}
 	bad := UIPrefsFromMap(map[string]any{
 		"autoRecordMaxMinutes": 7, "androidMaxSize": 9999, "androidMaxFps": 144,
 		"androidBitRate": 123, "androidLastAddress": "bad\naddress",
+		"replaySeconds": 42,
 	})
 	if bad.AutoRecordMaxMinutes != 0 || bad.AndroidMaxSize != 0 || bad.AndroidMaxFPS != 0 ||
-		bad.AndroidBitRate != 0 || bad.AndroidLastAddress != "" {
+		bad.AndroidBitRate != 0 || bad.AndroidLastAddress != "" || bad.ReplaySeconds != 30 {
 		t.Fatalf("invalid values not reset: %+v", bad)
 	}
 }

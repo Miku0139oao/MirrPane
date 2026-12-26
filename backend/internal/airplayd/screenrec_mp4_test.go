@@ -1,7 +1,9 @@
 package airplayd
 
 import (
+	"bytes"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -348,4 +350,432 @@ func TestScreenRecorderMP4EndToEnd(t *testing.T) {
 	if rms := pcmRMS(probe.pcm, 96, 1920-192); rms > 150 {
 		t.Fatalf("leading silence RMS %.0f, want silence", rms)
 	}
+}
+
+// capturedWork is a work file read inside a fake conversion: its track
+// descriptors and every block.
+type capturedWork struct {
+	video  *record.VideoSpec
+	audio  *record.MKVAudioSpec
+	blocks []record.MKVBlock
+	err    error
+}
+
+func readCapturedWork(mkvPath string) capturedWork {
+	cw := capturedWork{}
+	rd, err := record.OpenMKV(mkvPath)
+	if err != nil {
+		cw.err = err
+		return cw
+	}
+	defer rd.Close()
+	info := rd.Info()
+	cw.video, cw.audio = info.Video, info.Audio
+	for {
+		b, err := rd.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			cw.err = err
+			break
+		}
+		cw.blocks = append(cw.blocks, b)
+	}
+	return cw
+}
+
+func waitCapturedWork(t *testing.T, ch <-chan capturedWork) capturedWork {
+	t.Helper()
+	select {
+	case cw := <-ch:
+		if cw.err != nil {
+			t.Fatalf("reading the work file: %v", cw.err)
+		}
+		return cw
+	case <-time.After(10 * time.Second):
+		t.Fatal("the MP4 conversion did not run")
+	}
+	return capturedWork{}
+}
+
+// splitWorkAudio returns the audio blocks of a captured work file with their
+// sample positions and durations checked against the expected sequence.
+func checkCapturedAudio(t *testing.T, blocks []record.MKVBlock, wantPTS []int64, wantDur []int) []record.MKVBlock {
+	t.Helper()
+	var audio []record.MKVBlock
+	for _, b := range blocks {
+		if b.Track == 2 {
+			audio = append(audio, b)
+		}
+	}
+	if len(audio) != len(wantPTS) {
+		t.Fatalf("work file has %d audio blocks, want %d", len(audio), len(wantPTS))
+	}
+	for i, b := range audio {
+		if b.AudioPTS != wantPTS[i] || b.AudioDuration != wantDur[i] {
+			t.Fatalf("audio block %d = pts %d dur %d, want %d/%d", i, b.AudioPTS, b.AudioDuration, wantPTS[i], wantDur[i])
+		}
+	}
+	return audio
+}
+
+// An MP4 recording with the AAC encoder available encodes the captured audio
+// on the recording worker: the work file carries an A_AAC track whose frames
+// follow the wall-clock sample timeline (leading silence, priming, trimmed
+// final frame) and match the encoder's packets.
+func TestScreenRecorderMP4CapturesAACWorkFile(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	enc := newFakeAACEncoder()
+	r.aacAvailable = func() bool { return true }
+	opens := 0
+	r.openAAC = func() (recordAACEncoder, error) {
+		opens++
+		return enc, nil
+	}
+	works := make(chan capturedWork, 1)
+	r.convertFn = func(mkvPath, mp4Path string) (record.Stats, error) {
+		cw := readCapturedWork(mkvPath)
+		works <- cw
+		return record.Stats{Bytes: 4096, DurationMs: 239, Blocks: len(cw.blocks)}, nil
+	}
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true, format: recordFormatMP4})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !r.workAAC {
+		t.Fatal("MP4 Start with audio did not select the AAC work file")
+	}
+	r.WriteVideo(fx.aus[0], true)
+	*clock = clock.Add(40 * time.Millisecond)
+	r.WriteAudio(testToneSamples(4800), 48000, 2) // 100 ms of tone
+	for _, au := range fx.aus[1:] {
+		*clock = clock.Add(33 * time.Millisecond)
+		r.WriteVideo(au, true)
+	}
+	*clock = clock.Add(100 * time.Millisecond)
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	cw := waitCapturedWork(t, works)
+	st := waitNotConverting(t, r)
+	if st.Active || st.Converting || st.Seq != 1 || st.Path != path || st.Note != "" || st.ElapsedMs != 239 || st.Bytes != 4096 {
+		t.Fatalf("settled status = %+v, want the converted 239 ms MP4", st)
+	}
+	if opens != 1 {
+		t.Fatalf("AAC encoder opened %d times, want 1", opens)
+	}
+	if cw.video == nil || cw.video.Width != 160 || cw.video.Height != 90 {
+		t.Fatalf("work video track = %+v, want the 160x90 fixture", cw.video)
+	}
+	a := cw.audio
+	if a == nil || a.Codec != record.AudioAAC || a.SampleRate != 48000 || a.Channels != 2 {
+		t.Fatalf("work audio track = %+v, want AAC 48 kHz stereo", a)
+	}
+	if a.EncoderDelay != 1024 || a.FrameSamples != 1024 || !bytes.Equal(a.AudioSpecificConfig, []byte{0x11, 0x90}) {
+		t.Fatalf("work AAC header = %+v, want 1024 priming/frames and ASC 11 90", a)
+	}
+	// 40 ms leading silence + 100 ms tone = 6720 samples: 7 input frames and
+	// 6720 - 6*1024 = 576 samples in the trimmed final frame.
+	wantPTS := []int64{0, 1024, 2048, 3072, 4096, 5120, 6144, 7168}
+	wantDur := []int{1024, 1024, 1024, 1024, 1024, 1024, 1024, 576}
+	audio := checkCapturedAudio(t, cw.blocks, wantPTS, wantDur)
+	if len(enc.payloads) != len(audio) {
+		t.Fatalf("encoder emitted %d packets, work file has %d", len(enc.payloads), len(audio))
+	}
+	for i := range audio {
+		if !bytes.Equal(audio[i].Data, enc.payloads[i]) {
+			t.Fatalf("work audio block %d differs from encoder packet %x", i, enc.payloads[i])
+		}
+	}
+	video := 0
+	for _, b := range cw.blocks {
+		if b.Track == 1 {
+			video++
+		}
+	}
+	if video != 4 {
+		t.Fatalf("work file has %d video blocks, want 4", video)
+	}
+	wantCalls := []int{1920, 4800}
+	if len(enc.calls) != 2 || enc.calls[0] != wantCalls[0] || enc.calls[1] != wantCalls[1] {
+		t.Fatalf("encoder input calls = %v, want %v (leading silence then the tone)", enc.calls, wantCalls)
+	}
+	if enc.closes != 1 {
+		t.Fatalf("encoder closed %d times, want 1", enc.closes)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("fake conversion left an MP4: %v", err)
+	}
+	if _, err := os.Stat(strings.TrimSuffix(path, ".mp4") + ".mkv"); !os.IsNotExist(err) {
+		t.Fatalf("work file left behind after conversion: %v", err)
+	}
+}
+
+// An audio-only MP4 recording captures an A_AAC track alone in its work file:
+// the four 40 ms chunks land contiguously on the sample timeline, and the
+// final frame is trimmed to the exact captured length.
+func TestScreenRecorderMP4AudioOnlyCapturesAACWorkFile(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	enc := newFakeAACEncoder()
+	r.aacAvailable = func() bool { return true }
+	r.openAAC = func() (recordAACEncoder, error) { return enc, nil }
+	works := make(chan capturedWork, 1)
+	r.convertFn = func(mkvPath, mp4Path string) (record.Stats, error) {
+		cw := readCapturedWork(mkvPath)
+		works <- cw
+		return record.Stats{Bytes: 2048, DurationMs: 160, Blocks: len(cw.blocks)}, nil
+	}
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, audioOnly: true, format: recordFormatMP4})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	pcm := testToneSamples(1920) // 40 ms
+	for i := 0; i < 4; i++ {
+		*clock = clock.Add(20 * time.Millisecond)
+		r.WriteAudio(pcm, 48000, 2)
+	}
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	cw := waitCapturedWork(t, works)
+	st := waitNotConverting(t, r)
+	if st.Active || st.Converting || st.Seq != 1 || st.Path != path || st.Note != "" || st.ElapsedMs != 160 || st.Bytes != 2048 {
+		t.Fatalf("settled status = %+v, want the 160 ms audio-only MP4", st)
+	}
+	if cw.video != nil {
+		t.Fatalf("audio-only work file carries a video track: %+v", cw.video)
+	}
+	if a := cw.audio; a == nil || a.Codec != record.AudioAAC {
+		t.Fatalf("work audio track = %+v, want AAC", a)
+	}
+	// 7680 samples: 7 full frames + 512 in the final frame, 9 frames with the
+	// priming packet.
+	wantPTS := []int64{0, 1024, 2048, 3072, 4096, 5120, 6144, 7168, 8192}
+	wantDur := []int{1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 512}
+	audio := checkCapturedAudio(t, cw.blocks, wantPTS, wantDur)
+	if len(audio) != len(enc.payloads) {
+		t.Fatalf("work file has %d audio blocks, encoder emitted %d", len(audio), len(enc.payloads))
+	}
+	if len(cw.blocks) != len(audio) {
+		t.Fatalf("audio-only work file has %d non-audio blocks", len(cw.blocks)-len(audio))
+	}
+}
+
+// Without an AAC encoder at Start, or when the encoder fails to open on the
+// worker, an MP4 recording falls back to the lossless PCM work file; an MKV
+// recording always stays PCM and never opens the AAC encoder.
+func TestScreenRecorderAudioWorkFileCodecSelection(t *testing.T) {
+	fx := loadRecordFixture(t)
+	chunk := testToneSamples(1920) // 40 ms
+	runMP4 := func(t *testing.T, selectEncoder func(r *screenRecorder, calls *int)) (capturedWork, int) {
+		t.Helper()
+		r, clock := newTestRecorder(t)
+		calls := 0
+		selectEncoder(r, &calls)
+		works := make(chan capturedWork, 1)
+		r.convertFn = func(mkvPath, mp4Path string) (record.Stats, error) {
+			cw := readCapturedWork(mkvPath)
+			works <- cw
+			return record.Stats{Bytes: 1024, DurationMs: 100, Blocks: len(cw.blocks)}, nil
+		}
+		if _, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true, format: recordFormatMP4}); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		r.WriteVideo(fx.aus[0], true)
+		*clock = clock.Add(33 * time.Millisecond)
+		r.WriteAudio(chunk, 48000, 2)
+		*clock = clock.Add(20 * time.Millisecond)
+		if err := r.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		cw := waitCapturedWork(t, works)
+		waitNotConverting(t, r)
+		return cw, calls
+	}
+	checkPCM := func(t *testing.T, cw capturedWork) {
+		t.Helper()
+		if cw.video == nil {
+			t.Fatal("fallback work file lost its video track")
+		}
+		if a := cw.audio; a == nil || a.Codec != record.AudioPCM || a.SampleRate != 48000 || a.Channels != 2 || a.BitDepth != 16 {
+			t.Fatalf("work audio track = %+v, want 48 kHz stereo 16-bit PCM", a)
+		}
+		var audio []record.MKVBlock
+		for _, b := range cw.blocks {
+			if b.Track == 2 {
+				audio = append(audio, b)
+			}
+		}
+		if len(audio) != 1 || !bytes.Equal(audio[0].Data, pcm16LE(chunk)) {
+			t.Fatalf("work file audio = %d blocks, want the captured PCM chunk unchanged", len(audio))
+		}
+	}
+
+	t.Run("unavailable at start", func(t *testing.T) {
+		cw, calls := runMP4(t, func(r *screenRecorder, calls *int) {
+			r.aacAvailable = func() bool { return false }
+			r.openAAC = func() (recordAACEncoder, error) {
+				*calls = *calls + 1
+				return nil, errors.New("must not be called")
+			}
+		})
+		checkPCM(t, cw)
+		if calls != 0 {
+			t.Fatalf("AAC encoder opened %d times although unavailable at Start", calls)
+		}
+	})
+	t.Run("encoder open fails", func(t *testing.T) {
+		cw, calls := runMP4(t, func(r *screenRecorder, calls *int) {
+			r.aacAvailable = func() bool { return true }
+			r.openAAC = func() (recordAACEncoder, error) {
+				*calls = *calls + 1
+				return nil, errors.New("aac unavailable")
+			}
+		})
+		checkPCM(t, cw)
+		if calls != 1 {
+			t.Fatalf("AAC open attempts = %d, want 1 before falling back to PCM", calls)
+		}
+	})
+	t.Run("mkv keeps PCM", func(t *testing.T) {
+		r, clock := newTestRecorder(t)
+		r.aacAvailable = func() bool { return true }
+		opened := false
+		r.openAAC = func() (recordAACEncoder, error) {
+			opened = true
+			return newFakeAACEncoder(), nil
+		}
+		path, err := r.Start(recordOptions{source: recordSourceAndroid, withAudio: true, format: recordFormatMKV})
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if r.workAAC {
+			t.Fatal("MKV Start selected the AAC work file")
+		}
+		r.WriteVideo(fx.aus[0], true)
+		*clock = clock.Add(33 * time.Millisecond)
+		r.WriteAudio(chunk, 48000, 2)
+		if err := r.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if st := r.Status(); st.Path != path || st.Note != "" || st.Bytes == 0 {
+			t.Fatalf("MKV status = %+v", st)
+		}
+		if opened {
+			t.Fatal("an MKV recording opened the AAC encoder")
+		}
+		checkPCM(t, readCapturedWork(path))
+	})
+}
+
+// End to end with synthetic AAC frames from a fake encoder and the real
+// converter: the recording stops, the finished AAC work file is remuxed into
+// an MP4 without re-encoding, the work file and partial are gone, and the
+// status reports the MP4's exact size and duration.
+func TestScreenRecorderMP4EndToEndRemuxesAAC(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	enc := newFakeAACEncoder()
+	r.aacAvailable = func() bool { return true }
+	r.openAAC = func() (recordAACEncoder, error) { return enc, nil }
+	path, err := r.Start(recordOptions{source: recordSourceAirPlay, withAudio: true, format: recordFormatMP4})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r.WriteVideo(fx.aus[0], true)
+	*clock = clock.Add(40 * time.Millisecond)
+	r.WriteAudio(testToneSamples(4800), 48000, 2)
+	for _, au := range fx.aus[1:] {
+		*clock = clock.Add(33 * time.Millisecond)
+		r.WriteVideo(au, true)
+	}
+	*clock = clock.Add(100 * time.Millisecond)
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st := waitNotConverting(t, r)
+	if st.Active || st.Converting || st.Seq != 1 || st.Path != path || st.Note != "" || st.Bytes == 0 || st.ElapsedMs != 239 {
+		t.Fatalf("settled status = %+v, want the 239 ms remuxed MP4", st)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("remuxed MP4 missing: %v", err)
+	}
+	if st.Bytes != uint64(fi.Size()) {
+		t.Fatalf("status bytes = %d, file size = %d", st.Bytes, fi.Size())
+	}
+	for _, gone := range []string{strings.TrimSuffix(path, ".mp4") + ".mkv", path + ".partial"} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("leftover file after remux: %s (%v)", gone, err)
+		}
+	}
+	if len(enc.payloads) != 8 {
+		t.Fatalf("encoder produced %d frames, want 8", len(enc.payloads))
+	}
+	checkMP4ContainsAACFrames(t, path, enc.payloads)
+}
+
+// An MP4 recording whose video is re-encoded by the picture encoder still
+// encodes its audio to AAC on the recording worker: the worker created by the
+// background encoder open carries the A_AAC track and the audio joins on the
+// wall clock set by the first encoded picture.
+func TestScreenRecorderMP4EncodedVideoUsesAACWorkFile(t *testing.T) {
+	r, clock := newTestRecorder(t)
+	fx := loadRecordFixture(t)
+	cfg, err := record.ConfigFromSPSPPS([][]byte{fx.sps}, [][]byte{fx.pps})
+	if err != nil {
+		t.Fatalf("fixture config: %v", err)
+	}
+	r.encoderAvailable = func() bool { return true }
+	r.openEncoder = func(width, height int, format int32, quality, gop int) (recordVideoEncoder, *record.VideoConfig, error) {
+		return &fakeRecordEncoder{hardware: true}, cfg, nil
+	}
+	r.aacAvailable = func() bool { return true }
+	aac := newFakeAACEncoder()
+	r.openAAC = func() (recordAACEncoder, error) { return aac, nil }
+	works := make(chan capturedWork, 1)
+	r.convertFn = func(mkvPath, mp4Path string) (record.Stats, error) {
+		cw := readCapturedWork(mkvPath)
+		works <- cw
+		return record.Stats{Bytes: 2048, DurationMs: 60, Blocks: len(cw.blocks)}, nil
+	}
+	if _, err := r.Start(recordOptions{source: recordSourceAirPlay, forceEncode: true, withAudio: true, format: recordFormatMP4}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if !r.workAAC {
+		t.Fatal("an encoded-video MP4 recording did not select the AAC work file")
+	}
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+	r.waitEncoder()
+	r.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 9))
+	*clock = clock.Add(20 * time.Millisecond)
+	r.WriteAudio(testToneSamples(1920), 48000, 2) // 40 ms joining at 20 ms
+	r.waitEncoder()
+	if err := r.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	cw := waitCapturedWork(t, works)
+	st := waitNotConverting(t, r)
+	if st.Seq != 1 || st.Path == "" || st.Note != "" {
+		t.Fatalf("settled status = %+v, want the converted MP4", st)
+	}
+	if cw.video == nil || cw.audio == nil || cw.audio.Codec != record.AudioAAC {
+		t.Fatalf("work tracks = video %+v audio %+v, want encoded video and A_AAC audio", cw.video, cw.audio)
+	}
+	video := 0
+	for _, b := range cw.blocks {
+		if b.Track == 1 {
+			video++
+		}
+	}
+	if video < 2 {
+		t.Fatalf("work file has %d video blocks, want the encoded pictures", video)
+	}
+	// 20 ms leading silence (960 samples) + 1920 samples = 2880: 2 full frames
+	// plus 2880 - 2*1024 = 832 in the trimmed final frame.
+	wantPTS := []int64{0, 1024, 2048, 3072}
+	wantDur := []int{1024, 1024, 1024, 832}
+	checkCapturedAudio(t, cw.blocks, wantPTS, wantDur)
 }

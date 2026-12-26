@@ -145,16 +145,16 @@ func writeDiagnosticsBundle(installDir, version string, state *ReceiverState) (s
 // the UI thread.
 func (a *mirrpaneApp) exportDiagnostics() {
 	if a.demo {
-		a.pendingToast = "預覽模式無法匯出診斷包"
+		a.pendingToast = tr("預覽模式無法匯出診斷包")
 		return
 	}
 	state := a.snap.State
 	go func() {
 		path, err := writeDiagnosticsBundle(a.installDir, appVersion, state)
 		if err != nil {
-			a.toastAsync("匯出診斷包失敗：" + err.Error())
+			a.toastAsync(tr("匯出診斷包失敗：") + err.Error())
 			return
 		}
-		a.toastAsync("已匯出診斷包：" + filepath.Base(path))
+		a.toastAsync(tr("已匯出診斷包：") + filepath.Base(path))
 	}()
 }

@@ -42,7 +42,7 @@ func main() {
 	demoWaiting := flag.Bool("demo-waiting", false, "with -demo, start on the waiting screen instead of a live one (UI testing)")
 	demoDevices := flag.Bool("demo-devices", false, "with -demo, open the Android device dialog over the waiting screen (UI testing)")
 	demoSettings := flag.Bool("demo-settings", false, "open the settings dialog at startup (UI testing)")
-	autostartFlag := flag.Bool("autostart", false, "launched by the Windows startup entry; starts hidden in the tray when 關閉視窗時縮到系統匣 is on")
+	autostartFlag := flag.Bool("autostart", false, "launched by the Windows startup entry; starts hidden in the tray when minimize to tray is on")
 	versionFlag := flag.Bool("version", false, "print the MirrPane version and exit")
 	showFlag := flag.Bool("show", false, "control the running instance: show its window")
 	hideFlag := flag.Bool("hide", false, "control the running instance: hide its window")
@@ -59,6 +59,11 @@ func main() {
 		fmt.Println(appVersion)
 		return
 	}
+	installDir := resolveInstallDir(*installDirFlag)
+	// CLI control output follows the saved UI language. Pre-window CLI
+	// messages (one-command errors, "not running") and the HTTP control errors
+	// built in this process are translated with it.
+	setLanguage(LoadUIPrefs(installDir).Language)
 	controlCommand := ""
 	for _, c := range []struct {
 		on  bool
@@ -73,12 +78,11 @@ func main() {
 			continue
 		}
 		if controlCommand != "" {
-			fmt.Fprintln(os.Stderr, "一次只能指定一個控制指令")
+			fmt.Fprintln(os.Stderr, tr("一次只能指定一個控制指令"))
 			os.Exit(2)
 		}
 		controlCommand = c.cmd
 	}
-	installDir := resolveInstallDir(*installDirFlag)
 
 	// One receiver per logon session: a second launch focuses the running
 	// window instead of starting another sidecar that would fight over the
@@ -119,7 +123,7 @@ func main() {
 	defer releaseInstance()
 	if controlCommand != "" {
 		releaseInstance()
-		fmt.Fprintln(os.Stderr, "MirrPane 未在執行")
+		fmt.Fprintln(os.Stderr, tr("MirrPane 未在執行"))
 		os.Exit(1)
 	}
 	if !*demoFlag {
@@ -161,7 +165,7 @@ func main() {
 		app.sidecar.Start()
 	}
 
-	mygo.App.SetName("鏡屏 MirrPane")
+	mygo.App.SetName(mainWindowTitle())
 	// Keep window placement with the portable install, not in AppData. Demo
 	// sessions never read or overwrite the receiver's saved placement.
 	stateKey := ""
@@ -186,7 +190,7 @@ func main() {
 	startHidden := *autostartFlag && !*demoFlag && app.prefs.CloseToTray
 	mygo.App.WhenReady(func() {
 		win := mygo.NewWindow(mygo.WindowOptions{
-			Title: "鏡屏 MirrPane",
+			Title: mainWindowTitle(),
 			// StateKey remembers the window's position, size and maximized and
 			// full-screen state across launches.
 			StateKey: stateKey,

@@ -12,7 +12,21 @@ import (
 // receiver, but a second launch in the same session focuses the first.
 const instanceMutexName = `Local\MirrPane.UI`
 
+// windowTitle is the default (Traditional Chinese) main-window title. The
+// live title follows the interface language via tr(windowTitle), so matching
+// an existing window accepts both.
 const windowTitle = "鏡屏 MirrPane"
+
+// mainWindowTitles lists the titles the main window can carry: the localized
+// one for the active language and the default Chinese one, so single-instance
+// focus and caption repainting find the window either way.
+func mainWindowTitles() []string {
+	titles := []string{mainWindowTitle()}
+	if titles[0] != windowTitle {
+		titles = append(titles, windowTitle)
+	}
+	return titles
+}
 
 var (
 	user32                  = windows.NewLazySystemDLL("user32.dll")
@@ -73,13 +87,23 @@ func acquireInstanceMutex(name string, focusExisting bool) (windows.Handle, bool
 
 // focusExistingWindow brings the already-running instance to the foreground.
 func focusExistingWindow() {
-	title, err := windows.UTF16PtrFromString(windowTitle)
+	for _, title := range mainWindowTitles() {
+		if focusWindowWithTitle(title) {
+			return
+		}
+	}
+}
+
+// focusWindowWithTitle finds a top-level window with the exact title and
+// brings it back.
+func focusWindowWithTitle(titleText string) bool {
+	title, err := windows.UTF16PtrFromString(titleText)
 	if err != nil {
-		return
+		return false
 	}
 	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(title)))
 	if hwnd == 0 {
-		return
+		return false
 	}
 	// SW_RESTORE un-minimises, but it also takes a maximised window out of
 	// its zoomed state; a visible or tray-hidden window only needs SW_SHOW,
@@ -93,4 +117,5 @@ func focusExistingWindow() {
 		procShowWindow.Call(hwnd, windows.SW_SHOW)
 	}
 	procSetForegroundWindow.Call(hwnd)
+	return true
 }

@@ -66,12 +66,14 @@ func recordingAndroidServer(t *testing.T) (*httptest.Server, *androidInputLog) {
 			http.NotFound(w, r)
 			return
 		}
-		var in AndroidInput
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		events, err := decodeTestAndroidInputs(r.Body)
+		if err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		log.add(in)
+		for _, in := range events {
+			log.add(in)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))

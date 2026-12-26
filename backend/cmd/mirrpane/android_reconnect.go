@@ -1,0 +1,146 @@
+package main
+
+import (
+	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/adb"
+)
+
+// isAndroidWirelessSerial reports whether serial is an ip:port endpoint rather
+// than a USB serial number.
+func isAndroidWirelessSerial(serial string) bool {
+	_, _, err := adb.ParseEndpoint(serial)
+	return err == nil
+}
+
+// syncAndroidAutoReconnect starts or stops the background reconnect loop to
+// match the preference. Runs on the UI thread (WhenReady or a settings toggle).
+func (a *mirrpaneApp) syncAndroidAutoReconnect() {
+	want := !a.demo && a.prefs.AndroidAutoReconnect
+	if want && a.androidReconnectStop == nil {
+		stop := make(chan struct{})
+		a.androidReconnectStop = stop
+		go a.androidAutoReconnectLoop(stop)
+	} else if !want && a.androidReconnectStop != nil {
+		close(a.androidReconnectStop)
+		a.androidReconnectStop = nil
+	}
+}
+
+// stopAndroidAutoReconnect ends the loop during shutdown.
+func (a *mirrpaneApp) stopAndroidAutoReconnect() {
+	if a.androidReconnectStop != nil {
+		close(a.androidReconnectStop)
+		a.androidReconnectStop = nil
+	}
+}
+
+// androidAutoReconnectLoop reconnects the last Android device when it appears
+// again over USB or wireless debugging. It only probes adb while enabled, idle
+// (no active session or AirPlay stream), and not suppressed by a manual
+// disconnect.
+func (a *mirrpaneApp) androidAutoReconnectLoop(stop <-chan struct{}) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
+		if a.closed.Load() {
+			return
+		}
+		var (
+			serial string
+			addr   string
+			ready  bool
+		)
+		done := make(chan struct{})
+		a.dispatchUI(func() {
+			defer close(done)
+			if a.closed.Load() || a.demo || !a.prefs.AndroidAutoReconnect || a.androidSuppressAuto ||
+				a.androidActive() || a.androidActionBusy != "" {
+				return
+			}
+			if p := a.snap.Phase; p == PhaseLive || p == PhaseConnecting || p == PhaseInterrupted {
+				return
+			}
+			serial, addr = a.prefs.AndroidLastSerial, a.prefs.AndroidLastAddress
+			ready = serial != "" || addr != ""
+		})
+		select {
+		case <-done:
+		case <-stop:
+			return
+		case <-time.After(time.Second):
+			continue
+		}
+		if !ready {
+			continue
+		}
+		devices, err := a.sidecar.AndroidDevices()
+		if err != nil {
+			continue
+		}
+		target := ""
+		if serial != "" {
+			for _, d := range devices {
+				if d.Serial == serial && d.State == "device" {
+					target = d.Serial
+					break
+				}
+			}
+		}
+		if target == "" && addr != "" {
+			for _, d := range devices {
+				if d.Serial == addr && d.State == "device" {
+					target = d.Serial
+					break
+				}
+			}
+		}
+		wireless := false
+		if target == "" && addr != "" {
+			services, err := a.sidecar.AndroidMdns()
+			if err == nil {
+				var matches []string
+				for _, svc := range services {
+					if svc.Type != mdnsConnectType {
+						continue
+					}
+					if svc.Address == addr {
+						matches = []string{svc.Address}
+						break
+					}
+					if adb.SameEndpointHost(addr, svc.Address) {
+						matches = append(matches, svc.Address)
+					}
+				}
+				if len(matches) == 1 {
+					if err := a.sidecar.AndroidWireless(matches[0]); err == nil {
+						target = matches[0]
+						wireless = true
+					}
+				}
+			}
+		}
+		if target == "" {
+			continue
+		}
+		targetCopy, wirelessCopy := target, wireless
+		a.dispatchUI(func() {
+			if a.closed.Load() || a.demo || !a.prefs.AndroidAutoReconnect || a.androidSuppressAuto ||
+				a.androidActive() || a.androidActionBusy != "" {
+				return
+			}
+			if p := a.snap.Phase; p == PhaseLive || p == PhaseConnecting || p == PhaseInterrupted {
+				return
+			}
+			if wirelessCopy {
+				a.pendingToast = tr("正在自動重新連線 Android：") + targetCopy
+			}
+			a.connectAndroid(targetCopy)
+		})
+	}
+}

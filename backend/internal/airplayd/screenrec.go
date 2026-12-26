@@ -27,9 +27,13 @@ const (
 )
 
 // Recording formats. A recording is always captured to Matroska first (the
-// writer is crash-safe and the PCM soundtrack is lossless); with the MP4
-// format the finished file is converted to MP4 — H.264 copied unchanged, PCM
-// encoded to AAC — and the Matroska file removed. An empty format means MP4.
+// writer is crash-safe). With the MP4 format and the AAC encoder available,
+// the captured audio is encoded to AAC-LC on the recording worker, so the work
+// file already carries an A_AAC track; the finished file is converted to MP4
+// by remuxing those frames (H.264 copied unchanged) and the Matroska file is
+// removed. An MKV recording keeps the lossless PCM soundtrack, and an MP4
+// recording without the AAC encoder falls back to the same PCM work file that
+// the conversion encodes to AAC after the fact. An empty format means MP4.
 const (
 	recordFormatMP4 = "mp4"
 	recordFormatMKV = "mkv"
@@ -120,9 +124,10 @@ type recordOptions struct {
 // starts or the picture format changes, so a recording armed mid-stream
 // re-encodes the decoded pictures with the Windows Media Foundation H.264
 // encoder instead. Audio is the decoded 48 kHz stereo PCM both sources feed to
-// the speaker, captured before mute and volume. Recording lives in the
-// receiver process, so it continues while the UI is minimized and does not
-// depend on the window repainting.
+// the speaker, captured before mute and volume; an MP4 recording encodes it to
+// AAC-LC on the recording worker while capturing (the MKV format keeps the
+// lossless PCM). Recording lives in the receiver process, so it continues while
+// the UI is minimized and does not depend on the window repainting.
 type screenRecorder struct {
 	log *log.Logger
 	dir string
@@ -163,6 +168,14 @@ type screenRecorder struct {
 	// encoderAvailable reports whether the FFmpeg runtime carries the H.264
 	// encoder; tests replace it to exercise the passthrough fallback.
 	encoderAvailable func() bool
+	// aacAvailable reports whether the FFmpeg runtime carries the AAC encoder
+	// MP4 recordings encode their audio with; tests replace it to exercise
+	// the lossless PCM work-file fallback.
+	aacAvailable func() bool
+	// openAAC opens the AAC encoder on the recording worker; tests replace it
+	// with a fake. Nil uses the FFmpeg runtime's native AAC-LC encoder at the
+	// MP4 recording bit rate.
+	openAAC func() (recordAACEncoder, error)
 	// hardwareUnavailable reports whether a hardware encoder open for the
 	// picture format already fell back to the software encoder in this process
 	// (decode.H264HardwareEncoderUnavailable); tests replace it.
@@ -170,6 +183,18 @@ type screenRecorder struct {
 	// openEncoder opens the H.264 encoder for re-encoding and the warm
 	// pre-open; tests replace it with a fake. Nil uses openH264Encoder.
 	openEncoder func(width, height int, format int32, quality, gop int) (recordVideoEncoder, *record.VideoConfig, error)
+	// replay is the instant-replay ring tap fed by WriteVideo/WriteAudio and
+	// WritePicture. It is created disabled; main (and replay tests) enable it
+	// with SetReplayEnabled.
+	replay *replayTap
+	// openReplayEncoder opens the H.264 encoder of the replay ring stream;
+	// nil uses openH264Encoder. Unlike openEncoder the encoder must support
+	// RequestKeyframe (liveVideoEncoder). Tests substitute a deterministic
+	// fake.
+	openReplayEncoder func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error)
+	// replaySaving is set while a replay save is writing/converting, so a
+	// second concurrent save request is rejected instead of interleaving.
+	replaySaving atomic.Bool
 	// Warm encoder for an AirPlay stream with no recording armed. Opening the
 	// GPU H.264 encoder takes about 0.75 s, so once the stream is past its
 	// opening keyframe one decoded picture pre-opens it in the background and
@@ -201,11 +226,14 @@ type screenRecorder struct {
 	source    string
 	audioOnly bool
 	withAudio bool
-	encode    bool // recording decoded pictures through the H.264 encoder
-	enc       *recordEncoder
-	quality   int // H.264 quality target (0-100) for the re-encoding path
-	picW      int
-	picH      int
+	// workAAC is true while an armed MP4 recording captures its audio as
+	// AAC-LC frames in the work file (A_AAC track) instead of PCM.
+	workAAC bool
+	encode  bool // recording decoded pictures through the H.264 encoder
+	enc     *recordEncoder
+	quality int // H.264 quality target (0-100) for the re-encoding path
+	picW    int
+	picH    int
 	// The H.264 encoder and the recording file open in the background — the
 	// GPU encoder takes about half a second to initialize — so decoded
 	// pictures are skipped until they are ready. encGen invalidates an open
@@ -261,8 +289,10 @@ func newScreenRecorder(logger *log.Logger, dir string) *screenRecorder {
 	}
 	r := &screenRecorder{log: logger, dir: dir, now: time.Now, tickEvery: recordTickInterval,
 		encoderAvailable: decode.H264EncoderAvailable, hardwareUnavailable: decode.H264HardwareEncoderUnavailable,
+		aacAvailable:       decode.AACEncoderAvailable,
 		convertFn:          convertRecordingToMP4,
 		workFileRetryEvery: recordWorkFileRetryEvery, workFileRetryFor: recordWorkFileRetryFor}
+	r.replay = newReplayTap(r)
 	// Recover recordings a previous process left behind when it crashed.
 	r.recoverOrphans()
 	return r
@@ -348,9 +378,13 @@ func (r *screenRecorder) startLocked(opt recordOptions) (string, error) {
 	r.source = opt.source
 	r.audioOnly = opt.audioOnly
 	r.withAudio = opt.withAudio
+	// An MP4 recording encodes its audio to AAC-LC while capturing when the
+	// encoder is available, so the conversion only remuxes; without it (and
+	// for the lossless MKV format) the work file carries PCM.
+	r.workAAC = format == recordFormatMP4 && opt.withAudio && r.aacAvailable != nil && r.aacAvailable()
 	encAvail := r.encoderAvailable != nil && r.encoderAvailable()
 	if opt.forceEncode && !opt.audioOnly && !encAvail {
-		r.path, r.workPath, r.format, r.source = "", "", "", ""
+		r.path, r.workPath, r.format, r.source, r.workAAC = "", "", "", "", false
 		return "", errors.New("無法使用重新編碼：H.264 編碼器不可用")
 	}
 	// Passthrough copies the source stream unchanged. A recording is
@@ -378,7 +412,7 @@ func (r *screenRecorder) startLocked(opt recordOptions) (string, error) {
 	r.setQualityPrefLocked(opt.quality, quality)
 	if r.encode {
 		if err := r.adoptWarmLocked(); err != nil {
-			r.path, r.workPath, r.format, r.source = "", "", "", ""
+			r.path, r.workPath, r.format, r.source, r.workAAC = "", "", "", "", false
 			r.encode = false
 			return "", err
 		}
@@ -536,8 +570,12 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 	// slice: an inactive tap (or one waiting for its first IDR) never walks
 	// the slice body.
 	sps, pps, picture, keyframe := record.ScanAnnexBHead(data)
+	if picture && r.streamPictures < 1<<30 {
+		r.streamPictures++
+	}
+	changed := false
 	if len(sps) > 0 || len(pps) > 0 {
-		changed := r.rememberParameterSets(sps, pps)
+		changed = r.rememberParameterSets(sps, pps)
 		if r.active.Load() && !r.audioOnly {
 			if r.worker == nil {
 				// Armed and waiting for its first keyframe: the newest
@@ -547,7 +585,9 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 				// A new SPS/PPS mid-stream (rotation or resize) cannot be
 				// expressed as a changed track in the open file: end the
 				// recording here with the reason, so the user can start a
-				// fresh file.
+				// fresh file. The replay ring resets its anchor to the new
+				// configuration first.
+				r.feedReplayVideo(data, picture, keyframe, changed)
 				fin := r.stopLocked("畫面格式變更，已自動結束錄影")
 				r.mu.Unlock()
 				fin.wait()
@@ -557,9 +597,9 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 			r.warmFormatChangedLocked()
 		}
 	}
-	if picture && r.streamPictures < 1<<30 {
-		r.streamPictures++
-	}
+	// The replay ring taps every live access unit whether or not a recording
+	// is armed.
+	r.feedReplayVideo(data, picture, keyframe, changed)
 	if !r.active.Load() {
 		if picture {
 			r.maybePreopenLocked()
@@ -614,7 +654,11 @@ func (r *screenRecorder) WriteVideo(data []byte, valid bool) {
 // caller holds r.mu; the worker opens the file on its own goroutine.
 func (r *screenRecorder) startWorkerLocked(video *record.VideoSpec, withAudio bool) *recordWorker {
 	var wk *recordWorker
-	wk = newRecordWorker(r.workPath, video, withAudio, r.queueMaxItems, r.queueMaxBytes,
+	wk = newRecordWorker(r.workPath, video, recordAudioOptions{
+		withAudio: withAudio,
+		aac:       withAudio && r.workAAC,
+		openAAC:   r.openAAC,
+	}, r.queueMaxItems, r.queueMaxBytes,
 		r.workerHook, r.closeHook, func(note string) { r.stopFromWorker(wk, note) })
 	r.worker = wk
 	return wk
@@ -682,10 +726,11 @@ func (r *screenRecorder) WantsPictures() bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	wantReplay := r.replay != nil && r.replay.WantsPictures()
 	if r.active.Load() {
-		return r.encode && !r.encOpening
+		return wantReplay || (r.encode && !r.encOpening)
 	}
-	return r.warmWant && r.warmEnc == nil && !r.warmOpening
+	return wantReplay || (r.warmWant && r.warmEnc == nil && !r.warmOpening)
 }
 
 // WritePicture feeds one decoded picture to an encoding recording, or starts
@@ -700,6 +745,12 @@ func (r *screenRecorder) WantsPictures() bool {
 func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 	if r == nil || frame.Width <= 0 || frame.Height <= 0 {
 		return
+	}
+	// The replay encoder is independent of any recording: an AirPlay stream
+	// with replay enabled re-encodes pictures even while no recording runs,
+	// and both encoders may consume the picture while a recording is armed.
+	if r.replay != nil && r.replay.enabled.Load() {
+		r.replay.WritePicture(frame, r.now())
 	}
 	r.mu.Lock()
 	if !r.active.Load() {
@@ -930,6 +981,9 @@ func (r *screenRecorder) SetSource(source string) {
 	}
 	r.streamSource = source
 	r.clearWarmLocked()
+	if r.replay != nil {
+		r.replay.SetSource(source)
+	}
 }
 
 // maybePreopenLocked marks an AirPlay video stream that is past its opening
@@ -1122,7 +1176,14 @@ func (r *screenRecorder) waitWarmEncoder() {
 // AirPlay and Android both deliver this format to the speaker; tapping it
 // here keeps the soundtrack in the file even while the PC is muted.
 func (r *screenRecorder) WriteAudio(samples []int16, sampleRate, channels int) {
-	if r == nil || len(samples) == 0 || sampleRate != 48000 || channels != 2 || !r.active.Load() {
+	if r == nil || len(samples) == 0 || sampleRate != 48000 || channels != 2 {
+		return
+	}
+	// The replay ring taps the live soundtrack even while no recording runs.
+	if r.replay != nil && r.replay.enabled.Load() {
+		r.replay.WriteAudio(samples, r.now())
+	}
+	if !r.active.Load() {
 		return
 	}
 	r.mu.Lock()
@@ -1236,6 +1297,9 @@ func (r *screenRecorder) StopSource(source, note string) {
 	if r.streamSource == source {
 		r.streamSource = ""
 		r.clearWarmLocked()
+		if r.replay != nil {
+			r.replay.SourceEnded(source)
+		}
 	}
 	if !r.active.Load() || r.source != source {
 		r.mu.Unlock()
@@ -1278,6 +1342,9 @@ func (r *screenRecorder) ResetStream() {
 	r.streamPictures = 0
 	r.streamSource = ""
 	r.clearWarmLocked()
+	if r.replay != nil {
+		r.replay.Reset()
+	}
 	r.mu.Unlock()
 	fin.wait()
 }
@@ -1298,6 +1365,9 @@ func (r *screenRecorder) Close() {
 		<-done
 	}
 	r.convertWG.Wait()
+	if r.replay != nil {
+		r.replay.Close()
+	}
 }
 
 // recordFinalize carries everything a stopped recording needs to flush its
@@ -1364,6 +1434,7 @@ func (r *screenRecorder) stopLocked(note string) *recordFinalize {
 	r.source = ""
 	r.audioOnly = false
 	r.withAudio = false
+	r.workAAC = false
 	r.encode = false
 	r.quality = 0
 	r.picW, r.picH = 0, 0

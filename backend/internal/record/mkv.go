@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"sort"
@@ -33,25 +34,31 @@ var (
 	idWritingApp = []byte{0x57, 0x41}
 	idDuration   = []byte{0x44, 0x89}
 
-	idTracks      = []byte{0x16, 0x54, 0xae, 0x6b}
-	idTrackEntry  = []byte{0xae}
-	idTrackNumber = []byte{0xd7}
-	idTrackUID    = []byte{0x73, 0xc5}
-	idTrackType   = []byte{0x83}
-	idFlagLacing  = []byte{0x9c}
-	idCodecID     = []byte{0x86}
-	idCodecPriv   = []byte{0x63, 0xa2}
-	idVideo       = []byte{0xe0}
-	idPixelWidth  = []byte{0xb0}
-	idPixelHeight = []byte{0xba}
-	idAudio       = []byte{0xe1}
-	idSampleRate  = []byte{0xb5}
-	idChannels    = []byte{0x9f}
-	idBitDepth    = []byte{0x62, 0x64}
+	idTracks          = []byte{0x16, 0x54, 0xae, 0x6b}
+	idTrackEntry      = []byte{0xae}
+	idTrackNumber     = []byte{0xd7}
+	idTrackUID        = []byte{0x73, 0xc5}
+	idTrackType       = []byte{0x83}
+	idFlagLacing      = []byte{0x9c}
+	idCodecID         = []byte{0x86}
+	idCodecPriv       = []byte{0x63, 0xa2}
+	idVideo           = []byte{0xe0}
+	idPixelWidth      = []byte{0xb0}
+	idPixelHeight     = []byte{0xba}
+	idAudio           = []byte{0xe1}
+	idSampleRate      = []byte{0xb5}
+	idChannels        = []byte{0x9f}
+	idBitDepth        = []byte{0x62, 0x64}
+	idCodecDelay      = []byte{0x56, 0xaa}
+	idDefaultDuration = []byte{0x23, 0xe3, 0x83}
 
-	idCluster     = []byte{0x1f, 0x43, 0xb6, 0x75}
-	idTimestamp   = []byte{0xe7}
-	idSimpleBlock = []byte{0xa3}
+	idCluster        = []byte{0x1f, 0x43, 0xb6, 0x75}
+	idTimestamp      = []byte{0xe7}
+	idSimpleBlock    = []byte{0xa3}
+	idBlockGroup     = []byte{0xa0}
+	idBlock          = []byte{0xa1}
+	idBlockDuration  = []byte{0x9b}
+	idDiscardPadding = []byte{0x75, 0xa2}
 
 	idCues          = []byte{0x1c, 0x53, 0xbb, 0x6b}
 	idCuePoint      = []byte{0xbb}
@@ -83,6 +90,38 @@ type VideoSpec struct {
 	AvcC          []byte
 }
 
+// AudioCodec selects the audio track format of a Matroska recording.
+type AudioCodec uint8
+
+const (
+	// AudioPCM is 48 kHz stereo 16-bit little-endian PCM: the lossless
+	// soundtrack of an MKV recording and the fallback work-file format of an
+	// MP4 recording.
+	AudioPCM AudioCodec = iota
+	// AudioAAC is an AAC-LC stream stored as raw access units (A_AAC): the
+	// work-file format of an MP4 recording when the AAC encoder is available,
+	// so the MP4 conversion remuxes the frames instead of re-encoding PCM.
+	AudioAAC
+)
+
+// AudioSpec describes the audio track of a Matroska recording.
+type AudioSpec struct {
+	Codec      AudioCodec
+	SampleRate int
+	Channels   int
+	// BitDepth is the PCM sample width in bits (16); zero for AAC.
+	BitDepth int
+	// AudioSpecificConfig is the AAC decoder configuration carried as
+	// CodecPrivate; it is empty for PCM.
+	AudioSpecificConfig []byte
+	// EncoderDelay is the AAC encoder's priming in samples (CodecDelay): a
+	// player discards these leading samples.
+	EncoderDelay int
+	// FrameSamples is the number of samples a full AAC frame decodes to
+	// (DefaultDuration), 1024 for AAC-LC; zero for PCM.
+	FrameSamples int
+}
+
 // Stats summarizes a finished recording.
 type Stats struct {
 	DurationMs int64
@@ -98,6 +137,10 @@ type block struct {
 	track byte // 1 = video, 2 = audio
 	key   bool
 	data  []byte
+	// discardNs is a positive DiscardPadding for an AAC frame shorter than a
+	// full frame: the block is written as a BlockGroup carrying it so the
+	// trailing padding is trimmed and the exact frame duration survives.
+	discardNs int64
 }
 
 type cue struct {
@@ -105,8 +148,10 @@ type cue struct {
 	pos  int64 // Cluster position relative to the Segment data start
 }
 
-// Writer muxes pass-through H.264 samples and 48 kHz stereo 16-bit PCM into a
-// Matroska file. It is not safe for concurrent use; callers serialise access.
+// Writer muxes pass-through H.264 samples and one audio track into a Matroska
+// file: either the lossless 48 kHz stereo 16-bit PCM track or an AAC-LC track
+// whose frames are added with AddAACFrame. It is not safe for concurrent use;
+// callers serialise access.
 //
 // The header, Info and Tracks are written up front with a valid SeekHead that
 // names Info and Tracks (the space for the Cues entry is a Void element until
@@ -134,6 +179,7 @@ type Writer struct {
 
 	hasVideo bool
 	hasAudio bool
+	audio    *AudioSpec
 
 	segmentSizePos   int64
 	segmentDataStart int64
@@ -165,15 +211,48 @@ type Writer struct {
 }
 
 // NewWriter creates path and writes the Matroska header. video may be nil for
-// an audio-only recording; withAudio adds the 48 kHz stereo PCM audio track.
+// an audio-only recording; withAudio adds the 48 kHz stereo 16-bit PCM audio
+// track (the lossless format of an MKV recording).
 func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
-	if video == nil && !withAudio {
+	var audio *AudioSpec
+	if withAudio {
+		audio = &AudioSpec{Codec: AudioPCM, SampleRate: 48000, Channels: 2, BitDepth: 16}
+	}
+	return NewWriterWithAudio(path, video, audio)
+}
+
+// NewWriterWithAudio creates path and writes the Matroska header. video may be
+// nil for an audio-only recording and audio may be nil for a video-only one.
+// audio selects the lossless PCM track (NewWriter's format) or an AAC-LC
+// track whose frames are added with AddAACFrame.
+func NewWriterWithAudio(path string, video *VideoSpec, audio *AudioSpec) (*Writer, error) {
+	if video == nil && audio == nil {
 		return nil, errors.New("record: nothing to write")
 	}
 	if video != nil {
 		if video.Width <= 0 || video.Height <= 0 || len(video.AvcC) == 0 {
 			return nil, errors.New("record: invalid video configuration")
 		}
+	}
+	var spec *AudioSpec
+	if audio != nil {
+		switch audio.Codec {
+		case AudioPCM:
+			// The duration and gap arithmetic assumes 48 kHz stereo 16-bit PCM,
+			// the format the recorder captures.
+			if audio.SampleRate != 48000 || audio.Channels != 2 || audio.BitDepth != 16 {
+				return nil, fmt.Errorf("record: unsupported PCM audio format (%d Hz, %d channels, %d-bit)", audio.SampleRate, audio.Channels, audio.BitDepth)
+			}
+		case AudioAAC:
+			if audio.SampleRate <= 0 || audio.Channels <= 0 || len(audio.AudioSpecificConfig) == 0 || audio.EncoderDelay < 0 || audio.FrameSamples <= 0 {
+				return nil, errors.New("record: invalid AAC audio configuration")
+			}
+		default:
+			return nil, errors.New("record: unknown audio codec")
+		}
+		cp := *audio
+		cp.AudioSpecificConfig = append([]byte(nil), audio.AudioSpecificConfig...)
+		spec = &cp
 	}
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -183,7 +262,7 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 	ebml := buildEBMLHeader()
 	seekLen := len(buildSeekHead(0, 0, 0))
 	info, durOffset := buildInfo()
-	tracks := buildTracks(video, withAudio)
+	tracks := buildTracks(video, spec)
 
 	infoRel := int64(seekLen)
 	tracksRel := infoRel + int64(len(info))
@@ -214,7 +293,8 @@ func NewWriter(path string, video *VideoSpec, withAudio bool) (*Writer, error) {
 		f:                f,
 		bw:               bufio.NewWriterSize(f, 256*1024),
 		hasVideo:         video != nil,
-		hasAudio:         withAudio,
+		hasAudio:         spec != nil,
+		audio:            spec,
 		segmentSizePos:   segmentSizePos,
 		segmentDataStart: segmentDataStart,
 		seekHeadPos:      segmentDataStart,
@@ -331,12 +411,16 @@ func (w *Writer) addVideo(tsMs int64, keyframe bool, sample []byte, copySample b
 
 // AddAudio queues one chunk of interleaved 16-bit little-endian 48 kHz stereo
 // PCM at tsMs. A chunk is treated as continuous audio for its own duration.
+// It requires the PCM audio track of NewWriter.
 func (w *Writer) AddAudio(tsMs int64, pcm []byte) error {
 	if w.closed {
 		return errors.New("record: writer is closed")
 	}
 	if !w.hasAudio {
 		return errors.New("record: writer has no audio track")
+	}
+	if w.audio.Codec != AudioPCM {
+		return errors.New("record: writer's audio track is not PCM")
 	}
 	if len(pcm) == 0 {
 		return nil
@@ -354,6 +438,62 @@ func (w *Writer) AddAudio(tsMs int64, pcm []byte) error {
 	}
 	// 48000 frames/s * 2 channels * 2 bytes = 192000 bytes/s = 192 bytes/ms.
 	if end := tsMs + int64(len(pcm))/192; end > w.audioEnd {
+		w.audioEnd = end
+	}
+	w.settle()
+	return w.err
+}
+
+// AddAACFrame queues one AAC frame that covers [ptsSamples, ptsSamples+durationSamples)
+// on the audio media timeline, in decoded samples at the track's sample rate.
+// Sample 0 is the first frame the encoder emits (the priming frame that the
+// track's CodecDelay announces); frames are contiguous. A duration shorter
+// than a full frame (AudioSpec.FrameSamples) is stored as the block's
+// DiscardPadding, so the trailing encoder padding is trimmed and the exact
+// decoded length survives the round trip. The frame is copied.
+func (w *Writer) AddAACFrame(ptsSamples int64, durationSamples int, frame []byte) error {
+	if w.closed {
+		return errors.New("record: writer is closed")
+	}
+	if !w.hasAudio {
+		return errors.New("record: writer has no audio track")
+	}
+	if w.audio.Codec != AudioAAC {
+		return errors.New("record: writer's audio track is not AAC")
+	}
+	if len(frame) == 0 {
+		return nil
+	}
+	if w.asyncErr() != nil {
+		return w.err
+	}
+	if ptsSamples < 0 {
+		return errors.New("record: negative audio timestamp")
+	}
+	frameSamples := w.audio.FrameSamples
+	if durationSamples <= 0 {
+		durationSamples = frameSamples
+	}
+	if durationSamples > frameSamples {
+		return fmt.Errorf("record: AAC frame duration %d exceeds the frame size %d", durationSamples, frameSamples)
+	}
+	rate := int64(w.audio.SampleRate)
+	tsMs := ptsSamples * 1000 / rate
+	b := block{ts: tsMs, track: 2, data: append([]byte(nil), frame...)}
+	if durationSamples < frameSamples {
+		// Padding at the end of the block, in nanoseconds (DiscardPadding).
+		b.discardNs = int64(math.Round(float64(frameSamples-durationSamples) * 1e9 / float64(rate)))
+	}
+	w.pending = append(w.pending, b)
+	if tsMs > w.maxSeen {
+		w.maxSeen = tsMs
+	}
+	// The track's presented end is the media end minus the priming delay.
+	presented := ptsSamples + int64(durationSamples) - int64(w.audio.EncoderDelay)
+	if presented < 0 {
+		presented = 0
+	}
+	if end := (presented*1000 + rate/2) / rate; end > w.audioEnd {
 		w.audioEnd = end
 	}
 	w.settle()
@@ -479,13 +619,26 @@ func (w *Writer) writeBlock(b block) {
 	var header [4]byte
 	header[0] = 0x80 | b.track
 	binary.BigEndian.PutUint16(header[1:3], uint16(int16(rel)))
-	if b.track == 1 && b.key {
-		header[3] = 0x80
+	if b.discardNs > 0 {
+		// A BlockGroup carries the DiscardPadding of a short final AAC frame,
+		// which a SimpleBlock cannot express. The Block inside the group has
+		// no keyframe flag: its flags byte is zero.
+		var elem []byte
+		elem = append(elem, header[:]...)
+		elem = append(elem, b.data...)
+		var group []byte
+		group = appendElem(group, idBlock, elem)
+		group = appendElem(group, idDiscardPadding, sintBytes(b.discardNs))
+		w.clusterBuf = appendElem(w.clusterBuf, idBlockGroup, group)
+	} else {
+		if b.track == 1 && b.key {
+			header[3] = 0x80
+		}
+		w.clusterBuf = append(w.clusterBuf, idSimpleBlock...)
+		w.clusterBuf = appendSize8(w.clusterBuf, uint64(4+len(b.data)))
+		w.clusterBuf = append(w.clusterBuf, header[:]...)
+		w.clusterBuf = append(w.clusterBuf, b.data...)
 	}
-	w.clusterBuf = append(w.clusterBuf, idSimpleBlock...)
-	w.clusterBuf = appendSize8(w.clusterBuf, uint64(4+len(b.data)))
-	w.clusterBuf = append(w.clusterBuf, header[:]...)
-	w.clusterBuf = append(w.clusterBuf, b.data...)
 	w.blocks++
 	if b.track == 1 && b.key && !w.clusterHasKey {
 		w.clusterHasKey = true
@@ -651,7 +804,7 @@ func buildInfo() (elem []byte, durationOffset int) {
 	return elem, len(idInfo) + 8 + at
 }
 
-func buildTracks(video *VideoSpec, withAudio bool) []byte {
+func buildTracks(video *VideoSpec, audio *AudioSpec) []byte {
 	var body []byte
 	if video != nil {
 		var t []byte
@@ -667,21 +820,39 @@ func buildTracks(video *VideoSpec, withAudio bool) []byte {
 		t = appendElem(t, idVideo, v)
 		body = appendElem(body, idTrackEntry, t)
 	}
-	if withAudio {
+	if audio != nil {
 		var t []byte
 		t = appendUint(t, idTrackNumber, 2)
 		t = appendUint(t, idTrackUID, 2)
 		t = appendUint(t, idTrackType, 2)
 		t = appendUint(t, idFlagLacing, 0)
-		t = appendString(t, idCodecID, "A_PCM/INT/LIT")
+		if audio.Codec == AudioAAC {
+			t = appendString(t, idCodecID, "A_AAC")
+			t = appendElem(t, idCodecPriv, audio.AudioSpecificConfig)
+			if audio.EncoderDelay > 0 {
+				t = appendUint(t, idCodecDelay, nsFromSamples(audio.EncoderDelay, audio.SampleRate))
+			}
+			t = appendUint(t, idDefaultDuration, nsFromSamples(audio.FrameSamples, audio.SampleRate))
+		} else {
+			t = appendString(t, idCodecID, "A_PCM/INT/LIT")
+		}
 		var a []byte
-		a = appendFloat(a, idSampleRate, 48000)
-		a = appendUint(a, idChannels, 2)
-		a = appendUint(a, idBitDepth, 16)
+		a = appendFloat(a, idSampleRate, float64(audio.SampleRate))
+		a = appendUint(a, idChannels, uint64(audio.Channels))
+		if audio.Codec == AudioPCM {
+			a = appendUint(a, idBitDepth, uint64(audio.BitDepth))
+		}
 		t = appendElem(t, idAudio, a)
 		body = appendElem(body, idTrackEntry, t)
 	}
 	return appendElem(nil, idTracks, body)
+}
+
+// nsFromSamples converts a sample count at rate into nanoseconds, rounded to
+// the nearest nanosecond, for Matroska's nanosecond fields (CodecDelay,
+// DefaultDuration, DiscardPadding).
+func nsFromSamples(samples, rate int) uint64 {
+	return uint64(math.Round(float64(samples) * 1e9 / float64(rate)))
 }
 
 // buildSeekHead is the finished SeekHead: Info, Tracks and the Cues written at
@@ -741,6 +912,18 @@ func appendFixedUint(dst, id []byte, v uint64) []byte {
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], v)
 	return appendElem(dst, id, b[:])
+}
+
+// sintBytes encodes v as a signed integer in the minimal two's-complement
+// width EBML allows for signed elements (DiscardPadding).
+func sintBytes(v int64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], uint64(v))
+	i := 0
+	for i < 7 && ((b[i] == 0x00 && b[i+1]&0x80 == 0) || (b[i] == 0xff && b[i+1]&0x80 != 0)) {
+		i++
+	}
+	return b[i:]
 }
 
 func appendString(dst, id []byte, s string) []byte {

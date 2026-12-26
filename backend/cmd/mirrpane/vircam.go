@@ -45,7 +45,7 @@ const (
 
 // errVircamCancelled reports that the user declined the administrator prompt;
 // the install flow falls back to the per-user registration where that is safe.
-var errVircamCancelled = errors.New("已取消系統管理員授權")
+var errVircamCancelled error = translatedError{"已取消系統管理員授權"}
 
 // vircamDetection is the verdict of detectVircam.
 type vircamDetection struct {
@@ -129,10 +129,10 @@ func (a *mirrpaneApp) vircamRoots() (user, machine vircamRoot) {
 func checkNativeDLL(path, what string) error {
 	info, err := obsfeed.InspectDLL(path)
 	if err != nil {
-		return fmt.Errorf("%s與本程式版本不相容（讀不到共享記憶體協定版本：%v）", what, err)
+		return fmt.Errorf(tr("%s與本程式版本不相容（讀不到共享記憶體協定版本：%v）"), what, err)
 	}
 	if info.Magic != obsfeed.Magic || info.Protocol != obsfeed.Version {
-		return fmt.Errorf("%s與本程式版本不相容（元件為協定 v%d，本程式需要 v%d；請重新安裝或更新鏡屏）",
+		return fmt.Errorf(tr("%s與本程式版本不相容（元件為協定 v%d，本程式需要 v%d；請重新安裝或更新鏡屏）"),
 			what, info.Protocol, obsfeed.Version)
 	}
 	return nil
@@ -144,12 +144,12 @@ func checkNativeDLL(path, what string) error {
 func vircamBundledDLL(bundled string) (string, error) {
 	info, err := os.Stat(bundled)
 	if err != nil {
-		return "", fmt.Errorf("找不到隨附的虛擬攝影機檔案：%w", err)
+		return "", fmt.Errorf(tr("找不到隨附的虛擬攝影機檔案：%w"), err)
 	}
 	if info.IsDir() || info.Size() == 0 {
-		return "", fmt.Errorf("隨附的虛擬攝影機檔案是空的")
+		return "", errors.New(tr("隨附的虛擬攝影機檔案是空的"))
 	}
-	if err := checkNativeDLL(bundled, "隨附的虛擬攝影機元件"); err != nil {
+	if err := checkNativeDLL(bundled, tr("隨附的虛擬攝影機元件")); err != nil {
 		return "", err
 	}
 	return filepath.Abs(bundled)
@@ -226,7 +226,7 @@ func (a *mirrpaneApp) startVircamInstall() {
 func vircamInstallWorker(bundled string, user, machine vircamRoot, machineWide bool, elevate func(bool, string) error) string {
 	dllPath, err := vircamBundledDLL(bundled)
 	if err != nil {
-		return "虛擬攝影機安裝失敗：" + err.Error()
+		return tr("虛擬攝影機安裝失敗：") + err.Error()
 	}
 	err = elevate(true, dllPath)
 	if err == nil {
@@ -235,56 +235,55 @@ func vircamInstallWorker(bundled string, user, machine vircamRoot, machineWide b
 		// the signed-in user's keys are dropped here.
 		_ = removeVirtualCamera(user)
 		vircamNotifyDeviceChange()
-		return "已安裝虛擬攝影機（全系統），請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」"
+		return tr("已安裝虛擬攝影機（全系統），請在直播或視訊應用程式的攝影機來源選擇「鏡屏 MirrPane」")
 	}
 	if machineWide {
 		if errors.Is(err, errVircamCancelled) {
-			return "需要系統管理員權限才能變更全系統的虛擬攝影機"
+			return tr("需要系統管理員權限才能變更全系統的虛擬攝影機")
 		}
-		return "虛擬攝影機安裝失敗：" + err.Error()
+		return tr("虛擬攝影機安裝失敗：") + err.Error()
 	}
 	if perr := installVirtualCamera(bundled, user); perr != nil {
-		return "虛擬攝影機安裝失敗：" + perr.Error()
+		return tr("虛擬攝影機安裝失敗：") + perr.Error()
 	}
 	vircamNotifyDeviceChange()
 	if errors.Is(err, errVircamCancelled) {
-		return "已安裝虛擬攝影機（僅目前使用者）；抖音直播伴侶等以系統管理員身分執行的程式需要按「安裝到全系統」"
+		return tr("已安裝虛擬攝影機（僅目前使用者）；抖音直播伴侶等以系統管理員身分執行的程式需要按「安裝到全系統」")
 	}
-	return "已安裝虛擬攝影機（僅目前使用者）；無法取得系統管理員權限，抖音直播伴侶等程式可能看不到"
+	return tr("已安裝虛擬攝影機（僅目前使用者）；無法取得系統管理員權限，抖音直播伴侶等程式可能看不到")
 }
 
-// startVircamRemove runs from the card's 移除 button. A machine-wide
-// registration is removed through the UAC prompt (its toast arrives through
-// pendingToast); a per-user registration is removed directly and the returned
-// message is shown as the toast right away.
-func (a *mirrpaneApp) startVircamRemove() string {
+// startVircamRemove runs from the card's 移除 button. The removal (including
+// the device-change broadcast, which can wait for a busy window) runs on a
+// worker so the UI thread never blocks; the result arrives through
+// pendingToast either way.
+func (a *mirrpaneApp) startVircamRemove() {
 	if a.vircamBusy {
-		return ""
+		return
 	}
 	user, _ := a.vircamRoots()
-	if !a.vircamDetectCache.machineWide {
-		msg := "已移除虛擬攝影機「鏡屏 MirrPane」"
-		if err := removeVirtualCamera(user); err != nil {
-			msg = "移除虛擬攝影機失敗：" + err.Error()
-		} else {
-			vircamNotifyDeviceChange()
-		}
-		a.invalidateVircamStatus()
-		return msg
-	}
+	machineWide := a.vircamDetectCache.machineWide
 	elevate := a.vircamElevateFn()
 	a.vircamBusy = true
 	go func() {
-		err := elevate(false, "")
-		msg := "已移除虛擬攝影機「鏡屏 MirrPane」"
-		switch {
-		case err == nil:
-			_ = removeVirtualCamera(user)
-			vircamNotifyDeviceChange()
-		case errors.Is(err, errVircamCancelled):
-			msg = "已取消移除虛擬攝影機"
-		default:
-			msg = "移除虛擬攝影機失敗：" + err.Error()
+		msg := tr("已移除虛擬攝影機「鏡屏 MirrPane」")
+		if !machineWide {
+			if err := removeVirtualCamera(user); err != nil {
+				msg = tr("移除虛擬攝影機失敗：") + err.Error()
+			} else {
+				vircamNotifyDeviceChange()
+			}
+		} else {
+			err := elevate(false, "")
+			switch {
+			case err == nil:
+				_ = removeVirtualCamera(user)
+				vircamNotifyDeviceChange()
+			case errors.Is(err, errVircamCancelled):
+				msg = tr("已取消移除虛擬攝影機")
+			default:
+				msg = tr("移除虛擬攝影機失敗：") + err.Error()
+			}
 		}
 		a.dispatchUI(func() {
 			a.vircamBusy = false
@@ -292,5 +291,4 @@ func (a *mirrpaneApp) startVircamRemove() string {
 			a.pendingToast = msg
 		})
 	}()
-	return ""
 }

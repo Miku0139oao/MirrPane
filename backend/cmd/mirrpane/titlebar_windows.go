@@ -87,9 +87,14 @@ func enumOwnWindowProc(hwnd, _ uintptr) uintptr {
 	}
 	var buf [64]uint16
 	n, _, _ := procWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-	if n > 0 && windows.UTF16ToString(buf[:n]) == windowTitle {
-		findOwnWindowFound = hwnd
-		return 0
+	if n > 0 {
+		title := windows.UTF16ToString(buf[:n])
+		for _, want := range mainWindowTitles() {
+			if title == want {
+				findOwnWindowFound = hwnd
+				return 0
+			}
+		}
 	}
 	return 1
 }

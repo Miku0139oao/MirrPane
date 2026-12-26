@@ -3,6 +3,7 @@ package airplayd
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -376,5 +377,320 @@ func TestConvertRecordingToMP4FailureCleansUp(t *testing.T) {
 	}
 	if _, err := os.Stat(bad); err != nil {
 		t.Fatalf("failed conversion removed its source: %v", err)
+	}
+}
+
+// checkMP4ContainsAACFrames verifies that every AAC packet the encoder
+// produced appears in the MP4 payload in order: the audio was remuxed, not
+// re-encoded.
+func checkMP4ContainsAACFrames(t *testing.T, mp4Path string, packets [][]byte) {
+	t.Helper()
+	raw, err := os.ReadFile(mp4Path)
+	if err != nil {
+		t.Fatalf("reading MP4: %v", err)
+	}
+	pos := 0
+	for i, p := range packets {
+		at := bytes.Index(raw[pos:], p)
+		if at < 0 {
+			t.Fatalf("AAC packet %d (% x) not found in the MP4 payload after offset %d", i, p, pos)
+		}
+		pos += at + len(p)
+	}
+}
+
+// TestConvertRecordingToMP4RemuxesAACWorkFile converts a work file whose
+// audio the recording worker already encoded: the AAC frames are copied into
+// the MP4 unchanged (no encoder is involved; the frames here are synthetic)
+// and the audio/video timeline of the work file is preserved.
+func TestConvertRecordingToMP4RemuxesAACWorkFile(t *testing.T) {
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "rec.mkv")
+	mp4Path := filepath.Join(dir, "rec.mp4")
+	enc := newFakeAACEncoder()
+	// Video at 0/33/66/100 ms, end hint 400 ms; audio tones at 100 and 220 ms
+	// with 100 ms of leading silence and a 100 ms hole between them: 11520
+	// samples, 13 AAC frames.
+	audio := [][]byte{testTonePCM(20, 440), testTonePCM(20, 880)}
+	workStats := writeTestAACMKV(t, mkvPath, true, nil, audio, []int64{100, 220}, 400, enc)
+	if workStats.DurationMs != 400 {
+		t.Fatalf("work file duration = %d, want 400 (end hint)", workStats.DurationMs)
+	}
+	if len(enc.payloads) != 13 {
+		t.Fatalf("encoder produced %d frames, want 13", len(enc.payloads))
+	}
+
+	stats, err := convertRecordingToMP4(mkvPath, mp4Path)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if stats.Blocks != 4+13 {
+		t.Fatalf("stats.Blocks = %d, want the 4 video samples and 13 remuxed AAC frames", stats.Blocks)
+	}
+	if stats.DurationMs != 400 {
+		t.Fatalf("stats.DurationMs = %d, want 400", stats.DurationMs)
+	}
+	fi, err := os.Stat(mp4Path)
+	if err != nil {
+		t.Fatalf("MP4 not written: %v", err)
+	}
+	if stats.Bytes != uint64(fi.Size()) {
+		t.Fatalf("stats.Bytes = %d, file size = %d", stats.Bytes, fi.Size())
+	}
+	if _, err := os.Stat(mp4Path + ".partial"); !os.IsNotExist(err) {
+		t.Fatalf("partial file left behind: %v", err)
+	}
+	if _, err := os.Stat(mkvPath); err != nil {
+		t.Fatalf("conversion touched its source MKV: %v", err)
+	}
+	checkMP4ContainsAACFrames(t, mp4Path, enc.payloads)
+}
+
+// With real AAC frames the remuxed MP4 decodes cleanly in ffmpeg and the AAC
+// edit list trims the encoder priming, so the tones sit at the exact offsets
+// the work file carries them at — the same placement the PCM conversion
+// produces by encoding the same audio.
+func TestConvertRecordingToMP4AACRemuxTonePlacement(t *testing.T) {
+	if !decode.AACEncoderAvailable() {
+		t.Skip("FFmpeg runtime has no AAC encoder")
+	}
+	enc, err := decode.NewAACEncoder(decode.AACEncoderOptions{SampleRate: 48000, Channels: 2, BitRate: decode.DefaultAACBitRate})
+	if err != nil {
+		t.Fatalf("NewAACEncoder: %v", err)
+	}
+	defer enc.Close()
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "rec.mkv")
+	mp4Path := filepath.Join(dir, "rec.mp4")
+	audio := [][]byte{testTonePCM(20, 440), testTonePCM(20, 880)}
+	writeTestAACMKV(t, mkvPath, true, nil, audio, []int64{100, 220}, 400, enc)
+
+	stats, err := convertRecordingToMP4(mkvPath, mp4Path)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if stats.Blocks != 4+13 || stats.DurationMs != 400 {
+		t.Fatalf("stats = %+v, want %d blocks and 400 ms", stats, 4+13)
+	}
+	probe := ffmpegCheck(t, mp4Path)
+	if !probe.ok {
+		return
+	}
+	for _, want := range []string{"Video: h264", "Audio: aac", "160x90"} {
+		if !strings.Contains(probe.listing, want) {
+			t.Fatalf("ffmpeg stream listing lacks %q:\n%s", want, probe.listing)
+		}
+	}
+	checkDuration(t, probe, 400)
+	samples := len(probe.pcm) / 4
+	if samples < 11520 || samples > 11520+1024 {
+		t.Fatalf("decoded %d audio samples, want 11520 presented (+ at most one padded AAC frame)", samples)
+	}
+	const margin = 96
+	check := func(name string, start, n int, wantSilent bool) {
+		t.Helper()
+		rms := pcmRMS(probe.pcm, start+margin, n-2*margin)
+		if wantSilent && rms > 150 {
+			t.Fatalf("%s at samples %d..%d is not silent: RMS %.0f", name, start, start+n, rms)
+		}
+		if !wantSilent && rms < 800 {
+			t.Fatalf("%s at samples %d..%d is missing: RMS %.0f", name, start, start+n, rms)
+		}
+	}
+	check("leading silence", 0, 4800, true)
+	check("first tone", 4800, 960, false)
+	check("gap silence", 5760, 4800, true)
+	check("second tone", 10560, 960, false)
+	if samples > 11520 {
+		if rms := pcmRMS(probe.pcm, 11520+margin, samples-11520-margin); rms > 150 {
+			t.Fatalf("padding past the presented audio end is not silent: RMS %.0f", rms)
+		}
+	}
+}
+
+// An audio-only AAC work file remuxes with the AAC track alone, keeping the
+// presented duration (arrival jitter below the gap threshold stays continuous
+// audio because the timeline was applied while capturing).
+func TestConvertRecordingToMP4AACAudioOnly(t *testing.T) {
+	t.Run("remux", func(t *testing.T) {
+		dir := t.TempDir()
+		mkvPath := filepath.Join(dir, "voice.mkv")
+		mp4Path := filepath.Join(dir, "voice.mp4")
+		enc := newFakeAACEncoder()
+		audio := [][]byte{testTonePCM(20, 440), testTonePCM(20, 440)}
+		writeTestAACMKV(t, mkvPath, false, nil, audio, []int64{0, 25}, 60, enc)
+		stats, err := convertRecordingToMP4(mkvPath, mp4Path)
+		if err != nil {
+			t.Fatalf("convert: %v", err)
+		}
+		if stats.Blocks != 3 {
+			t.Fatalf("stats.Blocks = %d, want 3 AAC frames", stats.Blocks)
+		}
+		if stats.DurationMs != 40 {
+			t.Fatalf("stats.DurationMs = %d, want 40 (1920 presented samples)", stats.DurationMs)
+		}
+		checkMP4ContainsAACFrames(t, mp4Path, enc.payloads)
+	})
+	t.Run("ffmpeg decode", func(t *testing.T) {
+		if !decode.AACEncoderAvailable() {
+			t.Skip("FFmpeg runtime has no AAC encoder")
+		}
+		enc, err := decode.NewAACEncoder(decode.AACEncoderOptions{SampleRate: 48000, Channels: 2, BitRate: decode.DefaultAACBitRate})
+		if err != nil {
+			t.Fatalf("NewAACEncoder: %v", err)
+		}
+		defer enc.Close()
+		dir := t.TempDir()
+		mkvPath := filepath.Join(dir, "voice.mkv")
+		mp4Path := filepath.Join(dir, "voice.mp4")
+		audio := [][]byte{testTonePCM(20, 440), testTonePCM(20, 440)}
+		writeTestAACMKV(t, mkvPath, false, nil, audio, []int64{0, 25}, 60, enc)
+		stats, err := convertRecordingToMP4(mkvPath, mp4Path)
+		if err != nil {
+			t.Fatalf("convert: %v", err)
+		}
+		if stats.Blocks != 3 || stats.DurationMs != 40 {
+			t.Fatalf("stats = %+v, want 3 frames and 40 ms", stats)
+		}
+		probe := ffmpegCheck(t, mp4Path)
+		if !probe.ok {
+			return
+		}
+		if !strings.Contains(probe.listing, "Audio: aac") || strings.Contains(probe.listing, "Video:") {
+			t.Fatalf("audio-only MP4 stream listing:\n%s", probe.listing)
+		}
+		checkDuration(t, probe, 40)
+		samples := len(probe.pcm) / 4
+		if samples < 1920 || samples > 1920+1024 {
+			t.Fatalf("decoded %d audio samples, want 1920 presented (+ at most one padded AAC frame)", samples)
+		}
+		if rms := pcmRMS(probe.pcm, 96, 1920-192); rms < 800 {
+			t.Fatalf("decoded tone RMS %.0f, want the 440 Hz tone", rms)
+		}
+		if samples > 1920 {
+			if rms := pcmRMS(probe.pcm, 1920+96, samples-1920-96); rms > 150 {
+				t.Fatalf("padding past the presented audio end is not silent: RMS %.0f", rms)
+			}
+		}
+	})
+}
+
+// A work file that declares an A_AAC track but never received a frame
+// converts to a video-only MP4 rather than an empty AAC track.
+func TestConvertRecordingToMP4AACVideoOnly(t *testing.T) {
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "clip.mkv")
+	mp4Path := filepath.Join(dir, "clip.mp4")
+	enc := newFakeAACEncoder()
+	writeTestAACMKV(t, mkvPath, true, nil, nil, nil, 134, enc)
+	if len(enc.payloads) != 0 {
+		t.Fatalf("encoder produced %d frames without audio input", len(enc.payloads))
+	}
+	stats, err := convertRecordingToMP4(mkvPath, mp4Path)
+	if err != nil {
+		t.Fatalf("convert: %v", err)
+	}
+	if stats.Blocks != 4 {
+		t.Fatalf("stats.Blocks = %d, want the 4 video samples", stats.Blocks)
+	}
+	if stats.DurationMs != 134 {
+		t.Fatalf("stats.DurationMs = %d, want 134", stats.DurationMs)
+	}
+	if _, err := os.Stat(mp4Path); err != nil {
+		t.Fatalf("video-only AAC work file produced no MP4: %v", err)
+	}
+}
+
+// An AAC work file cut off by a crash (unclosed header with an unknown
+// Segment size, no Cues, Duration still zero) and truncated mid-cluster still
+// converts: the complete blocks before the cut are remuxed into the MP4.
+func TestConvertRecordingToMP4ToleratesTruncatedAACMKV(t *testing.T) {
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "cut.mkv")
+	mp4Path := filepath.Join(dir, "cut.mp4")
+	writeUnclosedAACMKV(t, mkvPath, true, 800, 40)
+	info, err := os.Stat(mkvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(mkvPath, info.Size()*3/4); err != nil {
+		t.Fatal(err)
+	}
+	// Count the complete blocks the lenient reader still finds.
+	rd, err := record.OpenMKVLenient(mkvPath)
+	if err != nil {
+		t.Fatalf("OpenMKVLenient: %v", err)
+	}
+	complete, video, audio := 0, 0, 0
+	for {
+		b, err := rd.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			rd.Close()
+			t.Fatalf("lenient Next: %v", err)
+		}
+		complete++
+		if b.Track == 1 {
+			video++
+		} else if b.Track == 2 {
+			audio++
+		}
+	}
+	rd.Close()
+	if video == 0 || audio == 0 {
+		t.Fatalf("truncated AAC work file has %d video and %d audio blocks, want both", video, audio)
+	}
+
+	stats, err := convertRecordingToMP4(mkvPath, mp4Path)
+	if err != nil {
+		t.Fatalf("conversion of a truncated AAC work file: %v", err)
+	}
+	if stats.Blocks != complete {
+		t.Fatalf("stats.Blocks = %d, want the %d complete blocks before the cut", stats.Blocks, complete)
+	}
+	if stats.DurationMs <= 0 {
+		t.Fatalf("stats.DurationMs = %d, want the surviving audio/video timeline", stats.DurationMs)
+	}
+	if _, err := os.Stat(mp4Path); err != nil {
+		t.Fatalf("no MP4 written from the truncated capture: %v", err)
+	}
+	if _, err := os.Stat(mp4Path + ".partial"); !os.IsNotExist(err) {
+		t.Fatalf("partial file left behind: %v", err)
+	}
+}
+
+// An AAC work file with an unsupported audio format is refused without
+// leaving a partial MP4 behind.
+func TestConvertRecordingToMP4RejectsUnsupportedAACFormat(t *testing.T) {
+	dir := t.TempDir()
+	mkvPath := filepath.Join(dir, "odd.mkv")
+	mp4Path := filepath.Join(dir, "odd.mp4")
+	w, err := record.NewWriterWithAudio(mkvPath, nil, &record.AudioSpec{
+		Codec:               record.AudioAAC,
+		SampleRate:          44100,
+		Channels:            2,
+		AudioSpecificConfig: []byte{0x12, 0x10},
+		EncoderDelay:        1024,
+		FrameSamples:        1024,
+	})
+	if err != nil {
+		t.Fatalf("NewWriterWithAudio: %v", err)
+	}
+	if err := w.AddAACFrame(0, 1024, []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := convertRecordingToMP4(mkvPath, mp4Path); err == nil || !strings.Contains(err.Error(), "不支援") {
+		t.Fatalf("convert = %v, want an unsupported audio format error", err)
+	}
+	if _, err := os.Stat(mp4Path); !os.IsNotExist(err) {
+		t.Fatalf("failed conversion created the MP4: %v", err)
+	}
+	if _, err := os.Stat(mp4Path + ".partial"); !os.IsNotExist(err) {
+		t.Fatalf("failed conversion left the partial file: %v", err)
 	}
 }

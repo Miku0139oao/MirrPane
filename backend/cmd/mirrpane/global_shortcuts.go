@@ -29,6 +29,11 @@ var globalShortcutEntries = []struct {
 			a.toggleAndroidDisplay()
 		}
 	}},
+	{"Ctrl+Alt+Shift+R", func(a *mirrpaneApp) {
+		if a.snap.Phase == PhaseLive {
+			a.saveReplay()
+		}
+	}},
 }
 
 // syncGlobalShortcuts registers or unregisters the system-wide shortcuts to
@@ -59,6 +64,6 @@ func (a *mirrpaneApp) syncGlobalShortcuts() {
 	}
 	a.globalShortcutsOn = true
 	if failed > 0 {
-		a.pendingToast = "部分全域快捷鍵無法註冊（可能被其他程式占用）"
+		a.pendingToast = tr("部分全域快捷鍵無法註冊（可能被其他程式占用）")
 	}
 }

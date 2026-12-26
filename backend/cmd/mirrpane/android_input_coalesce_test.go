@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -18,18 +17,20 @@ func TestAndroidInputCoalescesQueuedMoves(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in AndroidInput
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		events, err := decodeTestAndroidInputs(r.Body)
+		if err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if in.Action == "down" {
-			once.Do(func() { close(first) })
-			<-release
+		for _, in := range events {
+			if in.Action == "down" {
+				once.Do(func() { close(first) })
+				<-release
+			}
+			mu.Lock()
+			got = append(got, in)
+			mu.Unlock()
 		}
-		mu.Lock()
-		got = append(got, in)
-		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))

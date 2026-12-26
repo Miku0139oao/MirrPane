@@ -25,7 +25,7 @@ func detectVircamState(bundled string, user, machine vircamRoot) vircamState {
 }
 
 func installVirtualCamera(bundled string, user vircamRoot) error {
-	return errors.New("虛擬攝影機僅支援 Windows")
+	return errors.New(tr("虛擬攝影機僅支援 Windows"))
 }
 
 func removeVirtualCamera(root vircamRoot) error {
@@ -33,7 +33,7 @@ func removeVirtualCamera(root vircamRoot) error {
 }
 
 func vircamRunElevated(machineInstall bool, dll string) error {
-	return errors.New("虛擬攝影機僅支援 Windows")
+	return errors.New(tr("虛擬攝影機僅支援 Windows"))
 }
 
 func vircamNotifyDeviceChange() {}

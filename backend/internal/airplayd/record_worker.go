@@ -25,6 +25,20 @@ const (
 	recordWorkClose
 )
 
+// recordAudioOptions configures the audio track of a recording work file.
+type recordAudioOptions struct {
+	withAudio bool
+	// aac asks the worker to encode the captured PCM to AAC-LC and write
+	// A_AAC frames to the work file (an MP4 recording when the encoder is
+	// available at Start). When the encoder cannot be opened the worker falls
+	// back to the lossless PCM track, which the MP4 conversion then encodes as
+	// before.
+	aac bool
+	// openAAC opens the AAC encoder on the worker goroutine; nil uses the
+	// FFmpeg runtime's native encoder at the MP4 recording quality.
+	openAAC func() (recordAACEncoder, error)
+}
+
 // recordWork is one queued recording file operation: a passthrough video
 // sample, an audio chunk, a wall-clock tick, or the close request with the
 // capture's end hint. data is owned by the worker once queued.
@@ -42,11 +56,11 @@ type recordWork struct {
 // a slow disk never stalls them or the recorder's mutex. Every record.Writer
 // call, including opening and closing the file, happens here.
 type recordWorker struct {
-	path      string
-	video     *record.VideoSpec
-	withAudio bool
-	maxItems  int
-	maxBytes  int
+	path     string
+	video    *record.VideoSpec
+	audio    recordAudioOptions
+	maxItems int
+	maxBytes int
 	// hook is a test seam called on the worker goroutine before a media item
 	// reaches the writer; closeHook runs before the file is closed.
 	hook      func(recordWork)
@@ -75,7 +89,7 @@ type recordWorker struct {
 	done         chan struct{}
 }
 
-func newRecordWorker(path string, video *record.VideoSpec, withAudio bool, maxItems, maxBytes int, hook func(recordWork), closeHook func(), onError func(string)) *recordWorker {
+func newRecordWorker(path string, video *record.VideoSpec, audio recordAudioOptions, maxItems, maxBytes int, hook func(recordWork), closeHook func(), onError func(string)) *recordWorker {
 	if maxItems <= 0 {
 		maxItems = recordQueueMaxItems
 	}
@@ -85,7 +99,7 @@ func newRecordWorker(path string, video *record.VideoSpec, withAudio bool, maxIt
 	wk := &recordWorker{
 		path:      path,
 		video:     video,
-		withAudio: withAudio,
+		audio:     audio,
 		maxItems:  maxItems,
 		maxBytes:  maxBytes,
 		hook:      hook,
@@ -98,11 +112,64 @@ func newRecordWorker(path string, video *record.VideoSpec, withAudio bool, maxIt
 	return wk
 }
 
+// openWorkerAAC opens the AAC encoder for a work file that captures AAC. On
+// any failure it reports nil and the worker records the lossless PCM track so
+// the MP4 conversion encodes the audio after the fact, as MKV recordings do.
+func openWorkerAAC(opts recordAudioOptions) recordAACEncoder {
+	if !opts.withAudio || !opts.aac {
+		return nil
+	}
+	open := opts.openAAC
+	if open == nil {
+		open = openRecordAACEncoder
+	}
+	enc, err := open()
+	if err != nil || enc == nil {
+		if enc != nil {
+			enc.Close()
+		}
+		return nil
+	}
+	// The work file's track header is written once, before any frame: an
+	// encoder that cannot describe its stream can only be replaced by PCM.
+	if enc.FrameSize() <= 0 || enc.InitialPadding() < 0 || len(enc.ExtraData()) == 0 {
+		enc.Close()
+		return nil
+	}
+	return enc
+}
+
 // run opens the recording file (off the recorder's mutex) and then applies the
-// queued items in order until the close request is reached.
+// queued items in order until the close request is reached. For an AAC work
+// file the captured PCM is encoded on this goroutine and the resulting frames
+// are muxed as an A_AAC track; the frame timeline (leading silence, gap fill,
+// priming, final frame trim) is the one the MP4 conversion applies to PCM.
 func (wk *recordWorker) run() {
 	defer close(wk.done)
-	w, err := record.NewWriter(wk.path, wk.video, wk.withAudio)
+	enc := openWorkerAAC(wk.audio)
+	if enc != nil {
+		defer enc.Close()
+	}
+	var audioSpec *record.AudioSpec
+	if wk.audio.withAudio {
+		if enc != nil {
+			audioSpec = &record.AudioSpec{
+				Codec:               record.AudioAAC,
+				SampleRate:          48000,
+				Channels:            2,
+				AudioSpecificConfig: enc.ExtraData(),
+				EncoderDelay:        enc.InitialPadding(),
+				FrameSamples:        enc.FrameSize(),
+			}
+		} else {
+			audioSpec = &record.AudioSpec{Codec: record.AudioPCM, SampleRate: 48000, Channels: 2, BitDepth: 16}
+		}
+	}
+	var timeline *audioTimeline
+	if enc != nil {
+		timeline = &audioTimeline{enc: enc, padding: int64(enc.InitialPadding())}
+	}
+	w, err := record.NewWriterWithAudio(wk.path, wk.video, audioSpec)
 	wk.mu.Lock()
 	wk.opened = true
 	if err != nil {
@@ -137,10 +204,20 @@ func (wk *recordWorker) run() {
 			var stats record.Stats
 			var closeErr error
 			if w != nil {
+				var flushErr error
+				if timeline != nil && !failed {
+					// Flush the encoder and queue the final frame with its true
+					// duration before the file closes. A recording that already
+					// failed to write does not flush a broken audio stream.
+					flushErr = timeline.finish(w)
+				}
 				if item.hasEnd {
 					w.MarkEnd(item.ts)
 				}
 				stats, closeErr = w.Close()
+				if closeErr == nil {
+					closeErr = flushErr
+				}
 			}
 			wk.mu.Lock()
 			wk.stats = stats
@@ -160,7 +237,11 @@ func (wk *recordWorker) run() {
 			case recordWorkVideo:
 				opErr = w.AddVideoOwned(item.ts, item.keyframe, item.data)
 			case recordWorkAudio:
-				opErr = w.AddAudio(item.ts, item.data)
+				if timeline != nil {
+					opErr = timeline.addPCM(w, item.ts, item.data)
+				} else {
+					opErr = w.AddAudio(item.ts, item.data)
+				}
 			case recordWorkTick:
 				opErr = w.Tick(item.ts)
 			}

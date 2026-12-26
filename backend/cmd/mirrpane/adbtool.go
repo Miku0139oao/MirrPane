@@ -44,12 +44,12 @@ func (a *mirrpaneApp) installADB() {
 			a.adbInstallBusy = false
 			a.adbInstallPct = -1
 			if err != nil {
-				a.androidErr = "下載 adb 失敗：" + err.Error()
+				a.androidErr = tr("下載 adb 失敗：") + err.Error()
 				a.pendingToast = a.androidErr
 				return
 			}
 			a.androidErr = ""
-			a.pendingToast = fmt.Sprintf("已安裝 adb %s（已驗證 Google 校驗碼，SHA-256 %s…）", res.Version, shortSHA256(res.SHA256))
+			a.pendingToast = fmt.Sprintf(tr("已安裝 adb %s（已驗證 Google 校驗碼，SHA-256 %s…）"), res.Version, shortSHA256(res.SHA256))
 			a.refreshAndroidDevices()
 		})
 	}()

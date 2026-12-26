@@ -134,6 +134,16 @@ type apiState struct {
 	// a recorder, whether or not a recording is active.
 	Recording *apiRecording `json:"recording,omitempty"`
 
+	// Instant replay readiness. ReplayEnabled reports whether the ring buffer
+	// is capturing the live stream; ReplayAvailable reports that a save can
+	// start now (buffered video with a keyframe anchor); ReplayBufferedSeconds
+	// is the usable history length, capped at the ring's 60 s span; ReplaySaving
+	// is true while a save request is writing or converting its file.
+	ReplayEnabled         bool    `json:"replayEnabled"`
+	ReplayAvailable       bool    `json:"replayAvailable"`
+	ReplayBufferedSeconds float64 `json:"replayBufferedSeconds"`
+	ReplaySaving          bool    `json:"replaySaving"`
+
 	// ObsURL is the localhost FLV live stream carrying the native stream
 	// (for OBS's Media Source) and ObsClients how many OBS/FLV consumers are
 	// connected (the SRT relay's own connection is reported as SRTClients

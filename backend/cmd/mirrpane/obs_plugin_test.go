@@ -136,6 +136,7 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 	if err := view.Click("安裝 OBS 外掛"); err != nil {
 		t.Fatalf("clicking 安裝 OBS 外掛: %v", err)
 	}
+	waitFor(t, "OBS plugin install to finish", func() bool { return !a.obsPluginBusy })
 	target, err := obsPluginInstallPath()
 	if err != nil {
 		t.Fatal(err)

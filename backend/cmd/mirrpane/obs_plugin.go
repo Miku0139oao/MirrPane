@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -39,7 +40,7 @@ func (a *mirrpaneApp) obsPluginBundledPath() string {
 func obsPluginInstallPath() (string, error) {
 	dir := os.Getenv("ProgramData")
 	if dir == "" {
-		return "", fmt.Errorf("找不到 ProgramData 目錄")
+		return "", errors.New(tr("找不到 ProgramData 目錄"))
 	}
 	return filepath.Join(dir, "obs-studio", "plugins", obsPluginModule, "bin", "64bit", obsPluginModule+".dll"), nil
 }
@@ -50,7 +51,7 @@ func detectOBSPluginState(bundled string) obsPluginState {
 	if err != nil {
 		return obsPluginBundledMissing
 	}
-	if err := checkNativeDLL(bundled, "隨附的 OBS 外掛"); err != nil {
+	if err := checkNativeDLL(bundled, tr("隨附的 OBS 外掛")); err != nil {
 		return obsPluginIncompatible
 	}
 	installed, err := obsPluginInstallPath()
@@ -128,9 +129,9 @@ func (a *mirrpaneApp) invalidateOBSPluginStatus() {
 func installOBSPlugin(bundled string) error {
 	data, err := os.ReadFile(bundled)
 	if err != nil {
-		return fmt.Errorf("找不到隨附的外掛檔：%w", err)
+		return fmt.Errorf(tr("找不到隨附的外掛檔：%w"), err)
 	}
-	if err := checkNativeDLL(bundled, "隨附的 OBS 外掛"); err != nil {
+	if err := checkNativeDLL(bundled, tr("隨附的 OBS 外掛")); err != nil {
 		return err
 	}
 	target, err := obsPluginInstallPath()
@@ -153,7 +154,7 @@ func installOBSPlugin(bundled string) error {
 		// elevated run or another Windows account (its owner keeps the file
 		// read-only for this user). Name the file so the second case is
 		// actionable instead of just blaming OBS.
-		return fmt.Errorf("請先關閉 OBS 再試一次；若仍失敗，請手動刪除 %s 後重試（%v）", target, err)
+		return fmt.Errorf(tr("請先關閉 OBS 再試一次；若仍失敗，請手動刪除 %s 後重試（%v）"), target, err)
 	}
 	return nil
 }
@@ -167,7 +168,7 @@ func removeOBSPlugin() error {
 		return err
 	}
 	if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("請先關閉 OBS 再試一次（%v）", err)
+		return fmt.Errorf(tr("請先關閉 OBS 再試一次（%v）"), err)
 	}
 	for dir := filepath.Dir(target); dir != ""; dir = filepath.Dir(dir) {
 		base := filepath.Base(dir)

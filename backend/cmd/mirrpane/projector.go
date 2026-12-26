@@ -27,7 +27,7 @@ func (a *mirrpaneApp) toggleProjectorWindow() {
 func (a *mirrpaneApp) openProjectorWindow() {
 	displays := mygo.Screen.Displays()
 	if len(displays) == 0 {
-		a.pendingToast = "找不到可用的顯示器"
+		a.pendingToast = tr("找不到可用的顯示器")
 		return
 	}
 	target := displays[0]
@@ -39,7 +39,7 @@ func (a *mirrpaneApp) openProjectorWindow() {
 	}
 	b := target.Bounds
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           projectorWindowTitle,
+		Title:           tr(projectorWindowTitle),
 		Frameless:       true,
 		AlwaysOnTop:     true,
 		FullScreen:      true,

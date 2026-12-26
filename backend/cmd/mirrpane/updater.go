@@ -108,7 +108,7 @@ func parseChecksumSHA256(data []byte) string {
 func verifySHA256File(path, want string) error {
 	want = strings.ToLower(strings.TrimSpace(want))
 	if len(want) != 64 {
-		return errors.New("無效的校驗碼")
+		return errors.New(tr("無效的校驗碼"))
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -121,14 +121,14 @@ func verifySHA256File(path, want string) error {
 	}
 	got := hex.EncodeToString(h.Sum(nil))
 	if got != want {
-		return fmt.Errorf("校驗碼不符（預期 %s…，實際 %s…）", want[:12], got[:12])
+		return fmt.Errorf(tr("校驗碼不符（預期 %s…，實際 %s…）"), want[:12], got[:12])
 	}
 	return nil
 }
 
 func fetchUpdateChecksum(ctx context.Context, client *http.Client, rawURL string) (string, error) {
 	if !validUpdateAssetURL(rawURL) {
-		return "", errors.New("校驗檔網址不在 GitHub")
+		return "", errors.New(tr("校驗檔網址不在 GitHub"))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -141,7 +141,7 @@ func fetchUpdateChecksum(ctx context.Context, client *http.Client, rawURL string
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下載校驗檔失敗（HTTP %d）", resp.StatusCode)
+		return "", fmt.Errorf(tr("下載校驗檔失敗（HTTP %d）"), resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
@@ -149,7 +149,7 @@ func fetchUpdateChecksum(ctx context.Context, client *http.Client, rawURL string
 	}
 	sum := parseChecksumSHA256(data)
 	if sum == "" {
-		return "", errors.New("校驗檔內容無效")
+		return "", errors.New(tr("校驗檔內容無效"))
 	}
 	return sum, nil
 }
@@ -158,7 +158,7 @@ func fetchUpdateChecksum(ctx context.Context, client *http.Client, rawURL string
 // SHA-256 and only then renames the temporary file into place.
 func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl updateDownload, dest string, progress func(done, total int64)) error {
 	if !validUpdateAssetURL(dl.exeURL) {
-		return errors.New("下載網址不在 GitHub")
+		return errors.New(tr("下載網址不在 GitHub"))
 	}
 	want := strings.ToLower(strings.TrimSpace(dl.digest))
 	if want == "" {
@@ -169,7 +169,7 @@ func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl update
 		want = sum
 	}
 	if len(want) != 64 {
-		return errors.New("無效的校驗碼")
+		return errors.New(tr("無效的校驗碼"))
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
 		return err
@@ -185,10 +185,10 @@ func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl update
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下載安裝檔失敗（HTTP %d）", resp.StatusCode)
+		return fmt.Errorf(tr("下載安裝檔失敗（HTTP %d）"), resp.StatusCode)
 	}
 	if resp.ContentLength > maxUpdateDownloadBytes {
-		return fmt.Errorf("安裝檔大小超出上限（%d bytes）", resp.ContentLength)
+		return fmt.Errorf(tr("安裝檔大小超出上限（%d bytes）"), resp.ContentLength)
 	}
 	tmp := dest + ".part"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -208,7 +208,7 @@ func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl update
 	}
 	if written > maxUpdateDownloadBytes {
 		_ = os.Remove(tmp)
-		return errors.New("安裝檔大小超出上限")
+		return errors.New(tr("安裝檔大小超出上限"))
 	}
 	if progress != nil {
 		progress(written, resp.ContentLength)
@@ -216,7 +216,7 @@ func downloadAndVerifyUpdate(ctx context.Context, client *http.Client, dl update
 	got := hex.EncodeToString(h.Sum(nil))
 	if got != want {
 		_ = os.Remove(tmp)
-		return fmt.Errorf("安裝檔校驗碼不符（預期 %s…，實際 %s…）", want[:12], got[:12])
+		return fmt.Errorf(tr("安裝檔校驗碼不符（預期 %s…，實際 %s…）"), want[:12], got[:12])
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		_ = os.Remove(tmp)
@@ -233,7 +233,7 @@ func (a *mirrpaneApp) startUpdateInstall() {
 	}
 	dl, ok := a.updateInstallerReady()
 	if !ok {
-		a.pendingToast = "找不到可用的安裝檔，請前往版本頁手動下載"
+		a.pendingToast = tr("找不到可用的安裝檔，請前往版本頁手動下載")
 		return
 	}
 	a.updateDownloading = true
@@ -257,14 +257,14 @@ func (a *mirrpaneApp) startUpdateInstall() {
 		if err != nil {
 			a.dispatchUI(func() {
 				a.updateDownloading = false
-				a.pendingToast = "下載更新失敗：" + err.Error()
+				a.pendingToast = tr("下載更新失敗：") + err.Error()
 			})
 			return
 		}
 		if err := a.launchUpdateInstaller(dest); err != nil {
 			a.dispatchUI(func() {
 				a.updateDownloading = false
-				a.pendingToast = "啟動安裝程式失敗：" + err.Error()
+				a.pendingToast = tr("啟動安裝程式失敗：") + err.Error()
 			})
 			return
 		}

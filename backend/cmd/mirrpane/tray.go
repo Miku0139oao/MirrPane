@@ -2,6 +2,7 @@ package main
 
 import (
 	_ "embed"
+	"fmt"
 	"log"
 	"strings"
 
@@ -23,7 +24,7 @@ func (a *mirrpaneApp) syncTray() {
 		tray, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "main",
 			Icon:    trayIconPNG,
-			ToolTip: "鏡屏 MirrPane",
+			ToolTip: tr("鏡屏 MirrPane"),
 		})
 		if err != nil {
 			log.Printf("mirrpane: tray icon unavailable: %v", err)
@@ -44,23 +45,28 @@ func (a *mirrpaneApp) syncTray() {
 	a.updateTray()
 }
 
-// updateTray refreshes the tray tooltip and menu when the mirroring or
-// recording state changes. It rebuilds only on a state signature change, so
-// the 350 ms snapshot poll does not churn native menu objects.
-func (a *mirrpaneApp) updateTray() {
-	if a.tray == nil || a.demo {
-		return
-	}
+// trayEntry is one entry of the tray menu model: an action id, its already
+// localized label, or a separator.
+type trayEntry struct {
+	id        string
+	label     string
+	separator bool
+}
+
+// trayModel composes the notification-area tooltip and menu entries from the
+// current state without touching the native tray. updateTray turns the model
+// into mygo menu items; tests check the localized strings on the model.
+func (a *mirrpaneApp) trayModel() (string, []trayEntry) {
 	st := a.snap.State
-	parts := []string{"鏡屏 MirrPane"}
+	parts := []string{tr("鏡屏 MirrPane")}
 	rec := a.recordingState()
 	recording := rec != nil && rec.Active
 	converting := rec != nil && rec.Converting
 	switch {
 	case recording:
-		parts = append(parts, "錄影中 "+formatRecordClock(rec.ElapsedMs))
+		parts = append(parts, tr("錄影中 ")+formatRecordClock(rec.ElapsedMs))
 	case converting:
-		parts = append(parts, "轉換中…")
+		parts = append(parts, tr("轉換中…"))
 	}
 	live := a.snap.Phase == PhaseLive || a.snap.Phase == PhaseInterrupted
 	if live {
@@ -76,39 +82,66 @@ func (a *mirrpaneApp) updateTray() {
 	}
 	tooltip := strings.Join(parts, " · ")
 
-	var items []*mygo.MenuItem
-	items = append(items,
-		&mygo.MenuItem{ID: "tray-show", Label: "顯示鏡屏", Click: func(*mygo.MenuItem, *mygo.Window) {
-			a.showMainWindow()
-		}},
-		&mygo.MenuItem{ID: "tray-clean", Label: "純畫面視窗", Click: func(*mygo.MenuItem, *mygo.Window) {
-			a.openCleanWindow()
-		}},
-	)
+	entries := []trayEntry{
+		{id: "tray-show", label: tr("顯示鏡屏")},
+		{id: "tray-clean", label: tr("純畫面視窗")},
+	}
 	if recording {
-		items = append(items, &mygo.MenuItem{ID: "tray-rec", Label: "停止錄影", Click: func(*mygo.MenuItem, *mygo.Window) {
-			a.toggleRecording()
-		}})
+		entries = append(entries, trayEntry{id: "tray-rec", label: tr("停止錄影")})
 	} else if a.snap.Phase == PhaseLive && !converting {
-		items = append(items, &mygo.MenuItem{ID: "tray-rec", Label: "開始錄影", Click: func(*mygo.MenuItem, *mygo.Window) {
-			a.toggleRecording()
-		}})
+		entries = append(entries, trayEntry{id: "tray-rec", label: tr("開始錄影")})
+	}
+	if a.snap.Phase == PhaseLive && a.prefs.ReplayEnabled && !a.replayBusy {
+		entries = append(entries, trayEntry{id: "tray-replay", label: fmt.Sprintf(tr("儲存最近 %d 秒重播"), a.prefs.ReplaySeconds)})
 	}
 	if live || a.androidActive() {
-		items = append(items, &mygo.MenuItem{ID: "tray-disc", Label: "中斷連線", Click: func(*mygo.MenuItem, *mygo.Window) {
-			if a.androidActive() {
-				a.disconnectAndroid()
-			} else {
-				a.disconnect()
-			}
-		}})
+		entries = append(entries, trayEntry{id: "tray-disc", label: tr("中斷連線")})
 	}
-	items = append(items,
-		&mygo.MenuItem{Type: mygo.MenuItemSeparator},
-		&mygo.MenuItem{ID: "tray-quit", Label: "結束", Click: func(*mygo.MenuItem, *mygo.Window) {
-			a.quitFromTray()
-		}},
+	entries = append(entries,
+		trayEntry{separator: true},
+		trayEntry{id: "tray-quit", label: tr("結束")},
 	)
+	return tooltip, entries
+}
+
+// updateTray refreshes the tray tooltip and menu when the mirroring or
+// recording state changes. It rebuilds only on a state signature change, so
+// the 350 ms snapshot poll does not churn native menu objects.
+func (a *mirrpaneApp) updateTray() {
+	if a.tray == nil || a.demo {
+		return
+	}
+	tooltip, entries := a.trayModel()
+
+	items := make([]*mygo.MenuItem, 0, len(entries))
+	for _, e := range entries {
+		if e.separator {
+			items = append(items, &mygo.MenuItem{Type: mygo.MenuItemSeparator})
+			continue
+		}
+		item := &mygo.MenuItem{ID: e.id, Label: e.label}
+		switch e.id {
+		case "tray-show":
+			item.Click = func(*mygo.MenuItem, *mygo.Window) { a.showMainWindow() }
+		case "tray-clean":
+			item.Click = func(*mygo.MenuItem, *mygo.Window) { a.openCleanWindow() }
+		case "tray-rec":
+			item.Click = func(*mygo.MenuItem, *mygo.Window) { a.toggleRecording() }
+		case "tray-replay":
+			item.Click = func(*mygo.MenuItem, *mygo.Window) { a.saveReplay() }
+		case "tray-disc":
+			item.Click = func(*mygo.MenuItem, *mygo.Window) {
+				if a.androidActive() {
+					a.disconnectAndroid()
+				} else {
+					a.disconnect()
+				}
+			}
+		case "tray-quit":
+			item.Click = func(*mygo.MenuItem, *mygo.Window) { a.quitFromTray() }
+		}
+		items = append(items, item)
+	}
 
 	var sig strings.Builder
 	sig.WriteString(tooltip)
@@ -175,7 +208,7 @@ func (a *mirrpaneApp) setLaunchAtStartup(enabled bool) bool {
 		return true
 	}
 	if err := setAutostart(enabled, autostartCommand()); err != nil {
-		a.toastAsync("設定開機自啟動失敗：" + err.Error())
+		a.toastAsync(tr("設定開機自啟動失敗：") + err.Error())
 		return false
 	}
 	return true

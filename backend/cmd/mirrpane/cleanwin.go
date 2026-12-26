@@ -39,7 +39,7 @@ func (a *mirrpaneApp) openCleanWindow() {
 		stateKey = "clean"
 	}
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:           cleanWindowTitle,
+		Title:           tr(cleanWindowTitle),
 		StateKey:        stateKey,
 		Width:           960,
 		Height:          540,

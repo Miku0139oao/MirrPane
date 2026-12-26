@@ -315,3 +315,42 @@ func TestConvertRecordingToMP4ToleratesTruncatedMKV(t *testing.T) {
 		t.Fatalf("partial file left behind: %v", err)
 	}
 }
+
+// An MP4 recording orphaned by a crash after the worker already encoded the
+// audio is recovered from an unclosed, truncated AAC work file: the lenient
+// reader drops the cut-off tail, the conversion remuxes the surviving AAC
+// frames into the MP4 without needing an AAC encoder, and the work file and
+// journal are removed.
+func TestRecordRecoveryMP4OrphanAACWorkFile(t *testing.T) {
+	dir := t.TempDir()
+	work := filepath.Join(dir, "clip.mkv")
+	final := filepath.Join(dir, "clip.mp4")
+	writeUnclosedAACMKV(t, work, true, 800, 40)
+	info, err := os.Stat(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cut the tail mid-cluster, as a process killed while flushing would.
+	if err := os.Truncate(work, info.Size()*3/4); err != nil {
+		t.Fatal(err)
+	}
+	journal := writeTestJournal(t, dir, final, work, recordFormatMP4)
+
+	// The recovery conversion runs the real converter (no fake) and must not
+	// depend on the FFmpeg AAC encoder: the work file's frames are remuxed.
+	r := newScreenRecorder(log.New(io.Discard, "", 0), dir)
+	defer r.Close()
+	st := waitNotConverting(t, r)
+	if st.Active || st.Converting || st.Seq != 1 || st.Path != final || st.Bytes == 0 || st.ElapsedMs <= 0 || !strings.Contains(st.Note, "復原") {
+		t.Fatalf("recovered AAC status = %+v, want the remuxed MP4 with Seq 1 and a recovery note", st)
+	}
+	fi, err := os.Stat(final)
+	if err != nil || uint64(fi.Size()) != st.Bytes {
+		t.Fatalf("recovered MP4 = %v, status bytes = %d", err, st.Bytes)
+	}
+	for _, gone := range []string{work, final + ".partial", journal} {
+		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+			t.Fatalf("recovery left %s behind: %v", gone, err)
+		}
+	}
+}

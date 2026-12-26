@@ -1,6 +1,7 @@
 package airplayd
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -132,6 +133,69 @@ func decodeAPIJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		return false
 	}
 	return true
+}
+
+// maxAndroidInputBody bounds POST /api/android/input. A full batch of pointer
+// or key events is only a few KiB; the headroom covers batches carrying text
+// or a maximum-size clipboard payload (~256 KiB before JSON escaping).
+const maxAndroidInputBody = 512 << 10
+
+// decodeAndroidInputRequest parses POST /api/android/input. Two formats are
+// accepted: the original single event (one androidInput object at the top
+// level) and a batch {"events":[{...},...]} of at most maxAndroidInputBatch
+// events. Unknown fields and trailing data are rejected in both forms, and a
+// batch must not also carry top-level event fields. The batch flag tells the
+// caller which format was used so a single event keeps its exact legacy
+// response.
+func decodeAndroidInputRequest(w http.ResponseWriter, r *http.Request) (events []androidInput, batch bool, ok bool) {
+	var req struct {
+		androidInput
+		Events json.RawMessage `json:"events"`
+	}
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAndroidInputBody))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+		return nil, false, false
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return nil, false, false
+	}
+	if len(req.Events) == 0 {
+		return []androidInput{req.androidInput}, false, true
+	}
+	if req.androidInput != (androidInput{}) {
+		http.Error(w, "invalid request: 'events' cannot be combined with a top-level event", http.StatusBadRequest)
+		return nil, false, false
+	}
+	// Decode the event array through RawMessages so the batch size is checked
+	// before allocating one androidInput per element, and so every element is
+	// decoded with DisallowUnknownFields just like the single-event format.
+	var raw []json.RawMessage
+	eventsDecoder := json.NewDecoder(bytes.NewReader(req.Events))
+	if err := eventsDecoder.Decode(&raw); err != nil {
+		http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+		return nil, false, false
+	}
+	if len(raw) == 0 {
+		http.Error(w, "invalid request: 'events' must not be empty", http.StatusBadRequest)
+		return nil, false, false
+	}
+	if len(raw) > maxAndroidInputBatch {
+		http.Error(w, fmt.Sprintf("一次最多送出 %d 個輸入事件", maxAndroidInputBatch), http.StatusBadRequest)
+		return nil, false, false
+	}
+	events = make([]androidInput, len(raw))
+	for i, item := range raw {
+		eventDecoder := json.NewDecoder(bytes.NewReader(item))
+		eventDecoder.DisallowUnknownFields()
+		if err := eventDecoder.Decode(&events[i]); err != nil {
+			http.Error(w, fmt.Sprintf("invalid request: event %d: %v", i+1, err), http.StatusBadRequest)
+			return nil, false, false
+		}
+	}
+	return events, true, true
 }
 
 // quitFlushDelay is how long POST /api/quit waits after flushing its response
@@ -503,6 +567,11 @@ func apiHandler(
 		if rec != nil {
 			recording := rec.Status()
 			body.Recording = &recording
+			replay := rec.ReplayStatus()
+			body.ReplayEnabled = replay.Enabled
+			body.ReplayAvailable = replay.Available
+			body.ReplayBufferedSeconds = replay.BufferedSeconds
+			body.ReplaySaving = replay.Saving
 		}
 		if live != nil {
 			body.ObsURL = live.URL()
@@ -756,16 +825,26 @@ func apiHandler(
 			_, _ = w.Write([]byte(`{"ok":true}`))
 		})
 
+		// Android input: the original format is one event at the top level;
+		// {"events":[...]} carries an ordered batch of up to
+		// maxAndroidInputBatch events. A batch stops at the first event the
+		// session rejects and reports that error.
 		mux.HandleFunc("/api/android/input", func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
-			var in androidInput
-			if !decodeAPIJSON(w, r, &in) {
+			events, batch, ok := decodeAndroidInputRequest(w, r)
+			if !ok {
 				return
 			}
-			if err := am.Input(in); err != nil {
+			var err error
+			if batch {
+				err = am.InputBatch(events)
+			} else {
+				err = am.Input(events[0])
+			}
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
@@ -1152,6 +1231,106 @@ func apiHandler(
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+
+	// POST /api/replay/save clips the last seconds of the live mirror stream
+	// from the instant-replay ring buffer into a normal recording file. The
+	// body is optional: {"seconds":30} picks the window (1..60 s, default 30),
+	// {"dir":"D:\\Recordings"} the destination folder (must be absolute; empty
+	// uses the receiver's recordings folder), {"format":"mp4"|"mkv"} the
+	// container (default mp4), {"quality":"high"|"standard"|"small"} the
+	// H.264 target of re-encoded (AirPlay) replay streams (default high) and
+	// {"name":"clip-{date}"} the file name template (see package recname; empty
+	// uses MirrPane-{date}-{time}). The save is serialized: a second request
+	// while one is writing or converting is refused with 409. The answer is
+	// {"path":"..."} naming the final playable file; when an MP4 conversion
+	// fails the complete Matroska file is returned instead with a "note".
+	mux.HandleFunc("/api/replay/save", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Seconds int    `json:"seconds"`
+			Dir     string `json:"dir"`
+			Format  string `json:"format"`
+			Quality string `json:"quality"`
+			Name    string `json:"name"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		if err := decoder.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if rec == nil {
+			http.Error(w, errReplayUnavailable.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		res, err := rec.SaveReplay(replaySaveOptions{
+			Seconds: req.Seconds,
+			Dir:     req.Dir,
+			Format:  req.Format,
+			Quality: req.Quality,
+			Name:    req.Name,
+		})
+		if err != nil {
+			status := http.StatusInternalServerError
+			switch {
+			case errors.Is(err, errReplayInvalidInput):
+				status = http.StatusBadRequest
+			case errors.Is(err, errReplayDisabled), errors.Is(err, errReplayNoLiveStream),
+				errors.Is(err, errReplayNotEnough), errors.Is(err, errReplayBusy):
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(res)
+	})
+
+	// POST /api/replay/enable turns instant-replay buffering on or off. The
+	// body is {"enabled": true|false}. Disabling drops the buffer and retires
+	// the AirPlay replay encoder, so no encoding cost is paid while it stays
+	// off. The receiver starts with replay enabled (main enables it); this
+	// endpoint exists so the settings UI can turn it off.
+	mux.HandleFunc("/api/replay/enable", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Enabled *bool `json:"enabled"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != nil {
+			http.Error(w, "invalid request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if req.Enabled == nil {
+			http.Error(w, "missing 'enabled'", http.StatusBadRequest)
+			return
+		}
+		if rec == nil {
+			http.Error(w, errReplayUnavailable.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		rec.SetReplayEnabled(*req.Enabled)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(struct {
+			OK      bool `json:"ok"`
+			Enabled bool `json:"enabled"`
+		}{OK: true, Enabled: *req.Enabled})
 	})
 
 	return requireLocalHostAndOrigin(mux, token)
