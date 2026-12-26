@@ -104,7 +104,7 @@ func TestConfigPatchAndResetIdentity(t *testing.T) {
 	}
 }
 
-func TestSidecarStdoutParsingAndAPIHelpers(t *testing.T) {
+func TestSidecarStdoutParsingAndControlHelpers(t *testing.T) {
 	var mu sync.Mutex
 	var snaps []Snapshot
 	s := NewSidecar(t.TempDir(), func(sn Snapshot) {

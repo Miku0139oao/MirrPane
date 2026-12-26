@@ -15,7 +15,6 @@ import (
 // receiver rather than inside it because the numbers come from three places —
 // the protocol state machine, the mirror stream and the frame sink — and the UI
 // wants one answer.
-// wants one answer.
 type runtimeState struct {
 	mu      sync.RWMutex
 	status  receiver.Status

@@ -391,7 +391,7 @@ func TestExitAfterFailureIsReportedOncePerCause(t *testing.T) {
 	}
 }
 
-func TestStartupTimeoutReportedOnceWithoutAPI(t *testing.T) {
+func TestStartupTimeoutReportedOnceBeforeReady(t *testing.T) {
 	col := &snapshots{}
 	s := NewSidecar(t.TempDir(), col.add)
 	s.mu.Lock()
@@ -408,8 +408,8 @@ func TestStartupTimeoutReportedOnceWithoutAPI(t *testing.T) {
 		t.Fatalf("unexpected timeout snapshot: %+v", sn)
 	}
 
-	// The poll loop keeps ticking while no API is known; the failure must not
-	// be re-announced every tick.
+	// The poll loop keeps ticking while the receiver is not ready yet; the
+	// failure must not be re-announced every tick.
 	s.handlePollError(3)
 	if col.count() != 1 {
 		t.Fatalf("timeout re-announced: %d snapshots", col.count())

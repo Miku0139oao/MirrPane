@@ -194,10 +194,11 @@ func (a *mirrpaneApp) restartReceiver(edit func() error, message string) bool {
 		defer a.workers.Done()
 		// The receiver process is killed, not asked to quit: an open recording
 		// would lose its pending blocks and final index, so finish it first.
-		// StopRecording fails with 409 when nothing records; on success the
-		// state still names the saved file. A finished MP4 recording may still
-		// be converting: give the conversion time to finish before the kill,
-		// and when it does not, keep the complete Matroska capture and drop
+		// StopRecording fails with a conflict error when nothing records; on
+		// success the state still names the saved file. A finished MP4
+		// recording may still be converting: give the conversion time to
+		// finish before the kill, and when it does not, keep the complete
+		// Matroska capture and drop
 		// only the partial MP4. The new receiver starts with Seq 0 and never
 		// reports the old recording, so its ending is announced here.
 		ended := a.settleRecording(restartConvertWait, a.closed.Load)

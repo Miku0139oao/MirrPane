@@ -138,9 +138,9 @@ func TestReceiverWiringFeedsRecorder(t *testing.T) {
 	}
 	rec.StopAuto("")
 
-	// The reverse: an idle Android manager owns nothing, so Stop (which
-	// /api/android/disconnect calls unconditionally) must leave an AirPlay
-	// recording running.
+	// The reverse: an idle Android manager owns nothing, so Stop (which the
+	// android.disconnect control method calls unconditionally) must leave an
+	// AirPlay recording running.
 	if _, err := rec.Start(recordOptions{format: recordFormatMKV, source: recordSourceAirPlay, withAudio: false}); err != nil {
 		t.Fatalf("Start airplay: %v", err)
 	}

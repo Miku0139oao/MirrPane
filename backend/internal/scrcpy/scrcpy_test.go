@@ -1227,7 +1227,7 @@ func TestSessionDisplayPowerDoesNotAbortInFlightInput(t *testing.T) {
 	}
 }
 
-// /api/record/start calls RequestKeyframe before it answers; a control socket
+// The record.start control method calls RequestKeyframe before it answers; a control socket
 // that stopped draining must fail the request within panelWriteTimeout instead
 // of holding the handler (and the armed recording) forever.
 func TestRequestKeyframeBoundedOnStalledSocket(t *testing.T) {

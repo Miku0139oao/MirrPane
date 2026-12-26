@@ -1070,10 +1070,11 @@ func TestVirtualCameraInstallFallsBackWhenElevationDeclined(t *testing.T) {
 
 // The CLSID, category CLSID, friendly name and FilterData bytes are shared by
 // the Go registration, the filter's DllRegisterServer, its self-test and the
-// installer's uninstall entries. This test reads the C++ source and the
-// installer script so a change to one copy cannot silently drift from the
-// others (the C++ self-test exercises DllRegisterServer against a scratch
-// key; this ties that side to the Go constants).
+// installer engine's uninstall cleanup. This test reads the C++ source and
+// compares it with the Go constants (including the setup package's class ID
+// keys) so a change to one copy cannot silently drift from the others (the
+// C++ self-test exercises DllRegisterServer against a scratch key; this ties
+// that side to the Go constants).
 func TestVirtualCameraConstantsMatchFilter(t *testing.T) {
 	read := func(parts ...string) string {
 		t.Helper()

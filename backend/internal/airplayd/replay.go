@@ -94,7 +94,7 @@ const (
 )
 
 // Errors returned by the replay API. They wrap sentinels so the control layer can
-// pick a status code without string matching.
+// pick an RPC error code without string matching.
 var (
 	errReplayInvalidInput = errors.New("即時重播選項無效")
 	errReplayDisabled     = errors.New("即時重播已停用")

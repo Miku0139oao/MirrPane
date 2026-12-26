@@ -321,8 +321,8 @@ try {
             # no longer open a developer panel for end users. Development
             # builds (`go build` without tags) keep it.
             # nethttpomithttp2 leaves net/http's bundled HTTP/2 client and
-            # server out of the binary. Nothing here speaks HTTP/2: the local
-            # API and live stream are plain HTTP/1.1 on loopback, and HTTPS
+            # server out of the binary. Nothing here speaks HTTP/2: the CLI control
+            # listener and live stream are plain HTTP/1.1 on loopback, and HTTPS
             # clients fall back to HTTP/1.1. It saves about 0.6 MB of exe
             # (about 0.45 MB compressed in the zip).
             go build -trimpath -tags "mygo_noinspector nethttpomithttp2" -ldflags "-s -w -H windowsgui -X main.appVersion=$Version" -o $uiExe ./cmd/mirrpane

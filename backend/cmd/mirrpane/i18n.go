@@ -234,6 +234,7 @@ var receiverMessagePrefixes = []struct{ zh, en string }{
 	{"載入 d3d11.dll：", "Loading d3d11.dll: "},
 	{"D3D11CreateDevice 失敗（HRESULT ", "D3D11CreateDevice failed (HRESULT "},
 	{"找不到接收器程式：", "Receiver program not found: "},
+	{"無法建立輸入管線：", "Could not create the input pipe: "},
 	{"無法建立輸出管線：", "Could not create the output pipe: "},
 	{"無法建立錯誤管線：", "Could not create the error pipe: "},
 	{"無法啟動接收器：", "Could not start the receiver: "},

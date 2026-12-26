@@ -754,8 +754,8 @@ func TestStartAfterStopResetsStatusHistory(t *testing.T) {
 	})
 }
 
-// Status has a stable JSON contract for the localhost API: empty optional
-// fields and zero timestamps are omitted, address lists are always arrays.
+// Status has a stable JSON contract for the state control reply: empty
+// optional fields and zero timestamps are omitted, address lists are always arrays.
 func TestStatusJSON(t *testing.T) {
 	a := testAdvertiser(false)
 	data, err := json.Marshal(a.Status())

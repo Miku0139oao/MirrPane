@@ -7,8 +7,9 @@ import (
 // writeAndroidInput drains forwarded input onto the receiver's control channel. Pointer
 // moves are coalesced to the newest queued position, so a burst (a UI stall or
 // a high-rate mouse) reaches the device at once instead of sending every
-// intermediate point over HTTP; down, up, key, scroll and other non-move
-// events are never dropped. The UI thread never blocks on the receiver.
+// intermediate point as its own request; down, up, key, scroll and other
+// non-move events are never dropped. The UI thread never blocks on the
+// receiver.
 func (a *mirrpaneApp) writeAndroidInput() {
 	defer a.workers.Done()
 	for {
@@ -16,8 +17,9 @@ func (a *mirrpaneApp) writeAndroidInput() {
 		if !ok {
 			return
 		}
-		// Coalesce queued events into one HTTP request (the receiver accepts
-		// up to 64 per batch); a lone event keeps the unwrapped format.
+		// Coalesce queued events into one android.input request (the receiver
+		// accepts up to 64 per batch; the sender keeps each request at 32); a
+		// lone event keeps the unwrapped format.
 		batch := []AndroidInput{in}
 		for len(batch) < 32 {
 			next, ok := a.popAndroidInputReady()

@@ -111,7 +111,7 @@ type Advertiser struct {
 }
 
 // New creates an advertiser that selects the LAN interface automatically.
-// port is the HTTP control port the receiver listens on.
+// port is the AirPlay control (RTSP) port the receiver listens on.
 func New(name string, port int, device protocol.DeviceInfo) *Advertiser {
 	return NewWithInterface(name, port, device, "")
 }

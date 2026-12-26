@@ -210,10 +210,10 @@ func decodeArtwork(data []byte) (src ui.ImageSource) {
 // syncNowArtwork follows the announced ArtworkID: a new id downloads the
 // picture on a worker and installs it on the UI thread; a session without a
 // track releases the picture. A failed id is remembered while it stays
-// current — so a receiver that answers 404 does not turn every poll into
-// another download attempt — but it is retried after a pause and again
-// whenever the id changes, so a transient error never blacklists the cover
-// for good.
+// current — so a receiver that holds no artwork or fails the artwork call
+// does not turn every poll into another download attempt — but it is retried
+// after a pause and again whenever the id changes, so a transient error never
+// blacklists the cover for good.
 func (a *mirrpaneApp) syncNowArtwork(snap Snapshot) {
 	id := ""
 	if snap.State != nil && snap.State.NowPlaying != nil {

@@ -911,12 +911,12 @@ func (s *Sidecar) FetchArtwork() ([]byte, error) {
 const (
 	startupIdleDeadline  = 11 * time.Minute // no setup progress for this long
 	startupTotalDeadline = 30 * time.Minute // whole provisioning step
-	apiReadyDeadline     = 8 * time.Second  // after setup hands over to the API
+	controlReadyDeadline = 8 * time.Second  // after setup hands over to the ready event
 )
 
 func (s *Sidecar) handlePollError(gen uint64) {
 	s.mu.Lock()
-	deadline := apiReadyDeadline
+	deadline := controlReadyDeadline
 	if !s.everReached && s.runtimeSetup {
 		deadline = startupIdleDeadline
 	}

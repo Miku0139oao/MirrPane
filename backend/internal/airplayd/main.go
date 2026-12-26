@@ -1,6 +1,6 @@
 // Package airplayd is the receiver process: it advertises this machine as an
-// AirPlay receiver, answers the control endpoints, receives screen-mirroring
-// streams and decodes them.
+// AirPlay receiver, answers the UI's control requests over stdio JSON-RPC,
+// receives screen-mirroring streams and decodes them.
 //
 // Release builds ship one MirrPane.exe. The UI runs the receiver by
 // re-executing that same executable with SelfExecArg, so the receiver code is

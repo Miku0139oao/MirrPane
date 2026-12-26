@@ -735,6 +735,7 @@ func TestTranslateMessageReceiverAndSidecarTexts(t *testing.T) {
 		"接收器結束了（代碼 -1）":            "Receiver exited (code -1)",
 		"無法啟動接收器：port busy":        "Could not start the receiver: port busy",
 		"找不到接收器程式：missing":         "Receiver program not found: missing",
+		"無法建立輸入管線：pipe":            "Could not create the input pipe: pipe",
 		"無法建立輸出管線：pipe":            "Could not create the output pipe: pipe",
 		"無法建立錯誤管線：pipe":            "Could not create the error pipe: pipe",
 		"Android 串流結束：broken pipe": "Android stream ended: broken pipe",
