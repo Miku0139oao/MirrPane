@@ -28,7 +28,19 @@ const (
 
 type targetProcess struct {
 	pid uint32
-	h   windows.Handle
+	h   windows.Handle // query + synchronize handle, waited on for exit
+	// kill is the terminate handle; 0 when the process rejects it (a MirrPane
+	// started as administrator cannot be stopped by this user's Setup).
+	kill windows.Handle
+}
+
+func (p targetProcess) close() {
+	if p.kill != 0 {
+		windows.CloseHandle(p.kill)
+	}
+	if p.h != 0 {
+		windows.CloseHandle(p.h)
+	}
 }
 
 // signalEvent opens the named event and sets it. It returns false when the
@@ -97,15 +109,25 @@ func collectTargetProcesses(targetExe string, log *Logger) (procs []targetProces
 				session = 0
 			}
 			if !hasSetupSession || session == setupSession {
+				// Query and synchronize access is granted for elevated
+				// processes too, while terminate access is not, so the
+				// handles are opened separately. A MirrPane started as
+				// administrator is still found (and reported as a blocker)
+				// instead of being skipped silently and failing later with a
+				// generic "could not write the program files".
 				h, err := windows.OpenProcess(
-					windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE|windows.PROCESS_TERMINATE,
-					false, pid)
+					windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
 				if err == nil {
 					if wait, _ := windows.WaitForSingleObject(h, 0); wait == windows.WAIT_OBJECT_0 {
 						windows.CloseHandle(h)
 					} else if path, err := processImagePath(h); err == nil && sameImagePath(path, targetExe) {
 						if len(procs) < maxTargetProcesses {
-							procs = append(procs, targetProcess{pid: pid, h: h})
+							kh, kerr := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+							if kerr != nil {
+								kh = 0
+								log.Printf("Process %d at %s cannot be terminated (it may be running as administrator).", pid, targetExe)
+							}
+							procs = append(procs, targetProcess{pid: pid, h: h, kill: kh})
 						} else {
 							log.Printf("More than %d processes at %s; ignoring the rest.", maxTargetProcesses, targetExe)
 							windows.CloseHandle(h)
@@ -122,7 +144,7 @@ func collectTargetProcesses(targetExe string, log *Logger) (procs []targetProces
 			}
 			log.Printf("Process enumeration failed: %v", err)
 			for _, p := range procs {
-				windows.CloseHandle(p.h)
+				p.close()
 			}
 			return nil, false
 		}
@@ -254,10 +276,14 @@ func CloseRunningMirrPane(appDir string, log *Logger) bool {
 				continue
 			}
 			if wait, _ := windows.WaitForSingleObject(p.h, 0); wait != windows.WAIT_OBJECT_0 {
+				if p.kill == 0 {
+					log.Printf("Not terminating process %d: it was started with higher rights than Setup.", p.pid)
+					continue
+				}
 				code := taskKill(true, p.pid)
 				log.Printf("taskkill /F /PID %d result %d.", p.pid, code)
 				if wait, _ := windows.WaitForSingleObject(p.h, 2000); wait != windows.WAIT_OBJECT_0 {
-					_ = windows.TerminateProcess(p.h, 1)
+					_ = windows.TerminateProcess(p.kill, 1)
 				}
 			}
 		}
@@ -274,7 +300,7 @@ func CloseRunningMirrPane(appDir string, log *Logger) bool {
 			result = false
 			log.Printf("MirrPane process %d is still running.", p.pid)
 		}
-		windows.CloseHandle(p.h)
+		p.close()
 	}
 	return result
 }

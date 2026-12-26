@@ -188,43 +188,63 @@ func resolveShortcutPath(lnkPath string) (string, error) {
 
 // CreateShortcuts creates the Start Menu shortcut and, when desktop is true,
 // the desktop shortcut. Shortcut name is AppName; the target is
-// appDir\AppExe with the app folder as working directory.
-func CreateShortcuts(appDir string, desktop bool, log *Logger) error {
+// appDir\AppExe with the app folder as working directory. It reports whether
+// the desktop shortcut was written so the manifest records the task that was
+// actually carried out. A failing desktop shortcut is logged and skipped (the
+// optional task must not abort an otherwise complete install); a failing
+// Start Menu shortcut is an error.
+func CreateShortcuts(appDir string, desktop bool, log *Logger) (desktopCreated bool, err error) {
 	target := AppendPath(appDir, AppExe)
 	programs := UserProgramsDir()
 	if programs == "" {
-		return userErr(ErrKeyShortcut, "", "Could not locate the Start Menu Programs folder.")
+		return false, userErr(ErrKeyShortcut, "", "Could not locate the Start Menu Programs folder.")
 	}
 	if err := os.MkdirAll(programs, 0o755); err != nil {
-		return userErr(ErrKeyShortcut, programs, "Could not create the Start Menu shortcut: %s", err.Error())
+		return false, userErr(ErrKeyShortcut, programs, "Could not create the Start Menu shortcut: %s", err.Error())
 	}
 	startMenu := filepath.Join(programs, AppName+".lnk")
 	if err := createShortcut(startMenu, target, appDir, AppName); err != nil {
 		log.Printf("Could not create Start Menu shortcut %s: %v", startMenu, err)
-		return userErr(ErrKeyShortcut, startMenu, "Could not create the Start Menu shortcut: %s", err.Error())
+		return false, userErr(ErrKeyShortcut, startMenu, "Could not create the Start Menu shortcut: %s", err.Error())
 	}
 	log.Printf("Created Start Menu shortcut %s", startMenu)
 	if desktop {
 		desk := UserDesktopDir()
 		if desk == "" {
-			return userErr(ErrKeyShortcut, "", "Could not locate the Desktop folder.")
+			log.Printf("Could not locate the Desktop folder; skipping the desktop shortcut.")
+			return false, nil
+		}
+		if err := os.MkdirAll(desk, 0o755); err != nil {
+			log.Printf("Could not create the Desktop folder %s: %v; skipping the desktop shortcut.", desk, err)
+			return false, nil
 		}
 		desktopLnk := filepath.Join(desk, AppName+".lnk")
 		if err := createShortcut(desktopLnk, target, appDir, AppName); err != nil {
-			log.Printf("Could not create desktop shortcut %s: %v", desktopLnk, err)
-			return userErr(ErrKeyShortcut, desktopLnk, "Could not create the desktop shortcut: %s", err.Error())
+			log.Printf("Could not create desktop shortcut %s: %v; continuing without it.", desktopLnk, err)
+			return false, nil
 		}
 		log.Printf("Created desktop shortcut %s", desktopLnk)
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
-// RemoveShortcuts removes the Start Menu and desktop shortcuts if present.
-func RemoveShortcuts(log *Logger) {
-	for _, dir := range []string{UserProgramsDir(), UserDesktopDir()} {
-		if dir == "" {
-			continue
+// RemoveShortcuts removes the Start Menu shortcut and, when desktop is true,
+// the desktop shortcut. desktop is the choice recorded in the uninstall
+// manifest (the installer creates the desktop link only when its task was
+// selected), so a shortcut the user made under the same name is left alone.
+func RemoveShortcuts(desktop bool, log *Logger) {
+	programs := UserProgramsDir()
+	if programs == "" {
+		return
+	}
+	dirs := []string{programs}
+	if desktop {
+		if desk := UserDesktopDir(); desk != "" {
+			dirs = append(dirs, desk)
 		}
+	}
+	for _, dir := range dirs {
 		lnk := filepath.Join(dir, AppName+".lnk")
 		if err := os.Remove(lnk); err == nil {
 			log.Printf("Removed shortcut %s", lnk)

@@ -39,15 +39,20 @@ func WriteUninstallEntry(appDir, version string, sizeKB uint64, lang string, log
 		"InstallDate":          time.Now().Format("20060102"),
 		"Comments":             AppName + " " + version,
 	}
-	// Drop the value names the old Inno Setup installer wrote; they are
-	// meaningless to this installer and would otherwise linger after an
-	// upgrade.
+	// Drop the values the old Inno Setup installer wrote; they are meaningless
+	// to this installer and would otherwise linger after an upgrade. Besides
+	// the "Inno Setup: ..." strings, Inno 6 writes the four whole-number
+	// MajorVersion/MinorVersion/VersionMajor/VersionMinor values without that
+	// prefix (they carry Inno's own version numbers).
 	if names, err := key.ReadValueNames(-1); err == nil {
 		for _, name := range names {
 			if strings.HasPrefix(name, "Inno Setup:") {
 				_ = key.DeleteValue(name)
 			}
 		}
+	}
+	for _, name := range []string{"MajorVersion", "MinorVersion", "VersionMajor", "VersionMinor"} {
+		_ = key.DeleteValue(name)
 	}
 	for name, value := range values {
 		if err := key.SetStringValue(name, value); err != nil {

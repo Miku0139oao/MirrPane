@@ -67,6 +67,12 @@ type wizard struct {
 
 	page wizardPage
 
+	// languageChoice is set when the Windows display language is neither
+	// Chinese nor English and no /LANG= was given: the welcome page then
+	// offers a 繁體中文 / English choice, like Inno Setup's Select Setup
+	// Language dialog, so those users can switch to English.
+	languageChoice bool
+
 	// Wizard inputs.
 	licenseAccepted bool
 	dir             string
@@ -101,8 +107,24 @@ func newWizard(opts setup.Options, lang, version string, payload []byte, payload
 		launch:     true,
 		quit:       func() { mygo.App.Quit() },
 	}
+	if _, ambiguous := setup.SystemLanguageChoice(); ambiguous && setup.NormalizeLanguage(opts.Lang) == "" {
+		w.languageChoice = true
+	}
 	w.license, w.licenseErr = licenseFromPayload(payload, payloadErr)
 	return w
+}
+
+// setLanguage switches the wizard's language table in place. The welcome page
+// offers it only when the display language matched neither Chinese nor
+// English (languageChoice); everything rendered later reads w.msg, so the
+// whole wizard follows.
+func (w *wizard) setLanguage(lang string) {
+	lang = setup.NormalizeLanguage(lang)
+	if lang == "" || lang == w.lang {
+		return
+	}
+	w.lang = lang
+	w.msg = messages(lang)
 }
 
 // newSilentWizard builds a /SILENT run: the progress-only window starts the
@@ -128,17 +150,18 @@ func newSilentWizard(opts setup.Options, lang, version string, payload []byte, p
 // setup.ErrKey* constants so localizeError can look them up directly; the
 // vcamRenameFailed message takes the DLL path with %s.
 var zhTW = map[string]string{
-	"appName":     "鏡屏 MirrPane 安裝程式",
-	"windowTitle": "鏡屏 MirrPane %s 安裝程式",
-	"appSubtitle": "安裝程式",
-	"step":        "步驟 %d / %d",
-	"back":        "上一步",
-	"next":        "下一步",
-	"cancel":      "取消",
-	"close":       "關閉",
-	"browse":      "瀏覽...",
-	"browseTitle": "選擇安裝資料夾",
-	"accept":      "我接受授權合約中的條款",
+	"appName":       "鏡屏 MirrPane 安裝程式",
+	"windowTitle":   "鏡屏 MirrPane %s 安裝程式",
+	"appSubtitle":   "安裝程式",
+	"step":          "步驟 %d / %d",
+	"languageLabel": "介面語言",
+	"back":          "上一步",
+	"next":          "下一步",
+	"cancel":        "取消",
+	"close":         "關閉",
+	"browse":        "瀏覽...",
+	"browseTitle":   "選擇安裝資料夾",
+	"accept":        "我接受授權合約中的條款",
 
 	"welcomeTitle": "歡迎使用 %s %s 安裝精靈",
 	"welcomeIntro": "本精靈會將鏡屏 MirrPane（AirPlay 無線鏡像接收器）安裝到您的使用者資料夾，不需要系統管理員權限。",
@@ -194,20 +217,22 @@ var zhTW = map[string]string{
 	"manifestFailed":    "無法寫入解除安裝資訊。",
 	"installDirInvalid": "無法使用安裝資料夾。請確認路徑有效且您有權限寫入。",
 	"uninstallerFailed": "無法安裝解除安裝程式。",
+	"errorLogHint":      "安裝記錄：%s",
 }
 
 var en = map[string]string{
-	"appName":     "MirrPane Setup",
-	"windowTitle": "MirrPane %s Setup",
-	"appSubtitle": "Setup",
-	"step":        "Step %d of %d",
-	"back":        "Back",
-	"next":        "Next",
-	"cancel":      "Cancel",
-	"close":       "Close",
-	"browse":      "Browse...",
-	"browseTitle": "Choose Install Folder",
-	"accept":      "I accept the terms in the License Agreement",
+	"appName":       "MirrPane Setup",
+	"windowTitle":   "MirrPane %s Setup",
+	"appSubtitle":   "Setup",
+	"step":          "Step %d of %d",
+	"languageLabel": "Language",
+	"back":          "Back",
+	"next":          "Next",
+	"cancel":        "Cancel",
+	"close":         "Close",
+	"browse":        "Browse...",
+	"browseTitle":   "Choose Install Folder",
+	"accept":        "I accept the terms in the License Agreement",
 
 	"welcomeTitle": "Welcome to the %s %s Setup Wizard",
 	"welcomeIntro": "This wizard installs 鏡屏 MirrPane, an AirPlay wireless mirroring receiver, into your user folder. Administrator rights are not required.",
@@ -263,6 +288,7 @@ var en = map[string]string{
 	"manifestFailed":    "Setup could not write the uninstall information.",
 	"installDirInvalid": "Setup could not use the install folder. Make sure the path is valid and that you can write to it.",
 	"uninstallerFailed": "Setup could not install the uninstaller.",
+	"errorLogHint":      "Setup log: %s",
 }
 
 // messages returns the localized string table for a resolved language code
@@ -449,9 +475,11 @@ func (w *wizard) back() {
 }
 
 // cancel leaves the wizard without installing anything (Cancel on pages 1-5,
-// or closing the window before installation starts).
+// or closing the window before installation starts). It sets exit code 2,
+// the code Inno Setup returns when the user cancels before installing.
 func (w *wizard) cancel() {
 	w.log.Printf("Setup cancelled by the user.")
+	w.exitCode = 2
 	w.quit()
 }
 
@@ -464,7 +492,7 @@ func (w *wizard) directoryNext() {
 		w.dirErr = w.msg["dirInvalid"]
 		return
 	}
-	w.dir = setup.NormalizeDir(dir)
+	w.dir = setup.CleanInstallDir(dir)
 	w.dirErr = ""
 	w.page = pageTasks
 }
@@ -816,6 +844,22 @@ func (w *wizard) welcomePage(c *ui.Context, t *ui.Theme) {
 	heading(c, t, fmt.Sprintf(w.msg["welcomeTitle"], setup.AppName, w.version))
 	ui.Text(c, w.msg["welcomeIntro"]).FontSize(13.5).TextColor(t.TextMuted).LineHeight(1.55)
 	ui.Text(c, w.msg["welcomeBody"]).FontSize(13.5).TextColor(t.TextMuted).LineHeight(1.55)
+	if w.languageChoice {
+		ui.Spacer(c)
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, w.msg["languageLabel"]).FontSize(12.5).TextColor(t.TextMuted)
+			for _, opt := range []struct{ code, label string }{
+				{"chinesetraditional", "繁體中文"},
+				{"english", "English"},
+			} {
+				btn := ui.Button(c.Key("welcome-lang-"+opt.code), opt.label).MinHeight(30)
+				btn.Disabled(w.lang == opt.code)
+				if btn.Clicked() {
+					w.setLanguage(opt.code)
+				}
+			}
+		})
+	}
 }
 
 // --- page 2: license ---

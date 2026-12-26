@@ -24,6 +24,12 @@
 #     uninstall entry removed
 #   - uninstall with /DELETEUSERDATA removes config/logs/screenshots and always
 #     keeps recordings
+#   - uninstall exits only when the uninstall runs is done and the original
+#     unins000.exe cleans itself up afterwards
+#   - /TASKS=desktopicon creates the desktop shortcut; upgrading a seeded Inno
+#     Setup 0.10.13 layout (trailing-backslash InstallLocation, Inno Setup:*
+#     and MajorVersion values, unins000.msg/.dat) installs into the recorded
+#     folder, replaces the old values and removes both shortcuts on uninstall
 #
 # Usage:
 #   .\scripts\test-installer.ps1 [-SourceDir <packaged folder>] [-Version 0.0.0-ci] [-KeepTemp]
@@ -410,11 +416,13 @@ static class Program {
     Write-Host 'uninstalling silently (default: keep settings)'
     $code = Invoke-Exe $unins @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$uninstallLog")
     Assert-Equal ([string]$code) '0' 'silent uninstall exit code'
-    # The original unins000.exe copies itself to %TEMP% and exits; the copy
-    # does the work. Wait until the copy has removed the uninstaller and the
-    # Add/Remove Programs entry before checking the rest.
+    # The original unins000.exe copies itself to %TEMP%, waits for the copy to
+    # finish and exits with its code; a delayed helper removes the renamed
+    # original. The exit code above is therefore the real uninstall result,
+    # and the entry is already gone; the waits cover the delayed file deletion.
     Assert-True (Wait-FileGone $unins 20) 'uninstall removed unins000.exe'
     Assert-True (Wait-Until { -not (Test-Path -LiteralPath $uninstallKey) } 20) 'uninstall removed the HKCU uninstall entry'
+    Assert-True (Wait-Until { @(Get-ChildItem -LiteralPath $installDir -Filter 'unins000.exe.old-delete-*' -ErrorAction SilentlyContinue).Count -eq 0 } 15) 'uninstaller removed its renamed original'
     Stop-TrackedProcess $uninstallHelper 0
     Assert-True (Wait-FileGone $helperInstalled 20) 'uninstall removed MirrPane.exe after closing it'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'virtual-camera\MirrPaneVirtualCamera.dll'))) 'uninstall freed the live virtual camera DLL path'
@@ -462,6 +470,55 @@ static class Program {
     Assert-True (Test-Path -LiteralPath $recordingsMarker) '/DELETEUSERDATA kept recordings'
     Assert-True (Test-Path -LiteralPath $unknownMarker) '/DELETEUSERDATA kept unknown user files'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $installDir 'virtual-camera'))) 'uninstall removed the virtual-camera folder when nothing was locked'
+
+    # --- 6. /TASKS=desktopicon and upgrading a seeded Inno Setup 0.10.13 layout -
+    # The seeded ARP entry is the shape the previous Inno Setup installer wrote:
+    # the same {AppId}_is1 key, InstallLocation with a trailing backslash, the
+    # "Inno Setup: *" strings and the four unprefixed version DWORDs, plus the
+    # old unins000.msg and binary unins000.dat. Without /DIR the installer must
+    # reuse that folder (UsePreviousAppDir), replace the old files, record the
+    # desktopicon task and drop every Inno value.
+    $innoDir = Join-Path $tempRoot 'inno-app'
+    $innoLog = Join-Path $tempRoot 'inno-upgrade.log'
+    New-Item -ItemType Directory -Force -Path $innoDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $innoDir 'unins000.msg') -Value 'old msg' -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $innoDir 'unins000.dat') -Value 'old binary uninstall data' -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $innoDir 'unins000.exe') -Value 'old inno uninstaller' -Encoding ascii
+    Set-Content -LiteralPath (Join-Path $innoDir 'MirrPane.exe') -Value 'old exe' -Encoding ascii
+    New-Item -Force -Path $uninstallKey | Out-Null
+    $innoValues = @{
+        'Inno Setup: Setup Version'  = '6.7.3'
+        'Inno Setup: Selected Tasks' = 'desktopicon'
+        'Inno Setup: App Path'       = "$innoDir"
+        'InstallLocation'            = "$innoDir"
+        'DisplayName'                = 'old display name'
+    }
+    foreach ($name in $innoValues.Keys) {
+        New-ItemProperty -LiteralPath $uninstallKey -Name $name -Value $innoValues[$name] -PropertyType String -Force | Out-Null
+    }
+    foreach ($dword in 'MajorVersion', 'MinorVersion', 'VersionMajor', 'VersionMinor') {
+        New-ItemProperty -LiteralPath $uninstallKey -Name $dword -Value 6 -PropertyType DWord -Force | Out-Null
+    }
+    Write-Host 'upgrading a seeded Inno Setup layout with /TASKS=desktopicon'
+    $code = Invoke-Exe $setupV1 @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=desktopicon', "/LOG=$innoLog")
+    Assert-Equal ([string]$code) '0' 'Inno-layout upgrade exit code'
+    Assert-Equal (Get-Sha256 (Join-Path $innoDir 'MirrPane.exe')) (Get-Sha256 (Join-Path $SourceDir 'MirrPane.exe')) 'Inno-layout upgrade installed into the recorded folder'
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $innoDir 'unins000.msg'))) 'Inno-layout upgrade removed unins000.msg'
+    $manifestText = Get-Content -LiteralPath (Join-Path $innoDir 'unins000.dat') -Raw
+    Assert-True ($manifestText -match '"desktopicon"') 'Inno-layout upgrade recorded the desktopicon task'
+    $arp = Get-ItemProperty -LiteralPath $uninstallKey
+    $arpNames = @($arp.PSObject.Properties.Name)
+    Assert-Equal ([string]$arp.InstallLocation) $innoDir 'Inno-layout upgrade rewrote InstallLocation without a trailing backslash'
+    Assert-Equal ([string]$arp.DisplayName) $appName 'Inno-layout upgrade rewrote DisplayName'
+    $leftoverInno = @($arpNames | Where-Object { $_ -like 'Inno Setup:*' -or $_ -in 'MajorVersion', 'MinorVersion', 'VersionMajor', 'VersionMinor' })
+    Assert-True ($leftoverInno.Count -eq 0) "Inno-layout upgrade removed the Inno values (left: $($leftoverInno -join ', '))"
+    Assert-True (Test-Path -LiteralPath $desktopShortcut -PathType Leaf) '/TASKS=desktopicon created the desktop shortcut'
+    $code = Invoke-Exe (Join-Path $innoDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$uninstallDeleteLog")
+    Assert-Equal ([string]$code) '0' 'Inno-layout uninstall exit code'
+    Assert-True (Wait-Until { -not (Test-Path -LiteralPath $uninstallKey) } 20) 'Inno-layout uninstall removed the HKCU uninstall entry'
+    Assert-True (-not (Test-Path -LiteralPath $desktopShortcut)) 'Inno-layout uninstall removed the desktop shortcut it created'
+    Assert-True (-not (Test-Path -LiteralPath $shortcutPath)) 'Inno-layout uninstall removed the Start Menu shortcut'
+    Assert-True (Wait-Until { -not (Test-Path -LiteralPath $innoDir) } 20) 'Inno-layout uninstall removed the empty install folder'
 
     Write-Host ''
     Write-Host "installer smoke test passed ($passes checks)"

@@ -343,12 +343,55 @@ func TestWizardFlow(t *testing.T) {
 		t.Fatalf("installOptions = %+v, want Dir=%q with desktopicon", opts, w.dir)
 	}
 
-	// Cancel on a wizard page quits without installing.
+	// Cancel on a wizard page quits without installing and exits with Inno
+	// Setup's cancel code 2.
 	if err := tt.Click("Cancel"); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	if *quits != 1 {
 		t.Fatalf("quit calls = %d, want 1", *quits)
+	}
+	if w.exitCode != 2 {
+		t.Fatalf("exitCode after Cancel = %d, want 2", w.exitCode)
+	}
+}
+
+// The welcome page offers a language picker only when the display language
+// matched neither Chinese nor English (languageChoice), and choosing a
+// language switches every text of the wizard.
+func TestWizardLanguageChoice(t *testing.T) {
+	payload := testPayload(t, map[string]string{"LICENSE": "MIT"})
+	w, _ := testWizard(t, "chinesetraditional", payload, nil)
+	w.languageChoice = true
+	tt := ui.NewTester(w.view, 660, 540)
+	tt.Frame()
+	for _, want := range []string{"介面語言", "繁體中文", "English", "下一步"} {
+		if !tt.HasText(want) {
+			t.Fatalf("welcome page without %q: %q", want, tt.Texts())
+		}
+	}
+	if err := tt.Click("English"); err != nil {
+		t.Fatalf("click English: %v", err)
+	}
+	tt.Frame()
+	if w.lang != "english" || w.msg["next"] != "Next" {
+		t.Fatalf("language not switched: lang=%q next=%q", w.lang, w.msg["next"])
+	}
+	if !tt.HasText("Welcome to the 鏡屏 MirrPane 9.9.9-test Setup Wizard") || !tt.HasText("Next") {
+		t.Fatalf("welcome page did not follow the language: %q", tt.Texts())
+	}
+	// Unknown languages are ignored.
+	w.setLanguage("klingon")
+	if w.lang != "english" {
+		t.Fatalf("setLanguage(klingon) changed the language to %q", w.lang)
+	}
+	// Without an ambiguous display language the picker does not appear.
+	plain, _ := testWizard(t, "english", payload, nil)
+	plain.languageChoice = false
+	tt2 := ui.NewTester(plain.view, 660, 540)
+	tt2.Frame()
+	if tt2.HasText("繁體中文") {
+		t.Fatalf("language picker shown without languageChoice: %q", tt2.Texts())
 	}
 }
 
@@ -672,5 +715,54 @@ func TestVerySilentMissingPayload(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); err == nil {
 		t.Fatalf("install folder %s was created despite the missing payload", dir)
+	}
+}
+
+// A /VERYSILENT failure reports itself with a native message box unless
+// /SUPPRESSMSGBOXES was given, and the text names the localized problem and
+// the log file when /LOG= was passed.
+func TestVerySilentFailureMessageBox(t *testing.T) {
+	orig := showErrorBox
+	defer func() { showErrorBox = orig }()
+	var boxes [][2]string
+	showErrorBox = func(title, text string) { boxes = append(boxes, [2]string{title, text}) }
+
+	payloadErr := errors.New("this development build has no embedded installer payload")
+	dir := filepath.Join(t.TempDir(), "MirrPane")
+	logPath := filepath.Join(t.TempDir(), "setup.log")
+	opts := setup.ParseOptions([]string{"/VERYSILENT", "/DIR=" + dir, "/LOG=" + logPath, "/LANG=english"})
+	if code := installVerySilent(opts, "1.0.0", "english", nil, payloadErr, setup.OpenLogger("")); code != 1 {
+		t.Fatalf("exit code = %d, want 1", code)
+	}
+	if len(boxes) != 1 {
+		t.Fatalf("message boxes = %d, want 1", len(boxes))
+	}
+	if boxes[0][0] != "Installation Failed" || !strings.Contains(boxes[0][1], payloadErr.Error()) || !strings.Contains(boxes[0][1], "Setup log: "+logPath) {
+		t.Fatalf("message box = %q", boxes[0])
+	}
+
+	// /SUPPRESSMSGBOXES keeps the headless path silent.
+	boxes = nil
+	quiet := setup.ParseOptions([]string{"/VERYSILENT", "/SUPPRESSMSGBOXES", "/DIR=" + dir})
+	if code := installVerySilent(quiet, "1.0.0", "english", nil, payloadErr, setup.OpenLogger("")); code != 1 || len(boxes) != 0 {
+		t.Fatalf("suppressed failure: code=%d boxes=%d", code, len(boxes))
+	}
+}
+
+// /RELAUNCH starts the installed app from its own folder; the in-app updater
+// relies on it to reopen MirrPane after a silent update.
+func TestRelaunchInstalled(t *testing.T) {
+	orig := launchApp
+	defer func() { launchApp = orig }()
+	var gotExe, gotDir string
+	launchApp = func(exe, dir string) error {
+		gotExe, gotDir = exe, dir
+		return nil
+	}
+	dir := filepath.Join(t.TempDir(), "Apps", "MirrPane")
+	opts := setup.ParseOptions([]string{"/VERYSILENT", "/RELAUNCH", "/DIR=" + dir})
+	relaunchInstalled(opts, setup.OpenLogger(""))
+	if gotExe != filepath.Join(dir, setup.AppExe) || gotDir != dir {
+		t.Fatalf("launchApp(%q, %q), want %q in %q", gotExe, gotDir, setup.AppExe, dir)
 	}
 }

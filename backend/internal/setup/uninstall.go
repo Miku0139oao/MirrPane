@@ -26,6 +26,11 @@ type Reporter func(ProgressEvent)
 // embedded payload zip (program files plus unins000.exe). version stamps the
 // manifest, ARP entry and the .old-<version> aside names; lang is stored in
 // the manifest for the uninstaller's UI.
+//
+// The Add/Remove Programs entry is the commit point. A failure before it is
+// undone: a fresh install removes the files, shortcuts and manifest it wrote,
+// an upgrade restores the previous virtual camera image, and the previous
+// virtual camera image is only discarded once the entry is written.
 func Install(opts Options, version, lang string, payload []byte, log *Logger, report Reporter) error {
 	if report == nil {
 		report = func(ProgressEvent) {}
@@ -45,13 +50,20 @@ func Install(opts Options, version, lang string, payload []byte, log *Logger, re
 		log.Printf("Could not create %s: %v", appDir, err)
 		return userErr(ErrKeyInstallDir, appDir, "Setup could not create the install folder %s: %s", appDir, err.Error())
 	}
+	// A fresh install has neither uninstaller nor manifest. An upgrade keeps
+	// the new program files when a late step fails: the old ones were already
+	// replaced in place, the app still runs, and the previous Add/Remove
+	// Programs entry still points at this folder.
+	fresh := !fileExists(UninstallerPath(appDir)) && !fileExists(ManifestPath(appDir))
 
 	report(ProgressEvent{Stage: "close", Fraction: 0.05})
 	if !CloseRunningMirrPane(appDir, log) {
-		err := userErr(ErrKeyCloseFailed, "", "Setup could not close the running MirrPane (it may be busy finishing a recording). Close it and run Setup again.")
+		err := userErr(ErrKeyCloseFailed, "", "Setup could not close the running MirrPane (it may be busy finishing a recording or be running as administrator). Close it and run Setup again.")
 		log.Printf("error: %v", err)
 		return err
 	}
+	// Leftovers from an earlier install that had to move locks aside.
+	removeInstallAsides(appDir, log)
 
 	aside, err := PrepareVcamAside(appDir, version, log)
 	if err != nil {
@@ -70,13 +82,26 @@ func Install(opts Options, version, lang string, payload []byte, log *Logger, re
 	if err != nil {
 		log.Printf("Payload extraction failed: %v", err)
 		aside.Rollback(log)
+		if fresh {
+			removeExtractedFiles(appDir, files, dirs, log)
+		}
 		return &UserError{Key: ErrKeyExtract, Msg: "Setup could not write the program files: " + err.Error(), Err: err}
 	}
 
-	// The new files are in place: the previous virtual camera image must not
-	// be restored over the new DLL even if a later step fails. A locked image
-	// stays until the apps using it exit.
-	aside.PostInstall(log)
+	// rollback undoes what this attempt wrote when a step before the Add/Remove
+	// Programs entry fails: a fresh install removes the extracted files, its
+	// shortcuts and the manifest; every case restores the previous virtual
+	// camera image.
+	rollback := func(desktopCreated, manifestWritten bool) {
+		if fresh {
+			if manifestWritten {
+				_ = os.Remove(ManifestPath(appDir))
+			}
+			RemoveShortcuts(desktopCreated, log)
+			removeExtractedFiles(appDir, files, dirs, log)
+		}
+		aside.Rollback(log)
+	}
 
 	// A previous Inno Setup install left its uninstaller messages file behind;
 	// the new installer and uninstaller do not use it.
@@ -84,13 +109,27 @@ func Install(opts Options, version, lang string, payload []byte, log *Logger, re
 
 	if _, err := os.Stat(UninstallerPath(appDir)); err != nil {
 		log.Printf("Uninstaller missing after extraction: %v", err)
+		rollback(false, false)
 		return &UserError{Key: ErrKeyUninstaller, Msg: "Setup could not install the uninstaller.", Err: err}
 	}
 
-	report(ProgressEvent{Stage: "post", Fraction: 0.92})
+	report(ProgressEvent{Stage: "post", Fraction: 0.90})
+	desktopCreated, err := CreateShortcuts(appDir, opts.HasTask("desktopicon"), log)
+	if err != nil {
+		log.Printf("error: %v", err)
+		rollback(false, false)
+		return err
+	}
+
 	sizeKB := uint64((totalBytes + 1023) / 1024)
 	if sizeKB == 0 {
 		sizeKB = 1
+	}
+	// Record only the tasks that were actually carried out, so the uninstaller
+	// removes the desktop shortcut exactly when Setup created it.
+	var tasks []string
+	if desktopCreated {
+		tasks = []string{"desktopicon"}
 	}
 	manifest := &Manifest{
 		Version:    version,
@@ -98,28 +137,67 @@ func Install(opts Options, version, lang string, payload []byte, log *Logger, re
 		Files:      files,
 		Dirs:       dirs,
 		SizeKB:     sizeKB,
-		Tasks:      opts.Tasks,
+		Tasks:      tasks,
 		Language:   lang,
 	}
 	if err := manifest.Write(ManifestPath(appDir)); err != nil {
 		log.Printf("Could not write uninstall manifest: %v", err)
+		rollback(desktopCreated, true)
 		return &UserError{Key: ErrKeyManifest, Msg: "Setup could not write the uninstall information: " + err.Error(), Err: err}
-	}
-
-	if err := CreateShortcuts(appDir, opts.HasTask("desktopicon"), log); err != nil {
-		log.Printf("error: %v", err)
-		return err
 	}
 
 	report(ProgressEvent{Stage: "registry", Fraction: 0.96})
 	if err := WriteUninstallEntry(appDir, version, sizeKB, lang, log); err != nil {
 		log.Printf("Could not write uninstall entry: %v", err)
+		rollback(desktopCreated, true)
 		return &UserError{Key: ErrKeyRegistry, Msg: "Setup could not register the uninstaller: " + err.Error(), Err: err}
 	}
+
+	// The installation is committed: the previous virtual camera image must
+	// not be restored over the new DLL any more. A locked image stays until
+	// the apps using it exit and is removed on a later run.
+	aside.PostInstall(log)
 
 	report(ProgressEvent{Stage: "done", Fraction: 1})
 	log.Printf("Installation complete: %s", appDir)
 	return nil
+}
+
+// fileExists reports whether path exists.
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// removeExtractedFiles removes the files an aborted fresh install wrote and
+// prunes the folders it created. dirs may be incomplete when extraction
+// itself failed, so the parent folders of the removed files are pruned too.
+func removeExtractedFiles(appDir string, files, dirs []string, log *Logger) {
+	dirSet := map[string]struct{}{}
+	for _, rel := range dirs {
+		if ValidRelativePath(rel) {
+			dirSet[rel] = struct{}{}
+		}
+	}
+	for _, rel := range files {
+		if !ValidRelativePath(rel) {
+			continue
+		}
+		removeFileLogged(filepath.Join(appDir, filepath.FromSlash(rel)), log)
+		for d := path.Dir(strings.ReplaceAll(rel, `\`, "/")); d != "." && d != "/" && d != ""; d = path.Dir(d) {
+			if ValidRelativePath(d) {
+				dirSet[d] = struct{}{}
+			}
+		}
+	}
+	all := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		all = append(all, d)
+	}
+	sort.Slice(all, func(i, j int) bool { return pathDepth(all[i]) > pathDepth(all[j]) })
+	for _, rel := range all {
+		pruneDir(filepath.Join(appDir, filepath.FromSlash(rel)), log)
+	}
 }
 
 // legacyReleaseFiles are release-owned files at the install root. They are
@@ -161,12 +239,15 @@ func HasUserData(appDir string) bool {
 // /DELETEUSERDATA (silent runs keep data otherwise); recordings and unknown
 // user files are never deleted. The caller runs the temp copy of the
 // uninstaller, so appDir is the original install folder, not the temp folder
-// the executable lives in.
+// the executable lives in. opts.Handoff says the original unins000.exe is
+// still running and removes itself after this process exits, so the engine
+// leaves that file to it. Release files that could not be deleted make the
+// call fail after the rest of the cleanup ran.
 func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *Logger, report UninstallProgressFunc) error {
 	if report == nil {
 		report = func(UninstallProgress) {}
 	}
-	appDir = NormalizeDir(appDir)
+	appDir = CleanInstallDir(appDir)
 	log.Printf("Uninstalling %s %s from %s", AppName, version, appDir)
 	if appDir == "" || !filepath.IsAbs(appDir) || filepath.Dir(appDir) == appDir {
 		return userErr(ErrKeyInstallDir, appDir, "Invalid uninstall folder: %s", appDir)
@@ -197,7 +278,7 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 	ReleaseVcamDllForUninstall(appDir, version, log)
 
 	report(UninstallProgress{Stage: "files", Fraction: 0.35})
-	removeInstalledFiles(appDir, manifest, log)
+	failed := removeInstalledFiles(appDir, manifest, opts.Handoff, log)
 
 	report(UninstallProgress{Stage: "userdata", Fraction: 0.70})
 	if deleteUserData {
@@ -205,6 +286,7 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 			target := AppendPath(appDir, name)
 			if err := os.RemoveAll(target); err != nil {
 				log.Printf("Could not remove %s: %v", target, err)
+				failed = append(failed, name)
 			} else {
 				log.Printf("Removed %s", target)
 			}
@@ -212,7 +294,7 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 	}
 
 	report(UninstallProgress{Stage: "registry", Fraction: 0.80})
-	RemoveShortcuts(log)
+	RemoveShortcuts(manifest.HasTask("desktopicon"), log)
 	DeleteRunValue(log)
 	DeleteVcamUserKeys(log)
 
@@ -225,48 +307,66 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 	DeleteUninstallEntry(log)
 
 	report(UninstallProgress{Stage: "done", Fraction: 1})
+	if len(failed) > 0 {
+		list := strings.Join(failed, ", ")
+		err := userErr(ErrKeyDeleteFailed, list, "Some installed files could not be deleted: %s", list)
+		log.Printf("Uninstall finished with files left behind: %v", err)
+		return err
+	}
 	log.Printf("Uninstall complete.")
 	return nil
 }
 
-func removeInstalledFiles(appDir string, m *Manifest, log *Logger) {
+// removeInstalledFiles removes the release-owned files and returns the names
+// of those it could not remove. Files the user added elsewhere in the install
+// folder (including in obs-plugin and virtual-camera) are left in place; the
+// folders are pruned only when empty.
+func removeInstalledFiles(appDir string, m *Manifest, handoff bool, log *Logger) []string {
+	var failed []string
+	fail := func(name string) { failed = append(failed, name) }
 	if m != nil {
 		for _, rel := range m.Files {
 			if !ValidRelativePath(rel) {
 				log.Printf("Ignoring unsafe manifest entry %q", rel)
 				continue
 			}
+			// The original unins000.exe is the process that started this temp
+			// copy; it renames itself out of the way and deletes itself once
+			// this process has exited.
+			if handoff && strings.EqualFold(path.Clean(strings.ReplaceAll(rel, `\`, "/")), UninstallerName) {
+				continue
+			}
 			target := filepath.Join(appDir, filepath.FromSlash(rel))
-			if strings.EqualFold(path.Clean(strings.ReplaceAll(rel, `\`, "/")), UninstallerName) {
-				removeFileRetry(target, 5*time.Second, log)
-			} else {
-				removeFileLogged(target, log)
+			if !removeFileLogged(target, log) {
+				fail(rel)
 			}
 		}
 	}
-	// Release-managed folders that only hold downloaded or bundled files.
-	for _, name := range []string{"ffmpeg", "platform-tools", "obs-plugin"} {
+	// Files an earlier install moved aside because they were locked.
+	removeInstallAsides(appDir, log)
+	// Folders the release owns as a whole: downloaded or extracted runtimes
+	// with no user content.
+	for _, name := range []string{"ffmpeg", "platform-tools"} {
 		dir := AppendPath(appDir, name)
 		if DirExists(dir) {
 			if err := os.RemoveAll(dir); err != nil {
 				log.Printf("Could not remove %s: %v", dir, err)
+				fail(name)
 			} else {
 				log.Printf("Removed %s", dir)
 			}
 		}
 	}
-	// The virtual camera folder: ReleaseVcamDllForUninstall moved the live DLL
-	// aside or deleted it; remove every remaining file that is not locked. A
-	// locked .old-uninstall-* image stays until the apps using it exit.
+	// Images moved aside inside virtual-camera by the previous installer or an
+	// earlier update (the previous Inno Setup [UninstallDelete] removed the
+	// same .old-* pattern). One still loaded by a streaming app stays.
 	vcam := AppendPath(appDir, "virtual-camera")
 	if entries, err := os.ReadDir(vcam); err == nil {
 		for _, e := range entries {
-			full := AppendPath(vcam, e.Name())
-			if e.IsDir() {
-				_ = os.RemoveAll(full)
+			if e.IsDir() || !strings.HasPrefix(e.Name(), "MirrPaneVirtualCamera.dll.old-") {
 				continue
 			}
-			if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := os.Remove(AppendPath(vcam, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
 				log.Printf("Left %s in place: %v", e.Name(), err)
 			}
 		}
@@ -279,29 +379,43 @@ func removeInstalledFiles(appDir string, m *Manifest, log *Logger) {
 	} {
 		full := filepath.Join(appDir, filepath.FromSlash(rel))
 		if DirExists(full) {
-			_ = os.RemoveAll(full)
-		} else {
-			removeFileLogged(full, log)
+			if err := os.RemoveAll(full); err != nil {
+				log.Printf("Could not remove %s: %v", full, err)
+				fail(rel)
+			}
+		} else if !removeFileLogged(full, log) {
+			fail(rel)
 		}
 	}
 	if entries, err := os.ReadDir(AppendPath(appDir, "backend")); err == nil {
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".dll") {
-				removeFileLogged(AppendPath(AppendPath(appDir, "backend"), e.Name()), log)
+				if !removeFileLogged(AppendPath(AppendPath(appDir, "backend"), e.Name()), log) {
+					fail("backend/" + e.Name())
+				}
 			}
 		}
 	}
 	for _, rel := range legacyReleaseFiles {
-		full := filepath.Join(appDir, filepath.FromSlash(rel))
-		if strings.EqualFold(rel, UninstallerName) {
-			continue // removed with a retry below
+		if strings.EqualFold(rel, UninstallerName) || strings.EqualFold(rel, UninstallDataName) {
+			continue // handled below with retries
 		}
-		removeFileLogged(full, log)
+		full := filepath.Join(appDir, filepath.FromSlash(rel))
+		if !removeFileLogged(full, log) {
+			fail(rel)
+		}
 	}
-	// The uninstall data and uninstaller. The original unins000.exe process
-	// exits just after spawning this temp copy, so give it a moment.
-	removeFileRetry(ManifestPath(appDir), 2*time.Second, log)
-	removeFileRetry(UninstallerPath(appDir), 5*time.Second, log)
+	// The uninstall data, and the uninstaller when no original process waits
+	// to remove itself. Retry briefly: a process that was just asked to exit
+	// may still hold the executable.
+	if !removeFileRetry(ManifestPath(appDir), 2*time.Second, log) {
+		fail(UninstallDataName)
+	}
+	if !handoff {
+		if !removeFileRetry(UninstallerPath(appDir), 5*time.Second, log) {
+			fail(UninstallerName)
+		}
+	}
 
 	if m != nil {
 		dirs := append([]string(nil), m.Dirs...)
@@ -312,6 +426,7 @@ func removeInstalledFiles(appDir string, m *Manifest, log *Logger) {
 			}
 		}
 	}
+	return failed
 }
 
 func pathDepth(rel string) int {

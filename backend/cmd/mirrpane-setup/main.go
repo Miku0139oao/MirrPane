@@ -13,7 +13,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -51,8 +55,9 @@ func main() {
 }
 
 // run parses the command line and dispatches to the headless, progress-only
-// or wizard path. It returns the process exit code: 0 on success (or when the
-// user cancels the wizard), 1 when the installation failed.
+// or wizard path. It returns the process exit code, matching Inno Setup's
+// documented codes for these cases: 0 on success, 1 when the installation
+// failed, 2 when the user cancelled the wizard before installing.
 func run(args []string) int {
 	opts := setup.ParseOptions(args)
 	lang := setup.ResolveLanguage(opts.Lang)
@@ -71,19 +76,63 @@ func run(args []string) int {
 	return runInteractive(opts, lang, payload, payloadErr, log)
 }
 
-// installVerySilent performs a /VERYSILENT installation without any UI.
+// installVerySilent performs a /VERYSILENT installation without the MyGo
+// window. A failure is reported with a native error message box unless
+// /SUPPRESSMSGBOXES was given (the in-app updater leaves it out so a failed
+// update is not silent); with /RELAUNCH a successful install starts the
+// installed app again, which the in-app updater uses because it quits itself
+// before Setup replaces the files.
 func installVerySilent(opts setup.Options, version, lang string, payload []byte, payloadErr error, log *setup.Logger) int {
-	if payloadErr != nil {
-		log.Printf("error: %v", payloadErr)
+	fail := func(err error) int {
+		log.Printf("error: %v", err)
+		if !opts.SuppressMsgBoxes {
+			text := localizeError(err, lang)
+			if opts.LogPath != "" {
+				text += "\n\n" + fmt.Sprintf(messages(lang)["errorLogHint"], opts.LogPath)
+			}
+			showErrorBox(messages(lang)["errorHeading"], text)
+		}
 		return 1
 	}
-	err := setup.Install(opts, version, lang, payload, log, logProgress(log))
-	if err != nil {
-		log.Printf("error: %v", err)
-		return 1
+	if payloadErr != nil {
+		return fail(payloadErr)
+	}
+	if err := setup.Install(opts, version, lang, payload, log, logProgress(log)); err != nil {
+		return fail(err)
 	}
 	log.Printf("Installation finished successfully.")
+	if opts.Relaunch {
+		relaunchInstalled(opts, log)
+	}
 	return 0
+}
+
+// relaunchInstalled starts the installed app after a /RELAUNCH silent
+// install. The in-app updater uses it because it quits itself before Setup
+// replaces the files.
+func relaunchInstalled(opts setup.Options, log *setup.Logger) {
+	dir := setup.InstallDirFor(opts)
+	exe := setup.AppendPath(dir, setup.AppExe)
+	if err := launchApp(exe, dir); err != nil {
+		log.Printf("Could not launch %s: %v", exe, err)
+	} else {
+		log.Printf("Launched %s", exe)
+	}
+}
+
+var procMessageBoxW = windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+
+// showErrorBox shows a native modal error box (MB_OK | MB_ICONERROR). It is
+// used only by the headless /VERYSILENT path, where no MyGo window exists. It
+// is a variable so tests can observe the message without opening a window.
+var showErrorBox = func(title, text string) {
+	t, err1 := windows.UTF16PtrFromString(title)
+	m, err2 := windows.UTF16PtrFromString(text)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	const mbOK, mbIconError = 0x00000000, 0x00000010
+	_, _, _ = procMessageBoxW.Call(0, uintptr(unsafe.Pointer(m)), uintptr(unsafe.Pointer(t)), mbOK|mbIconError)
 }
 
 // logProgress returns a Reporter for the headless path that logs every stage
@@ -124,6 +173,14 @@ func runInteractive(opts setup.Options, lang string, payload []byte, payloadErr 
 			case pageDone:
 				// Closing the window on the last page does what Finish does.
 				w.complete()
+			case pageError:
+				// The Close button already set the failure exit code.
+			default:
+				// Closing the window before installing is a cancel.
+				if w.exitCode == 0 {
+					w.exitCode = 2
+					w.log.Printf("Setup cancelled by the user.")
+				}
 			}
 		})
 	})

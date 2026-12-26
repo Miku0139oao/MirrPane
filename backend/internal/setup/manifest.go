@@ -51,6 +51,22 @@ func (m *Manifest) Write(file string) error {
 	return os.WriteFile(file, data, 0o644)
 }
 
+// HasTask reports whether the recorded tasks include name (for the
+// uninstaller: the installer records desktopicon only when it created the
+// desktop shortcut).
+func (m *Manifest) HasTask(name string) bool {
+	if m == nil {
+		return false
+	}
+	name = strings.ToLower(name)
+	for _, t := range m.Tasks {
+		if strings.ToLower(t) == name {
+			return true
+		}
+	}
+	return false
+}
+
 // ValidRelativePath reports whether a manifest or archive entry is a clean
 // relative path that stays inside the install folder.
 func ValidRelativePath(p string) bool {

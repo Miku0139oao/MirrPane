@@ -73,6 +73,12 @@ type wizard struct {
 
 	running bool // the engine goroutine is in flight; closing the window is blocked
 	failed  bool // the uninstall ended on the error page
+	// silent is a /SILENT run: the window shows only progress and the result
+	// and closes itself when the uninstall succeeds.
+	silent bool
+	// canceled is set when the user chose Cancel on the prompt page; the
+	// process then exits with Inno Setup's cancel code 2.
+	canceled bool
 
 	// Hooks, connected to the window by main and replaced by tests.
 	update      func(func()) // run fn on the UI thread and redraw
@@ -115,6 +121,7 @@ func (w *wizard) choose(choice promptChoice) {
 	d := decidePrompt(choice)
 	switch {
 	case d.quit:
+		w.canceled = true
 		w.quit()
 	case d.start:
 		w.begin(d.deleteData)
@@ -166,6 +173,9 @@ func (w *wizard) runEngine(deleteData bool) {
 		w.fraction = 1
 		w.folderLeft = folderLeft
 		w.page = pageDone
+		if w.silent {
+			w.quit()
+		}
 	})
 }
 
@@ -428,17 +438,20 @@ func localizeError(lang string, err error) string {
 	return err.Error()
 }
 
-// uninstallLanguage picks the uninstaller's UI language: the language the
-// installer recorded in the manifest when it is a supported code, otherwise
-// /LANG= when valid, otherwise the system display language.
+// uninstallLanguage picks the uninstaller's UI language: an explicitly given
+// /LANG= wins (Inno Setup's uninstaller lets /LANG= override the language
+// chosen at install time), then the language the installer recorded in the
+// manifest, then the system display language.
 func uninstallLanguage(flag, appDir string) string {
-	lang := setup.ResolveLanguage(flag)
+	if l := setup.NormalizeLanguage(flag); l != "" {
+		return l
+	}
 	if m, err := setup.LoadManifest(setup.ManifestPath(appDir)); err == nil && m != nil {
 		if l := setup.NormalizeLanguage(m.Language); l != "" {
 			return l
 		}
 	}
-	return lang
+	return setup.SystemLanguage()
 }
 
 // stringsFor returns the table for lang. Anything that is not English gets
@@ -451,7 +464,7 @@ func stringsFor(lang string) *uiStrings {
 }
 
 // uiStrings is every piece of text the uninstaller window shows, in one
-// language. The wizard picks the table once, from the manifest, /LANG= or the
+// language. The wizard picks the table once, from /LANG=, the manifest or the
 // system display language, and keeps it for the whole run.
 type uiStrings struct {
 	WindowTitle string

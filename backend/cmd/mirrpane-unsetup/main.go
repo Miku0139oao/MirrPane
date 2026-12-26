@@ -4,12 +4,19 @@
 // unins000.exe. Like Inno Setup's uninstaller, the original unins000.exe in
 // the install folder cannot delete itself or the folder it lives in while it
 // runs: it copies itself into %TEMP% and starts that copy with
-// --uninstall-dir=<the install folder>, then exits at once. The copy runs the
-// setup engine's Uninstall (silently for /SILENT and /VERYSILENT, otherwise
-// in a small MyGo window) and deletes itself shortly after it exits.
+// --uninstall-dir=<the install folder> and --uninstall-handoff, then waits for
+// the copy and exits with its exit code (0 on success, 1 on failure, 2 when
+// the user cancels), so scripted silent runs see the real result. The copy
+// runs the setup engine's Uninstall (/VERYSILENT headless, /SILENT in a
+// progress-only MyGo window, otherwise a small wizard), skips the installed
+// unins000.exe and deletes itself shortly after it exits. Once the copy is
+// done the original renames itself out of the way (freeing the unins000.exe
+// path at once) and a short-lived hidden cmd removes the renamed file and the
+// install folder if it is empty.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -43,11 +50,19 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-// run returns the process exit code. The original unins000.exe exits 0 as
-// soon as it has started the temp copy; the temp copy exits 0 on success and
-// 1 when the uninstall failed or the window could not run.
+// run returns the process exit code: 0 on success, 1 when the uninstall failed
+// or the window could not run, 2 when the user cancelled the prompt. The
+// original unins000.exe returns the exit code of the temp copy it starts.
 func run(args []string) int {
 	opts := setup.ParseOptions(args)
+	// Resolve a relative /LOG= against the caller's working folder now: the
+	// temp copy runs with %TEMP% as its working folder, and both processes
+	// must write the same file.
+	if opts.LogPath != "" && !filepath.IsAbs(opts.LogPath) {
+		if cwd, err := os.Getwd(); err == nil {
+			opts.LogPath = filepath.Join(cwd, opts.LogPath)
+		}
+	}
 	log := setup.OpenLogger(opts.LogPath)
 	defer log.Close()
 
@@ -64,9 +79,11 @@ func run(args []string) int {
 
 // handOff is the original unins000.exe in the install folder. It copies
 // itself to a fresh temp file, starts that copy with the install folder and
-// every original switch, and returns so this process exits immediately: only
-// a process outside the install folder can remove unins000.exe and the
-// folder it lives in.
+// every original switch, and waits for it: the copy runs the uninstall, and
+// this process returns its exit code. Only a process outside the install
+// folder can remove the folder it lives in, so once the copy has exited this
+// process renames its own executable aside and leaves a hidden cmd to delete
+// it and the now possibly empty folder right after this process ends.
 func handOff(exe string, opts setup.Options, log *setup.Logger) int {
 	appDir := setup.NormalizeDir(filepath.Dir(exe))
 	copyPath := handoffCopyPath(os.Getpid(), time.Now().UnixNano())
@@ -75,19 +92,67 @@ func handOff(exe string, opts setup.Options, log *setup.Logger) int {
 		log.Printf("Could not copy the uninstaller to %s: %v", copyPath, err)
 		return 1
 	}
-	cmd := exec.Command(copyPath, handoffArgs(appDir, opts.RawArgs)...)
+	cmd := exec.Command(copyPath, handoffArgs(appDir, opts.RawArgs, opts.LogPath)...)
 	cmd.Dir = os.TempDir()
-	cmd.SysProcAttr = handoffSysProcAttr(opts.IsSilent())
+	cmd.SysProcAttr = handoffSysProcAttr(opts.VerySilent)
 	log.Printf("Starting the temporary uninstaller %s", copyPath)
 	if err := cmd.Start(); err != nil {
 		log.Printf("Could not start the temporary uninstaller %s: %v", copyPath, err)
 		_ = os.Remove(copyPath)
 		return 1
 	}
-	// Do not Wait: the copy outlives this process. Nothing is written to the
-	// log after Start, so the copy's own OpenLogger (which truncates the same
-	// /LOG= file) cannot interleave with these lines.
-	return 0
+	// Nothing is written to the log after Start: the copy opens the same
+	// /LOG= file with OpenLogger (which truncates it) and owns the log from
+	// here on.
+	code := 0
+	if err := cmd.Wait(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			code = exitErr.ExitCode()
+		} else {
+			code = 1
+		}
+	}
+	cleanupOriginalUninstaller(exe, appDir)
+	return code
+}
+
+// cleanupOriginalUninstaller frees the install folder after the temp copy has
+// finished. The original unins000.exe is still running, so it cannot be
+// deleted yet, but it can be renamed in place: renaming it makes the
+// unins000.exe path free at once, so an immediate reinstall is not affected,
+// and a hidden cmd removes the renamed file and the install folder (only if
+// it is empty) about a second after this process exits.
+func cleanupOriginalUninstaller(exe, appDir string) {
+	if !strings.EqualFold(filepath.Base(exe), setup.UninstallerName) ||
+		!setup.PathsEqual(filepath.Dir(exe), appDir) || rootDir(appDir) {
+		return
+	}
+	target := exe
+	aside := fmt.Sprintf("%s.old-delete-%d-%d", exe, os.Getpid(), time.Now().UnixNano())
+	if err := os.Rename(exe, aside); err == nil {
+		target = aside
+	}
+	if !pathWithinDir(target, appDir) {
+		return
+	}
+	script := fmt.Sprintf(`ping -n 2 127.0.0.1 >nul & del /f /q "%s" & rmdir "%s"`, target, appDir)
+	cmd := hiddenScriptCommand(script)
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	// The command is not waited on; it exits by itself right after rmdir.
+	_ = cmd.Process.Release()
+}
+
+// rootDir reports whether dir is a drive or share root (or empty).
+func rootDir(dir string) bool {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return true
+	}
+	clean := filepath.Clean(dir)
+	return filepath.Dir(clean) == clean
 }
 
 // handoffCopyPath names the temporary copy of the uninstaller. The pid and
@@ -101,22 +166,27 @@ func handoffCopyPath(pid int, stamp int64) string {
 // CREATE_NO_WINDOW keeps a console-subsystem development build from allocating
 // one.
 //
-// Only a silent run may also set HideWindow: Go turns it into
+// Only a /VERYSILENT run may also set HideWindow: Go turns it into
 // STARTF_USESHOWWINDOW with SW_HIDE, and Windows ignores the first ShowWindow
-// of a process started that way. The interactive copy would then open its
-// MyGo wizard hidden, with nothing on screen to answer. Silent runs show no
-// window, so hiding everything is what they want.
-func handoffSysProcAttr(silent bool) *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: silent}
+// of a process started that way. /SILENT and interactive runs do show a MyGo
+// window, which would otherwise open hidden with nothing on screen to answer.
+func handoffSysProcAttr(hide bool) *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{CreationFlags: createNoWindow, HideWindow: hide}
 }
 
-// handoffArgs builds the temp copy's command line: the install folder first,
-// then every original argument, so /VERYSILENT, /SUPPRESSMSGBOXES,
-// /DELETEUSERDATA, /LOG=... and the rest reach the engine unchanged.
-func handoffArgs(appDir string, raw []string) []string {
-	args := make([]string, 0, len(raw)+1)
-	args = append(args, "--uninstall-dir="+setup.NormalizeDir(appDir))
-	return append(args, raw...)
+// handoffArgs builds the temp copy's command line: the install folder and the
+// internal handoff flag first, then every original argument, then the
+// resolved absolute /LOG= path so the copy running in %TEMP% writes the same
+// file the original opened (last, because ParseOptions lets the last /LOG=
+// win over the caller's possibly relative one).
+func handoffArgs(appDir string, raw []string, logPath string) []string {
+	args := make([]string, 0, len(raw)+3)
+	args = append(args, "--uninstall-dir="+setup.NormalizeDir(appDir), "--uninstall-handoff")
+	args = append(args, raw...)
+	if logPath != "" {
+		args = append(args, "/LOG="+logPath)
+	}
+	return args
 }
 
 // copyExecutable copies src to dst, replacing any file already there.
@@ -147,33 +217,59 @@ func copyExecutable(src, dst string) error {
 	return nil
 }
 
+// windowStart is how the MyGo window starts: silently (/SILENT: progress only,
+// no prompt, closes itself on success), on the prompt page, or straight into
+// the progress page when the data decision came from the command line.
+type windowStart struct {
+	silent      bool
+	startNow    bool
+	deleteData  bool
+	hasUserData bool
+}
+
 // runTempCopy is the temporary copy started by handOff (or a developer binary
 // run with --uninstall-dir=...). opts.UninstallDir names the folder to remove;
 // the copy itself lives in %TEMP% and deletes itself on exit.
 func runTempCopy(exe string, opts setup.Options, log *setup.Logger) int {
-	appDir := setup.NormalizeDir(opts.UninstallDir)
+	appDir := setup.CleanInstallDir(opts.UninstallDir)
 	lang := uninstallLanguage(opts.Lang, appDir)
 	hasUserData := setup.HasUserData(appDir)
 	log.Printf("Uninstall folder: %s (language %s, user data present: %v)", appDir, lang, hasUserData)
 
-	if opts.IsSilent() {
+	if opts.VerySilent {
 		deleteData := opts.DeleteUserData
-		log.Printf("Running silently; delete user data: %v", deleteData)
-		err := setup.Uninstall(appDir, appVersion, opts, deleteData, log, logUninstallProgress(log))
-		scheduleSelfDelete(exe)
-		if err != nil {
-			log.Printf("Uninstall failed: %v", err)
-			return 1
-		}
-		return 0
+		log.Printf("Running very silently; delete user data: %v", deleteData)
+		return runSilentEngine(exe, opts, appDir, deleteData, log)
 	}
-	// /SUPPRESSMSGBOXES alone (without /SILENT) suppresses the keep/delete
-	// question with Inno Setup's default answer, "keep", while the progress
-	// window still shows.
-	if opts.SuppressMsgBoxes {
-		hasUserData = false
+	// /SILENT shows a progress-only window and asks nothing; the data choice
+	// comes from /DELETEUSERDATA (keep without it), like Inno's silent
+	// uninstall taking the default answer. /DELETEUSERDATA also skips the
+	// question in the interactive wizard's window. /SUPPRESSMSGBOXES alone
+	// (without /SILENT or /DELETEUSERDATA) suppresses the keep/delete question
+	// with Inno Setup's default answer, "keep", while the progress window
+	// still shows.
+	start := windowStart{
+		silent:      opts.Silent,
+		startNow:    opts.Silent || opts.DeleteUserData,
+		deleteData:  opts.DeleteUserData,
+		hasUserData: hasUserData,
 	}
-	return runInteractive(exe, opts, appDir, lang, hasUserData, log)
+	if !start.startNow && opts.SuppressMsgBoxes {
+		start.hasUserData = false
+	}
+	return runWindow(exe, opts, appDir, lang, start, log)
+}
+
+// runSilentEngine runs a /VERYSILENT uninstall headless and returns the exit
+// code.
+func runSilentEngine(exe string, opts setup.Options, appDir string, deleteData bool, log *setup.Logger) int {
+	err := setup.Uninstall(appDir, appVersion, opts, deleteData, log, logUninstallProgress(log))
+	scheduleSelfDelete(exe)
+	if err != nil {
+		log.Printf("Uninstall failed: %v", err)
+		return 1
+	}
+	return 0
 }
 
 // logUninstallProgress records each engine stage in the /LOG= file.
@@ -183,18 +279,40 @@ func logUninstallProgress(log *setup.Logger) setup.UninstallProgressFunc {
 	}
 }
 
-// runInteractive runs the uninstall in a small MyGo wizard window. The engine
-// always runs on a worker goroutine; the window only shows its progress and
-// result.
-func runInteractive(exe string, opts setup.Options, appDir, lang string, hasUserData bool, log *setup.Logger) int {
-	w := newWizard(lang, appDir, hasUserData)
+// dirRemaining reports whether files the user should hear about are left in
+// appDir after the engine finished. In a handoff run the original unins000.exe
+// is still in the folder while the window shows; it is removed right after
+// this process exits, so it alone does not count.
+func dirRemaining(appDir string, handoff bool) bool {
+	entries, err := os.ReadDir(appDir)
+	if err != nil {
+		return false
+	}
+	if !handoff {
+		return len(entries) > 0
+	}
+	for _, e := range entries {
+		if !strings.EqualFold(e.Name(), setup.UninstallerName) {
+			return true
+		}
+	}
+	return false
+}
+
+// runWindow runs the uninstall in a small MyGo window: the keep/delete prompt
+// for an interactive run, or only the progress and result for /SILENT. The
+// engine always runs on a worker goroutine; the window only shows its
+// progress and result.
+func runWindow(exe string, opts setup.Options, appDir, lang string, start windowStart, log *setup.Logger) int {
+	w := newWizard(lang, appDir, start.hasUserData)
+	w.silent = start.silent
 	w.uninstaller = func(appDir string, deleteData bool, report setup.UninstallProgressFunc) error {
 		return setup.Uninstall(appDir, appVersion, opts, deleteData, log, func(p setup.UninstallProgress) {
 			log.Printf("Progress: %s (%.0f%%)", p.Stage, p.Fraction*100)
 			report(p)
 		})
 	}
-	w.dirExists = func() bool { return setup.DirExists(appDir) }
+	w.dirExists = func() bool { return dirRemaining(appDir, opts.Handoff) }
 
 	title := stringsFor(lang).WindowTitle
 	mygo.App.SetName(title)
@@ -222,7 +340,11 @@ func runInteractive(exe string, opts setup.Options, appDir, lang string, hasUser
 				e.PreventDefault()
 			}
 		})
-		w.startIfReady()
+		if start.startNow {
+			w.begin(start.deleteData)
+		} else {
+			w.startIfReady()
+		}
 	})
 	err := mygo.App.Run()
 	scheduleSelfDelete(exe)
@@ -232,6 +354,9 @@ func runInteractive(exe string, opts setup.Options, appDir, lang string, hasUser
 	}
 	if w.failed {
 		return 1
+	}
+	if w.canceled {
+		return 2
 	}
 	return 0
 }
@@ -243,8 +368,8 @@ var selfDeleteOnce sync.Once
 // scheduleSelfDelete starts a hidden cmd.exe that deletes path about two
 // seconds after this process exits: ping waits while the process ends, then
 // del removes the temp copy. Only a file inside the temp folder is ever
-// scheduled; the installed unins000.exe is removed by the engine via the
-// manifest and known-file list, never by this command.
+// scheduled; the installed unins000.exe is handled by the original process
+// (cleanupOriginalUninstaller), never by this command.
 func scheduleSelfDelete(path string) {
 	cmd, ok := selfDeleteCommand(path)
 	if !ok {
@@ -266,20 +391,25 @@ func selfDeleteCommand(path string) (cmd *exec.Cmd, ok bool) {
 	if !pathWithinDir(path, os.TempDir()) {
 		return nil, false
 	}
+	script := fmt.Sprintf(`ping -n 3 127.0.0.1 >nul & del /f /q "%s"`, path)
+	return hiddenScriptCommand(script), true
+}
+
+// hiddenScriptCommand builds a hidden cmd.exe invocation that runs script.
+// cmd.exe does not read its /c text the way CreateProcess argument escaping
+// writes it: Go would turn the path's quotes into \" and del would fail.
+// /s /c with the whole script in one outer pair of quotes is cmd's own
+// convention and keeps a quoted path intact through its parser, spaces and &
+// included.
+func hiddenScriptCommand(script string) *exec.Cmd {
 	cmdExe := os.Getenv("ComSpec")
 	if strings.TrimSpace(cmdExe) == "" {
 		cmdExe = "cmd.exe"
 	}
-	script := fmt.Sprintf(`ping -n 3 127.0.0.1 >nul & del /f /q "%s"`, path)
-	// cmd.exe does not read its /c text the way CreateProcess argument
-	// escaping writes it: Go would turn the path's quotes into \" and del
-	// would fail. /s /c with the whole script in one outer pair of quotes is
-	// cmd's own convention and keeps the quoted path intact through its
-	// parser, spaces and & included.
 	line := `"` + cmdExe + `" /d /s /c "` + script + `"`
-	cmd = exec.Command(cmdExe)
+	cmd := exec.Command(cmdExe)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow, CmdLine: line}
-	return cmd, true
+	return cmd
 }
 
 // pathWithinDir reports whether path is strictly inside dir. Both are cleaned

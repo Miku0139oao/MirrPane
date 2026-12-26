@@ -82,7 +82,7 @@ func isolateIdentity(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		var log Logger
-		RemoveShortcuts(&log)
+		RemoveShortcuts(true, &log)
 		DeleteUninstallEntry(&log)
 		DeleteVcamUserKeys(&log)
 		DeleteRunValue(&log)
@@ -208,4 +208,122 @@ func TestInstallUpgradeUninstallEngine(t *testing.T) {
 		t.Fatal("Install into a relative folder succeeded")
 	}
 	_ = fmt.Sprint()
+}
+
+// A fresh install with /TASKS=* creates the desktop shortcut, records it in
+// the manifest, writes the cleaned install location and removes every value
+// the old Inno Setup installer left in the Add/Remove Programs entry
+// (including the four unprefixed version DWORDs). Uninstall removes both
+// shortcuts.
+func TestInstallDesktopTaskAndInnoARPUpgrade(t *testing.T) {
+	isolateIdentity(t)
+	appDir := filepath.Join(t.TempDir(), "MirrPane")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile := func(rel, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(appDir, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A 0.10.13 Inno Setup install: ARP entry with Inno values, a trailing
+	// backslash on InstallLocation, and the old uninstaller files.
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, UninstallKeyPath(), registry.ALL_ACCESS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, val := range map[string]string{
+		"Inno Setup: Setup Version":  "6.7.3",
+		"Inno Setup: Selected Tasks": "desktopicon",
+		"Inno Setup: App Path":       appDir + `\`,
+		"InstallLocation":            appDir + `\`,
+		"DisplayName":                "old name",
+	} {
+		if err := key.SetStringValue(name, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"MajorVersion", "MinorVersion", "VersionMajor", "VersionMinor"} {
+		if err := key.SetDWordValue(name, 6); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key.Close()
+	writeFile("unins000.msg", "old msg")
+	writeFile("unins000.dat", "old binary uninstall data")
+	writeFile("unins000.exe", "old inno uninstaller")
+	writeFile("MirrPane.exe", "old exe")
+
+	opts := ParseOptions([]string{"/VERYSILENT", "/DIR=" + appDir, "/TASKS=*"})
+	if err := Install(opts, "0.10.14-test", "english", syntheticPayload(t, "vcam-v1"), nil, nil); err != nil {
+		t.Fatalf("Install over Inno layout: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "unins000.msg")); !os.IsNotExist(err) {
+		t.Fatalf("Inno unins000.msg left behind (err %v)", err)
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, UninstallKeyPath(), registry.QUERY_VALUE)
+	if err != nil {
+		t.Fatalf("ARP entry missing: %v", err)
+	}
+	names, _ := k.ReadValueNames(-1)
+	for _, name := range names {
+		if strings.HasPrefix(name, "Inno Setup:") || name == "MajorVersion" || name == "MinorVersion" || name == "VersionMajor" || name == "VersionMinor" {
+			t.Errorf("stale Inno value %q remained", name)
+		}
+	}
+	loc, _, _ := k.GetStringValue("InstallLocation")
+	ver, _, _ := k.GetStringValue("DisplayVersion")
+	name, _, _ := k.GetStringValue("DisplayName")
+	k.Close()
+	if loc != appDir || ver != "0.10.14-test" || name != AppName {
+		t.Errorf("ARP values: InstallLocation=%q DisplayVersion=%q DisplayName=%q", loc, ver, name)
+	}
+
+	m, err := LoadManifest(ManifestPath(appDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.HasTask("desktopicon") {
+		t.Errorf("manifest tasks = %v, want desktopicon", m.Tasks)
+	}
+	desk := filepath.Join(UserDesktopDir(), AppName+".lnk")
+	startMenu := filepath.Join(UserProgramsDir(), AppName+".lnk")
+	if _, err := os.Stat(desk); err != nil {
+		t.Fatalf("desktop shortcut missing: %v", err)
+	}
+	if _, err := os.Stat(startMenu); err != nil {
+		t.Fatalf("Start Menu shortcut missing: %v", err)
+	}
+
+	if err := Uninstall(appDir, "0.10.14-test", opts, false, nil, nil); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	for _, lnk := range []string{desk, startMenu} {
+		if _, err := os.Stat(lnk); !os.IsNotExist(err) {
+			t.Errorf("shortcut %s still exists after uninstall (err %v)", lnk, err)
+		}
+	}
+}
+
+// An install without the desktopicon task records no tasks, so the uninstaller
+// leaves a desktop shortcut of the same name alone.
+func TestInstallWithoutDesktopTaskLeavesDesktopAlone(t *testing.T) {
+	isolateIdentity(t)
+	appDir := filepath.Join(t.TempDir(), "app")
+	opts := ParseOptions([]string{"/VERYSILENT", "/DIR=" + appDir})
+	if err := Install(opts, "0.10.14-test", "english", syntheticPayload(t, "vcam-v1"), nil, nil); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	desk := filepath.Join(UserDesktopDir(), AppName+".lnk")
+	if err := os.WriteFile(desk, []byte("user-made"), 0o644); err != nil {
+		t.Skipf("cannot place a desktop file: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Remove(desk) })
+	if err := Uninstall(appDir, "0.10.14-test", opts, false, nil, nil); err != nil {
+		t.Fatalf("Uninstall: %v", err)
+	}
+	if data, err := os.ReadFile(desk); err != nil || string(data) != "user-made" {
+		t.Errorf("uninstall removed a desktop shortcut it did not create (data %q, err %v)", data, err)
+	}
 }

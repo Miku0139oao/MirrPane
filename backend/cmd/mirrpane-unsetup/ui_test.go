@@ -172,8 +172,10 @@ func TestStringsForLanguage(t *testing.T) {
 	}
 }
 
-// The manifest's language (what the installer showed) wins over /LANG= and
-// the system language; an unsupported manifest value is ignored.
+// An explicit /LANG= overrides the manifest language (Inno Setup's
+// uninstaller lets /LANG= override the install-time choice); without a flag
+// the manifest's language wins over the system language, and an unsupported
+// manifest value falls back to /LANG= or the system language.
 func TestUninstallLanguage(t *testing.T) {
 	dir := t.TempDir()
 	if got := uninstallLanguage("english", dir); got != "english" {
@@ -183,15 +185,24 @@ func TestUninstallLanguage(t *testing.T) {
 	if err := m.Write(setup.ManifestPath(dir)); err != nil {
 		t.Fatal(err)
 	}
-	if got := uninstallLanguage("english", dir); got != "chinesetraditional" {
-		t.Fatalf("manifest language did not win: %q", got)
+	if got := uninstallLanguage("", dir); got != "chinesetraditional" {
+		t.Fatalf("manifest language did not win without a flag: %q", got)
+	}
+	if got := uninstallLanguage("english", dir); got != "english" {
+		t.Fatalf("/LANG= did not override the manifest language: %q", got)
+	}
+	if got := uninstallLanguage("klingon", dir); got != "chinesetraditional" {
+		t.Fatalf("unsupported /LANG= overrode the manifest: %q", got)
 	}
 	m.Language = "klingon"
 	if err := m.Write(setup.ManifestPath(dir)); err != nil {
 		t.Fatal(err)
 	}
 	if got := uninstallLanguage("english", dir); got != "english" {
-		t.Fatalf("unsupported manifest language was used: %q", got)
+		t.Fatalf("unsupported manifest language: %q, want english", got)
+	}
+	if got := uninstallLanguage("", dir); got != setup.SystemLanguage() {
+		t.Fatalf("unsupported manifest without a flag: %q, want the system language", got)
 	}
 	// A broken manifest falls back like a missing one.
 	if err := os.WriteFile(setup.ManifestPath(dir), []byte("{not json"), 0o644); err != nil {
@@ -378,6 +389,9 @@ func TestWizardPromptChoices(t *testing.T) {
 		h.w.choose(choiceCancel)
 		if quits != 1 {
 			t.Errorf("quit called %d times, want 1", quits)
+		}
+		if !h.w.canceled {
+			t.Error("cancel did not record canceled: the exit code would be 0")
 		}
 		if called || h.w.running || h.w.page != pagePrompt {
 			t.Errorf("cancel started work: called %v, running %v, page %v", called, h.w.running, h.w.page)
@@ -734,44 +748,54 @@ func TestHandoffCopyPath(t *testing.T) {
 }
 
 func TestHandoffArgs(t *testing.T) {
-	raw := []string{"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DELETEUSERDATA", `/LOG=C:\Temp\uninstall.log`}
-	got := handoffArgs(`C:/Users/ada/AppData/Local/Programs/MirrPane/`, raw)
+	raw := []string{"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DELETEUSERDATA", `/LOG=relative\uninstall.log`}
+	absLog := `C:\Users\ada\uninstall.log`
+	got := handoffArgs(`C:/Users/ada/AppData/Local/Programs/MirrPane/`, raw, absLog)
 	want := []string{
-		`--uninstall-dir=C:\Users\ada\AppData\Local\Programs\MirrPane`,
-		"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DELETEUSERDATA", `/LOG=C:\Temp\uninstall.log`,
+		`--uninstall-dir=C:\Users\ada\AppData\Local\Programs\MirrPane`, "--uninstall-handoff",
+		"/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DELETEUSERDATA", `/LOG=relative\uninstall.log`,
+		"/LOG=" + absLog,
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("handoffArgs = %q, want %q", got, want)
 	}
-	// The temp copy parses the handoff arguments as its own options.
+	// The temp copy parses the handoff arguments as its own options; the
+	// resolved absolute log path comes last and wins over the relative one.
 	opts := setup.ParseOptions(got)
 	if opts.UninstallDir != `C:\Users\ada\AppData\Local\Programs\MirrPane` {
 		t.Errorf("parsed UninstallDir = %q", opts.UninstallDir)
 	}
+	if !opts.Handoff {
+		t.Error("handoff flag lost in the handoff")
+	}
 	if !opts.IsSilent() || !opts.SuppressMsgBoxes || !opts.NoRestart || !opts.DeleteUserData {
 		t.Errorf("switches lost in the handoff: %+v", opts)
 	}
-	if opts.LogPath != `C:\Temp\uninstall.log` {
-		t.Errorf("parsed LogPath = %q", opts.LogPath)
+	if opts.LogPath != absLog {
+		t.Errorf("parsed LogPath = %q, want %q", opts.LogPath, absLog)
+	}
+	// Without a log path no /LOG= argument is appended.
+	if got := handoffArgs(`C:\Apps\MirrPane`, []string{"/SILENT"}, ""); len(got) != 3 || got[0] != `--uninstall-dir=C:\Apps\MirrPane` || got[1] != "--uninstall-handoff" || got[2] != "/SILENT" {
+		t.Errorf("handoffArgs without log = %q", got)
 	}
 	if len(raw) != 5 || raw[0] != "/VERYSILENT" {
 		t.Errorf("handoffArgs modified the caller's slice: %q", raw)
 	}
 }
 
-// Silent runs hide the temp copy; an interactive run must not set HideWindow,
-// because Windows ignores the first ShowWindow of a process started that way
-// and the wizard would open hidden.
+// /VERYSILENT hides the temp copy; /SILENT and interactive runs must not set
+// HideWindow, because Windows ignores the first ShowWindow of a process
+// started that way and the window would open hidden.
 func TestHandoffSysProcAttr(t *testing.T) {
-	silent := handoffSysProcAttr(true)
-	if !silent.HideWindow {
-		t.Error("silent handoff does not hide the temp copy")
+	hidden := handoffSysProcAttr(true)
+	if !hidden.HideWindow {
+		t.Error("very silent handoff does not hide the temp copy")
 	}
-	interactive := handoffSysProcAttr(false)
-	if interactive.HideWindow {
-		t.Error("interactive handoff sets HideWindow: the wizard would open hidden")
+	shown := handoffSysProcAttr(false)
+	if shown.HideWindow {
+		t.Error("handoff sets HideWindow: the /SILENT or interactive window would open hidden")
 	}
-	for _, a := range []*syscall.SysProcAttr{silent, interactive} {
+	for _, a := range []*syscall.SysProcAttr{hidden, shown} {
 		if a.CreationFlags != createNoWindow {
 			t.Errorf("CreationFlags = %#x, want %#x", a.CreationFlags, createNoWindow)
 		}
@@ -870,5 +894,83 @@ func TestSelfDeleteCommand(t *testing.T) {
 		if cmd, ok := selfDeleteCommand(outside); ok || cmd != nil {
 			t.Errorf("selfDeleteCommand(%q) = (%v, %v), want refused", outside, cmd, ok)
 		}
+	}
+}
+
+// A /SILENT run starts the engine without the prompt, uses the data choice
+// from the command line, and closes itself when the uninstall succeeds.
+func TestWizardSilentStartsDeletingAndAutoQuits(t *testing.T) {
+	deletes := make(chan bool, 1)
+	h := newHarness("english", testAppDir, true, func(_ string, deleteData bool, _ setup.UninstallProgressFunc) error {
+		deletes <- deleteData
+		return nil
+	})
+	quits := 0
+	h.w.quit = func() { quits++ }
+	h.w.silent = true
+	h.w.begin(true)
+	if h.w.page != pageProgress || !h.w.running || !h.w.deleteData {
+		t.Fatalf("after begin: page %v running %v deleteData %v", h.w.page, h.w.running, h.w.deleteData)
+	}
+	h.waitDrains(t, "the silent uninstall to finish", func() bool { return h.w.page == pageDone })
+	if !<-deletes {
+		t.Error("silent /DELETEUSERDATA run did not delete user data")
+	}
+	if quits != 1 {
+		t.Errorf("silent run quit %d times after success, want 1", quits)
+	}
+	if h.w.canceled || h.w.failed {
+		t.Errorf("silent success recorded canceled=%v failed=%v", h.w.canceled, h.w.failed)
+	}
+}
+
+// dirRemaining ignores the original unins000.exe during a handoff run: the
+// original deletes it right after the window closes, so the done page must not
+// report the folder as containing remaining files for it alone.
+func TestDirRemaining(t *testing.T) {
+	dir := t.TempDir()
+	if dirRemaining(dir, true) || dirRemaining(dir, false) {
+		t.Fatal("empty folder reported as remaining")
+	}
+	if err := os.WriteFile(filepath.Join(dir, setup.UninstallerName), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if dirRemaining(dir, true) {
+		t.Fatal("handoff run counted the original unins000.exe as remaining")
+	}
+	if !dirRemaining(dir, false) {
+		t.Fatal("non-handoff run ignored unins000.exe")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !dirRemaining(dir, true) {
+		t.Fatal("handoff run ignored a remaining user file")
+	}
+}
+
+// rootDir refuses drive and share roots as install folders.
+func TestRootDir(t *testing.T) {
+	for _, root := range []string{"", `C:\`, `D:/`, `\\server\share`} {
+		if !rootDir(root) {
+			t.Errorf("rootDir(%q) = false, want true", root)
+		}
+	}
+	for _, dir := range []string{`C:\Apps\MirrPane`, `\\server\share\MirrPane`} {
+		if rootDir(dir) {
+			t.Errorf("rootDir(%q) = true, want false", dir)
+		}
+	}
+}
+
+// hiddenScriptCommand puts the script in cmd's /s /c form with no window.
+func TestHiddenScriptCommand(t *testing.T) {
+	script := `ping -n 2 127.0.0.1 >nul & del /f /q "C:\x\y.exe"`
+	cmd := hiddenScriptCommand(script)
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags != createNoWindow {
+		t.Fatalf("SysProcAttr = %+v", cmd.SysProcAttr)
+	}
+	if !strings.Contains(cmd.SysProcAttr.CmdLine, ` /d /s /c "`+script+`"`) {
+		t.Errorf("CmdLine = %q is not in the /s /c form", cmd.SysProcAttr.CmdLine)
 	}
 }

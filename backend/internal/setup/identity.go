@@ -99,6 +99,18 @@ func NormalizeDir(dir string) string {
 	return s
 }
 
+// CleanInstallDir is the canonical spelling of an install folder: trimmed,
+// normalized like NormalizeDir and with "." and ".." components resolved.
+// Validation and the engine both use it, so a path like C:\Apps\x\.. cannot
+// pass the root check as written and then be joined into C:\Apps.
+func CleanInstallDir(dir string) string {
+	s := strings.TrimSpace(dir)
+	if s == "" {
+		return ""
+	}
+	return NormalizeDir(filepath.Clean(strings.ReplaceAll(s, "/", `\`)))
+}
+
 // PathsEqual compares two executable paths after normalization, ignoring
 // case on Windows.
 func PathsEqual(a, b string) bool {

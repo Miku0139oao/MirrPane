@@ -89,6 +89,133 @@ func TestParseOptionsSilentAndUninstall(t *testing.T) {
 	}
 }
 
+// /TASKS follows Inno Setup's list syntax: comma-separated names, "*" for all
+// tasks, "!name" to disable one, and a quoted whole value is unquoted before
+// splitting. /RELAUNCH and the internal handoff flag are parsed as well.
+func TestParseOptionsTasksRelaunchHandoff(t *testing.T) {
+	all := ParseOptions([]string{"/VERYSILENT", "/RELAUNCH", "/TASKS=*"})
+	if !all.Relaunch || !all.HasTask("desktopicon") {
+		t.Fatalf("/TASKS=* or /RELAUNCH not honoured: %+v", all)
+	}
+	if got := ParseOptions([]string{"/TASKS=desktopicon,!desktopicon"}); got.HasTask("desktopicon") {
+		t.Errorf("!desktopicon did not disable the task: %v", got.Tasks)
+	}
+	if got := ParseOptions([]string{`/TASKS="desktopicon,other"`}); !got.HasTask("desktopicon") || !got.HasTask("other") {
+		t.Errorf("quoted /TASKS value split wrong: %v", got.Tasks)
+	}
+	if got := ParseOptions([]string{"/TASKS=!desktopicon,*"}); !got.HasTask("desktopicon") {
+		t.Errorf("a later * did not re-enable the task: %v", got.Tasks)
+	}
+	if got := ParseOptions([]string{"--uninstall-handoff", "--uninstall-dir=D:\\Apps\\MirrPane"}); !got.Handoff || got.UninstallDir != `D:\Apps\MirrPane` {
+		t.Errorf("handoff options = %+v", got)
+	}
+}
+
+// CleanInstallDir resolves slashes, trailing separators and "."/".." so the
+// root check sees the real folder; ValidInstallDir rejects roots, relative
+// paths and existing regular files.
+func TestCleanAndValidInstallDir(t *testing.T) {
+	for in, want := range map[string]string{
+		`C:\Apps\MirrPane\`:     `C:\Apps\MirrPane`,
+		`C:\Apps\x\..\MirrPane`: `C:\Apps\MirrPane`,
+		`C:/Apps/./MirrPane/`:   `C:\Apps\MirrPane`,
+		`  C:\Apps\MirrPane  `:  `C:\Apps\MirrPane`,
+	} {
+		if got := CleanInstallDir(in); got != want {
+			t.Errorf("CleanInstallDir(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, bad := range []string{"", `relative\dir`, `C:\`, `C:\.`, `C:\Apps\..`, `\\srv\share`, `\\srv\share\x\..`, `\rooted`} {
+		if err := ValidInstallDir(bad); err == nil {
+			t.Errorf("ValidInstallDir(%q) = nil, want error", bad)
+		}
+	}
+	good := filepath.Join(t.TempDir(), "Apps", "MirrPane")
+	if err := ValidInstallDir(good); err != nil {
+		t.Errorf("ValidInstallDir(%q) = %v", good, err)
+	}
+	if err := ValidInstallDir(good + `\..\MirrPane`); err != nil {
+		t.Errorf("ValidInstallDir with .. inside a real folder = %v", err)
+	}
+	notDir := filepath.Join(t.TempDir(), "afile")
+	if err := os.WriteFile(notDir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidInstallDir(notDir); err == nil {
+		t.Errorf("ValidInstallDir(%q) accepted an existing file", notDir)
+	}
+}
+
+// The aside names the locked-file fallback creates are recognised exactly.
+func TestInstallAsideNames(t *testing.T) {
+	for _, name := range []string{"MirrPaneOBS.dll.old-install", "MirrPane.exe.old-install.2", "avcodec-63.dll.old-install.10"} {
+		if !isInstallAsideName(name) {
+			t.Errorf("isInstallAsideName(%q) = false", name)
+		}
+	}
+	for _, name := range []string{"MirrPane.exe", "MirrPaneVirtualCamera.dll.old-1.0.0", "x.old-instally", "x.old-install.", ".old-install", "x.old-install.2a"} {
+		if isInstallAsideName(name) {
+			t.Errorf("isInstallAsideName(%q) = true", name)
+		}
+	}
+	dir := t.TempDir()
+	target := filepath.Join(dir, "MirrPaneOBS.dll")
+	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first, err := renameInstallAside(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != target+".old-install" {
+		t.Fatalf("first aside = %q", first)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatal("renameInstallAside left the target in place")
+	}
+	if err := os.WriteFile(target, []byte("old2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second, err := renameInstallAside(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second != target+".old-install.2" {
+		t.Fatalf("second aside = %q", second)
+	}
+}
+
+// removeInstallAsides deletes leftover .old-install files (moved aside when a
+// destination was locked) and leaves user files and user folders alone.
+func TestRemoveInstallAsides(t *testing.T) {
+	appDir := t.TempDir()
+	write := func(rel string) {
+		full := filepath.Join(appDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("MirrPaneOBS.dll.old-install")
+	write("ffmpeg/avcodec-63.dll.old-install.2")
+	write("ffmpeg/avcodec-63.dll")
+	write("recordings/MirrPane.exe.old-install")
+	write("note.old-instally")
+	removeInstallAsides(appDir, &Logger{})
+	for _, rel := range []string{"MirrPaneOBS.dll.old-install", "ffmpeg/avcodec-63.dll.old-install.2"} {
+		if _, err := os.Stat(filepath.Join(appDir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Errorf("%s still exists", rel)
+		}
+	}
+	for _, rel := range []string{"ffmpeg/avcodec-63.dll", "recordings/MirrPane.exe.old-install", "note.old-instally"} {
+		if _, err := os.Stat(filepath.Join(appDir, filepath.FromSlash(rel))); err != nil {
+			t.Errorf("%s was removed: %v", rel, err)
+		}
+	}
+}
+
 func TestLanguageSelection(t *testing.T) {
 	for in, want := range map[string]string{
 		"english": "english", "en-US": "english", "chinesetraditional": "chinesetraditional",
@@ -127,6 +254,9 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 	if got.Version != m.Version || got.SizeKB != m.SizeKB || len(got.Files) != len(m.Files) || got.Files[1] != m.Files[1] {
 		t.Fatalf("manifest = %+v", got)
+	}
+	if !got.HasTask("DESKTOPICON") || (*Manifest)(nil).HasTask("desktopicon") || (&Manifest{}).HasTask("desktopicon") {
+		t.Fatalf("HasTask = %v/%v", got.HasTask("DESKTOPICON"), (&Manifest{}).HasTask("desktopicon"))
 	}
 	if _, err := LoadManifest(filepath.Join(dir, "missing.dat")); err == nil {
 		t.Fatal("missing manifest loaded without error")

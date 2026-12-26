@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 // ProgressFunc reports extraction progress: bytes written so far, total
@@ -119,10 +121,109 @@ func extractZipFile(f *zip.File, target string, done *int64, total int64, rel st
 		return err
 	}
 	if err := os.Rename(tmp, target); err != nil {
+		// The destination can be replaced unless another process holds it open
+		// (a MirrPane started with higher rights, a shell extension, a scanner,
+		// or an old virtual camera image the rename above could not take). A
+		// locked file cannot be overwritten or deleted, but it can be renamed
+		// in place: move it aside, put the new file at the real name and have
+		// the old image removed on the next boot (best effort; it needs
+		// administrator rights) or by the next Setup or uninstall run.
+		if _, statErr := os.Stat(target); statErr == nil {
+			if aside, aerr := renameInstallAside(target); aerr == nil {
+				if rerr := os.Rename(tmp, target); rerr == nil {
+					_ = scheduleDeleteOnReboot(aside)
+					return nil
+				}
+				_ = os.Rename(aside, target)
+			}
+		}
 		_ = os.Remove(tmp)
 		return err
 	}
 	return nil
+}
+
+// installAsideTag marks a file the installer moved out of the way because the
+// destination was locked: <name>.old-install, then <name>.old-install.2, ...
+const installAsideTag = ".old-install"
+
+// renameInstallAside moves target to the first free aside name and returns the
+// new path.
+func renameInstallAside(target string) (string, error) {
+	for n := 1; n <= 1000; n++ {
+		aside := target + installAsideTag
+		if n > 1 {
+			aside = fmt.Sprintf("%s%s.%d", target, installAsideTag, n)
+		}
+		if _, err := os.Stat(aside); err == nil {
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if err := os.Rename(target, aside); err != nil {
+			return "", err
+		}
+		return aside, nil
+	}
+	return "", errors.New("no free aside name")
+}
+
+// scheduleDeleteOnReboot asks Windows to delete path at the next restart
+// (PendingFileRenameOperations). It needs administrator rights; without them
+// the aside file stays until the next Setup run or the uninstaller removes it.
+func scheduleDeleteOnReboot(path string) error {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	return windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT)
+}
+
+// isInstallAsideName reports whether name is a file moved aside by
+// renameInstallAside: <name>.old-install or <name>.old-install.<n>.
+func isInstallAsideName(name string) bool {
+	lower := strings.ToLower(name)
+	i := strings.LastIndex(lower, installAsideTag)
+	if i <= 0 {
+		return false
+	}
+	rest := lower[i+len(installAsideTag):]
+	if rest == "" {
+		return true
+	}
+	if len(rest) < 2 || rest[0] != '.' {
+		return false
+	}
+	for _, r := range rest[1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// removeInstallAsides removes leftover files a previous install moved aside
+// after finding them locked. A file that is still locked is skipped and
+// removed on a later run.
+func removeInstallAsides(appDir string, log *Logger) {
+	_ = filepath.WalkDir(appDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if !strings.EqualFold(filepath.Clean(p), filepath.Clean(appDir)) {
+				switch strings.ToLower(d.Name()) {
+				case "config", "logs", "screenshots", "recordings":
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if isInstallAsideName(d.Name()) {
+			removeFileLogged(p, log)
+		}
+		return nil
+	})
 }
 
 // VcamAside records the previous virtual camera DLL moved out of the way

@@ -17,13 +17,26 @@ var procGetUserDefaultUILanguage = windows.NewLazySystemDLL("kernel32.dll").NewP
 // Chinese first, English second), Chinese and every other language default to
 // Traditional Chinese; English display languages select English.
 func SystemLanguage() string {
+	lang, _ := SystemLanguageChoice()
+	return lang
+}
+
+// SystemLanguageChoice returns the language the Windows display language
+// selects and whether it matched neither Chinese nor English. The wizard uses
+// the second result to offer a language picker, like Inno Setup's Select
+// Setup Language dialog, so users of other display languages can switch to
+// English.
+func SystemLanguageChoice() (lang string, ambiguous bool) {
 	if procGetUserDefaultUILanguage.Find() == nil {
 		lid, _, _ := procGetUserDefaultUILanguage.Call()
-		if uint32(lid)&0x3ff == 0x09 { // LANG_ENGLISH
-			return "english"
+		switch uint32(lid) & 0x3ff {
+		case 0x09: // LANG_ENGLISH
+			return "english", false
+		case 0x04: // LANG_CHINESE
+			return "chinesetraditional", false
 		}
 	}
-	return "chinesetraditional"
+	return "chinesetraditional", true
 }
 
 // NormalizeLanguage maps a /LANG= value or manifest language to a supported
@@ -49,23 +62,29 @@ func ResolveLanguage(flag string) string {
 
 // InstallDirFor is the folder the wizard shows and the engine installs into:
 // /DIR when given, otherwise DefaultInstallDir (an existing installation's
-// recorded folder, then %LOCALAPPDATA%\Programs\MirrPane).
+// recorded folder, then %LOCALAPPDATA%\Programs\MirrPane). The result is
+// CleanInstallDir's canonical spelling.
 func InstallDirFor(opts Options) string {
 	if d := strings.TrimSpace(opts.Dir); d != "" {
-		return NormalizeDir(d)
+		return CleanInstallDir(d)
 	}
-	return NormalizeDir(DefaultInstallDir())
+	return CleanInstallDir(DefaultInstallDir())
 }
 
-// ValidInstallDir reports whether dir can be used as an install folder.
+// ValidInstallDir reports whether dir can be used as an install folder: an
+// absolute path that is not a drive or share root after "." and ".." are
+// resolved, and that is not an existing regular file.
 func ValidInstallDir(dir string) error {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return userErr(ErrKeyInstallDir, dir, "Please enter an install folder.")
 	}
-	cleaned := NormalizeDir(dir)
+	cleaned := CleanInstallDir(dir)
 	if !filepath.IsAbs(cleaned) || filepath.Dir(cleaned) == cleaned {
 		return userErr(ErrKeyInstallDir, cleaned, "The install folder must be an absolute folder path: %s", cleaned)
+	}
+	if info, err := os.Stat(cleaned); err == nil && !info.IsDir() {
+		return userErr(ErrKeyInstallDir, cleaned, "The install folder %s is a file.", cleaned)
 	}
 	return nil
 }
