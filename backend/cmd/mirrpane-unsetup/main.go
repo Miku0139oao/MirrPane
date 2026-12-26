@@ -71,6 +71,11 @@ func run(args []string) int {
 		log.Printf("Could not locate the uninstaller executable: %v", err)
 		return 1
 	}
+	// The %TEMP% copy deletes itself on every way out, including the early
+	// refusals below; scheduleSelfDelete ignores the installed original.
+	if pathWithinDir(exe, os.TempDir()) {
+		defer scheduleSelfDelete(exe)
+	}
 	// --uninstall-dir= and --uninstall-handoff are internal to the handoff:
 	// only the copy running from %TEMP% may use them. Anywhere else they are
 	// ignored, so a caller cannot point the uninstaller at another folder and a
