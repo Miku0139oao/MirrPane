@@ -46,6 +46,18 @@ func signalEvent(name string) bool {
 	return windows.SetEvent(h) == nil
 }
 
+// sameImagePath compares two executable paths, also resolving 8.3 short
+// folder names (temporary folders can be addressed as RUNNER~1) before giving
+// up, because QueryFullProcessImageNameW may return the long spelling.
+func sameImagePath(a, b string) bool {
+	if PathsEqual(a, b) {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && PathsEqual(ra, rb)
+}
+
 func processImagePath(h windows.Handle) (string, error) {
 	buf := make([]uint16, 32768)
 	size := uint32(len(buf))
@@ -91,7 +103,7 @@ func collectTargetProcesses(targetExe string, log *Logger) (procs []targetProces
 				if err == nil {
 					if wait, _ := windows.WaitForSingleObject(h, 0); wait == windows.WAIT_OBJECT_0 {
 						windows.CloseHandle(h)
-					} else if path, err := processImagePath(h); err == nil && PathsEqual(path, targetExe) {
+					} else if path, err := processImagePath(h); err == nil && sameImagePath(path, targetExe) {
 						if len(procs) < maxTargetProcesses {
 							procs = append(procs, targetProcess{pid: pid, h: h})
 						} else {

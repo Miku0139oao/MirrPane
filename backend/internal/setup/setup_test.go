@@ -226,7 +226,15 @@ func TestShortcutRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveShortcutPath: %v", err)
 	}
-	if !PathsEqual(got, target) {
+	// The Shell expands 8.3 short folder names (CI's runner ~1) to long paths
+	// when reading the link back, so compare both through their final path.
+	resolve := func(p string) string {
+		if final, err := filepath.EvalSymlinks(p); err == nil {
+			return final
+		}
+		return p
+	}
+	if !PathsEqual(resolve(got), resolve(target)) {
 		t.Fatalf("shortcut target = %q, want %q", got, target)
 	}
 }
