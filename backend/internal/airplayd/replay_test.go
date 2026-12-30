@@ -1177,3 +1177,89 @@ func mustCfg(t *testing.T, sps, pps []byte) *record.VideoConfig {
 	}
 	return cfg
 }
+
+func TestReplayRingAndWorkerQueuesReleaseMemory(t *testing.T) {
+	// replayRing halves when sparse and drops its backing array when drained.
+	var ring replayRing[replayVideoSample]
+	for i := 0; i < 600; i++ {
+		ring.push(replayVideoSample{ts: int64(i), data: []byte{byte(i)}})
+	}
+	peak := len(ring.buf)
+	if peak < 600 {
+		t.Fatalf("ring peak = %d, want >= 600", peak)
+	}
+	for i := 0; i < 500; i++ {
+		_ = ring.popFront()
+	}
+	if len(ring.buf) >= peak {
+		t.Fatalf("sparse ring did not shrink: len=%d peak=%d", len(ring.buf), peak)
+	}
+	for ring.len() > 0 {
+		_ = ring.popFront()
+	}
+	if len(ring.buf) > 256 {
+		t.Fatalf("drained ring kept oversized backing array of len %d", len(ring.buf))
+	}
+	ring.clear()
+	if ring.buf != nil {
+		t.Fatalf("cleared ring kept backing array of len %d", len(ring.buf))
+	}
+
+	// liveAudioWorker zeroes popped entries and drops oversized backing arrays.
+	w := &liveAudioWorker{}
+	for i := 0; i < 200; i++ {
+		w.appendQueueLocked(liveAudioItem{op: liveAudioPCM, pcm: []int16{int16(i)}})
+	}
+	if cap(w.queueBase) <= liveAudioQueueKeepCap {
+		t.Fatalf("audio queueBase cap = %d, want > %d", cap(w.queueBase), liveAudioQueueKeepCap)
+	}
+	for i := 0; i < 200; i++ {
+		item := w.popQueueLocked()
+		if len(item.pcm) != 1 || item.pcm[0] != int16(i) {
+			t.Fatalf("audio pop %d = %v", i, item.pcm)
+		}
+	}
+	if w.queueBase != nil || w.queue != nil {
+		t.Fatalf("drained audio queue kept backing array cap=%d", cap(w.queueBase))
+	}
+
+	// recordWorker compacts in place without reallocating, zeroes popped items,
+	// and drops oversized backing arrays when drained.
+	wk := &recordWorker{}
+	for i := 0; i < 200; i++ {
+		wk.appendQueueLocked(recordWork{kind: recordWorkVideo, ts: int64(i), data: []byte{byte(i)}})
+	}
+	basePtr := &wk.queueBase[0]
+	for i := 0; i < 50; i++ {
+		_ = wk.popQueueLocked()
+	}
+	if wk.queueBase[0].data != nil {
+		t.Fatal("popped recordWork slot still retains data slice")
+	}
+	// Pushing back up to capacity reuses the existing backing array.
+	for i := 0; i < 50; i++ {
+		wk.appendQueueLocked(recordWork{kind: recordWorkVideo, ts: int64(200 + i), data: []byte{byte(i)}})
+	}
+	if &wk.queueBase[0] != basePtr {
+		t.Fatal("recordWorker reallocated backing array despite free front slots")
+	}
+	for len(wk.queue) > 0 {
+		_ = wk.popQueueLocked()
+	}
+	if wk.queueBase != nil || wk.queue != nil {
+		t.Fatalf("drained record queue kept backing array cap=%d", cap(wk.queueBase))
+	}
+
+	// fillPicture shrinks oversized plane buffers after a resolution drop.
+	p := &encPicture{}
+	big := make([]byte, 4<<20)
+	fillPicture(p, decode.SystemFrame{Width: 1920, Height: 1080, Data: [3][]byte{big}}, 0, false)
+	if cap(p.frame.Data[0]) < 4<<20 {
+		t.Fatalf("expected 4 MiB buffer cap, got %d", cap(p.frame.Data[0]))
+	}
+	small := make([]byte, 512<<10)
+	fillPicture(p, decode.SystemFrame{Width: 640, Height: 360, Data: [3][]byte{small}}, 1, false)
+	if cap(p.frame.Data[0]) > 1<<20 {
+		t.Fatalf("fillPicture did not shrink oversized buffer: cap=%d", cap(p.frame.Data[0]))
+	}
+}

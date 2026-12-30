@@ -229,6 +229,24 @@ func (d *Decoder) resetOpenStream() bool {
 	d.pending = nil
 	d.img = Image{}
 	d.ready = false
+	// Release per-stream CPU scratch buffers, scalers and staging textures
+	// while keeping the D3D11VA device and codec open for fast session reuse.
+	if d.encScaler != 0 {
+		d.ff.scaleFree(d.encScaler)
+		d.encScaler = 0
+	}
+	d.encBuf = nil
+	if d.vcamScaler != 0 {
+		d.ff.scaleFree(d.vcamScaler)
+		d.vcamScaler = 0
+	}
+	d.vcamBuf = nil
+	if d.scaler != 0 {
+		d.ff.scaleFree(d.scaler)
+		d.scaler = 0
+	}
+	d.releaseBandScalers()
+	d.download.close()
 	d.gpuRetryAt = time.Time{}
 	d.gpuRetryDelay = 0
 	d.health = newHWFailureTracker()

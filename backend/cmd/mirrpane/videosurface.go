@@ -127,7 +127,7 @@ func (a *mirrpaneApp) presentVideoNV12(f *NV12Frame) {
 	}
 	if !a.prefs.IsColorDefault() {
 		need := f.Width * 4 * f.Height
-		if cap(a.colorBuf) < need {
+		if cap(a.colorBuf) < need || (cap(a.colorBuf) > need*2 && cap(a.colorBuf) > 1<<20) {
 			a.colorBuf = make([]byte, need)
 		}
 		cc := newColorCoeffs(a.prefs.Brightness, a.prefs.Contrast, a.prefs.Saturation)

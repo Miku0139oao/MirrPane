@@ -101,6 +101,10 @@ func (le *liveEncoder) loop() {
 		le.cond.Broadcast()
 		le.mu.Unlock()
 	}
+	le.mu.Lock()
+	le.pending = nil
+	le.free = nil
+	le.mu.Unlock()
 	le.raw.Close()
 }
 
@@ -180,7 +184,7 @@ func fillPicture(p *encPicture, frame decode.SystemFrame, ts int64, forceKey boo
 			p.frame.Data[i] = p.frame.Data[i][:0]
 			continue
 		}
-		if cap(p.frame.Data[i]) < len(src) {
+		if cap(p.frame.Data[i]) < len(src) || (cap(p.frame.Data[i]) > len(src)*2 && cap(p.frame.Data[i]) > 1<<20) {
 			p.frame.Data[i] = make([]byte, len(src))
 		}
 		p.frame.Data[i] = p.frame.Data[i][:len(src)]

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -187,6 +188,18 @@ func (r *replayRing[T]) popFront() T {
 	r.n--
 	if r.n == 0 {
 		r.head = 0
+		if len(r.buf) > 256 {
+			r.buf = nil
+		}
+		return v
+	}
+	if len(r.buf) > 256 && r.n <= len(r.buf)/4 {
+		next := make([]T, len(r.buf)/2)
+		for i := 0; i < r.n; i++ {
+			next[i] = *r.at(i)
+		}
+		r.buf = next
+		r.head = 0
 	}
 	return v
 }
@@ -254,11 +267,31 @@ func newReplayBuffer(maxSpan time.Duration, maxBytes int, anchorSlack time.Durat
 	}
 }
 
+// freeOSMemoryPending coalesces background debug.FreeOSMemory calls after a
+// large replay buffer reset so Windows reclaims freed pages promptly without
+// overlapping calls.
+var freeOSMemoryPending atomic.Bool
+
+const replayFreeOSMemoryThreshold = 8 << 20
+
+func maybeFreeOSMemory(dropped int) {
+	if dropped < replayFreeOSMemoryThreshold {
+		return
+	}
+	if !freeOSMemoryPending.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer freeOSMemoryPending.Store(false)
+		debug.FreeOSMemory()
+	}()
+}
+
 // Reset drops every buffered sample and the stream configuration. The
 // timeline origin restarts with the next sample.
 func (b *replayBuffer) Reset() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	dropped := b.bytes
 	b.video.clear()
 	b.audio.clear()
 	b.bytes = 0
@@ -266,6 +299,8 @@ func (b *replayBuffer) Reset() {
 	b.source = ""
 	b.base = time.Time{}
 	b.lastVideoTS, b.lastAudioTS = 0, 0
+	b.mu.Unlock()
+	maybeFreeOSMemory(dropped)
 }
 
 // SetSource records which live source produced the buffered samples; it is

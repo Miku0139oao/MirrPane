@@ -143,7 +143,7 @@ func (a *mirrpaneApp) adjustVideoColor(img *image.RGBA) *image.RGBA {
 		return img
 	}
 	need := w * h * 4
-	if cap(a.colorBuf) < need {
+	if cap(a.colorBuf) < need || (cap(a.colorBuf) > need*2 && cap(a.colorBuf) > 1<<20) {
 		a.colorBuf = make([]byte, need)
 	}
 	cc := newColorCoeffs(a.prefs.Brightness, a.prefs.Contrast, a.prefs.Saturation)

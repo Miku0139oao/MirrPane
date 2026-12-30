@@ -236,6 +236,7 @@ func (s *frameSink) ResetStream() {
 	s.height.Store(0)
 	s.haveMode.Store(false)
 	s.zeroCopy = false
+	s.nv12Scratch = nil
 	if s.decoderUsed {
 		err := s.dec.ResetStream()
 		s.decoderUsed = err != nil
@@ -945,6 +946,7 @@ func (s *frameSink) Close() {
 		return
 	}
 	s.closed = true
+	s.nv12Scratch = nil
 	s.cancelGPUReleaseLocked()
 	if s.dec != nil {
 		s.dec.Close()

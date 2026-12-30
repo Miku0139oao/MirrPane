@@ -14,6 +14,9 @@ import (
 const (
 	recordQueueMaxItems = 4096
 	recordQueueMaxBytes = 64 << 20
+	// recordQueueKeepCap is the largest idle backing array retained once the
+	// worker queue drains after a disk-stall burst.
+	recordQueueKeepCap = 128
 )
 
 type recordWorkKind uint8
@@ -72,6 +75,7 @@ type recordWorker struct {
 	mu           sync.Mutex
 	cond         *sync.Cond
 	queue        []recordWork
+	queueBase    []recordWork
 	bytes        int
 	closing      bool
 	busy         bool
@@ -189,8 +193,7 @@ func (wk *recordWorker) run() {
 		for len(wk.queue) == 0 {
 			wk.cond.Wait()
 		}
-		item := wk.queue[0]
-		wk.queue = wk.queue[1:]
+		item := wk.popQueueLocked()
 		wk.bytes -= len(item.data)
 		wk.busy = true
 		w := wk.writer
@@ -264,6 +267,42 @@ func (wk *recordWorker) run() {
 	}
 }
 
+func (wk *recordWorker) appendQueueLocked(item recordWork) {
+	if len(wk.queue) == 0 && len(wk.queueBase) > 0 {
+		wk.queue = wk.queueBase[:0]
+	} else if len(wk.queueBase) > 0 && len(wk.queue) == cap(wk.queue) && cap(wk.queue) < cap(wk.queueBase) {
+		n := copy(wk.queueBase, wk.queue)
+		clear(wk.queueBase[n:])
+		wk.queue = wk.queueBase[:n]
+	}
+	wk.queue = append(wk.queue, item)
+	if cap(wk.queue) > cap(wk.queueBase) {
+		wk.queueBase = wk.queue[:cap(wk.queue)]
+	}
+}
+
+func (wk *recordWorker) popQueueLocked() recordWork {
+	item := wk.queue[0]
+	var zero recordWork
+	wk.queue[0] = zero
+	wk.queue = wk.queue[1:]
+	if len(wk.queue) == 0 {
+		if cap(wk.queueBase) > recordQueueKeepCap {
+			wk.queueBase = nil
+			wk.queue = nil
+		} else if len(wk.queueBase) > 0 {
+			wk.queue = wk.queueBase[:0]
+		}
+		return item
+	}
+	if len(wk.queueBase) >= 64 && cap(wk.queue) <= cap(wk.queueBase)/2 {
+		n := copy(wk.queueBase, wk.queue)
+		clear(wk.queueBase[n:])
+		wk.queue = wk.queueBase[:n]
+	}
+	return item
+}
+
 // notifyError reports the first open or write failure once.
 func (wk *recordWorker) notifyError(note string) {
 	wk.mu.Lock()
@@ -296,7 +335,7 @@ func (wk *recordWorker) enqueue(item recordWork) bool {
 		}
 		return false
 	}
-	wk.queue = append(wk.queue, item)
+	wk.appendQueueLocked(item)
 	wk.bytes += len(item.data)
 	wk.cond.Broadcast()
 	return true
@@ -308,7 +347,7 @@ func (wk *recordWorker) requestClose(endMs int64, hasEnd bool) {
 	wk.mu.Lock()
 	if !wk.closing {
 		wk.closing = true
-		wk.queue = append(wk.queue, recordWork{kind: recordWorkClose, ts: endMs, hasEnd: hasEnd})
+		wk.appendQueueLocked(recordWork{kind: recordWorkClose, ts: endMs, hasEnd: hasEnd})
 		wk.cond.Broadcast()
 	}
 	wk.mu.Unlock()

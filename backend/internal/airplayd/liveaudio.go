@@ -60,6 +60,7 @@ type liveAudioWorker struct {
 	mu          sync.Mutex
 	cond        *sync.Cond
 	queue       []liveAudioItem
+	queueBase   []liveAudioItem
 	queuedBytes int
 	dropped     uint64
 	busy        bool
@@ -88,7 +89,46 @@ const (
 	// never dropped so waiters cannot deadlock.
 	liveAudioQueueMaxItems = 512
 	liveAudioQueueMaxBytes = 16 << 20
+	// liveAudioQueueKeepCap is the largest idle backing array retained once
+	// the queue drains.
+	liveAudioQueueKeepCap = 64
 )
+
+func (w *liveAudioWorker) appendQueueLocked(item liveAudioItem) {
+	if len(w.queue) == 0 && len(w.queueBase) > 0 {
+		w.queue = w.queueBase[:0]
+	} else if len(w.queueBase) > 0 && len(w.queue) == cap(w.queue) && cap(w.queue) < cap(w.queueBase) {
+		n := copy(w.queueBase, w.queue)
+		clear(w.queueBase[n:])
+		w.queue = w.queueBase[:n]
+	}
+	w.queue = append(w.queue, item)
+	if cap(w.queue) > cap(w.queueBase) {
+		w.queueBase = w.queue[:cap(w.queue)]
+	}
+}
+
+func (w *liveAudioWorker) popQueueLocked() liveAudioItem {
+	item := w.queue[0]
+	var zero liveAudioItem
+	w.queue[0] = zero
+	w.queue = w.queue[1:]
+	if len(w.queue) == 0 {
+		if cap(w.queueBase) > liveAudioQueueKeepCap {
+			w.queueBase = nil
+			w.queue = nil
+		} else if len(w.queueBase) > 0 {
+			w.queue = w.queueBase[:0]
+		}
+		return item
+	}
+	if len(w.queueBase) >= 32 && cap(w.queue) <= cap(w.queueBase)/2 {
+		n := copy(w.queueBase, w.queue)
+		clear(w.queueBase[n:])
+		w.queue = w.queueBase[:n]
+	}
+	return item
+}
 
 func liveAudioItemBytes(item liveAudioItem) int {
 	return len(item.pcm)*2 + len(item.sample)
@@ -109,7 +149,7 @@ func (w *liveAudioWorker) enqueue(item liveAudioItem) {
 			w.mu.Unlock()
 			return
 		}
-		w.queue = append(w.queue, item)
+		w.appendQueueLocked(item)
 		w.queuedBytes += itemBytes
 		w.cond.Broadcast()
 	}
@@ -122,7 +162,7 @@ func (w *liveAudioWorker) close() {
 	w.mu.Lock()
 	if !w.closed {
 		w.closed = true
-		w.queue = append(w.queue, liveAudioItem{op: liveAudioClose})
+		w.appendQueueLocked(liveAudioItem{op: liveAudioClose})
 		w.cond.Broadcast()
 	}
 	w.mu.Unlock()
@@ -150,8 +190,7 @@ func (w *liveAudioWorker) run() {
 			w.mu.Unlock()
 			break
 		}
-		item := w.queue[0]
-		w.queue = w.queue[1:]
+		item := w.popQueueLocked()
 		w.queuedBytes -= liveAudioItemBytes(item)
 		w.busy = true
 		w.mu.Unlock()
