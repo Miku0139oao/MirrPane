@@ -475,13 +475,31 @@ func hiddenScriptCommand(script string, env ...string) *exec.Cmd {
 	return cmd
 }
 
-// resolvePath expands 8.3 short paths and symlinks when p exists, falling back
-// to filepath.Clean otherwise.
+// resolvePath expands 8.3 short paths and symlinks. When p itself does not
+// exist yet (for example a planned handoff copy path), it resolves the nearest
+// existing ancestor directory and re-attaches the remaining path elements.
 func resolvePath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
 		return filepath.Clean(resolved)
 	}
-	return filepath.Clean(p)
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil && resolved != "" {
+			out := resolved
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return filepath.Clean(out)
+		}
+	}
 }
 
 // sameDir compares two directories after resolving 8.3 short paths/symlinks.
