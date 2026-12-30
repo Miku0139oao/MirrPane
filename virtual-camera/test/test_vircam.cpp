@@ -1532,7 +1532,7 @@ public:
 		swprintf_s(name, L"Local\\MirrPaneVircamTest-%lu-%llu", GetCurrentProcessId(),
 		           (unsigned long long)InterlockedIncrement(&g_sectionCounter));
 		m_name = name;
-		const ULONGLONG size = 0x50000ull + slot_stride; /* header + one slot */
+		const ULONGLONG size = MIRRPANE_SLOT_DATA_OFFSET + (ULONGLONG)MIRRPANE_SLOT_COUNT * slot_stride; /* header + all slots */
 		m_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
 		                               (DWORD)(size >> 32), (DWORD)(size & 0xFFFFFFFF), name);
 		if (!m_mapping)
