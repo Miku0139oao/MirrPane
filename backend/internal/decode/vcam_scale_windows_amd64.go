@@ -133,7 +133,9 @@ func (d *Decoder) scaleNV12Planes(dst []byte, dstW, dstH, fitX, fitY, fitW, fitH
 	// A source that is already BT.709 studio NV12 at the destination size
 	// needs no conversion: copy the planes row by row.
 	if srcFormat == pixelNV12 && full && srcW == dstW && srcH == dstH &&
-		color&yuv.MatrixMask == yuv.BT709 && color&yuv.FullRange == 0 {
+		color&yuv.MatrixMask == yuv.BT709 && color&yuv.FullRange == 0 &&
+		data[0] != nil && data[1] != nil &&
+		int(lines[0]) >= srcW && int(lines[1]) >= srcW {
 		srcY := unsafe.Slice(data[0], int(lines[0])*srcH)
 		srcUV := unsafe.Slice(data[1], int(lines[1])*(srcH/2))
 		copyPlane(dst[:luma], dstW, srcY, int(lines[0]), dstW, dstH)

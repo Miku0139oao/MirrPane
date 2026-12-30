@@ -454,3 +454,49 @@ func TestBlockedWriterDoesNotLeakCallGoroutines(t *testing.T) {
 		t.Fatalf("result = %q, want ok", out)
 	}
 }
+
+func TestServerWaitDrainsInFlightHandlers(t *testing.T) {
+	c2sR, c2sW := io.Pipe()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var finished atomic.Bool
+	srv := NewServer(c2sR, io.Discard, func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		close(started)
+		<-release
+		finished.Store(true)
+		return "ok", nil
+	})
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- srv.Serve(context.Background()) }()
+	defer func() {
+		_ = c2sW.Close()
+		_ = c2sR.Close()
+	}()
+
+	if _, err := c2sW.Write([]byte("{\"id\":1,\"method\":\"slow\"}\n")); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	waitDone := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		waitDone <- srv.Wait(ctx)
+	}()
+
+	select {
+	case err := <-waitDone:
+		t.Fatalf("Wait returned before handler finished: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	close(release)
+	if err := <-waitDone; err != nil {
+		t.Fatalf("Wait err = %v", err)
+	}
+	if !finished.Load() {
+		t.Fatal("handler had not finished when Wait returned")
+	}
+	_ = c2sW.Close()
+	<-serveDone
+}

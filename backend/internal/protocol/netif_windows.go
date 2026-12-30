@@ -110,7 +110,7 @@ func adapterInterface(adapter *windows.IpAdapterAddresses) net.Interface {
 	case windows.IF_TYPE_ATM:
 		iface.Flags |= net.FlagBroadcast | net.FlagPointToPoint | net.FlagMulticast
 	}
-	if n := adapter.PhysicalAddressLength; n > 0 {
+	if n := adapter.PhysicalAddressLength; n > 0 && n <= uint32(len(adapter.PhysicalAddress)) {
 		iface.HardwareAddr = append(net.HardwareAddr(nil), adapter.PhysicalAddress[:n]...)
 	}
 	return iface

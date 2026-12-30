@@ -190,6 +190,39 @@ static void test_open(void)
 	CHECK(!mirrpane_open_named(&r, f.name));
 	CHECK(r.hdr == NULL && r.base == NULL && r.mapping == NULL);
 	destroy_fake(&f);
+
+	/* Undersized sections (smaller than header, or valid header with fewer
+	   bytes than the declared slots) must be rejected without crashing. */
+	{
+		struct mirrpane_reader small_r;
+		wchar_t tiny_name[128];
+		swprintf(tiny_name, sizeof(tiny_name) / sizeof(tiny_name[0]), L"Local\\MirrPaneOBS-selftest-tiny-%lu",
+			 (unsigned long)GetCurrentProcessId());
+		HANDLE tiny = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 16, tiny_name);
+		CHECK(tiny != NULL);
+		if (tiny) {
+			CHECK(!mirrpane_open_named(&small_r, tiny_name));
+			CHECK(small_r.hdr == NULL);
+			CloseHandle(tiny);
+		}
+		swprintf(tiny_name, sizeof(tiny_name) / sizeof(tiny_name[0]), L"Local\\MirrPaneOBS-selftest-trunc-%lu",
+			 (unsigned long)GetCurrentProcessId());
+		HANDLE trunc = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, MIRRPANE_HEADER_BYTES,
+						  tiny_name);
+		CHECK(trunc != NULL);
+		if (trunc) {
+			uint8_t *tbase = (uint8_t *)MapViewOfFile(trunc, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+								  MIRRPANE_HEADER_BYTES);
+			CHECK(tbase != NULL);
+			if (tbase) {
+				fill_header((struct mirrpane_header *)tbase, SLOT_STRIDE);
+				CHECK(!mirrpane_open_named(&small_r, tiny_name));
+				CHECK(small_r.hdr == NULL);
+				UnmapViewOfFile(tbase);
+			}
+			CloseHandle(trunc);
+		}
+	}
 }
 
 static void test_picture(void)
@@ -717,6 +750,23 @@ static void test_audio(void)
 	mirrpane_store64(&f.hdr->audio_write, rec_len);
 	CHECK(mirrpane_read_audio(&r, chunks, 8) == 1);
 	CHECK(chunks[0].timestamp_ns == 500000 && chunks[0].frames == 8 && pcm_byte(&chunks[0], 0) == 0x24);
+
+	/* A skip record whose padding exceeds unread bytes must resync instead of
+	   underflowing write - audio_read_total. */
+	mirrpane_store32(&f.hdr->audio_epoch, 3);
+	mirrpane_store64(&f.hdr->audio_write, 0);
+	put_skip(ring, 0);
+	mirrpane_store64(&f.hdr->audio_write, MIRRPANE_AUDIO_RECORD_HEADER);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	CHECK(r.audio_read_total == MIRRPANE_AUDIO_RECORD_HEADER);
+
+	/* A read cursor within the last 31 bytes of the ring must resync without
+	   reading a record header past the end of the ring. */
+	r.audio_read_pos = MIRRPANE_AUDIO_RING_BYTES - 16;
+	r.audio_read_total = MIRRPANE_AUDIO_RING_BYTES - 64;
+	mirrpane_store64(&f.hdr->audio_write, MIRRPANE_AUDIO_RING_BYTES);
+	CHECK(mirrpane_read_audio(&r, chunks, 8) == 0);
+	CHECK(r.audio_read_total == MIRRPANE_AUDIO_RING_BYTES);
 
 	mirrpane_close(&r);
 	destroy_fake(&f);

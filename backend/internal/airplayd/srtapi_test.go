@@ -96,14 +96,17 @@ func TestSRTAPIRejectsBadRequests(t *testing.T) {
 		wantControlError(t, err, airplayrpc.CodeBadRequest, tc.want)
 	}
 
-	// Without a config directory the toggle cannot persist and says so.
+	// Without a config directory the toggle cannot persist, says so, and rolls
+	// back the running output and in-memory config.
 	noDir := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil)
 	_, err := controlCall(t, noDir, "srt.set", `{"enabled":true}`)
 	wantControlError(t, err, airplayrpc.CodeInternal, "save config")
 	if port, _, _ := out.Status(); port != 0 {
-		// The start happened before the failed save; stop it so the test
-		// leaves nothing running.
 		out.Stop()
+		t.Fatalf("failed save left SRT running on port %d, want rollback to 0", port)
+	}
+	if cfg.SRTPort != 0 {
+		t.Fatalf("failed save left cfg.SRTPort = %d, want 0", cfg.SRTPort)
 	}
 }
 
@@ -228,5 +231,48 @@ func TestSRTAPIConfiguresOutputBeforeStart(t *testing.T) {
 	want := srtOptions{Passphrase: "persisted-passphrase", MaxClients: 2, BindAddress: "127.0.0.1"}
 	if got := out.Options(); got != want {
 		t.Fatalf("options applied from config = %+v, want %+v", got, want)
+	}
+}
+
+// Concurrent srt.set and audio.device requests must share one config lock so
+// neither races on Config fields nor loses persisted writes.
+func TestSRTAPIConcurrentWithAudioDevice(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := config.Load(dir, "鏡屏")
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	out := newSRTOutput(nil, func() string { return "" })
+	t.Cleanup(out.Close)
+	info := protocol.NewDeviceInfo("鏡屏", "00:00:00:00:00:01")
+	api := newControlAPI(info, 7000, cfg, newRuntimeState(), nil, nil, nil, "", nil, nil, nil, out, nil, withConfigDir(dir))
+
+	done := make(chan error, 2)
+	go func() {
+		for i := 0; i < 8; i++ {
+			params := `{"enabled":false,"maxClients":4}`
+			if i%2 == 1 {
+				params = `{"enabled":false,"passphrase":"concurrent-pass-phrase"}`
+			}
+			if _, err := controlCall(t, api, "srt.set", params); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	go func() {
+		for i := 0; i < 8; i++ {
+			if _, err := controlCall(t, api, "audio.device", `{"name":""}`); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent config call failed: %v", err)
+		}
 	}
 }

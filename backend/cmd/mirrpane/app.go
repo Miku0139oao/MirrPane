@@ -1051,6 +1051,25 @@ func (a *mirrpaneApp) dispatchUI(fn func()) {
 	win.Update(fn)
 }
 
+// dispatchControlUI schedules fn on the UI thread for external control
+// commands and reports whether it was scheduled. Unlike dispatchUI, it never
+// executes fn synchronously off the UI thread when no live window exists.
+func (a *mirrpaneApp) dispatchControlUI(fn func()) bool {
+	if a.closed.Load() {
+		return false
+	}
+	if a.dispatchOverride != nil {
+		a.dispatchOverride(fn)
+		return true
+	}
+	win := a.uiWindow()
+	if win == nil || win.IsDestroyed() {
+		return false
+	}
+	win.Update(fn)
+	return true
+}
+
 func (a *mirrpaneApp) toastAsync(msg string) {
 	if a.closed.Load() {
 		return

@@ -148,6 +148,7 @@ func (a *mirrpaneApp) openAndroid() {
 	a.showLogs = false
 	a.showShortcuts = false
 	a.showAndroid = true
+	a.showAndroidText = false
 	a.androidErr = ""
 	a.androidPolledAt = time.Time{}
 	a.androidPollFastUntil = time.Time{}
@@ -254,14 +255,20 @@ func (a *mirrpaneApp) connectAndroid(serial string) {
 		nextPrefs.AndroidLastAddress = ""
 	}
 	a.savePrefs(nextPrefs)
-	a.androidConnectErr = ""
-	a.androidConnectSerial = ""
-	a.androidConnectWireless = false
+	maxSize := a.prefs.AndroidMaxSize
+	maxFPS := a.prefs.AndroidMaxFPS
+	bitRate := a.prefs.AndroidBitRate
 	keepActive := a.prefs.AndroidKeepAwake
 	clipboardSync := a.prefs.AndroidClipboardSync
 	go func() {
-		if err := a.sidecar.AndroidConnect(serial, a.prefs.AndroidMaxSize, a.prefs.AndroidMaxFPS, a.prefs.AndroidBitRate, keepActive, clipboardSync); err != nil {
-			a.toastAsync(tr("連接 Android 失敗：") + translateMessage(err.Error()))
+		if err := a.sidecar.AndroidConnect(serial, maxSize, maxFPS, bitRate, keepActive, clipboardSync); err != nil {
+			msg := translateMessage(err.Error())
+			a.dispatchUI(func() {
+				if a.androidConnectSerial == serial {
+					a.androidConnectErr = msg
+				}
+				a.pendingToast = tr("連接 Android 失敗：") + msg
+			})
 		}
 	}()
 }

@@ -187,3 +187,44 @@ func TestLiveOutputLateSubscriberSkipsPreStartAudio(t *testing.T) {
 	// consumer started) follows its picture.
 	expectAudioConfig(t, takeLiveTag(t, late), newFakeLiveAAC().asc, 42)
 }
+
+func TestLiveAudioWorkerQueueBoundedPreservesControl(t *testing.T) {
+	live := newLiveOutput(discardLogger())
+	t.Cleanup(live.Close)
+	w := live.audioW
+	// Pause the worker by holding its mutex indirectly via a blocking encoder.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	live.newAAC = func() (liveAACEncoder, error) {
+		return &blockingLiveAAC{inner: newFakeLiveAAC(), entered: entered, release: release}, nil
+	}
+	live.SetSource(recordSourceAirPlay, true, true)
+	live.mu.Lock()
+	gen := live.audioGen
+	live.mu.Unlock()
+	w.enqueue(liveAudioItem{op: liveAudioPCM, gen: gen, pcm: make([]int16, 4800*2)})
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not enter encoder")
+	}
+	for range liveAudioQueueMaxItems + 50 {
+		w.enqueue(liveAudioItem{op: liveAudioPCM, gen: gen, pcm: make([]int16, 1024*2)})
+	}
+	w.mu.Lock()
+	qlen := len(w.queue)
+	dropped := w.dropped
+	w.mu.Unlock()
+	if qlen != liveAudioQueueMaxItems || dropped == 0 {
+		t.Fatalf("queue=%d dropped=%d, want cap=%d and dropped>0", qlen, dropped, liveAudioQueueMaxItems)
+	}
+	// Control item must still be accepted even when media queue is full.
+	done := make(chan struct{})
+	w.enqueue(liveAudioItem{op: liveAudioOpen, gen: gen, done: done})
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("control item was dropped or deadlocked on a full audio queue")
+	}
+}

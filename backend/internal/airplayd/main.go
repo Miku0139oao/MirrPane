@@ -251,18 +251,11 @@ func Main() {
 		log.SetOutput(devNull{})
 	}
 
-	ip := protocol.LocalIPv4()
-	if ip == "" && !chatty {
-		// Logging is off, but an unusable network is worth saying out loud:
-		// report it as a failed startup event so the UI shows the cause.
-		startup(rpc, "no usable LAN interface", true, true)
-		os.Exit(2)
-	}
-
 	cfg, err := config.Load(dataFolder, *name)
 	if err != nil {
 		fatalStartup(rpc, err.Error())
 	}
+	ip := protocol.LocalIPv4()
 	// A pinned broadcast interface replaces the automatically selected LAN
 	// address in the startup facts and the SRT URL. mDNS resolves the same
 	// selector independently (and reports a failure in its Status).
@@ -364,10 +357,16 @@ func Main() {
 	// exit cancels provisioning too, so a dying UI cannot leave a receiver
 	// downloading FFmpeg for half an hour.
 	setupContext, cancelSetup := context.WithTimeout(context.Background(), 30*time.Minute)
-	if parentGone != nil {
+	if parentGone != nil || *parent > 0 {
+		var controlCancel <-chan struct{}
+		if *parent > 0 {
+			controlCancel = rpcDone
+		}
 		go func() {
 			select {
 			case <-parentGone:
+				cancelSetup()
+			case <-controlCancel:
 				cancelSetup()
 			case <-setupContext.Done():
 			}
@@ -382,6 +381,13 @@ func Main() {
 		case <-parentGone:
 			return
 		default:
+		}
+		if *parent > 0 {
+			select {
+			case <-rpcDone:
+				return
+			default:
+			}
 		}
 		startup(rpc, "FFmpeg 初始化失敗："+setupErr.Error(), true, true)
 		os.Exit(1)
@@ -400,6 +406,7 @@ func Main() {
 	recorder.SetReplayEnabled(true)
 	defer recorder.Close()
 	live := newLiveOutput(log.Default())
+	live.SetMaxSubs(maxSRTClientLimit + 8)
 	defer live.Close()
 	sink := newLazyFrameSink(func() (*decode.Decoder, error) {
 		return decode.NewDecoderWithOptions(decode.Options{
@@ -557,6 +564,12 @@ func Main() {
 	case <-parentGone:
 	case <-controlGone:
 	}
+	// Cancel and briefly drain in-flight RPC handlers before deferred closes
+	// tear down the subsystems they call into.
+	cancelRPC()
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 2*time.Second)
+	_ = rpc.Wait(waitCtx)
+	cancelWait()
 	note("stopped")
 }
 

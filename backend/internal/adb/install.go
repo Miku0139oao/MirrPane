@@ -48,11 +48,18 @@ var (
 // INSTALL_FAILED_VERSION_DOWNGRADE is returned as *InstallError carrying the
 // status code and adb's explanation, so callers can show an actionable message.
 func (c *Client) Install(ctx context.Context, serial, apkPath string) error {
-	if strings.TrimSpace(serial) == "" {
+	serial = strings.TrimSpace(serial)
+	if serial == "" {
 		return errors.New("adb install: empty serial")
+	}
+	if strings.HasPrefix(serial, "-") {
+		return errors.New("adb install: invalid serial")
 	}
 	if strings.TrimSpace(apkPath) == "" {
 		return errors.New("adb install: empty apk path")
+	}
+	if strings.HasPrefix(strings.TrimSpace(apkPath), "-") {
+		return fmt.Errorf("adb install: invalid apk path %q", apkPath)
 	}
 	stdout, stderr, err := c.run(ctx, "-s", serial, "install", "-r", apkPath)
 	combined := stdout

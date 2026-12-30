@@ -526,3 +526,34 @@ func TestSRTConfigureLiveRebind(t *testing.T) {
 		t.Fatalf("bind address after rebind = %q, want any interface", got.BindAddress)
 	}
 }
+
+func TestSRTConfigureRollsBackOnBindFailure(t *testing.T) {
+	o := newSRTOutput(nil, func() string { return "" })
+	t.Cleanup(o.Close)
+	calls := 0
+	o.listen = func(network, address string, cfg srt.Config) (srt.Listener, error) {
+		calls++
+		if strings.HasPrefix(address, "203.0.113.1:") {
+			return nil, errors.New("cannot assign requested address")
+		}
+		return srt.Listen(network, address, cfg)
+	}
+	initial := srtOptions{BindAddress: "127.0.0.1", Passphrase: "keep-this-passphrase", MaxClients: 3}
+	if err := o.Configure(initial); err != nil {
+		t.Fatalf("initial Configure: %v", err)
+	}
+	port, err := o.Start(0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	bad := srtOptions{BindAddress: "203.0.113.1", Passphrase: "new-failed-passphrase", MaxClients: 7}
+	if err := o.Configure(bad); err == nil {
+		t.Fatal("Configure with unbindable address succeeded")
+	}
+	if got := o.Options(); got != initial {
+		t.Fatalf("failed Configure mutated options to %+v, want %+v", got, initial)
+	}
+	if p, _, _ := o.Status(); p != port {
+		t.Fatalf("failed rebind did not restore listener on port %d (got %d)", port, p)
+	}
+}

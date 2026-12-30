@@ -37,7 +37,10 @@ func setAutostartValue(keyPath, valueName string, enabled bool, command string) 
 	if !enabled {
 		k, err := registry.OpenKey(registry.CURRENT_USER, keyPath, registry.SET_VALUE)
 		if err != nil {
-			return nil // nothing to remove
+			if err == registry.ErrNotExist {
+				return nil // nothing to remove
+			}
+			return err
 		}
 		defer k.Close()
 		if err := k.DeleteValue(valueName); err != nil && err != registry.ErrNotExist {

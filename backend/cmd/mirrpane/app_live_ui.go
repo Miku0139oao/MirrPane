@@ -343,7 +343,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 	// Files dropped on the live Android picture go to the phone's Download
 	// folder. Only the unobstructed Android screen takes drops; AirPlay
 	// screens and open panels leave them alone.
-	dropReady := android && !interrupted && !a.showSettings && !a.showLogs && !a.showAndroid && !a.displayMenuOpen && !a.moreMenuOpen
+	dropReady := android && !interrupted && !a.showSettings && !a.showLogs && !a.showAndroid && !a.showAndroidText && !a.displayMenuOpen && !a.moreMenuOpen
 	dropOver := false
 	if dropReady {
 		if paths := box.DroppedFiles(); len(paths) > 0 {
@@ -392,7 +392,7 @@ func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
 			a.androidPointerEvent(ev, c)
 			return true
 		}
-		if !android || a.showSettings || a.showLogs || a.showAndroid || a.displayMenuOpen || a.moreMenuOpen {
+		if !android || a.showSettings || a.showLogs || a.showAndroid || a.showAndroidText || a.displayMenuOpen || a.moreMenuOpen {
 			return false
 		}
 		switch ev.Kind {

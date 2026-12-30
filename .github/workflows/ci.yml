@@ -99,6 +99,9 @@ jobs:
           cd backend
           go build ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Note: -race requires CGO/gcc, which is only configured in the Linux
+          # pure-go-core job; Windows-only packages (internal/setup,
+          # cmd/mirrpane-setup, cmd/mirrpane-unsetup) run without -race here.
           go test -v ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go vet ./...

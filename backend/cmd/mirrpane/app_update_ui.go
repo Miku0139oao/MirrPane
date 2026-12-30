@@ -25,8 +25,20 @@ const (
 var updateRetryBackoff = [...]time.Duration{time.Minute, 5 * time.Minute, 30 * time.Minute}
 
 // updateHTTPClient fetches the releases API with a bounded timeout; the
-// default transport keeps the environment's proxy settings.
-var updateHTTPClient = &http.Client{Timeout: 10 * time.Second}
+// default transport keeps the environment's proxy settings. Redirects are
+// restricted to HTTPS on api.github.com.
+var updateHTTPClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if req.URL == nil || req.URL.Scheme != "https" || req.URL.User != nil || !strings.EqualFold(req.URL.Host, "api.github.com") {
+			return errors.New("unexpected redirect host")
+		}
+		return nil
+	},
+}
 
 // startUpdateChecks polls the newest published release in the background:
 // shortly after startup, then every updateCheckInterval, retrying sooner
@@ -39,7 +51,19 @@ func (a *mirrpaneApp) startUpdateChecks() {
 	go func() {
 		timer := time.NewTimer(updateCheckDelay)
 		defer timer.Stop()
-		<-timer.C
+		poll := time.NewTicker(500 * time.Millisecond)
+		defer poll.Stop()
+		for {
+			select {
+			case <-timer.C:
+				goto run
+			case <-poll.C:
+				if a.closed.Load() {
+					return
+				}
+			}
+		}
+	run:
 		failures := 0
 		for !a.closed.Load() {
 			err := <-a.runUpdateCheck(false)
@@ -53,7 +77,18 @@ func (a *mirrpaneApp) startUpdateChecks() {
 			} else {
 				failures = 0
 			}
-			time.Sleep(wait)
+			deadline := time.Now().Add(wait)
+			for !a.closed.Load() {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					break
+				}
+				if rem > time.Second {
+					rem = time.Second
+				}
+				t := time.NewTimer(rem)
+				<-t.C
+			}
 		}
 	}()
 }
@@ -85,6 +120,11 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 	beta := a.prefs.BetaUpdates
 	go func() {
 		if !manual && !a.updateCheckOn.Load() {
+			a.dispatchUI(func() {
+				if a.updateSeq.Load() == seq {
+					a.updateChecking = false
+				}
+			})
 			done <- nil
 			return
 		}
@@ -130,7 +170,7 @@ func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 			a.updateLatest = latest
 			a.updateAssets = rel.Assets
 			a.updateBody = rel.Body
-			if u, perr := url.Parse(rel.HTMLURL); perr == nil && u.Scheme == "https" && strings.EqualFold(u.Host, "github.com") {
+			if u, perr := url.Parse(rel.HTMLURL); perr == nil && u.Scheme == "https" && u.User == nil && strings.EqualFold(u.Host, "github.com") {
 				a.updateURL = rel.HTMLURL
 			} else {
 				a.updateURL = ""

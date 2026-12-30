@@ -587,3 +587,29 @@ func TestClientWithFakeADB(t *testing.T) {
 		}
 	})
 }
+
+func TestClientRejectsOptionLikeArgs(t *testing.T) {
+	client := &Client{Path: "adb"}
+	ctx := context.Background()
+	if err := client.Connect(ctx, "-H"); err == nil {
+		t.Error("Connect accepted option-like address")
+	}
+	if _, err := client.Pair(ctx, "-H", "123456"); err == nil {
+		t.Error("Pair accepted option-like address")
+	}
+	if _, err := client.Pair(ctx, "127.0.0.1:37123", "-v"); err == nil {
+		t.Error("Pair accepted option-like code")
+	}
+	if err := client.Disconnect(ctx, "--all"); err == nil {
+		t.Error("Disconnect accepted option-like address")
+	}
+	if err := client.PushMany(ctx, "SER123", []string{"-z"}, "/sdcard/"); err == nil {
+		t.Error("PushMany accepted option-like local path")
+	}
+	if err := client.PushMany(ctx, "SER123", []string{"a.jpg"}, "-r"); err == nil {
+		t.Error("PushMany accepted option-like remote path")
+	}
+	if err := client.Install(ctx, "SER123", "-d"); err == nil {
+		t.Error("Install accepted option-like apk path")
+	}
+}

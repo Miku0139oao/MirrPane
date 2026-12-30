@@ -54,6 +54,19 @@ func TestPhysicalGatewayAdapter(t *testing.T) {
 	}
 }
 
+func TestAdapterInterfaceClampsPhysicalAddressLength(t *testing.T) {
+	a := windows.IpAdapterAddresses{
+		IfIndex:               1,
+		OperStatus:            windows.IfOperStatusUp,
+		IfType:                windows.IF_TYPE_ETHERNET_CSMACD,
+		PhysicalAddressLength: 64, // Exceeds [8]byte PhysicalAddress buffer.
+	}
+	iface := adapterInterface(&a)
+	if len(iface.HardwareAddr) != 0 {
+		t.Fatalf("oversized PhysicalAddressLength produced MAC %x", iface.HardwareAddr)
+	}
+}
+
 func TestSelectedLANInterface(t *testing.T) {
 	iface := LANInterface()
 	if iface == nil {

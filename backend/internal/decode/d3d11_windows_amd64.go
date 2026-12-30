@@ -1391,8 +1391,8 @@ func (dl *d3d11Downloader) downloadNV12(pic d3d11Picture, y, uv []byte, yStride,
 		return 0, 0, errors.New("decode: missing D3D11 texture in hardware frame")
 	}
 	w, h := int(pic.width), int(pic.height)
-	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
-		return 0, 0, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 || w%2 != 0 || h%2 != 0 {
+		return 0, 0, fmt.Errorf("decode: invalid NV12 frame size %dx%d", w, h)
 	}
 	srcTex := pic.texture
 	var srcDesc d3d11Texture2DDesc

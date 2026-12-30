@@ -12,7 +12,6 @@ package platformtools
 import (
 	"archive/zip"
 	"context"
-	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -580,12 +579,15 @@ func resolveArchiveURL(raw string) (string, error) {
 	if resolved.Host == "" {
 		return "", fmt.Errorf("platformtools: archive URL %q has no host", raw)
 	}
+	if !strings.EqualFold(resolved.Scheme, base.Scheme) || !strings.EqualFold(resolved.Host, base.Host) {
+		return "", fmt.Errorf("platformtools: archive URL %q must match repository origin %s://%s", resolved.String(), base.Scheme, base.Host)
+	}
 	return resolved.String(), nil
 }
 
 // checksumSpec is the manifest checksum Install verifies the archive against.
 type checksumSpec struct {
-	algorithm string // "sha256", "sha1" or "md5"
+	algorithm string // "sha256" or "sha1"
 	value     string // lower-case hex digest
 }
 
@@ -595,8 +597,6 @@ func (s checksumSpec) newHash() hash.Hash {
 		return sha256.New()
 	case "sha1":
 		return sha1.New()
-	case "md5":
-		return md5.New()
 	default:
 		return nil
 	}
@@ -618,8 +618,6 @@ func checksumRank(algorithm string) int {
 		return 3
 	case "sha1":
 		return 2
-	case "md5":
-		return 1
 	default:
 		return -1
 	}
@@ -631,8 +629,6 @@ func checksumDigestSize(algorithm string) int {
 		return sha256.Size
 	case "sha1":
 		return sha1.Size
-	case "md5":
-		return md5.Size
 	default:
 		return 0
 	}
@@ -643,8 +639,8 @@ func validChecksumHex(value, algorithm string) bool {
 	return err == nil && len(decoded) == checksumDigestSize(algorithm)
 }
 
-// pickChecksum chooses the strongest checksum the manifest offers: SHA-256
-// when present, otherwise SHA-1, otherwise MD5. Unsupported or malformed
+// pickChecksum chooses the strongest supported checksum the manifest offers:
+// SHA-256 when present, otherwise SHA-1. Weak (MD5), unsupported, or malformed
 // entries are skipped while a valid supported one remains; with none left the
 // install fails rather than proceeding unverified.
 func pickChecksum(entries []xmlChecksum) (checksumSpec, error) {

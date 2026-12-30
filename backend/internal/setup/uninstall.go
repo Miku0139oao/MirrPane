@@ -214,6 +214,7 @@ func removeExtractedFiles(appDir string, files, dirs []string, log *Logger) {
 // the previous Inno Setup installer upgraded in place).
 var legacyReleaseFiles = []string{
 	"MirrPane.exe",
+	"obs-plugin/MirrPaneOBS.dll",
 	"LICENSE",
 	"COPYING",
 	"README.txt",
@@ -276,14 +277,20 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 
 	report(UninstallProgress{Stage: "close", Fraction: 0.10})
 	// Close only this installation's MirrPane processes (path-scoped).
-	if !CloseRunningMirrPane(appDir, log) {
+	closeOK := CloseRunningMirrPane(appDir, log)
+	if !closeOK {
 		log.Printf("Some MirrPane processes at %s could not be closed; continuing the uninstall.", appDir)
 	}
 
 	report(UninstallProgress{Stage: "vcam", Fraction: 0.20})
 	// Machine-wide virtual camera registration needs the app's elevated
-	// helper; run it while the executable still exists. Best effort.
-	RemoveMachineVirtualCamera(appDir, log)
+	// helper; run it while the executable still exists. Skip interactive UAC
+	// prompts in unattended or suppressed runs.
+	if !opts.VerySilent && !opts.SuppressMsgBoxes {
+		RemoveMachineVirtualCamera(appDir, log)
+	} else if MachineVcamRegistered() {
+		log.Printf("Skipping elevated machine-wide virtual camera removal in unattended/suppressed mode.")
+	}
 	ReleaseVcamDllForUninstall(appDir, version, log)
 
 	report(UninstallProgress{Stage: "files", Fraction: 0.35})
@@ -291,21 +298,29 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 
 	report(UninstallProgress{Stage: "userdata", Fraction: 0.70})
 	if deleteUserData {
-		for _, name := range []string{"config", "logs", "screenshots"} {
-			target := AppendPath(appDir, name)
-			if err := os.RemoveAll(target); err != nil {
-				log.Printf("Could not remove %s: %v", target, err)
-				failed = append(failed, name)
-			} else {
-				log.Printf("Removed %s", target)
+		if !closeOK || len(failed) > 0 {
+			log.Printf("Skipping user data deletion because MirrPane could not be fully closed or removed.")
+		} else {
+			for _, name := range []string{"config", "logs", "screenshots"} {
+				target := AppendPath(appDir, name)
+				if err := os.RemoveAll(target); err != nil {
+					log.Printf("Could not remove %s: %v", target, err)
+					failed = append(failed, name)
+				} else {
+					log.Printf("Removed %s", target)
+				}
 			}
 		}
 	}
 
 	report(UninstallProgress{Stage: "registry", Fraction: 0.80})
-	RemoveShortcuts(manifest.HasTask("desktopicon"), log)
-	DeleteRunValue(log)
-	DeleteVcamUserKeys(log)
+	if closeOK {
+		RemoveShortcuts(manifest.HasTask("desktopicon"), log)
+		DeleteRunValue(log)
+		DeleteVcamUserKeys(log)
+	} else {
+		log.Printf("Skipping shortcut and registry cleanup because MirrPane is still running.")
+	}
 
 	report(UninstallProgress{Stage: "prune", Fraction: 0.90})
 	finalPrune(appDir, log)
@@ -316,6 +331,12 @@ func Uninstall(appDir, version string, opts Options, deleteUserData bool, log *L
 		list := strings.Join(failed, ", ")
 		err := userErr(ErrKeyDeleteFailed, list, "Some installed files could not be deleted: %s", list)
 		log.Printf("Uninstall finished with files left behind; the uninstall entry is kept for a retry: %v", err)
+		report(UninstallProgress{Stage: "done", Fraction: 1})
+		return err
+	}
+	if !closeOK {
+		err := userErr(ErrKeyCloseFailed, "", "MirrPane could not be closed. Close it and run the uninstaller again.")
+		log.Printf("Uninstall could not close MirrPane; the uninstall entry is kept for a retry: %v", err)
 		report(UninstallProgress{Stage: "done", Fraction: 1})
 		return err
 	}

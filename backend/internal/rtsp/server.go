@@ -15,6 +15,7 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -398,6 +399,70 @@ func isLoopbackRemote(remote string) bool {
 	return err == nil && addr.Unmap().IsLoopback()
 }
 
+func isValidPort(port string) bool {
+	if !isDigits(port) {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func isLoopbackHost(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if strings.Contains(raw, ":") {
+		if raw == "[::1]" {
+			return true
+		}
+		host, port, err := net.SplitHostPort(raw)
+		if err != nil || !isValidPort(port) {
+			return false
+		}
+		return host == "127.0.0.1" || strings.EqualFold(host, "localhost") || host == "::1"
+	}
+	return raw == "127.0.0.1" || strings.EqualFold(raw, "localhost")
+}
+
+func isLoopbackOrigin(origin string) bool {
+	if origin == "" || origin == "null" || strings.ContainsAny(origin, "?#") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(u.Host)
+	if err != nil || !isValidPort(port) {
+		return false
+	}
+	return host == "127.0.0.1" || strings.EqualFold(host, "localhost")
+}
+
+func allowLocalStopRequest(req *Request, remote string) bool {
+	if !isLoopbackRemote(remote) {
+		return false
+	}
+	if host := req.Header("Host"); host != "" && !isLoopbackHost(host) {
+		return false
+	}
+	if site := req.Header("Sec-Fetch-Site"); site != "" && site != "same-origin" && site != "none" {
+		return false
+	}
+	origins := req.Origins
+	if len(origins) == 0 {
+		if origin := req.Header("Origin"); origin != "" {
+			origins = []string{origin}
+		}
+	}
+	if len(origins) > 0 {
+		if len(origins) > 1 || !isLoopbackOrigin(origins[0]) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) dispatchHTTP(req *Request, remote, path string) *Response {
 	switch req.Method {
 	case "POST":
@@ -408,7 +473,7 @@ func (s *Server) dispatchHTTP(req *Request, remote, path string) *Response {
 			// is needed.
 			return &Response{}
 		case path == "/stop":
-			if !isLoopbackRemote(remote) {
+			if !allowLocalStopRequest(req, remote) {
 				return &Response{Status: 403}
 			}
 			if s.OnStop != nil {

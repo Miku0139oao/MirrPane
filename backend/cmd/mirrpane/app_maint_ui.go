@@ -17,6 +17,7 @@ func (a *mirrpaneApp) openLogs() {
 	a.logsScroll = ui.ScrollState{Y: math.MaxFloat32}
 	a.showSettings = false
 	a.showShortcuts = false
+	a.showAndroidText = false
 	a.settingsConfirm = ""
 	a.settingsDiscardConfirm = false
 	a.showLogs = true

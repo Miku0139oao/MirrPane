@@ -9,6 +9,7 @@ package framefeed
 import (
 	"errors"
 	"fmt"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -404,8 +405,9 @@ func (r *Reader) isValidFrame(slot *slotEntry) bool {
 		if stride < w || stride%2 != 0 {
 			return false
 		}
-		need := uint64(stride) * uint64(h+(h+1)/2)
-		return need <= uint64(r.slotStride)
+		rows := uint64(h) + (uint64(h)+1)/2
+		hi, need := bits.Mul64(uint64(stride), rows)
+		return hi == 0 && need <= uint64(r.slotStride)
 	default:
 		return false
 	}

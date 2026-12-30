@@ -7,15 +7,20 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Miku0139oao/MirrPane/backend/internal/obsfeed"
 )
 
-// OBS loads per-user plugins on Windows from
+// OBS loads system-wide (all-users) plugins on Windows from
 // %ProgramData%\obs-studio\plugins\<module>\bin\64bit\<module>.dll (libobs
 // resolves the folder through CSIDL_COMMON_APPDATA; %APPDATA% is not scanned).
 // Release archives ship the plugin as obs-plugin\MirrPaneOBS.dll next to
 // MirrPane.exe, and the OBS card in the settings installs it there with one
-// click. (Portable OBS installs ignore the per-user folder; there the DLL goes
-// into the portable copy's obs-plugins\64bit folder.)
+// click. (Portable OBS installs ignore the ProgramData folder; there the DLL
+// goes into the portable copy's obs-plugins\64bit folder.)
+// Note: standard users can create subpaths under %ProgramData% (so no
+// elevation is required), which also means multi-user machines should harden
+// ACLs or install via an elevated process if untrusted local users exist.
 const obsPluginModule = "MirrPaneOBS"
 
 type obsPluginState int
@@ -35,8 +40,9 @@ func (a *mirrpaneApp) obsPluginBundledPath() string {
 	return filepath.Join(a.installDir, "obs-plugin", obsPluginModule+".dll")
 }
 
-// obsPluginInstallPath is where OBS loads the per-user plugin from. Standard
-// users may create folders under ProgramData, so no elevation is needed.
+// obsPluginInstallPath is where OBS loads the system-wide plugin from.
+// Standard users may create folders under ProgramData, though multi-user
+// hosts share this path across all accounts.
 func obsPluginInstallPath() (string, error) {
 	dir := os.Getenv("ProgramData")
 	if dir == "" {
@@ -45,13 +51,27 @@ func obsPluginInstallPath() (string, error) {
 	return filepath.Join(dir, "obs-studio", "plugins", obsPluginModule, "bin", "64bit", obsPluginModule+".dll"), nil
 }
 
+// checkNativeDLLBytes verifies the protocol identity of an already-read native
+// DLL buffer so callers never re-read the file (avoiding TOCTOU).
+func checkNativeDLLBytes(data []byte, what string) error {
+	info, err := obsfeed.InspectDLLBytes(data)
+	if err != nil {
+		return fmt.Errorf(tr("%s與本程式版本不相容（讀不到共享記憶體協定版本：%v）"), what, err)
+	}
+	if info.Magic != obsfeed.Magic || info.Protocol != obsfeed.Version {
+		return fmt.Errorf(tr("%s與本程式版本不相容（元件為協定 v%d，本程式需要 v%d；請重新安裝或更新鏡屏）"),
+			what, info.Protocol, obsfeed.Version)
+	}
+	return nil
+}
+
 // detectOBSPluginState compares the bundled DLL with the installed one.
 func detectOBSPluginState(bundled string) obsPluginState {
 	bundledBytes, err := os.ReadFile(bundled)
 	if err != nil {
 		return obsPluginBundledMissing
 	}
-	if err := checkNativeDLL(bundled, tr("隨附的 OBS 外掛")); err != nil {
+	if err := checkNativeDLLBytes(bundledBytes, tr("隨附的 OBS 外掛")); err != nil {
 		return obsPluginIncompatible
 	}
 	installed, err := obsPluginInstallPath()
@@ -123,33 +143,48 @@ func (a *mirrpaneApp) invalidateOBSPluginStatus() {
 	a.obsPluginStatusValid = false
 }
 
-// installOBSPlugin copies the bundled plugin DLL into the per-user OBS plugins
-// folder, creating it if needed. OBS must be closed when the plugin is already
-// loaded, because the running process locks the DLL.
+// installOBSPlugin copies the bundled plugin DLL into the OBS plugins folder
+// under ProgramData, creating it if needed. OBS must be closed when the plugin
+// is already loaded, because the running process locks the DLL.
 func installOBSPlugin(bundled string) error {
 	data, err := os.ReadFile(bundled)
 	if err != nil {
 		return fmt.Errorf(tr("找不到隨附的外掛檔：%w"), err)
 	}
-	if err := checkNativeDLL(bundled, tr("隨附的 OBS 外掛")); err != nil {
+	if err := checkNativeDLLBytes(data, tr("隨附的 OBS 外掛")); err != nil {
 		return err
 	}
 	target, err := obsPluginInstallPath()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	// Write beside the target and rename over it, so a failed copy never
-	// leaves a truncated DLL behind.
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		os.Remove(tmp)
+	// Write to a unique temporary file beside the target and rename over it,
+	// avoiding predictable .tmp collisions/symlinks and truncated DLLs.
+	tmpFile, err := os.CreateTemp(dir, obsPluginModule+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	cleanupTmp := func() { _ = os.Remove(tmp) }
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		cleanupTmp()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := os.Chmod(tmp, 0o644); err != nil {
+		cleanupTmp()
 		return err
 	}
 	if err := os.Rename(tmp, target); err != nil {
-		os.Remove(tmp)
+		cleanupTmp()
 		// A running OBS locks the DLL, but so does a copy installed by an
 		// elevated run or another Windows account (its owner keeps the file
 		// read-only for this user). Name the file so the second case is

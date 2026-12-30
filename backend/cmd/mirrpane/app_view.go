@@ -41,7 +41,7 @@ func (a *mirrpaneApp) view(c *ui.Context) {
 	if shortcut(c, 0, ui.KeyF11) {
 		a.toggleFullScreen()
 	}
-	modalOpen := a.showSettings || a.showLogs || a.showAndroid || a.showShortcuts
+	modalOpen := a.showSettings || a.showLogs || a.showAndroid || a.showAndroidText || a.showShortcuts
 	if !modalOpen {
 		if shortcut(c, 0, ui.KeyF1) || (!c.FocusTakesText() && shortcut(c, ui.Shift, ui.KeySlash)) {
 			a.openShortcuts()
@@ -554,7 +554,7 @@ func liveStatusSummary(st *ReceiverState, interrupted bool) string {
 // and idle chrome register it on their own rows so a keyboard-focused control
 // there handles Escape before a focus tooltip's overlay shortcut can swallow it.
 func (a *mirrpaneApp) handleEscapeShortcut(c *ui.Context) {
-	if a.showSettings || a.showLogs || a.showAndroid || a.showShortcuts {
+	if a.showSettings || a.showLogs || a.showAndroid || a.showAndroidText || a.showShortcuts {
 		return
 	}
 	switch {

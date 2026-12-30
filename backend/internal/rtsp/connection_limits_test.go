@@ -156,6 +156,40 @@ func TestSetupUpgradesConnectionToLongIdleTimeout(t *testing.T) {
 	<-done
 }
 
+func TestPairVerifyStep1DoesNotUpgradeIdleTimeout(t *testing.T) {
+	server, peer := net.Pipe()
+	defer peer.Close()
+	c := deadlineConn{Conn: server, deadlines: make(chan time.Duration, 8)}
+	s := newTestServer()
+	// Simulate /pair-verify step 1 returning a 96-byte reply before step 2 verifies.
+	s.OnPairVerify = func(string, []byte) ([]byte, error) {
+		return make([]byte, 96), nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.serveConn(c)
+	}()
+	_ = peer.SetDeadline(time.Now().Add(5 * time.Second))
+	<-c.deadlines // first request window
+	body := strings.Repeat("A", 68)
+	req := fmt.Sprintf("POST /pair-verify RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	if _, err := io.WriteString(peer, req); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(peer)
+	if status := readResponse(t, reader); !strings.Contains(status, "200") {
+		t.Fatalf("pair-verify step 1 reply = %q", status)
+	}
+	<-c.deadlines // read window
+	after := <-c.deadlines
+	if after > probeIdleTimeout+2*time.Second {
+		t.Fatalf("pair-verify step 1 escalated idle timeout to %s, want <= %s", after, probeIdleTimeout)
+	}
+	peer.Close()
+	<-done
+}
+
 func mockRemoteConn(conn net.Conn, remote string) net.Conn {
 	return remoteAddressedConn{Conn: conn, remote: remote}
 }

@@ -20,7 +20,44 @@ import (
 
 // updateDownloadClient fetches the installer with a context deadline instead
 // of the 10-second timeout used for the small release metadata request.
-var updateDownloadClient = &http.Client{Timeout: 0}
+// Redirects are restricted to HTTPS on GitHub's release asset hosts.
+var updateDownloadClient = &http.Client{
+	Timeout:       0,
+	CheckRedirect: checkUpdateDownloadRedirect,
+}
+
+const (
+	updateAssetPathPrefix = "/Miku0139oao/MirrPane/releases/download/"
+	maxUpdateRedirects    = 10
+)
+
+func checkUpdateDownloadRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxUpdateRedirects {
+		return errors.New("too many redirects")
+	}
+	u := req.URL
+	if u == nil || u.Scheme != "https" || u.User != nil {
+		return errors.New(tr("下載網址不在 GitHub"))
+	}
+	if !allowedUpdateDownloadHost(u.Host) {
+		return errors.New(tr("下載網址不在 GitHub"))
+	}
+	return nil
+}
+
+func allowedUpdateDownloadHost(host string) bool {
+	return strings.EqualFold(host, "github.com") ||
+		strings.EqualFold(host, "objects.githubusercontent.com") ||
+		strings.EqualFold(host, "release-assets.githubusercontent.com")
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
 
 // execCommand is swapped in tests so launching an installer never runs one.
 var execCommand = exec.Command
@@ -52,8 +89,11 @@ func updateInstallerDownload(assets []updatecheck.Asset, v string) (updateDownlo
 				return updateDownload{}, false
 			}
 			dl.exeURL = a.BrowserDownloadURL
-			if strings.HasPrefix(a.Digest, "sha256:") {
-				dl.digest = strings.TrimPrefix(a.Digest, "sha256:")
+			if strings.HasPrefix(strings.ToLower(a.Digest), "sha256:") {
+				candidate := strings.ToLower(strings.TrimSpace(a.Digest[len("sha256:"):]))
+				if isValidSHA256Hex(candidate) {
+					dl.digest = candidate
+				}
 			}
 		case name + ".sha256":
 			if validUpdateAssetURL(a.BrowserDownloadURL) {
@@ -72,7 +112,7 @@ func validUpdateAssetURL(raw string) bool {
 	if err != nil || u.Scheme != "https" || u.User != nil {
 		return false
 	}
-	return strings.EqualFold(u.Host, "github.com")
+	return strings.EqualFold(u.Host, "github.com") && strings.HasPrefix(u.Path, updateAssetPathPrefix)
 }
 
 // updateInstalledBuild reports whether this install has an uninstaller, the
@@ -262,8 +302,28 @@ func (a *mirrpaneApp) startUpdateInstall() {
 	a.updateDownloadPct = 0
 	dest := filepath.Join(a.installDir, "logs", "updates", dl.name)
 	go func() {
+		pruneOldUpdateInstallers(filepath.Dir(dest), dl.name)
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
+		stopWatch := make(chan struct{})
+		defer close(stopWatch)
+		go func() {
+			t := time.NewTicker(500 * time.Millisecond)
+			defer t.Stop()
+			for {
+				select {
+				case <-stopWatch:
+					return
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if a.closed.Load() {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
 		lastPct := -1
 		err := downloadAndVerifyUpdate(ctx, updateDownloadClient, dl, dest, func(done, total int64) {
 			if total <= 0 {
@@ -297,15 +357,37 @@ func (a *mirrpaneApp) startUpdateInstall() {
 	}()
 }
 
+// pruneOldUpdateInstallers removes previously downloaded installer binaries
+// (and leftover .part files) from dir while keeping keepName intact.
+func pruneOldUpdateInstallers(dir, keepName string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == keepName || name == keepName+".part" {
+			continue
+		}
+		if strings.HasPrefix(name, "MirrPane-") &&
+			(strings.HasSuffix(name, "-setup.exe") || strings.HasSuffix(name, "-setup.exe.part")) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
 // updateInstallArgs is the installer command line for an in-app update: run
-// headless, and on success start the installed app again (/RELAUNCH, because
-// this process quits first so Setup can replace the files). /LOG= leaves a
-// readable record, and /SUPPRESSMSGBOXES is deliberately left out so a failed
-// silent install shows the installer's error box instead of closing MirrPane
-// with no explanation.
+// headless, target this installation folder explicitly, and on success start
+// the installed app again (/RELAUNCH, because this process quits first so
+// Setup can replace the files). /LOG= leaves a readable record, and
+// /SUPPRESSMSGBOXES is deliberately left out so a failed silent install shows
+// the installer's error box instead of closing MirrPane with no explanation.
 func (a *mirrpaneApp) updateInstallArgs() []string {
 	logPath := filepath.Join(a.installDir, "logs", "updates", "install.log")
-	return []string{"/VERYSILENT", "/NORESTART", "/RELAUNCH", "/LOG=" + logPath}
+	return []string{"/VERYSILENT", "/NORESTART", "/RELAUNCH", "/DIR=" + a.installDir, "/LOG=" + logPath}
 }
 
 func (a *mirrpaneApp) launchUpdateInstaller(path string) error {

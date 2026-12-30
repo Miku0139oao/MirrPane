@@ -3,6 +3,7 @@
 package setup
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -43,19 +44,32 @@ func (p targetProcess) close() {
 	}
 }
 
-// signalEvent opens the named event and sets it. It returns false when the
-// event does not exist (no listener) or cannot be signalled.
-func signalEvent(name string) bool {
+// signalEvent opens the named event and sets it. Returning the OpenEvent error
+// lets callers distinguish an absent event (ERROR_FILE_NOT_FOUND, older build)
+// from an inaccessible one (ERROR_ACCESS_DENIED, elevated current build).
+func signalEvent(name string) (bool, error) {
 	n, err := windows.UTF16PtrFromString(name)
 	if err != nil {
-		return false
+		return false, err
 	}
 	h, err := windows.OpenEvent(windows.EVENT_MODIFY_STATE, false, n)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer windows.CloseHandle(h)
-	return windows.SetEvent(h) == nil
+	if err := windows.SetEvent(h); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// canonicalPath resolves 8.3 short folder names and symlinks when p exists,
+// falling back to p otherwise.
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		return resolved
+	}
+	return p
 }
 
 // sameImagePath compares two executable paths, also resolving 8.3 short
@@ -65,9 +79,7 @@ func sameImagePath(a, b string) bool {
 	if PathsEqual(a, b) {
 		return true
 	}
-	ra, errA := filepath.EvalSymlinks(a)
-	rb, errB := filepath.EvalSymlinks(b)
-	return errA == nil && errB == nil && PathsEqual(ra, rb)
+	return PathsEqual(canonicalPath(a), canonicalPath(b))
 }
 
 func processImagePath(h windows.Handle) (string, error) {
@@ -165,12 +177,23 @@ func remainingTargets(procs []targetProcess) int {
 }
 
 func taskKill(force bool, pid uint32) int {
-	exe := "taskkill.exe"
-	if root := os.Getenv("SystemRoot"); root != "" {
-		candidate := filepath.Join(root, "System32", "taskkill.exe")
+	var exe string
+	if sysDir, err := windows.GetSystemDirectory(); err == nil && sysDir != "" {
+		candidate := filepath.Join(sysDir, "taskkill.exe")
 		if _, err := os.Stat(candidate); err == nil {
 			exe = candidate
 		}
+	}
+	if exe == "" {
+		if root := os.Getenv("SystemRoot"); root != "" {
+			candidate := filepath.Join(root, "System32", "taskkill.exe")
+			if _, err := os.Stat(candidate); err == nil {
+				exe = candidate
+			}
+		}
+	}
+	if exe == "" {
+		return -1
 	}
 	args := []string{}
 	if force {
@@ -191,23 +214,19 @@ func taskKill(force bool, pid uint32) int {
 
 // closeToTrayEnabled reads the app's close-to-tray preference so the wait
 // after a polite window close lasts 1 second (a close-to-tray build hides its
-// window instead of exiting) rather than 12 seconds. The check matches the
-// previous installer's text scan of config\ui_prefs.json.
+// window instead of exiting) rather than 12 seconds.
 func closeToTrayEnabled(appDir string) bool {
 	data, err := os.ReadFile(AppendPath(AppendPath(appDir, "config"), "ui_prefs.json"))
 	if err != nil {
 		return false
 	}
-	s := string(data)
-	idx := strings.Index(s, `"closeToTray"`)
-	if idx < 0 {
+	var prefs struct {
+		CloseToTray bool `json:"closeToTray"`
+	}
+	if err := json.Unmarshal(data, &prefs); err != nil {
 		return false
 	}
-	slice := s[idx:]
-	if len(slice) > 40 {
-		slice = slice[:40]
-	}
-	return strings.Contains(slice, ": true")
+	return prefs.CloseToTray
 }
 
 // CloseRunningMirrPane stops MirrPane processes running from this exact
@@ -215,14 +234,23 @@ func closeToTrayEnabled(appDir string) bool {
 // event and exit through their normal shutdown path (settings flushed,
 // recording finalized). Builds from before that event only listen to the
 // legacy event; it is signalled only after a process of this installation has
-// been found and the scoped event had no listener. Remaining processes get a
-// polite window close (taskkill /PID without /F), then a forced stop.
+// been found and the scoped event did not exist (never on ACCESS_DENIED, which
+// indicates an elevated current build). Remaining processes get a polite
+// window close (taskkill /PID without /F), then a forced stop via TerminateProcess.
 func CloseRunningMirrPane(appDir string, log *Logger) bool {
 	targetExe := AppendPath(appDir, AppExe)
-	scopedEvent := UpdateQuitEventName(appDir)
+	canonicalDir := canonicalPath(appDir)
+	scopedEvent := UpdateQuitEventName(canonicalDir)
 	// Safe even when nothing is running: the event only exists when a MirrPane
 	// installed in this exact folder is running.
-	scopedSignaled := signalEvent(scopedEvent)
+	scopedSignaled, scopedErr := signalEvent(scopedEvent)
+	if !scopedSignaled && !PathsEqual(canonicalDir, appDir) && !errors.Is(scopedErr, windows.ERROR_ACCESS_DENIED) {
+		altEvent := UpdateQuitEventName(appDir)
+		scopedSignaled, scopedErr = signalEvent(altEvent)
+		if scopedSignaled {
+			scopedEvent = altEvent
+		}
+	}
 	if scopedSignaled {
 		log.Printf("Signalled path-scoped update event %s.", scopedEvent)
 	}
@@ -235,10 +263,12 @@ func CloseRunningMirrPane(appDir string, log *Logger) bool {
 		return true
 	}
 	log.Printf("Found %d running process(es) at %s.", len(procs), targetExe)
-	if !scopedSignaled {
-		if signalEvent(LegacyUpdateQuitEvent) {
+	if !scopedSignaled && !errors.Is(scopedErr, windows.ERROR_ACCESS_DENIED) {
+		if legacyOK, _ := signalEvent(LegacyUpdateQuitEvent); legacyOK {
 			log.Printf("Signalled legacy update event for an older MirrPane build.")
 		}
+	} else if !scopedSignaled && errors.Is(scopedErr, windows.ERROR_ACCESS_DENIED) {
+		log.Printf("Path-scoped update event %s exists but access was denied (target may be elevated); skipping legacy event.", scopedEvent)
 	}
 	// Give a signalled build up to 15 seconds to flush settings and finalize a
 	// recording.
@@ -280,11 +310,10 @@ func CloseRunningMirrPane(appDir string, log *Logger) bool {
 					log.Printf("Not terminating process %d: it was started with higher rights than Setup.", p.pid)
 					continue
 				}
-				code := taskKill(true, p.pid)
-				log.Printf("taskkill /F /PID %d result %d.", p.pid, code)
-				if wait, _ := windows.WaitForSingleObject(p.h, 2000); wait != windows.WAIT_OBJECT_0 {
-					_ = windows.TerminateProcess(p.kill, 1)
+				if err := windows.TerminateProcess(p.kill, 1); err != nil {
+					log.Printf("TerminateProcess(%d) error: %v.", p.pid, err)
 				}
+				_, _ = windows.WaitForSingleObject(p.h, 2000)
 			}
 		}
 		for i := 0; i < 30; i++ {

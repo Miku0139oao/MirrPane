@@ -104,7 +104,7 @@ var openFolder = func(dir string) error {
 // a tampered response cannot launch arbitrary schemes.
 func openURL(raw string) error {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") {
+	if err != nil || u.Scheme != "https" || u.User != nil || !strings.EqualFold(u.Host, "github.com") {
 		return fmt.Errorf("refusing to open %q", raw)
 	}
 	var cmd *exec.Cmd

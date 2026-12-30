@@ -64,7 +64,7 @@ try {
         /link /Brepro "/DEF:$(Join-Path $src 'mirrpane_vircam.def')" @shmLib
     if ($LASTEXITCODE -ne 0) { throw 'cl.exe failed to build the virtual camera filter' }
 
-    & cl.exe /nologo /Brepro /O2 /W3 /std:c++17 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DMIRRPANE_VIRCAM_NO_DLLMAIN /I $src /I $shmSrc `
+    & cl.exe /nologo /Brepro /O2 /W3 /std:c++17 /MT /utf-8 /D_CRT_SECURE_NO_WARNINGS /DMIRRPANE_VIRCAM_NO_DLLMAIN /DMIRRPANE_ENABLE_TEST_HOOKS /I $src /I $shmSrc `
         (Join-Path $root 'test\test_vircam.cpp') (Join-Path $src 'mirrpane_vircam.cpp') (Join-Path $src 'vircam_format.cpp') `
         (Join-Path $shmObj 'mirrpane_shm.obj') @shmLib `
         "/Fe:$testExe" "/Fo:$testObj\" /link /Brepro

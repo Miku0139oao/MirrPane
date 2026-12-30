@@ -6,23 +6,41 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
+// isReparsePoint reports whether path is a symlink, junction, or other NTFS
+// reparse point.
+func isReparsePoint(path string) (bool, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return false, err
+	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return false, err
+	}
+	return attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0, nil
+}
+
 // RemoveMachineVirtualCamera removes the machine-wide (HKLM) virtual camera
 // registration through the app's elevated hidden helper
 // (MirrPane.exe --mirrpane-vircam-remove). Best effort: an absent executable,
-// a declined UAC prompt or a failed run is logged and the uninstall continues.
+// a reparse point, a declined UAC prompt or a failed run is logged and the
+// uninstall continues.
 func RemoveMachineVirtualCamera(appDir string, log *Logger) {
 	if !MachineVcamRegistered() {
 		return
 	}
 	exe := AppendPath(appDir, AppExe)
-	if _, err := os.Stat(exe); err != nil {
+	if _, err := os.Lstat(exe); err != nil {
 		log.Printf("Machine-wide virtual camera registration exists but %s is missing; skipping elevated removal.", exe)
+		return
+	}
+	if reparse, err := isReparsePoint(exe); err != nil || reparse {
+		log.Printf("Refusing to elevate %s (reparse check: %v, err: %v).", exe, reparse, err)
 		return
 	}
 	code, err := runElevatedHidden(exe, "--mirrpane-vircam-remove", appDir)
@@ -118,5 +136,3 @@ func runElevatedHidden(file, params, dir string) (uint32, error) {
 	}
 	return code, nil
 }
-
-var _ = syscall.Errno(0)

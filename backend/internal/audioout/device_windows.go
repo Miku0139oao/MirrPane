@@ -100,6 +100,11 @@ func (p *Player) openDeviceLocked() error {
 		ret, _, _ := procWaveOutPrepare.Call(handle,
 			uintptr(unsafe.Pointer(&b.hdr)), unsafe.Sizeof(wavehdr{}))
 		if ret != 0 {
+			for j := 0; j < i; j++ {
+				procWaveOutUnprepare.Call(handle,
+					uintptr(unsafe.Pointer(&p.bufs[j].hdr)), unsafe.Sizeof(wavehdr{}))
+				p.bufs[j].prepared = false
+			}
 			procWaveOutClose.Call(handle)
 			return fmt.Errorf("audioout: waveOutPrepareHeader: %d", ret)
 		}

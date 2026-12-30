@@ -174,6 +174,17 @@ type streamAttempt struct {
 	pending *pendingStream
 	at      time.Time
 	sender  netip.Addr
+	prefix  string
+}
+
+func attemptPrefix(addr netip.Addr) string {
+	addr = addr.Unmap().WithZone("")
+	if addr.Is6() {
+		if p, err := addr.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return addr.String()
 }
 
 // Server listens for the mirror stream.
@@ -420,10 +431,24 @@ func (s *Server) admit(conn net.Conn) *pendingStream {
 		}
 	}
 	if replaced == nil && len(s.attempts) >= maxPendingPeers {
+		// Prefer evicting the oldest foreign attempt from the most crowded
+		// IPv6 /64 prefix (or IPv4 address), so a single /64 rotating privacy
+		// addresses is evicted before legitimate alternate-family peers.
+		prefixCounts := make(map[string]int, len(s.attempts))
+		for _, attempt := range s.attempts {
+			if attempt.sender != pending.sender {
+				prefixCounts[attempt.prefix]++
+			}
+		}
 		var oldest time.Time
+		bestCount := 0
 		for peer, attempt := range s.attempts {
-			if attempt.sender != pending.sender && (replaced == nil || attempt.at.Before(oldest)) {
-				replaced, oldest = peer, attempt.at
+			if attempt.sender == pending.sender {
+				continue
+			}
+			c := prefixCounts[attempt.prefix]
+			if replaced == nil || c > bestCount || (c == bestCount && attempt.at.Before(oldest)) {
+				replaced, oldest, bestCount = peer, attempt.at, c
 			}
 		}
 		if replaced == nil {
@@ -435,7 +460,7 @@ func (s *Server) admit(conn net.Conn) *pendingStream {
 		}
 	}
 	delete(s.attempts, replaced)
-	s.attempts[conn] = streamAttempt{pending: pending, at: now, sender: sender}
+	s.attempts[conn] = streamAttempt{pending: pending, at: now, sender: sender, prefix: attemptPrefix(sender)}
 	_ = conn.SetReadDeadline(now.Add(streamIdleTime))
 	s.mu.Unlock()
 	if replaced != nil {
@@ -494,7 +519,23 @@ func (s *Server) acceptLoop() {
 	for {
 		conn, err := s.ln.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			select {
+			case <-s.closed:
+				return
+			default:
+			}
+			s.logf("mirror: accept: %v", err)
+			timer := time.NewTimer(50 * time.Millisecond)
+			select {
+			case <-s.closed:
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			continue
 		}
 		go s.serve(conn)
 	}
@@ -610,6 +651,17 @@ func (st *streamState) reservePendingMemory(n int) bool {
 	}
 	st.pendingReserved += int64(n)
 	return true
+}
+
+// releasePendingBytes returns n bytes of an uncommitted connection's
+// reservation (for example, a short-lived scratch slice inside chooseKey).
+func (st *streamState) releasePendingBytes(n int) {
+	if n <= 0 || st.committed || st.srv == nil || st.pendingReserved <= 0 {
+		return
+	}
+	rel := min(int64(n), st.pendingReserved)
+	st.srv.pendingBytes.Add(-rel)
+	st.pendingReserved -= rel
 }
 
 // releasePendingMemory returns this connection's share of the pre-auth budget.
@@ -869,10 +921,22 @@ func (s *Server) recordFrameLocked(st *streamState, valid bool) {
 // the protocol's documented behaviour and the failure is visible in the log.
 func (st *streamState) chooseKey(dst, payload []byte) bool {
 	var scratch []byte
+	var reserved int
+	defer func() {
+		if reserved > 0 {
+			st.releasePendingBytes(reserved)
+		}
+	}()
 	for i, stream := range st.cands {
 		out := dst
 		if i > 0 {
 			if scratch == nil {
+				if !st.reservePendingMemory(len(payload)) {
+					st.srv.logf("mirror: pending memory budget exhausted; dropping connection")
+					st.drop = true
+					return false
+				}
+				reserved = len(payload)
 				scratch = make([]byte, len(payload))
 			}
 			out = scratch

@@ -345,3 +345,61 @@ func TestRevokeSenderRemovesOnlyOneIdentity(t *testing.T) {
 		t.Fatal("clear retained trusted metadata")
 	}
 }
+
+func TestTrustedSendersBoundedLRUAndEnrollRateLimit(t *testing.T) {
+	s, dir := testStore(t)
+	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	var first, newest string
+	for i := range MaxTrustedSenders + 5 {
+		fp := Fingerprint([]byte{byte(i >> 8), byte(i)})
+		if i == 0 {
+			first = fp
+		}
+		newest = fp
+		if err := s.TrustSenderInfo(fp, SenderInfo{
+			Remote: "192.168.1.20",
+			Seen:   base.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatalf("enroll %d: %v", i, err)
+		}
+	}
+	if list := s.TrustedSenders(); len(list) != MaxTrustedSenders {
+		t.Fatalf("trusted count = %d, want cap %d", len(list), MaxTrustedSenders)
+	}
+	if s.IsTrustedSender(first) {
+		t.Fatal("oldest sender was not evicted at capacity")
+	}
+	if !s.IsTrustedSender(newest) {
+		t.Fatal("newest sender was not retained")
+	}
+	reloaded, err := Open(dir, bytes.Repeat([]byte{1}, 32))
+	if err != nil || len(reloaded.TrustedSenders()) != MaxTrustedSenders {
+		t.Fatalf("bounded list did not persist: %v", err)
+	}
+
+	// Rate limit applies per IPv4 address and per IPv6 /64 prefix.
+	s2, _ := testStore(t)
+	t0 := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	for i := range enrollRateLimit {
+		fp := Fingerprint([]byte("ipv6-" + string(rune('a'+i))))
+		remote := "2001:db8:1:2::" + string(rune('1'+i))
+		if err := s2.TrustSenderInfo(fp, SenderInfo{Remote: remote, Seen: t0}); err != nil {
+			t.Fatalf("enroll %d within burst: %v", i, err)
+		}
+	}
+	over := Fingerprint([]byte("ipv6-over"))
+	if err := s2.TrustSenderInfo(over, SenderInfo{Remote: "2001:db8:1:2::ff", Seen: t0}); err != ErrEnrollRateLimited {
+		t.Fatalf("over-limit enrollment = %v, want ErrEnrollRateLimited", err)
+	}
+	if s2.IsTrustedSender(over) {
+		t.Fatal("rate-limited sender was enrolled")
+	}
+	// A different /64 is allowed immediately, and the same /64 recovers after the window.
+	other := Fingerprint([]byte("ipv6-other"))
+	if err := s2.TrustSenderInfo(other, SenderInfo{Remote: "2001:db8:1:3::1", Seen: t0}); err != nil {
+		t.Fatalf("different /64 rejected: %v", err)
+	}
+	if err := s2.TrustSenderInfo(over, SenderInfo{Remote: "2001:db8:1:2::ff", Seen: t0.Add(enrollRateWindow)}); err != nil {
+		t.Fatalf("post-window enrollment rejected: %v", err)
+	}
+}

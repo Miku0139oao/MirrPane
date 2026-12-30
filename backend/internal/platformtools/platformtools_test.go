@@ -4,7 +4,6 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
@@ -239,11 +238,6 @@ func hexSHA256(b []byte) string {
 
 func hexSHA1(b []byte) string {
 	sum := sha1.Sum(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func hexMD5(b []byte) string {
-	sum := md5.Sum(b)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -677,8 +671,9 @@ func TestInstallChecksumPreference(t *testing.T) {
 			checksums: []manifestChecksum{{Value: hexSHA1(zipBytes)}},
 		},
 		{
-			name:      "md5 used when it is the only checksum",
-			checksums: []manifestChecksum{{Type: "md5", Value: hexMD5(zipBytes)}},
+			name:      "md5 rejected as unsupported even when valid",
+			checksums: []manifestChecksum{{Type: "md5", Value: strings.Repeat("a", 32)}},
+			wantErr:   true,
 		},
 		{
 			name:      "sha1 mismatch rejected",
@@ -1169,6 +1164,24 @@ func TestInstallAbsoluteArchiveURL(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(parentDir, "platform-tools", "adb.exe"))
 	if err != nil || string(got) != "absolute-adb" {
 		t.Fatalf("adb.exe = %q, %v; want absolute-adb", got, err)
+	}
+}
+
+func TestResolveArchiveURLRejectsDowngradeOrForeignHost(t *testing.T) {
+	oldBase := downloadBaseURL
+	downloadBaseURL = "https://dl.google.com/android/repository/"
+	t.Cleanup(func() { downloadBaseURL = oldBase })
+
+	if _, err := resolveArchiveURL("platform-tools_r37-windows.zip"); err != nil {
+		t.Fatalf("valid relative archive URL rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"http://dl.google.com/android/repository/platform-tools.zip",
+		"https://evil.example/platform-tools.zip",
+	} {
+		if _, err := resolveArchiveURL(bad); err == nil {
+			t.Errorf("resolveArchiveURL(%q) succeeded, want error", bad)
+		}
 	}
 }
 

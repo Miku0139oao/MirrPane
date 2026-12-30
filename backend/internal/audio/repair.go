@@ -267,6 +267,9 @@ func (r *Receiver) receiveDatagram(from netip.AddrPort, pkt []byte, control bool
 		f, err := r.consumePacket(pkt, true, from, nil)
 		if f != nil {
 			r.dataSource = from
+			if r.handlers.OnFrame != nil {
+				f = cloneAudioFrame(f)
+			}
 			frames = append(frames, f)
 		} else if err != nil && !errors.Is(err, decode.ErrNoFrame) {
 			r.seq.have = false
@@ -461,9 +464,9 @@ func (r *Receiver) dropForeign(from netip.AddrPort, pkt []byte) {
 func (r *Receiver) observe(frames []*decode.AudioFrame) {
 	if r.handlers.OnFrame != nil {
 		for _, f := range frames {
-			// Called after decMu is released, when the decoder may already be
-			// reusing its PCM buffer: hand the callback owned samples.
-			r.handlers.OnFrame(cloneAudioFrame(f))
+			// Callers clone each frame while decMu is held so OnFrame receives
+			// owned samples that cannot alias or race the decoder buffer.
+			r.handlers.OnFrame(f)
 		}
 	}
 }
@@ -501,6 +504,9 @@ func (r *Receiver) orderPacket(pkt []byte, from netip.AddrPort) []*decode.AudioF
 		frames = r.drainRepair(frames, true, from)
 	}
 	if f, _ := r.consumePacket(pkt, true, from, nil); f != nil {
+		if r.handlers.OnFrame != nil {
+			f = cloneAudioFrame(f)
+		}
 		frames = append(frames, f)
 	}
 	return r.drainRepair(frames, false, from)
@@ -523,6 +529,9 @@ func (r *Receiver) drainRepair(frames []*decode.AudioFrame, skipGaps bool, from 
 		pkt := r.repair.packets[next]
 		delete(r.repair.packets, next)
 		if f, _ := r.consumePacket(pkt, true, from, nil); f != nil {
+			if r.handlers.OnFrame != nil {
+				f = cloneAudioFrame(f)
+			}
 			frames = append(frames, f)
 		}
 	}

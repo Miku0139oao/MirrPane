@@ -1493,3 +1493,21 @@ func TestConnectVideoWithRetryCapsBackoff(t *testing.T) {
 		t.Fatalf("connectVideoWithRetry made %d attempts in 600 ms, want at least 15 (backoff cap too high)", n)
 	}
 }
+
+func TestServerLogWriterBoundsLongLine(t *testing.T) {
+	ring := newLogRing(4)
+	w := &serverLogWriter{ring: ring}
+	huge := bytes.Repeat([]byte("a"), maxServerLogLineBytes*3+50)
+	if n, err := w.Write(huge); err != nil || n != len(huge) {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(huge))
+	}
+	if len(w.buf) > maxServerLogLineBytes {
+		t.Fatalf("buffered partial line = %d bytes, exceeds cap %d", len(w.buf), maxServerLogLineBytes)
+	}
+	w.Flush()
+	for _, line := range ring.lines {
+		if len(line) > maxServerLogLineBytes {
+			t.Fatalf("ring line = %d bytes, exceeds cap %d", len(line), maxServerLogLineBytes)
+		}
+	}
+}

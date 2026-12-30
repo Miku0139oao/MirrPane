@@ -47,6 +47,9 @@ func (a *mirrpaneApp) writePreferences() {
 		select {
 		case change, ok := <-a.prefChanges:
 			if !ok {
+				if timer != nil {
+					timer.Stop()
+				}
 				flushSave()
 				return
 			}
@@ -83,7 +86,7 @@ func (a *mirrpaneApp) setUILanguage(lang string) {
 		win.Invalidate()
 	}
 	if a.cleanWin != nil && !a.cleanWin.IsDestroyed() {
-		a.cleanWin.SetTitle(tr(cleanWindowTitle))
+		a.cleanWin.SetTitle(cleanWindowTitle)
 	}
 	if a.projectorWin != nil && !a.projectorWin.IsDestroyed() {
 		a.projectorWin.SetTitle(tr(projectorWindowTitle))

@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf16"
@@ -23,6 +24,9 @@ const legacyUpdateQuitEventName = `Local\MirrPane.UpdateQuit`
 // It keeps a portable copy in another folder from reacting to this install's
 // update.
 func scopedUpdateQuitEventName(installDir string) string {
+	if resolved, err := filepath.EvalSymlinks(installDir); err == nil && resolved != "" {
+		installDir = resolved
+	}
 	s := strings.ReplaceAll(installDir, "/", `\`)
 	for len(s) > 3 && strings.HasSuffix(s, `\`) {
 		s = strings.TrimSuffix(s, `\`)

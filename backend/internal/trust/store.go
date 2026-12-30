@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,28 @@ import (
 
 // FileName is stored beside config.json, independently of config settings.
 const FileName = "trusted_senders.json"
+
+const (
+	// MaxTrustedSenders bounds the persisted trust list so auto-enrollment
+	// cannot grow trusted_senders.json without bound.
+	MaxTrustedSenders = 64
+	// enrollRateLimit / enrollRateWindow cap new enrollments from a single
+	// remote IPv4 address or IPv6 /64 prefix to prevent fsync amplification
+	// and cache-eviction thrashing.
+	enrollRateLimit  = 8
+	enrollRateWindow = time.Minute
+	// maxEnrollBuckets bounds the in-memory rate-limit table.
+	maxEnrollBuckets = 1024
+)
+
+// ErrEnrollRateLimited reports that a remote peer exceeded the enrollment rate
+// limit for new sender identities.
+var ErrEnrollRateLimited = errors.New("trust: enrollment rate limit exceeded")
+
+type enrollWindow struct {
+	count int
+	start time.Time
+}
 
 // Fingerprint identifies a public pairing key without disclosing the key.
 func Fingerprint(publicKey []byte) string {
@@ -75,9 +98,10 @@ type record struct {
 // Store serializes trust decisions with persistence. A failed save never
 // changes the in-memory policy. One sidecar owns the data directory.
 type Store struct {
-	mu   sync.Mutex
-	path string
-	data record
+	mu             sync.Mutex
+	path           string
+	data           record
+	enrollAttempts map[string]*enrollWindow
 }
 
 // Open loads trust for this receiver identity. The UI resets pairing by
@@ -219,6 +243,18 @@ func (s *Store) TrustSenderInfo(fingerprint string, info SenderInfo) error {
 	next := cloneRecord(s.data)
 	existing, has := next.senderRecordFor(fingerprint)
 	if !s.contains(fingerprint) {
+		if remote != "" && !s.allowEnrollLocked(remote, seen) {
+			return ErrEnrollRateLimited
+		}
+		for len(next.TrustedSenders) >= MaxTrustedSenders {
+			victim := oldestTrustedIndex(next)
+			if victim < 0 {
+				break
+			}
+			evicted := next.TrustedSenders[victim]
+			next.TrustedSenders = slices.Delete(next.TrustedSenders, victim, victim+1)
+			next.removeSenderRecord(evicted)
+		}
 		next.TrustedSenders = append(next.TrustedSenders, fingerprint)
 		first := seen
 		if !info.FirstSeen.IsZero() && info.FirstSeen.Before(seen) {
@@ -335,6 +371,92 @@ func cloneRecord(in record) record {
 	out.TrustedSenders = append([]string(nil), in.TrustedSenders...)
 	out.Senders = append([]senderRecord(nil), in.Senders...)
 	return out
+}
+
+// oldestTrustedIndex chooses the least recently seen entry in r (ties broken
+// by earliest enrollment order) for bounded LRU eviction.
+func oldestTrustedIndex(r record) int {
+	if len(r.TrustedSenders) == 0 {
+		return -1
+	}
+	victim := 0
+	var victimSeen time.Time
+	haveVictimSeen := false
+	if rec, ok := r.senderRecordFor(r.TrustedSenders[0]); ok {
+		if t, err := parseSeen(rec.LastSeen); err == nil && !t.IsZero() {
+			victimSeen, haveVictimSeen = t, true
+		}
+	}
+	for i := 1; i < len(r.TrustedSenders); i++ {
+		var seen time.Time
+		haveSeen := false
+		if rec, ok := r.senderRecordFor(r.TrustedSenders[i]); ok {
+			if t, err := parseSeen(rec.LastSeen); err == nil && !t.IsZero() {
+				seen, haveSeen = t, true
+			}
+		}
+		if !haveSeen {
+			if haveVictimSeen {
+				victim, victimSeen, haveVictimSeen = i, time.Time{}, false
+			}
+			continue
+		}
+		if haveVictimSeen && seen.Before(victimSeen) {
+			victim, victimSeen = i, seen
+		}
+	}
+	return victim
+}
+
+func enrollPrefix(remote string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(remote))
+	if err != nil {
+		return remote
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is6() {
+		if p, err := addr.Prefix(64); err == nil {
+			return p.String()
+		}
+	}
+	return addr.String()
+}
+
+func (s *Store) allowEnrollLocked(remote string, now time.Time) bool {
+	if s.enrollAttempts == nil {
+		s.enrollAttempts = make(map[string]*enrollWindow)
+	}
+	key := enrollPrefix(remote)
+	w := s.enrollAttempts[key]
+	if w == nil || now.Sub(w.start) >= enrollRateWindow || w.start.After(now.Add(enrollRateWindow)) {
+		if len(s.enrollAttempts) >= maxEnrollBuckets {
+			for k, v := range s.enrollAttempts {
+				if now.Sub(v.start) >= enrollRateWindow {
+					delete(s.enrollAttempts, k)
+				}
+			}
+			if len(s.enrollAttempts) >= maxEnrollBuckets {
+				var oldestKey string
+				var oldest time.Time
+				found := false
+				for k, v := range s.enrollAttempts {
+					if !found || v.start.Before(oldest) {
+						oldestKey, oldest, found = k, v.start, true
+					}
+				}
+				if found {
+					delete(s.enrollAttempts, oldestKey)
+				}
+			}
+		}
+		s.enrollAttempts[key] = &enrollWindow{count: 1, start: now}
+		return true
+	}
+	if w.count >= enrollRateLimit {
+		return false
+	}
+	w.count++
+	return true
 }
 
 func (r *record) senderRecordFor(fingerprint string) (senderRecord, bool) {

@@ -75,6 +75,7 @@ func (a *mirrpaneApp) openSettings() {
 	}
 	a.showLogs = false
 	a.showShortcuts = false
+	a.showAndroidText = false
 	a.settingsConfirm = ""
 	a.settingsDiscardConfirm = false
 	a.settingsScroll = ui.ScrollState{}

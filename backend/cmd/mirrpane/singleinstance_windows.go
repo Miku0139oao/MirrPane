@@ -72,13 +72,14 @@ func acquireInstanceMutex(name string, focusExisting bool) (windows.Handle, bool
 	if err == nil {
 		return handle, true
 	}
-	if handle != 0 && focusExisting {
+	alreadyRunning := err == windows.ERROR_ALREADY_EXISTS || err == windows.ERROR_ACCESS_DENIED
+	if alreadyRunning && focusExisting {
 		focusExistingWindow()
 	}
 	if handle != 0 {
 		_ = windows.CloseHandle(handle)
 	}
-	if err == windows.ERROR_ALREADY_EXISTS {
+	if alreadyRunning {
 		return 0, false
 	}
 	// Any other mutex failure must not keep the receiver from running.

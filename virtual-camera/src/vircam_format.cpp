@@ -69,6 +69,8 @@ struct vircam_rect vircam_fit_rect(int src_w, int src_h, int dst_w, int dst_h)
 
 void vircam_fill_black(uint8_t *dst, int width, int height, enum vircam_format format)
 {
+	if (!dst)
+		return;
 	int bytes = vircam_frame_bytes(width, height, format);
 	if (bytes <= 0)
 		return;
@@ -271,7 +273,7 @@ void vircam_render(const uint8_t *src, int src_w, int src_h, int src_stride, int
                    uint8_t *dst, int dst_w, int dst_h, enum vircam_format format)
 {
 	int frame = vircam_frame_bytes(dst_w, dst_h, format);
-	if (frame <= 0 || src_w <= 0 || src_h <= 0 || !src || !dst)
+	if (frame <= 0 || src_w <= 0 || src_h <= 0 || (int64_t)src_stride < (int64_t)src_w * 4 || !src || !dst)
 		return;
 	struct vircam_rect fit = vircam_fit_rect(src_w, src_h, dst_w, dst_h);
 	int full = fit.x == 0 && fit.y == 0 && fit.w == dst_w && fit.h == dst_h;

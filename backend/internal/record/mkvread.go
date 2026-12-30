@@ -205,6 +205,9 @@ func (r *MKVReader) readElementHeader() (id uint32, size int64, unknown bool, er
 	if err != nil {
 		return 0, 0, false, io.ErrUnexpectedEOF
 	}
+	if first == 0 {
+		return 0, 0, false, errors.New("record: invalid MKV element size")
+	}
 	sizeLen := 1
 	for mask := byte(0x80); first&mask == 0; mask >>= 1 {
 		sizeLen++
@@ -490,6 +493,9 @@ func mkvChildHeader(b []byte) (id uint32, size uint64, hdr int, ok bool) {
 		id = id<<8 | uint32(c)
 	}
 	first = b[idLen]
+	if first == 0 {
+		return 0, 0, 0, false
+	}
 	sizeLen := 1
 	for mask := byte(0x80); first&mask == 0; mask >>= 1 {
 		sizeLen++

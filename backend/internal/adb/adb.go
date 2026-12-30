@@ -211,6 +211,9 @@ func (c *Client) Connect(ctx context.Context, address string) error {
 	if address == "" {
 		return errors.New("adb connect: empty address")
 	}
+	if _, _, err := ParseEndpoint(address); err != nil {
+		return fmt.Errorf("adb connect: %w", err)
+	}
 	stdout, stderr, err := c.run(ctx, "connect", address)
 	if err != nil {
 		return formatCmdError("adb connect "+address, err, stdout, stderr)
@@ -242,8 +245,14 @@ func (c *Client) Pair(ctx context.Context, address, code string) (guid string, e
 	if address == "" {
 		return "", errors.New("adb pair: empty address")
 	}
+	if _, _, err := ParseEndpoint(address); err != nil {
+		return "", fmt.Errorf("adb pair: %w", err)
+	}
 	if code == "" {
 		return "", errors.New("adb pair: empty pairing code")
+	}
+	if strings.HasPrefix(code, "-") {
+		return "", errors.New("adb pair: invalid pairing code")
 	}
 
 	stdout, stderr, err := c.run(ctx, "pair", address, code)
@@ -354,6 +363,9 @@ func (c *Client) Disconnect(ctx context.Context, address string) error {
 	if address == "" {
 		return errors.New("adb disconnect: empty address")
 	}
+	if _, _, err := ParseEndpoint(address); err != nil {
+		return fmt.Errorf("adb disconnect: %w", err)
+	}
 	stdout, stderr, err := c.run(ctx, "disconnect", address)
 	if err != nil {
 		return formatCmdError("adb disconnect "+address, err, stdout, stderr)
@@ -385,8 +397,19 @@ func (c *Client) PushMany(ctx context.Context, serial string, locals []string, r
 	if serial == "" {
 		return errors.New("adb push: empty serial")
 	}
+	if strings.HasPrefix(serial, "-") {
+		return errors.New("adb push: invalid serial")
+	}
 	if len(locals) == 0 {
 		return errors.New("adb push: no local files")
+	}
+	for _, local := range locals {
+		if local == "" || strings.HasPrefix(local, "-") {
+			return fmt.Errorf("adb push: invalid local path %q", local)
+		}
+	}
+	if remoteDir == "" || strings.HasPrefix(remoteDir, "-") {
+		return fmt.Errorf("adb push: invalid remote path %q", remoteDir)
 	}
 	args := make([]string, 0, 3+len(locals)+1)
 	args = append(args, "-s", serial, "push")

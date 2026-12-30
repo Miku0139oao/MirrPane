@@ -181,7 +181,7 @@ type audioDeviceList struct {
 // audioDeviceAPI serves the audio output device methods and owns the selected
 // device name, so state and the device methods never race on cfg.AudioDevice.
 type audioDeviceAPI struct {
-	mu      sync.Mutex
+	mu      *sync.Mutex
 	cfg     *config.Config
 	dir     string
 	speaker *audioout.Player
@@ -191,8 +191,12 @@ type audioDeviceAPI struct {
 	defaultFn func() (audioout.OutputDevice, error)
 }
 
-func newAudioDeviceAPI(cfg *config.Config, dir string, speaker *audioout.Player) *audioDeviceAPI {
-	return &audioDeviceAPI{cfg: cfg, dir: dir, speaker: speaker}
+func newAudioDeviceAPI(cfg *config.Config, dir string, speaker *audioout.Player, mu ...*sync.Mutex) *audioDeviceAPI {
+	lock := &sync.Mutex{}
+	if len(mu) > 0 && mu[0] != nil {
+		lock = mu[0]
+	}
+	return &audioDeviceAPI{mu: lock, cfg: cfg, dir: dir, speaker: speaker}
 }
 
 // selected returns the configured output device name; empty means the system
@@ -336,6 +340,7 @@ type controlAPI struct {
 	quit       chan<- struct{}
 	mdnsStatus func() mdns.Status
 	ipCache    *localIPCache
+	cfgMu      sync.Mutex
 	audio      *audioDeviceAPI
 	srt        *srtAPI
 
@@ -384,9 +389,10 @@ func newControlAPI(
 		quit:       quit,
 		mdnsStatus: options.mdnsStatus,
 		ipCache:    ipCache,
-		audio:      newAudioDeviceAPI(cfg, options.dir, speaker),
-		srt:        newSRTAPI(cfg, options.dir, srtOut, ipCache.get),
 	}
+	a.audio = newAudioDeviceAPI(cfg, options.dir, speaker, &a.cfgMu)
+	a.srt = newSRTAPI(cfg, options.dir, srtOut, ipCache.get)
+	a.srt.mu = &a.cfgMu
 	a.methods = map[string]methodFunc{
 		"state":      a.handleState,
 		"quit":       a.handleQuit,

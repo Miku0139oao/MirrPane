@@ -228,10 +228,10 @@ func (c *Config) fill(defaultName string) error {
 		c.SRTPort = 0
 	}
 	if !validSRTPassphrase(c.SRTPassphrase) {
-		c.SRTPassphrase = ""
+		return fmt.Errorf("config: invalid srtPassphrase: must be %d-%d UTF-8 bytes without NUL", srtPassphraseMinBytes, srtPassphraseMaxBytes)
 	}
 	if c.SRTMaxClients < 0 {
-		c.SRTMaxClients = 0
+		return errors.New("config: invalid srtMaxClients: must not be negative")
 	} else if c.SRTMaxClients > maxSRTClients {
 		c.SRTMaxClients = maxSRTClients
 	}
@@ -239,10 +239,9 @@ func (c *Config) fill(defaultName string) error {
 	if c.SRTBindAddress != "" {
 		ip := net.ParseIP(c.SRTBindAddress)
 		if ip == nil || strings.ContainsAny(c.SRTBindAddress, "% \t\r\n\x00") {
-			c.SRTBindAddress = ""
-		} else {
-			c.SRTBindAddress = ip.String()
+			return fmt.Errorf("config: invalid srtBindAddress %q: must be an IP address without a zone", c.SRTBindAddress)
 		}
+		c.SRTBindAddress = ip.String()
 	}
 	c.BroadcastInterface = strings.TrimSpace(c.BroadcastInterface)
 	if c.BroadcastInterface != "" {
@@ -347,8 +346,12 @@ func WritePrivateFile(path string, data []byte) error {
 		return fmt.Errorf("config: restrict %s: %w", tmpName, err)
 	}
 	_, writeErr := tmp.Write(data)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = tmp.Sync()
+	}
 	closeErr := tmp.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return fmt.Errorf("config: write %s: %w", tmpName, err)
 	}
 	// The temp file's 0600 mode and protected DACL travel with the rename

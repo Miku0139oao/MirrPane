@@ -69,6 +69,31 @@ func TestParseSPSRejectsGarbage(t *testing.T) {
 	}
 }
 
+func TestParseSPSRejectsCropOverflow(t *testing.T) {
+	var w spsBuilder
+	w.put(66, 8) // Baseline
+	w.put(0, 8)
+	w.put(0x32, 8)
+	w.ue(0) // seq_parameter_set_id
+	w.ue(0) // log2_max_frame_num_minus4
+	w.ue(0) // pic_order_cnt_type
+	w.ue(0) // log2_max_pic_order_cnt_lsb_minus4
+	w.ue(1) // max_num_ref_frames
+	w.put(0, 1)
+	w.ue(39) // 640 px wide
+	w.ue(29) // 480 px tall
+	w.put(1, 1)
+	w.put(1, 1)
+	w.put(1, 1)      // frame_cropping_flag
+	w.ue(0x80000000) // cropLeft
+	w.ue(0x80000000) // cropRight (uint32 sum wraps to 0)
+	w.ue(0)          // cropTop
+	w.ue(0)          // cropBottom
+	if _, err := parseSPS(w.nal()); err == nil {
+		t.Fatal("parseSPS accepted uint32-wrapping crop offsets")
+	}
+}
+
 func TestConfigFromSPSPPS(t *testing.T) {
 	sps := mustHex(t, highSPSHex)
 	pps := mustHex(t, highPPSHex)

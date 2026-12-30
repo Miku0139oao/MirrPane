@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/config"
@@ -42,6 +43,10 @@ type controlResponse struct {
 	Message string `json:"message,omitempty"`
 	Status  any    `json:"status,omitempty"`
 }
+
+// isControlPIDAlive reports whether the PID recorded in control.json belongs
+// to a running instance of MirrPane; overridden on Windows in proc_windows.go.
+var isControlPIDAlive = func(pid int) bool { return pid > 0 }
 
 func newControlToken() (string, error) {
 	buf := make([]byte, 32)
@@ -111,8 +116,8 @@ func (a *mirrpaneApp) controlHandler(path, token string) http.Handler {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -134,15 +139,25 @@ func (a *mirrpaneApp) runControlCommand(command string) controlResponse {
 		return controlResponse{Error: tr("MirrPane 正在關閉")}
 	}
 	var resp controlResponse
+	var aborted atomic.Bool
 	done := make(chan struct{})
-	a.dispatchUI(func() {
+	if !a.dispatchControlUI(func() {
+		defer close(done)
+		if aborted.Load() || a.closed.Load() {
+			return
+		}
 		resp = a.applyControlCommand(command)
-		close(done)
-	})
+	}) {
+		return controlResponse{Error: tr("MirrPane 正在關閉")}
+	}
 	select {
 	case <-done:
+		if aborted.Load() || a.closed.Load() {
+			return controlResponse{Error: tr("MirrPane 正在關閉")}
+		}
 		return resp
 	case <-time.After(2 * time.Second):
+		aborted.Store(true)
 		return controlResponse{Error: tr("MirrPane 沒有回應")}
 	}
 }
@@ -254,6 +269,9 @@ func sendControlCommand(installDir, command string, client *http.Client) (contro
 	var info controlInfo
 	if err := json.Unmarshal(data, &info); err != nil || info.Port <= 0 || info.Token == "" {
 		return controlResponse{}, errors.New(tr("MirrPane 控制資訊無效"))
+	}
+	if !isControlPIDAlive(info.PID) {
+		return controlResponse{}, errors.New(tr("MirrPane 未在執行"))
 	}
 	body, _ := json.Marshal(controlRequest{Command: command})
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/control", info.Port), bytes.NewReader(body))

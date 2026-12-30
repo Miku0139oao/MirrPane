@@ -334,3 +334,25 @@ func TestReadMKVRejectsGarbage(t *testing.T) {
 		t.Fatal("missing file opened")
 	}
 }
+
+// TestReadMKVRejectsZeroElementSize guards against zero-filled EBML size bytes
+// (e.g. NTFS zeroed tails after a hard crash), which previously caused an
+// infinite loop in readElementHeader and mkvChildHeader.
+func TestReadMKVRejectsZeroElementSize(t *testing.T) {
+	// Top-level EBML header with size byte 0x00.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "zero-size.mkv")
+	if err := os.WriteFile(path, []byte{0x1a, 0x45, 0xdf, 0xa3, 0x00}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenMKV(path)
+	if err == nil {
+		r.Close()
+		t.Fatal("expected error for zero EBML element size")
+	}
+
+	// Child element header (e.g. Info/TimestampScale) with size byte 0x00.
+	if _, _, _, ok := mkvChildHeader([]byte{0x2a, 0xd7, 0xb1, 0x00, 0x00}); ok {
+		t.Fatal("mkvChildHeader accepted zero element size")
+	}
+}

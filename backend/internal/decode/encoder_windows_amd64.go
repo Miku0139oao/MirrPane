@@ -369,6 +369,9 @@ func (e *H264Encoder) Encode(frame SystemFrame, ptsMs int64) ([]EncodedPacket, e
 		} else {
 			dstRowBytes = e.width / 2
 		}
+		if frame.LineSize[i] < srcRowBytes {
+			return nil, errors.New("encode: picture plane stride is too small")
+		}
 		if len(frame.Data[i]) < frame.LineSize[i]*(rows-1)+srcRowBytes {
 			return nil, errors.New("encode: picture plane is too small")
 		}

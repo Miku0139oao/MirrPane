@@ -19,13 +19,18 @@ func writeTempDLL(t *testing.T, data []byte) string {
 }
 
 func TestInspectSyntheticDLL(t *testing.T) {
-	path := writeTempDLL(t, obsfeedtest.BuildDLL(Version, Magic, []byte("payload")))
+	data := obsfeedtest.BuildDLL(Version, Magic, []byte("payload"))
+	path := writeTempDLL(t, data)
 	info, err := InspectDLL(path)
 	if err != nil {
 		t.Fatalf("InspectDLL: %v", err)
 	}
 	if info.Protocol != Version || info.Magic != Magic {
 		t.Fatalf("InspectDLL = %+v, want protocol %d magic %#x", info, Version, Magic)
+	}
+	infoBytes, err := InspectDLLBytes(data)
+	if err != nil || infoBytes != info {
+		t.Fatalf("InspectDLLBytes = %+v (%v), want %+v", infoBytes, err, info)
 	}
 }
 

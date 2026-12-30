@@ -32,7 +32,7 @@ func WriteUninstallEntry(appDir, version string, sizeKB uint64, lang string, log
 		"DisplayIcon":          AppendPath(appDir, AppExe) + ",0",
 		"InstallLocation":      appDir,
 		"UninstallString":      `"` + uninstaller + `"`,
-		"QuietUninstallString": `"` + uninstaller + `" /SILENT`,
+		"QuietUninstallString": `"` + uninstaller + `" /VERYSILENT /SUPPRESSMSGBOXES`,
 		"URLInfoAbout":         PublisherURL,
 		"URLUpdateInfo":        UpdatesURL,
 		"HelpLink":             SupportURL,
@@ -138,7 +138,7 @@ func HasPreviousDesktopTask(appDir string) bool {
 	if m, err := LoadManifest(ManifestPath(appDir)); err == nil && m.HasTask("desktopicon") {
 		return true
 	}
-	if !PathsEqual(appDir, previousInstallDir()) {
+	if !sameImagePath(appDir, previousInstallDir()) {
 		return false
 	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, UninstallKeyPath(), registry.QUERY_VALUE)

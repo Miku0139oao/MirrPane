@@ -114,8 +114,15 @@ func TestHTTPStopRestrictsToLoopback(t *testing.T) {
 		wantStop   bool
 	}{
 		{"lan stop rejected", "192.168.1.20:43210", "POST /stop HTTP/1.1\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n", false},
-		{"loopback stop accepted", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n", true},
-		{"ipv6 loopback stop accepted", "[::1]:43210", "POST /stop HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n", true},
+		{"loopback stop accepted", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: 127.0.0.1:7000\r\n\r\n", "HTTP/1.1 200 OK\r\n", true},
+		{"loopback stop no host accepted", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\n\r\n", "HTTP/1.1 200 OK\r\n", true},
+		{"ipv6 loopback stop accepted", "[::1]:43210", "POST /stop HTTP/1.1\r\nHost: [::1]:7000\r\n\r\n", "HTTP/1.1 200 OK\r\n", true},
+		{"dns rebinding host rejected", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: evil.example:7000\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n", false},
+		{"cross-site fetch rejected", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: 127.0.0.1:7000\r\nSec-Fetch-Site: cross-site\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n", false},
+		{"foreign origin rejected", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: 127.0.0.1:7000\r\nOrigin: https://evil.example\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n", false},
+		{"null origin rejected", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: 127.0.0.1:7000\r\nOrigin: null\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n", false},
+		{"duplicate origin rejected", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: 127.0.0.1:7000\r\nOrigin: http://127.0.0.1:8080\r\nOrigin: https://evil.example\r\n\r\n", "HTTP/1.1 403 Forbidden\r\n", false},
+		{"loopback origin accepted", "127.0.0.1:43210", "POST /stop HTTP/1.1\r\nHost: 127.0.0.1:7000\r\nOrigin: http://127.0.0.1:8080\r\n\r\n", "HTTP/1.1 200 OK\r\n", true},
 		{"lan info accepted", "192.168.1.20:43210", "GET /info RTSP/1.0\r\nCSeq: 1\r\n\r\n", "RTSP/1.0 200 OK\r\n", false},
 	} {
 		t.Run("wire/"+tc.name, func(t *testing.T) {

@@ -313,6 +313,7 @@ type Sidecar struct {
 	// closed is set by Close and makes Start a permanent no-op.
 	closed     bool
 	cmd        *exec.Cmd
+	releaseJob func()
 	waitDone   chan struct{}
 	pollDone   chan struct{}
 	stdoutDone chan struct{}
@@ -414,26 +415,41 @@ func (s *Sidecar) startLocked() {
 	// receiver is ready from the ready event before sending any request.
 	cmd := newSidecarCmd(exePath, s.installDir, sidecarArgs(s.installDir, s.mapping))
 
+	var closePipes []io.Closer
+	cleanupPipes := true
+	defer func() {
+		if cleanupPipes {
+			for _, c := range closePipes {
+				_ = c.Close()
+			}
+		}
+	}()
+
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法建立輸入管線：%v", err))
 		return
 	}
+	closePipes = append(closePipes, stdin)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法建立輸出管線：%v", err))
 		return
 	}
+	closePipes = append(closePipes, stdout)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法建立錯誤管線：%v", err))
 		return
 	}
+	closePipes = append(closePipes, stderr)
 
 	if err := cmd.Start(); err != nil {
 		s.startFailure(gen, fmt.Sprintf("無法啟動接收器：%v", err))
 		return
 	}
+	cleanupPipes = false
+	releaseJob := attachSidecarJob(cmd)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	waitDone := make(chan struct{})
@@ -448,6 +464,7 @@ func (s *Sidecar) startLocked() {
 
 	s.mu.Lock()
 	s.cmd = cmd
+	s.releaseJob = releaseJob
 	s.waitDone = waitDone
 	s.pollDone = pollDone
 	s.stdoutDone = stdoutDone
@@ -546,6 +563,11 @@ func (s *Sidecar) captureStderr(r io.Reader) {
 		_, _ = io.Copy(io.Discard, r)
 		return
 	}
+	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+		// Preserve the previous run's stderr (for example a crash stack) so a
+		// restart does not wipe it before diagnostics are collected.
+		_ = os.Rename(path, path+".prev")
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		_, _ = io.Copy(io.Discard, r)
@@ -592,6 +614,12 @@ func sidecarArgs(installDir, mapping string) []string {
 	}
 	return args
 }
+
+// attachSidecarJob optionally assigns a started receiver child to a platform
+// lifetime object (on Windows, a Job Object with KILL_ON_JOB_CLOSE) and
+// returns an idempotent cleanup function that terminates the job and closes
+// its handle.
+var attachSidecarJob = func(*exec.Cmd) func() { return func() {} }
 
 // newSidecarCmd builds the child process. It is a variable so tests can run a
 // fake receiver in place of the re-executed executable.
@@ -711,10 +739,15 @@ const (
 
 func (s *Sidecar) pollLoop(ctx context.Context, gen uint64, trigger chan struct{}) {
 	var watchCancel context.CancelFunc
+	var watchDone chan struct{}
 	stopWatch := func() {
 		if watchCancel != nil {
 			watchCancel()
 			watchCancel = nil
+		}
+		if watchDone != nil {
+			<-watchDone
+			watchDone = nil
 		}
 	}
 	defer stopWatch()
@@ -729,7 +762,12 @@ func (s *Sidecar) pollLoop(ctx context.Context, gen uint64, trigger chan struct{
 		} else if watchCancel == nil {
 			var wctx context.Context
 			wctx, watchCancel = context.WithCancel(ctx)
-			go s.watchFrames(wctx, gen, trigger)
+			done := make(chan struct{})
+			watchDone = done
+			go func() {
+				defer close(done)
+				s.watchFrames(wctx, gen, trigger)
+			}()
 		}
 		return delay
 	}
@@ -965,13 +1003,18 @@ func (s *Sidecar) handleExit(gen uint64, waitErr error) {
 	s.gen++
 	deadGen := s.gen
 	client := s.rpc
+	releaseJob := s.releaseJob
 	s.rpc = nil
+	s.releaseJob = nil
 	s.ready = false
 	cancel := s.cancel
 	s.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if releaseJob != nil {
+		releaseJob()
 	}
 	if client != nil {
 		client.Close()
@@ -1660,12 +1703,14 @@ func (s *Sidecar) stopLocked() {
 	ready := s.ready
 	cancel := s.cancel
 	cmd := s.cmd
+	releaseJob := s.releaseJob
 	waitDone := s.waitDone
 	pollDone := s.pollDone
 	stdoutDone := s.stdoutDone
 	s.cancel = nil
 	s.launchCtx = nil
 	s.cmd = nil
+	s.releaseJob = nil
 	s.waitDone = nil
 	s.pollDone = nil
 	s.stdoutDone = nil
@@ -1685,7 +1730,12 @@ func (s *Sidecar) stopLocked() {
 		if client != nil && ready && requestQuit(client) {
 			waitClosed(waitDone, time.Now().Add(time.Second))
 		}
+		if releaseJob != nil {
+			releaseJob()
+		}
 		_ = cmd.Process.Kill()
+	} else if releaseJob != nil {
+		releaseJob()
 	}
 	if client != nil {
 		client.Close()

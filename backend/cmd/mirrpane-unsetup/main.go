@@ -29,6 +29,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"golang.org/x/sys/windows"
 
 	"github.com/Miku0139oao/MirrPane/backend/internal/setup"
 )
@@ -72,23 +73,22 @@ func run(args []string) int {
 		return 1
 	}
 	// The %TEMP% copy deletes itself on every way out, including the early
-	// refusals below; scheduleSelfDelete ignores the installed original.
-	if pathWithinDir(exe, os.TempDir()) {
+	// refusals below; only a direct MirrPane-uninstall-*.exe copy in %TEMP%
+	// counts, so an original unins000.exe installed under %TEMP% is never
+	// scheduled for self-deletion on cancel/failure and cannot be invoked with
+	// internal handoff switches.
+	isTempCopy := isHandoffTempCopy(exe)
+	if isTempCopy {
 		defer scheduleSelfDelete(exe)
-	}
-	// --uninstall-dir= and --uninstall-handoff are internal to the handoff:
-	// only the copy running from %TEMP% may use them. Anywhere else they are
-	// ignored, so a caller cannot point the uninstaller at another folder and a
-	// copy cannot be made to hand off to itself again.
-	if !pathWithinDir(exe, os.TempDir()) {
+	} else {
 		opts.UninstallDir = ""
 		opts.Handoff = false
 	}
 	if opts.UninstallDir == "" {
 		return handOff(exe, opts, log)
 	}
-	if opts.Handoff && (setup.PathsEqual(opts.UninstallDir, os.TempDir()) || pathWithinDir(exe, opts.UninstallDir)) {
-		log.Printf("Refusing to uninstall the temporary folder that holds the uninstaller: %s.", opts.UninstallDir)
+	if sameDir(opts.UninstallDir, os.TempDir()) || pathWithinDir(exe, opts.UninstallDir) || rootDir(opts.UninstallDir) {
+		log.Printf("Refusing to uninstall an invalid or temporary folder that holds the uninstaller: %s.", opts.UninstallDir)
 		return 1
 	}
 	return runTempCopy(exe, opts, log)
@@ -103,6 +103,10 @@ func run(args []string) int {
 // it and the now possibly empty folder right after this process ends.
 func handOff(exe string, opts setup.Options, log *setup.Logger) int {
 	appDir := setup.NormalizeDir(filepath.Dir(exe))
+	if isHandoffTempCopy(exe) || sameDir(appDir, os.TempDir()) || rootDir(appDir) {
+		log.Printf("Refusing to hand off uninstall for %s.", appDir)
+		return 1
+	}
 	copyPath := handoffCopyPath(os.Getpid(), time.Now().UnixNano())
 	log.Printf("MirrPane uninstaller %s: install folder %s", appVersion, appDir)
 	if err := copyExecutable(exe, copyPath); err != nil {
@@ -118,9 +122,9 @@ func handOff(exe string, opts setup.Options, log *setup.Logger) int {
 		_ = os.Remove(copyPath)
 		return 1
 	}
-	// Nothing is written to the log after Start: the copy opens the same
-	// /LOG= file with OpenLogger (which truncates it) and owns the log from
-	// here on.
+	// Close the original handle before waiting: the temp copy opens the same
+	// /LOG= file and owns it from here on.
+	log.Close()
 	code := 0
 	if err := cmd.Wait(); err != nil {
 		var exitErr *exec.ExitError
@@ -148,7 +152,7 @@ func handOff(exe string, opts setup.Options, log *setup.Logger) int {
 // it is empty) about a second after this process exits.
 func cleanupOriginalUninstaller(exe, appDir string) {
 	if !strings.EqualFold(filepath.Base(exe), setup.UninstallerName) ||
-		!setup.PathsEqual(filepath.Dir(exe), appDir) || rootDir(appDir) {
+		!sameDir(filepath.Dir(exe), appDir) || rootDir(appDir) {
 		return
 	}
 	target := exe
@@ -159,8 +163,8 @@ func cleanupOriginalUninstaller(exe, appDir string) {
 	if !pathWithinDir(target, appDir) {
 		return
 	}
-	script := fmt.Sprintf(`ping -n 2 127.0.0.1 >nul & del /f /q "%s" & rmdir "%s"`, target, appDir)
-	cmd := hiddenScriptCommand(script)
+	script := `ping -n 4 127.0.0.1 >nul & del /f /q "!MP_TARGET!" & rmdir "!MP_DIR!"`
+	cmd := hiddenScriptCommand(script, "MP_TARGET="+target, "MP_DIR="+appDir)
 	if err := cmd.Start(); err != nil {
 		return
 	}
@@ -262,6 +266,10 @@ type windowStart struct {
 // the copy itself lives in %TEMP% and deletes itself on exit.
 func runTempCopy(exe string, opts setup.Options, log *setup.Logger) int {
 	appDir := setup.CleanInstallDir(opts.UninstallDir)
+	if err := setup.ValidInstallDir(appDir); err != nil {
+		log.Printf("Invalid uninstall folder %s: %v", appDir, err)
+		return 1
+	}
 	lang := uninstallLanguage(opts.Lang, appDir)
 	hasUserData := setup.HasUserData(appDir)
 	log.Printf("Uninstall folder: %s (language %s, user data present: %v)", appDir, lang, hasUserData)
@@ -421,40 +429,90 @@ func scheduleSelfDelete(path string) {
 }
 
 // selfDeleteCommand builds the hidden cmd.exe invocation for path. ok is
-// false when path is not inside os.TempDir(): a mistaken --uninstall-dir-less
-// run from a real install folder must never delete unins000.exe in place.
+// false when path is not a direct MirrPane-uninstall-*.exe temp copy inside
+// os.TempDir(): an installed unins000.exe (even if installed under %TEMP%)
+// must never be scheduled for self-deletion here.
 func selfDeleteCommand(path string) (cmd *exec.Cmd, ok bool) {
-	if !pathWithinDir(path, os.TempDir()) {
+	if !isHandoffTempCopy(path) {
 		return nil, false
 	}
-	script := fmt.Sprintf(`ping -n 3 127.0.0.1 >nul & del /f /q "%s"`, path)
-	return hiddenScriptCommand(script), true
+	script := `ping -n 3 127.0.0.1 >nul & del /f /q "!MP_TARGET!"`
+	return hiddenScriptCommand(script, "MP_TARGET="+path), true
+}
+
+// systemCmdExe resolves System32\cmd.exe without trusting ComSpec blindly.
+func systemCmdExe() string {
+	if sysDir, err := windows.GetSystemDirectory(); err == nil && sysDir != "" {
+		candidate := filepath.Join(sysDir, "cmd.exe")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	if root := os.Getenv("SystemRoot"); root != "" {
+		candidate := filepath.Join(root, "System32", "cmd.exe")
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate
+		}
+	}
+	if cmdExe := strings.TrimSpace(os.Getenv("ComSpec")); cmdExe != "" {
+		return cmdExe
+	}
+	return "cmd.exe"
 }
 
 // hiddenScriptCommand builds a hidden cmd.exe invocation that runs script.
-// cmd.exe does not read its /c text the way CreateProcess argument escaping
-// writes it: Go would turn the path's quotes into \" and del would fail.
-// /s /c with the whole script in one outer pair of quotes is cmd's own
-// convention and keeps a quoted path intact through its parser, spaces and &
-// included.
-func hiddenScriptCommand(script string) *exec.Cmd {
-	cmdExe := os.Getenv("ComSpec")
-	if strings.TrimSpace(cmdExe) == "" {
-		cmdExe = "cmd.exe"
-	}
-	line := `"` + cmdExe + `" /d /s /c "` + script + `"`
+// Paths are passed via environment variables and referenced with delayed
+// expansion (/v:on, !VAR!) so cmd.exe never expands %VAR% inside paths before
+// quote parsing or interprets special characters inside path values.
+func hiddenScriptCommand(script string, env ...string) *exec.Cmd {
+	cmdExe := systemCmdExe()
+	line := `"` + cmdExe + `" /d /v:on /s /c "` + script + `"`
 	cmd := exec.Command(cmdExe)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow, CmdLine: line}
 	return cmd
 }
 
-// pathWithinDir reports whether path is strictly inside dir. Both are cleaned
-// first; on Windows the comparison ignores case, as the file system does.
+// resolvePath expands 8.3 short paths and symlinks when p exists, falling back
+// to filepath.Clean otherwise.
+func resolvePath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(p)
+}
+
+// sameDir compares two directories after resolving 8.3 short paths/symlinks.
+func sameDir(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	return setup.PathsEqual(resolvePath(a), resolvePath(b))
+}
+
+// isHandoffTempCopy reports whether exe is a direct MirrPane-uninstall-*.exe
+// copy placed in os.TempDir() by handOff.
+func isHandoffTempCopy(exe string) bool {
+	if strings.TrimSpace(exe) == "" {
+		return false
+	}
+	name := strings.ToLower(filepath.Base(exe))
+	if !strings.HasPrefix(name, "mirrpane-uninstall-") || !strings.HasSuffix(name, ".exe") {
+		return false
+	}
+	return sameDir(filepath.Dir(exe), os.TempDir())
+}
+
+// pathWithinDir reports whether path is strictly inside dir. Both are
+// resolved (for 8.3 short paths and symlinks) and cleaned first; on Windows
+// the comparison ignores case, as the file system does.
 func pathWithinDir(path, dir string) bool {
 	if strings.TrimSpace(path) == "" || strings.TrimSpace(dir) == "" {
 		return false
 	}
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
+	rel, err := filepath.Rel(resolvePath(dir), resolvePath(path))
 	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) {
 		return false
 	}

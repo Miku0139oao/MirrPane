@@ -811,23 +811,30 @@ func (d *Decoder) EncoderFrame() (SystemFrame, error) {
 	out.Width, out.Height = w, h
 	switch src.Format {
 	case pixelNV12:
-		out.Format = pixelNV12
-		out.Data[0] = unsafe.Slice(src.Data[0], int(src.LineSize[0])*h)
-		out.Data[1] = unsafe.Slice(src.Data[1], int(src.LineSize[1])*chromaRows)
-		out.LineSize[0] = int(src.LineSize[0])
-		out.LineSize[1] = int(src.LineSize[1])
-		return out, nil
-	case pixelYUV420P:
-		out.Format = pixelYUV420P
-		for i := 0; i < 3; i++ {
-			rows := h
-			if i > 0 {
-				rows = chromaRows
-			}
-			out.Data[i] = unsafe.Slice(src.Data[i], int(src.LineSize[i])*rows)
-			out.LineSize[i] = int(src.LineSize[i])
+		if src.Data[0] != nil && src.Data[1] != nil &&
+			int(src.LineSize[0]) >= w && int(src.LineSize[1]) >= 2*((w+1)/2) {
+			out.Format = pixelNV12
+			out.Data[0] = unsafe.Slice(src.Data[0], int(src.LineSize[0])*h)
+			out.Data[1] = unsafe.Slice(src.Data[1], int(src.LineSize[1])*chromaRows)
+			out.LineSize[0] = int(src.LineSize[0])
+			out.LineSize[1] = int(src.LineSize[1])
+			return out, nil
 		}
-		return out, nil
+	case pixelYUV420P:
+		chromaWidth := (w + 1) / 2
+		if src.Data[0] != nil && src.Data[1] != nil && src.Data[2] != nil &&
+			int(src.LineSize[0]) >= w && int(src.LineSize[1]) >= chromaWidth && int(src.LineSize[2]) >= chromaWidth {
+			out.Format = pixelYUV420P
+			for i := 0; i < 3; i++ {
+				rows := h
+				if i > 0 {
+					rows = chromaRows
+				}
+				out.Data[i] = unsafe.Slice(src.Data[i], int(src.LineSize[i])*rows)
+				out.LineSize[i] = int(src.LineSize[i])
+			}
+			return out, nil
+		}
 	}
 	// Full-range JPEG YUV and any other layout the software decoder picks:
 	// convert once into a decoder-owned NV12 buffer.
@@ -851,8 +858,11 @@ func (d *Decoder) convertToNV12(src *avFrame) (buf []byte, stride int, err error
 		return nil, 0, errors.New("decode: allocate encoder color converter")
 	}
 	w, h := int(src.Width), int(src.Height)
-	stride = w
-	need := stride * (h + h/2)
+	if w <= 0 || h <= 0 || w > 8192 || h > 8192 {
+		return nil, 0, fmt.Errorf("decode: invalid frame size %dx%d", w, h)
+	}
+	stride = (w + 1) &^ 1
+	need := stride * (h + (h+1)/2)
 	if cap(d.encBuf) < need {
 		d.encBuf = make([]byte, need)
 	}

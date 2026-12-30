@@ -38,19 +38,23 @@ $lockPath = Join-Path $root 'native-dlls.lock'
 $nativeDlls = @('MirrPaneOBS.dll', 'MirrPaneVirtualCamera.dll')
 
 function Get-NativeSourceFiles([string]$Root) {
-    $files = [System.Collections.Generic.List[string]]::new()
+    $files = [System.Collections.Generic.List[hashtable]]::new()
     foreach ($rel in 'obs-plugin\src', 'obs-plugin\include', 'virtual-camera\src') {
         $dir = Join-Path $Root $rel
         if (-not (Test-Path -LiteralPath $dir -PathType Container)) { continue }
         foreach ($f in @(Get-ChildItem -LiteralPath $dir -Recurse -File)) {
-            $files.Add($f.FullName.Substring($Root.Length + 1).Replace('\', '/').ToLowerInvariant())
+            $diskRel = $f.FullName.Substring($Root.Length + 1).Replace('\', '/')
+            $files.Add(@{ key = $diskRel.ToLowerInvariant(); path = $f.FullName })
         }
     }
     foreach ($rel in 'obs-plugin\build.ps1', 'virtual-camera\build.ps1') {
-        if (Test-Path -LiteralPath (Join-Path $Root $rel) -PathType Leaf) { $files.Add($rel) }
+        $full = Join-Path $Root $rel
+        if (Test-Path -LiteralPath $full -PathType Leaf) {
+            $files.Add(@{ key = $rel.Replace('\', '/').ToLowerInvariant(); path = $full })
+        }
     }
     $arr = $files.ToArray()
-    [Array]::Sort($arr, [StringComparer]::Ordinal)
+    [Array]::Sort($arr, [System.Comparison[hashtable]]{ param($a, $b) [StringComparer]::Ordinal.Compare($a.key, $b.key) })
     return $arr
 }
 
@@ -65,10 +69,10 @@ function Get-NativeFingerprint([string]$Root) {
         $ms = [IO.MemoryStream]::new()
         $prefix = [Text.Encoding]::UTF8.GetBytes("MirrPane native DLL sources v2`n")
         $ms.Write($prefix, 0, $prefix.Length)
-        foreach ($rel in (Get-NativeSourceFiles $Root)) {
-            $name = [Text.Encoding]::UTF8.GetBytes("$rel`n")
+        foreach ($entry in (Get-NativeSourceFiles $Root)) {
+            $name = [Text.Encoding]::UTF8.GetBytes("$($entry.key)`n")
             $ms.Write($name, 0, $name.Length)
-            $text = $latin1.GetString([IO.File]::ReadAllBytes((Join-Path $Root $rel))).Replace("`r`n", "`n")
+            $text = $latin1.GetString([IO.File]::ReadAllBytes($entry.path)).Replace("`r`n", "`n")
             $bytes = $latin1.GetBytes($text)
             $hash = $sha.ComputeHash($bytes)
             $ms.Write($hash, 0, $hash.Length)
@@ -152,6 +156,7 @@ function Invoke-NativeFetch {
         throw "the pinned prebuilt DLLs do not match the native sources in this tree (lock $($lock.fingerprint.Substring(0, [Math]::Min(12, $lock.fingerprint.Length))), tree $($fp.Substring(0, 12))): wait for the Native DLLs workflow to publish and pin a build of these sources, or build locally with package.ps1 -RebuildNative"
     }
     if ($lock.sha256 -notmatch '^[0-9a-f]{64}$') { throw 'native-dlls.lock: invalid sha256' }
+    if ($lock.tag -cnotmatch '^native-dlls-[0-9a-f]{12}$') { throw "native-dlls.lock: unexpected tag $($lock.tag)" }
     if ($lock.asset -notmatch '^MirrPane-native-[0-9a-f]{12}-win64\.zip$') { throw "native-dlls.lock: unexpected asset name $($lock.asset)" }
     $dir = Join-Path $nativeRoot ('runtime-' + $lock.sha256.Substring(0, 16))
     if ($Force -or -not (Test-NativeDir $dir)) {

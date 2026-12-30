@@ -193,11 +193,18 @@ func trimName(s string) string {
 // DOS device name Windows refuses to use as a file name.
 func isReservedName(upper string) bool {
 	switch upper {
-	case "CON", "PRN", "AUX", "NUL":
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
 		return true
 	}
 	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
 		return upper[3] >= '1' && upper[3] <= '9'
+	}
+	// Windows also treats COM/LPT followed by superscript digits 1-3 as reserved.
+	if strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT") {
+		switch upper[3:] {
+		case "¹", "²", "³":
+			return true
+		}
 	}
 	return false
 }

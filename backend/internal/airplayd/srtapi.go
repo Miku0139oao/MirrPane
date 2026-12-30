@@ -23,7 +23,7 @@ const maxSRTClientLimit = 64
 // and persists the bound port, passphrase, caller limit and bind address in
 // config.json so the output starts again on the next launch.
 type srtAPI struct {
-	mu  sync.Mutex
+	mu  *sync.Mutex
 	cfg *config.Config
 	dir string
 	out *srtOutput
@@ -50,7 +50,7 @@ func newSRTAPI(cfg *config.Config, dir string, out *srtOutput, ip func() string)
 		// config.Load; a closed output fails Configure, which Start reports.
 		_ = out.Configure(srtOptionsFromConfig(cfg))
 	}
-	return &srtAPI{cfg: cfg, dir: dir, out: out, ip: ip}
+	return &srtAPI{mu: &sync.Mutex{}, cfg: cfg, dir: dir, out: out, ip: ip}
 }
 
 // srtOptionsFromConfig maps the persisted SRT settings onto listener options.
@@ -105,10 +105,6 @@ func (a *srtAPI) set(params json.RawMessage) (srtState, error) {
 		return srtState{}, airplayrpc.Unavailable("SRT output unavailable")
 	}
 
-	opts := srtOptionsFromConfig(a.cfg)
-	if a.cfg == nil {
-		opts = a.out.Options()
-	}
 	if req.Passphrase != nil {
 		pass := *req.Passphrase
 		if pass != "" {
@@ -119,14 +115,13 @@ func (a *srtAPI) set(params json.RawMessage) (srtState, error) {
 				return srtState{}, airplayrpc.BadRequest("invalid 'passphrase': contains invalid characters")
 			}
 		}
-		opts.Passphrase = pass
 	}
 	if req.MaxClients != nil {
 		if *req.MaxClients < 0 || *req.MaxClients > maxSRTClientLimit {
 			return srtState{}, airplayrpc.BadRequest("invalid 'maxClients': must be 0-64")
 		}
-		opts.MaxClients = *req.MaxClients
 	}
+	var normalizedBind string
 	if req.BindAddress != nil {
 		bind := strings.TrimSpace(*req.BindAddress)
 		if bind != "" {
@@ -136,18 +131,56 @@ func (a *srtAPI) set(params json.RawMessage) (srtState, error) {
 			}
 			bind = ip.String()
 		}
-		opts.BindAddress = bind
+		normalizedBind = bind
 	}
 
+	if a.mu == nil {
+		a.mu = &sync.Mutex{}
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	opts := srtOptionsFromConfig(a.cfg)
+	if a.cfg == nil {
+		opts = a.out.Options()
+	}
+	if req.Passphrase != nil {
+		opts.Passphrase = *req.Passphrase
+	}
+	if req.MaxClients != nil {
+		opts.MaxClients = *req.MaxClients
+	}
+	if req.BindAddress != nil {
+		opts.BindAddress = normalizedBind
+	}
+
+	prevOpts := a.out.Options()
+	prevPort, _, _ := a.out.Status()
+	wasRunning := prevPort > 0
+	var prevCfg config.Config
+	if a.cfg != nil {
+		prevCfg = *a.cfg
+	}
+	restoreOutput := func() {
+		_ = a.out.Configure(prevOpts)
+		if wasRunning {
+			if p, _, _ := a.out.Status(); p == 0 {
+				_, _ = a.out.Start(prevPort)
+			}
+		} else {
+			a.out.Stop()
+		}
+	}
+
 	if err := a.out.Configure(opts); err != nil {
+		restoreOutput()
 		return srtState{}, airplayrpc.BadRequest("configure SRT output: %s", err.Error())
 	}
 	port := 0
 	if *req.Enabled {
 		p, err := a.out.Start(defaultSRTPort)
 		if err != nil {
+			restoreOutput()
 			return srtState{}, airplayrpc.Internal("start SRT output: %s", err.Error())
 		}
 		port = p
@@ -170,6 +203,10 @@ func (a *srtAPI) set(params json.RawMessage) (srtState, error) {
 		saveErr = a.cfg.Save(a.dir)
 	}
 	if saveErr != nil {
+		if a.cfg != nil {
+			*a.cfg = prevCfg
+		}
+		restoreOutput()
 		return srtState{}, airplayrpc.Internal("save config: %s", saveErr.Error())
 	}
 	return a.snapshot(), nil

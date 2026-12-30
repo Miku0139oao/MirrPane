@@ -57,7 +57,16 @@ bool mirrpane_open_named(struct mirrpane_reader *r, const wchar_t *name)
 		return false;
 	}
 	struct mirrpane_header *hdr = (struct mirrpane_header *)base;
-	if (!header_compatible(hdr)) {
+	MEMORY_BASIC_INFORMATION mbi;
+	if (VirtualQuery(base, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < MIRRPANE_HEADER_BYTES ||
+	    !header_compatible(hdr)) {
+		UnmapViewOfFile(base);
+		CloseHandle(mapping);
+		return false;
+	}
+	uint64_t slot_stride = hdr->slot_stride;
+	if (slot_stride > (UINT64_MAX - MIRRPANE_SLOT_DATA_OFFSET) / MIRRPANE_SLOT_COUNT ||
+	    (uint64_t)mbi.RegionSize < MIRRPANE_SLOT_DATA_OFFSET + (uint64_t)MIRRPANE_SLOT_COUNT * slot_stride) {
 		UnmapViewOfFile(base);
 		CloseHandle(mapping);
 		return false;
@@ -65,7 +74,7 @@ bool mirrpane_open_named(struct mirrpane_reader *r, const wchar_t *name)
 	r->mapping = mapping;
 	r->base = base;
 	r->hdr = hdr;
-	r->slot_stride = hdr->slot_stride;
+	r->slot_stride = slot_stride;
 	r->pid = (uint32_t)GetCurrentProcessId();
 	return true;
 }
@@ -289,7 +298,7 @@ void mirrpane_unlock_picture(struct mirrpane_reader *r, const struct mirrpane_pi
 		return;
 	if (adopted) {
 		struct mirrpane_header *h = r->hdr;
-		mirrpane_store64(&h->consumer_adopted, mirrpane_load64(&h->consumer_adopted) + 1);
+		InterlockedIncrement64((volatile LONG64 *)&h->consumer_adopted);
 		mirrpane_store32(&h->consumer_width, pic->width);
 		mirrpane_store32(&h->consumer_height, pic->height);
 	}
@@ -326,6 +335,11 @@ size_t mirrpane_read_audio(struct mirrpane_reader *r, struct mirrpane_audio_chun
 	uint8_t *ring = r->base + MIRRPANE_AUDIO_OFFSET;
 	size_t count = 0;
 	while (write - r->audio_read_total >= MIRRPANE_AUDIO_RECORD_HEADER) {
+		if (r->audio_read_pos > ring_size || ring_size - r->audio_read_pos < MIRRPANE_AUDIO_RECORD_HEADER) {
+			r->audio_read_total = write;
+			r->audio_read_pos = write % ring_size;
+			return count;
+		}
 		const struct mirrpane_audio_record *rec =
 			(const struct mirrpane_audio_record *)(ring + r->audio_read_pos);
 		if (rec->magic != MIRRPANE_AUDIO_RECORD_MAGIC) {
@@ -334,7 +348,13 @@ size_t mirrpane_read_audio(struct mirrpane_reader *r, struct mirrpane_audio_chun
 			return count;
 		}
 		if (rec->flags & MIRRPANE_AUDIO_RECORD_FLAG_SKIP) {
-			r->audio_read_total += ring_size - r->audio_read_pos;
+			uint64_t pad = ring_size - r->audio_read_pos;
+			if (pad > write - r->audio_read_total) {
+				r->audio_read_total = write;
+				r->audio_read_pos = write % ring_size;
+				return count;
+			}
+			r->audio_read_total += pad;
 			r->audio_read_pos = 0;
 			continue;
 		}

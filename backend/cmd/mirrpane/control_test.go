@@ -13,6 +13,7 @@ import (
 func TestControlServerStatusAndCommands(t *testing.T) {
 	dir := t.TempDir()
 	a := newMirrPaneApp(dir, nil, false)
+	a.dispatchOverride = func(fn func()) { fn() }
 	t.Cleanup(a.shutdown)
 	a.audioSynced = true
 	a.applySnapshot(Snapshot{Phase: PhaseLive, State: &ReceiverState{
@@ -68,5 +69,36 @@ func TestControlServerStatusAndCommands(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusForbidden {
 		t.Fatalf("wrong token status = %d, want 403", res.StatusCode)
+	}
+
+	// A raw token without the "Bearer " scheme prefix is also rejected.
+	req, _ = http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/control", info.Port), bytes.NewReader(body))
+	req.Header.Set("Authorization", info.Token)
+	res, err = client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing Bearer prefix status = %d, want 403", res.StatusCode)
+	}
+
+	// A stale control.json referencing a dead PID is refused before sending.
+	origPIDCheck := isControlPIDAlive
+	isControlPIDAlive = func(pid int) bool { return false }
+	t.Cleanup(func() { isControlPIDAlive = origPIDCheck })
+	if _, err := sendControlCommand(dir, "status", nil); err == nil {
+		t.Fatal("sendControlCommand accepted a dead PID")
+	}
+}
+
+func TestControlCommandRefusesOffUIThreadAndClosed(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), nil, false)
+	t.Cleanup(a.shutdown)
+	// No window attached and no dispatchOverride: must refuse rather than run
+	// UI mutations synchronously on the HTTP handler goroutine.
+	resp := a.runControlCommand("status")
+	if resp.OK || resp.Error == "" {
+		t.Fatalf("expected refusal with no live window, got %+v", resp)
 	}
 }

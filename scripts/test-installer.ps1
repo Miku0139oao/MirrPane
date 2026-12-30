@@ -1,4 +1,4 @@
-# End-to-end smoke test for the Windows installer (backend\cmd\mirrpane-setup
+﻿# End-to-end smoke test for the Windows installer (backend\cmd\mirrpane-setup
 # and backend\cmd\mirrpane-unsetup, built by installer\build-installer.ps1).
 #
 # Builds isolated TEST installers from the same installer sources with a unique
@@ -459,6 +459,23 @@ static class Program {
     Set-Content -LiteralPath $logsMarker -Value 'log line 2' -Encoding utf8
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $shotsMarker) | Out-Null
     Set-Content -LiteralPath $shotsMarker -Value 'png2' -Encoding ascii
+    # A failed uninstall inside %TEMP% must keep the original unins000.exe
+    # (not trigger the temp-copy self-delete timer) and the ARP entry.
+    $lockedExe = [IO.File]::Open((Join-Path $installDir 'MirrPane.exe'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        $failCode = Invoke-Exe (Join-Path $installDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DELETEUSERDATA', "/LOG=$uninstallDeleteLog")
+        Assert-Equal ([string]$failCode) '1' 'locked-exe uninstall exit code'
+        Start-Sleep -Seconds 4
+        Assert-True (Test-Path -LiteralPath (Join-Path $installDir 'unins000.exe') -PathType Leaf) 'failed uninstall under %TEMP% kept unins000.exe'
+        Assert-True (Test-Path -LiteralPath $uninstallKey) 'failed uninstall kept the HKCU uninstall entry'
+        Assert-True (Test-Path -LiteralPath $configMarker) 'failed /DELETEUSERDATA uninstall kept config'
+    }
+    finally {
+        $lockedExe.Dispose()
+    }
+    # Reinstall to restore any program files removed before the locked exe failed.
+    $code = Invoke-Exe $setupV1 @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=$installDir", "/LOG=$installLog")
+    Assert-Equal ([string]$code) '0' 'reinstall after locked-exe uninstall exit code'
     $code = Invoke-Exe (Join-Path $installDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/DELETEUSERDATA', "/LOG=$uninstallDeleteLog")
     Assert-Equal ([string]$code) '0' '/DELETEUSERDATA silent uninstall exit code'
     Assert-True (Wait-FileGone (Join-Path $installDir 'unins000.exe') 20) '/DELETEUSERDATA uninstall removed unins000.exe'

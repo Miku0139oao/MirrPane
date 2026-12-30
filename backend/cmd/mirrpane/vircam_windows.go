@@ -642,6 +642,17 @@ const (
 	vircamHelperBadDLL  = 3
 )
 
+// vircamHelperBundledPath resolves the filter DLL bundled beside this
+// executable so the elevated helper never accepts an arbitrary caller-supplied
+// DLL path.
+func vircamHelperBundledPath() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(exe), "virtual-camera", vircamModule+".dll"), nil
+}
+
 // vircamMachineHelperMain is the hidden helper mode of this executable: it
 // runs with administrator rights and writes (or removes) the machine-wide
 // HKLM registration. The parent waits for the process and reads its exit code;
@@ -649,17 +660,20 @@ const (
 func vircamMachineHelperMain(mode string, args []string) int {
 	fs := flag.NewFlagSet("mirrpane-vircam", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	dll := fs.String("dll", "", "")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); err != nil || fs.NArg() != 0 {
 		return vircamHelperBadArgs
 	}
 	machine := vircamMachineRoot("")
 	switch mode {
 	case vircamHelperInstallArg:
-		if _, err := vircamBundledDLL(*dll); err != nil {
+		bundled, err := vircamHelperBundledPath()
+		if err != nil {
 			return vircamHelperBadDLL
 		}
-		if err := installVirtualCameraMachine(*dll, machine); err != nil {
+		if _, err := vircamBundledDLL(bundled); err != nil {
+			return vircamHelperBadDLL
+		}
+		if err := installVirtualCameraMachine(bundled, machine); err != nil {
 			if errors.Is(err, errVircamNotModule) {
 				return vircamHelperBadDLL
 			}
@@ -747,14 +761,14 @@ func vircamQuoteArg(arg string) string {
 // rights through the UAC prompt and waits for it. It returns nil when the
 // helper succeeded, errVircamCancelled when the user declined the prompt, and
 // an error otherwise.
-func vircamRunElevated(machineInstall bool, dll string) error {
+func vircamRunElevated(machineInstall bool, _ string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	args := vircamQuoteArg(vircamHelperRemoveArg)
 	if machineInstall {
-		args = vircamQuoteArg(vircamHelperInstallArg) + " -dll " + vircamQuoteArg(dll)
+		args = vircamQuoteArg(vircamHelperInstallArg)
 	}
 	verb, err := windows.UTF16PtrFromString("runas")
 	if err != nil {

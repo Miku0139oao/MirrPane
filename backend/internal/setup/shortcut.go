@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -59,6 +60,7 @@ func comMethod(ptr comPtr, index int) uintptr {
 	return *(*uintptr)(unsafe.Add(vtbl, uintptr(index)*unsafe.Sizeof(uintptr(0))))
 }
 
+//go:uintptrescapes
 func comCall(ptr comPtr, index int, args ...uintptr) uintptr {
 	all := make([]uintptr, 0, len(args)+1)
 	all = append(all, uintptr(ptr))
@@ -100,6 +102,8 @@ func newShellLink() (comPtr, error) {
 // createShortcut writes lnkPath pointing at target with workingDir and the
 // target's icon.
 func createShortcut(lnkPath, target, workingDir, description string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	uninit := coInitialize()
 	defer uninit()
 	link, err := newShellLink()
@@ -113,14 +117,18 @@ func createShortcut(lnkPath, target, workingDir, description string) error {
 		return err
 	}
 	if hr := comCall(link, slSetPath, uintptr(unsafe.Pointer(targetW))); hresultFailed(hr) {
+		runtime.KeepAlive(targetW)
 		return fmt.Errorf("IShellLink::SetPath: 0x%08x", uint32(hr))
 	}
+	runtime.KeepAlive(targetW)
 	if workingDir != "" {
 		dirW, err := windows.UTF16PtrFromString(workingDir)
 		if err != nil {
 			return err
 		}
-		if hr := comCall(link, slSetWorkingDirectory, uintptr(unsafe.Pointer(dirW))); hresultFailed(hr) {
+		hr := comCall(link, slSetWorkingDirectory, uintptr(unsafe.Pointer(dirW)))
+		runtime.KeepAlive(dirW)
+		if hresultFailed(hr) {
 			return fmt.Errorf("IShellLink::SetWorkingDirectory: 0x%08x", uint32(hr))
 		}
 	}
@@ -129,11 +137,15 @@ func createShortcut(lnkPath, target, workingDir, description string) error {
 		if err != nil {
 			return err
 		}
-		if hr := comCall(link, slSetDescription, uintptr(unsafe.Pointer(descW))); hresultFailed(hr) {
+		hr := comCall(link, slSetDescription, uintptr(unsafe.Pointer(descW)))
+		runtime.KeepAlive(descW)
+		if hresultFailed(hr) {
 			return fmt.Errorf("IShellLink::SetDescription: 0x%08x", uint32(hr))
 		}
 	}
-	if hr := comCall(link, slSetIconLocation, uintptr(unsafe.Pointer(targetW)), 0); hresultFailed(hr) {
+	hr := comCall(link, slSetIconLocation, uintptr(unsafe.Pointer(targetW)), 0)
+	runtime.KeepAlive(targetW)
+	if hresultFailed(hr) {
 		return fmt.Errorf("IShellLink::SetIconLocation: 0x%08x", uint32(hr))
 	}
 
@@ -149,7 +161,9 @@ func createShortcut(lnkPath, target, workingDir, description string) error {
 	if err != nil {
 		return err
 	}
-	if hr := comCall(persist, pfSave, uintptr(unsafe.Pointer(lnkW)), 1); hresultFailed(hr) {
+	hr = comCall(persist, pfSave, uintptr(unsafe.Pointer(lnkW)), 1)
+	runtime.KeepAlive(lnkW)
+	if hresultFailed(hr) {
 		return fmt.Errorf("IPersistFile::Save: 0x%08x", uint32(hr))
 	}
 	return nil
@@ -158,6 +172,8 @@ func createShortcut(lnkPath, target, workingDir, description string) error {
 // resolveShortcutPath reads a shortcut's target back through IShellLinkW. It
 // exists so tests can verify the saved .lnk round-trips.
 func resolveShortcutPath(lnkPath string) (string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	uninit := coInitialize()
 	defer uninit()
 	link, err := newShellLink()
@@ -176,11 +192,15 @@ func resolveShortcutPath(lnkPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if hr := comCall(persist, pfLoad, uintptr(unsafe.Pointer(lnkW)), 0 /* STGM_READ */); hresultFailed(hr) {
+	hr := comCall(persist, pfLoad, uintptr(unsafe.Pointer(lnkW)), 0 /* STGM_READ */)
+	runtime.KeepAlive(lnkW)
+	if hresultFailed(hr) {
 		return "", fmt.Errorf("IPersistFile::Load: 0x%08x", uint32(hr))
 	}
 	buf := make([]uint16, 1024)
-	if hr := comCall(link, slGetPath, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0); hresultFailed(hr) {
+	hr = comCall(link, slGetPath, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0, 0)
+	runtime.KeepAlive(buf)
+	if hresultFailed(hr) {
 		return "", fmt.Errorf("IShellLink::GetPath: 0x%08x", uint32(hr))
 	}
 	return windows.UTF16ToString(buf), nil
@@ -234,11 +254,10 @@ func CreateShortcuts(appDir string, desktop bool, log *Logger) (desktopCreated b
 // manifest (the installer creates the desktop link only when its task was
 // selected), so a shortcut the user made under the same name is left alone.
 func RemoveShortcuts(desktop bool, log *Logger) {
-	programs := UserProgramsDir()
-	if programs == "" {
-		return
+	var dirs []string
+	if programs := UserProgramsDir(); programs != "" {
+		dirs = append(dirs, programs)
 	}
-	dirs := []string{programs}
 	if desktop {
 		if desk := UserDesktopDir(); desk != "" {
 			dirs = append(dirs, desk)

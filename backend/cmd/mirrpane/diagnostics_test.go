@@ -52,7 +52,7 @@ func TestWriteDiagnosticsBundleRedactsSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "config", "config.json"),
-		[]byte(`{"name":"Test","keySeed":"SUPERSECRETSEED","srtPassphrase":"PASS12345678","width":1920}`), 0o600); err != nil {
+		[]byte(`{"name":"Test","KeySeed":"SUPERSECRETSEED","SRTPassphrase":"PASS12345678","width":1920}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "config", "ui_prefs.json"), []byte(`{"closeToTray":false}`), 0o600); err != nil {

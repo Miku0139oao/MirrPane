@@ -34,6 +34,8 @@ const (
 	srtLatency = 120 * time.Millisecond
 	// srtLiveTimeout bounds connecting to the loopback FLV source.
 	srtLiveTimeout = 5 * time.Second
+	// srtWriteTimeout bounds writing one chunk to a stalled SRT caller.
+	srtWriteTimeout = 10 * time.Second
 )
 
 // srtOutput publishes the live stream as an MPEG-TS over SRT listener on the
@@ -135,12 +137,19 @@ func (o *srtOutput) Configure(opts srtOptions) error {
 		return errors.New("srt: output is closed")
 	}
 	if o.ln != nil && o.opts.BindAddress != opts.BindAddress {
+		prevOpts := o.opts
 		port := o.port
 		ln, conns := o.detachLocked()
 		o.opts = opts
 		closeSRTListener(ln, conns)
-		_, err := o.startLocked(port)
-		return err
+		if _, err := o.startLocked(port); err != nil {
+			o.opts = prevOpts
+			if _, rbErr := o.startLocked(port); rbErr != nil {
+				o.log.Printf("srt: rollback listener on %s:%d failed: %v", prevOpts.BindAddress, port, rbErr)
+			}
+			return err
+		}
+		return nil
 	}
 	o.opts = opts
 	return nil
@@ -243,8 +252,11 @@ func closeSRTListener(ln srt.Listener, conns map[srt.Conn]context.CancelFunc) {
 	if ln != nil {
 		ln.Close()
 	}
-	for _, cancel := range conns {
+	for conn, cancel := range conns {
 		cancel()
+		if conn != nil {
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -473,8 +485,12 @@ func (o *srtOutput) relay(w io.Writer, body io.Reader) error {
 				ts = mux.WriteAAC(int64(tag.Timestamp), tag.Data[2:], asc)
 			}
 		}
+		deadliner, hasDeadline := w.(interface{ SetWriteDeadline(time.Time) error })
 		for off := 0; off < len(ts); off += srtChunkSize {
 			end := min(off+srtChunkSize, len(ts))
+			if hasDeadline {
+				_ = deadliner.SetWriteDeadline(time.Now().Add(srtWriteTimeout))
+			}
 			if _, err := w.Write(ts[off:end]); err != nil {
 				return fmt.Errorf("srt: write: %w", err)
 			}

@@ -462,8 +462,13 @@ func parseSPS(nal []byte) (spsInfo, error) {
 			cropUnitX, cropUnitY = 1, 1*(2-int(frameMbsOnly))
 		}
 	}
-	width -= int(cropLeft+cropRight) * cropUnitX
-	height -= int(cropTop+cropBottom) * cropUnitY
+	cropX := (uint64(cropLeft) + uint64(cropRight)) * uint64(cropUnitX)
+	cropY := (uint64(cropTop) + uint64(cropBottom)) * uint64(cropUnitY)
+	if cropX >= uint64(width) || cropY >= uint64(height) {
+		return info, fmt.Errorf("record: parse SPS: invalid crop (%d,%d) for %dx%d", cropX, cropY, width, height)
+	}
+	width -= int(cropX)
+	height -= int(cropY)
 	if width <= 0 || height <= 0 {
 		return info, fmt.Errorf("record: parse SPS: invalid dimensions %dx%d", width, height)
 	}

@@ -177,6 +177,12 @@ const VCamFlagAttached uint32 = 1 << 0
 // rendering the source lets it lapse within this window.
 const ConsumerActiveWindow = 2 * time.Second
 
+// deadReaderReclaimGrace is how long a dead ReaderPID must remain unchanged on
+// a claimed slot before the producer reclaims it. This keeps a transient
+// swap-and-restore race between concurrent readers from causing a live reader's
+// slot to be stolen if one of the contending readers dies mid-attempt.
+const deadReaderReclaimGrace = 100 * time.Millisecond
+
 // ErrNoSlot means every slot is currently held, so the picture was dropped.
 var ErrNoSlot = errors.New("obsfeed: no free slot")
 
@@ -360,6 +366,11 @@ type Publisher struct {
 
 	now              func() int64
 	lastPublishNanos atomic.Int64
+	reclaimGrace     time.Duration
+	deadReader       [SlotCount]struct {
+		pid     uint32
+		sinceNS int64
+	}
 }
 
 // NewPublisher creates the OBS section (or adopts an existing one left by a
@@ -407,13 +418,14 @@ func newPublisher(name string, slotStride uint64) (*Publisher, error) {
 	}
 
 	p := &Publisher{
-		name:    name,
-		mapped:  mapped,
-		base:    base,
-		stride:  slotStride,
-		next:    1,
-		current: 0,
-		now:     nowNS,
+		name:         name,
+		mapped:       mapped,
+		base:         base,
+		stride:       slotStride,
+		next:         1,
+		current:      0,
+		now:          nowNS,
+		reclaimGrace: deadReaderReclaimGrace,
 	}
 	p.hdr = (*header)(unsafe.Add(unsafe.Pointer(nil), base))
 	p.slots = unsafe.Add(unsafe.Pointer(p.hdr), SlotDataOffset)
@@ -959,20 +971,42 @@ func (p *Publisher) claimSlot() int {
 	// A reader killed while it held a slot (a crashed OBS) leaves the claim
 	// behind forever. The reader stamps its PID before claiming (and puts the
 	// old value back when the claim fails), so a claim whose owner is gone can
-	// be taken back without racing a live reader. This pass runs before the
-	// free search so even a single dead claim is healed while other slots are
-	// free.
+	// be taken back after a brief grace window to tolerate a swap-and-restore
+	// race if another contending reader dies mid-attempt. This pass runs
+	// before the free search so even a single dead claim is healed while other
+	// slots are free.
 	for offset := 1; offset <= slots; offset++ {
 		i := (p.current + offset) % SlotCount
 		slot := &p.hdr.Slots[i]
 		if atomic.LoadUint32(&slot.Claim) != claimReader {
+			p.deadReader[i].pid = 0
+			p.deadReader[i].sinceNS = 0
 			continue
 		}
 		pid := atomic.LoadUint32(&slot.ReaderPID)
 		if pid == 0 || processAlive(pid) {
+			p.deadReader[i].pid = 0
+			p.deadReader[i].sinceNS = 0
+			continue
+		}
+		now := p.now()
+		d := &p.deadReader[i]
+		if d.pid != pid || d.sinceNS == 0 || now < d.sinceNS {
+			d.pid = pid
+			d.sinceNS = now
+			continue
+		}
+		if p.reclaimGrace > 0 && now-d.sinceNS < int64(p.reclaimGrace) {
+			continue
+		}
+		if atomic.LoadUint32(&slot.Claim) != claimReader || atomic.LoadUint32(&slot.ReaderPID) != pid || processAlive(pid) {
+			d.pid = 0
+			d.sinceNS = 0
 			continue
 		}
 		if atomic.CompareAndSwapUint32(&slot.Claim, claimReader, claimWriter) {
+			d.pid = 0
+			d.sinceNS = 0
 			return i
 		}
 	}
@@ -1170,6 +1204,15 @@ func OpenConsumer(name string) (*Consumer, error) {
 		now:    nowNS,
 		name:   name,
 	}
+	var mbi windows.MemoryBasicInformation
+	if err := windows.VirtualQuery(base, &mbi, unsafe.Sizeof(mbi)); err != nil {
+		c.Close()
+		return nil, fmt.Errorf("obsfeed: query section %q: %w", name, err)
+	}
+	if uint64(mbi.RegionSize) < uint64(HeaderBytes) {
+		c.Close()
+		return nil, fmt.Errorf("obsfeed: section %q too small (%d bytes)", name, mbi.RegionSize)
+	}
 	c.hdr = (*header)(unsafe.Add(unsafe.Pointer(nil), base))
 	if c.hdr.Magic != Magic || c.hdr.Version != Version || c.hdr.HeaderBytes != HeaderBytes ||
 		c.hdr.SlotCount != SlotCount || c.hdr.SlotAlign != SlotAlign ||
@@ -1182,6 +1225,11 @@ func OpenConsumer(name string) (*Consumer, error) {
 	if c.hdr.SlotStride != uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight)) && c.hdr.SlotStride != VCamSlotStride {
 		c.Close()
 		return nil, fmt.Errorf("obsfeed: section %q has an incompatible slot stride", name)
+	}
+	need := SlotDataOffset + uint64(SlotCount)*c.hdr.SlotStride
+	if need < SlotDataOffset || uint64(mbi.RegionSize) < need {
+		c.Close()
+		return nil, fmt.Errorf("obsfeed: section %q view (%d bytes) smaller than slots (%d bytes)", name, mbi.RegionSize, need)
 	}
 	c.stride = c.hdr.SlotStride
 	c.slots = unsafe.Add(unsafe.Pointer(c.hdr), SlotDataOffset)
@@ -1457,6 +1505,11 @@ func (c *Consumer) ReadAudio() []AudioChunk {
 	ring := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(c.hdr), AudioOffset)), int(AudioRingBytes))
 	var out []AudioChunk
 	for write-c.audioReadTotal >= AudioRecordHeader {
+		if c.audioReadPos > ringSize || ringSize-c.audioReadPos < AudioRecordHeader {
+			c.audioReadTotal = write
+			c.audioReadPos = write % ringSize
+			return out
+		}
 		rec := (*audioRecord)(unsafe.Pointer(&ring[c.audioReadPos]))
 		if rec.Magic != AudioRecordMagic {
 			c.audioReadTotal = write
@@ -1464,7 +1517,13 @@ func (c *Consumer) ReadAudio() []AudioChunk {
 			return out
 		}
 		if rec.Flags&audioRecordFlagSkip != 0 {
-			c.audioReadTotal += ringSize - c.audioReadPos
+			pad := ringSize - c.audioReadPos
+			if pad > write-c.audioReadTotal {
+				c.audioReadTotal = write
+				c.audioReadPos = write % ringSize
+				return out
+			}
+			c.audioReadTotal += pad
 			c.audioReadPos = 0
 			continue
 		}

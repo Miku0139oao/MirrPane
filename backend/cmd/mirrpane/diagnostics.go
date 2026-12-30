@@ -88,8 +88,11 @@ func writeDiagnosticsBundle(installDir, version string, state *ReceiverState) (s
 	if raw, err := os.ReadFile(ConfigPath(installDir)); err == nil {
 		var m map[string]any
 		if json.Unmarshal(raw, &m) == nil && m != nil {
-			delete(m, "keySeed")
-			delete(m, "srtPassphrase")
+			for k := range m {
+				if strings.EqualFold(k, "keySeed") || strings.EqualFold(k, "srtPassphrase") {
+					delete(m, k)
+				}
+			}
 			if cleaned, err := json.MarshalIndent(m, "", "  "); err == nil {
 				_ = add("config.json", cleaned)
 			}

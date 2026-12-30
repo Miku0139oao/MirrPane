@@ -1277,3 +1277,37 @@ func TestProvingCandidateCountsChosenFailures(t *testing.T) {
 			f.r.chosenFailures, f.r.chosen)
 	}
 }
+
+// When the decoder reuses a single AudioFrame struct and backing PCM slice,
+// draining multiple queued packets must still deliver distinct, owned samples
+// to OnFrame (cloned while decMu is held).
+func TestOnFrameClonedUnderLockWithoutAliasing(t *testing.T) {
+	f := newJitterFixture(t)
+	from := netip.MustParseAddrPort("192.0.2.1:8000")
+	bindFixture(t, f, from)
+
+	shared := decode.AudioFrame{Samples: make([]int16, 2), Channels: 2, SampleRate: decode.OutputRate}
+	dec := f.r.dec.(*testAudioDecoder)
+	dec.onDecode = func(data []byte) (*decode.AudioFrame, error) {
+		v := int16(data[1])
+		shared.Samples[0] = v
+		shared.Samples[1] = v
+		return &shared, nil
+	}
+
+	var seen []int16
+	f.r.handlers.OnFrame = func(fr *decode.AudioFrame) {
+		seen = append(seen, fr.Samples[0])
+	}
+
+	f.r.receiveDatagram(from, wireAudio(1), false)
+	f.r.receiveDatagram(from, wireAudio(3), false)
+	f.r.receiveDatagram(from, wireAudio(4), false)
+	// Filling gap 2 drains 2, 3, and 4 together inside one decMu critical section.
+	f.r.receiveDatagram(from, wireAudio(2), false)
+
+	want := []int16{1, 2, 3, 4}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("OnFrame samples = %v, want %v (reused decoder buffer aliased)", seen, want)
+	}
+}

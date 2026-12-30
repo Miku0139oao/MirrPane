@@ -790,3 +790,14 @@ func TestDecoderReleaseGPUSlots(t *testing.T) {
 		t.Fatal("ReleaseGPUSlots kept the GPU pool")
 	}
 }
+
+func TestDownloadNV12RejectsOddSize(t *testing.T) {
+	var dl d3d11Downloader
+	var dummy comObject
+	if _, _, err := dl.downloadNV12(d3d11Picture{texture: &dummy, width: 15, height: 16}, nil, nil, 16, 16); err == nil {
+		t.Error("downloadNV12 accepted odd width")
+	}
+	if _, _, err := dl.downloadNV12(d3d11Picture{texture: &dummy, width: 16, height: 15}, nil, nil, 16, 16); err == nil {
+		t.Error("downloadNV12 accepted odd height")
+	}
+}

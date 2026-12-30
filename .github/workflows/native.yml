@@ -34,7 +34,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # Serialize runs per ref: the pin commit must follow the newest published
 # build, and a pull_request run must never cancel a pending main run (GitHub
@@ -46,6 +46,12 @@ concurrency:
 jobs:
   native:
     runs-on: windows-latest
+    outputs:
+      fingerprint: ${{ steps.pack.outputs.fingerprint }}
+      protocol: ${{ steps.pack.outputs.protocol }}
+      magic: ${{ steps.pack.outputs.magic }}
+      asset: ${{ steps.pack.outputs.asset }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -92,17 +98,41 @@ jobs:
             dist/native/MirrPane-native-*-win64.zip.sha256
           retention-days: 14
 
-      - name: Publish the native DLLs release
-        id: publish
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+  publish:
+    needs: native
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Download built artifact
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          FP: ${{ steps.pack.outputs.fingerprint }}
-          PROTOCOL: ${{ steps.pack.outputs.protocol }}
-          MAGIC: ${{ steps.pack.outputs.magic }}
-          ASSET: ${{ steps.pack.outputs.asset }}
-          SHA: ${{ steps.pack.outputs.sha256 }}
+          RUN_ID: ${{ github.run_id }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path 'dist\native' -Force | Out-Null
+          gh run download $env:RUN_ID --repo $env:GITHUB_REPOSITORY --name "MirrPane-native-$env:COMMIT" --dir 'dist\native'
+          if ($LASTEXITCODE -ne 0) { throw 'failed to download native artifact' }
+
+      - name: Publish the native DLLs release
+        id: publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FP: ${{ needs.native.outputs.fingerprint }}
+          PROTOCOL: ${{ needs.native.outputs.protocol }}
+          MAGIC: ${{ needs.native.outputs.magic }}
+          ASSET: ${{ needs.native.outputs.asset }}
+          SHA: ${{ needs.native.outputs.sha256 }}
           COMMIT: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -198,12 +228,11 @@ jobs:
           "reused=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Pin the prebuilt DLLs in native-dlls.lock
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         shell: pwsh
         env:
-          FP: ${{ steps.pack.outputs.fingerprint }}
-          PROTOCOL: ${{ steps.pack.outputs.protocol }}
-          MAGIC: ${{ steps.pack.outputs.magic }}
+          FP: ${{ needs.native.outputs.fingerprint }}
+          PROTOCOL: ${{ needs.native.outputs.protocol }}
+          MAGIC: ${{ needs.native.outputs.magic }}
           TAG: ${{ steps.publish.outputs.tag }}
           ASSET: ${{ steps.publish.outputs.asset }}
           SHA: ${{ steps.publish.outputs.sha256 }}

@@ -38,6 +38,68 @@ func TestUpdateInstallerDownloadValidation(t *testing.T) {
 	if !ok || dl.digest != digest {
 		t.Fatalf("digest download = %+v, ok=%v", dl, ok)
 	}
+	// Wrong repository path on github.com must be rejected.
+	wrongPath := []updatecheck.Asset{{Name: "MirrPane-0.10.15-setup.exe", BrowserDownloadURL: "https://github.com/other/repo/releases/download/v0.10.15/MirrPane-0.10.15-setup.exe", Digest: "sha256:" + digest}}
+	if _, ok := updateInstallerDownload(wrongPath, "0.10.15"); ok {
+		t.Fatal("accepted a GitHub URL outside the MirrPane releases path")
+	}
+	// Malformed sha256 digest must be ignored so the .sha256 asset can still be used.
+	badDigest := []updatecheck.Asset{
+		{Name: "MirrPane-0.10.15-setup.exe", BrowserDownloadURL: assets[0].BrowserDownloadURL, Digest: "sha256:not-hex"},
+		assets[1],
+	}
+	dl, ok = updateInstallerDownload(badDigest, "0.10.15")
+	if !ok || dl.digest != "" || dl.shaURL == "" {
+		t.Fatalf("bad digest = %+v, ok=%v; want fallback to shaURL", dl, ok)
+	}
+}
+
+func TestUpdateDownloadRedirectAllowlist(t *testing.T) {
+	via := []*http.Request{{}}
+	for _, raw := range []string{
+		"https://github.com/Miku0139oao/MirrPane/releases/download/v1.0.0/a.exe",
+		"https://objects.githubusercontent.com/some/path",
+		"https://release-assets.githubusercontent.com/some/path",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, raw, nil)
+		if err := checkUpdateDownloadRedirect(req, via); err != nil {
+			t.Errorf("redirect to %s rejected: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"http://objects.githubusercontent.com/some/path",
+		"https://user@objects.githubusercontent.com/some/path",
+		"https://evil.example/a.exe",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, raw, nil)
+		if err := checkUpdateDownloadRedirect(req, via); err == nil {
+			t.Errorf("redirect to %s allowed, want error", raw)
+		}
+	}
+}
+
+func TestPruneOldUpdateInstallers(t *testing.T) {
+	dir := t.TempDir()
+	keep := "MirrPane-0.10.16-setup.exe"
+	old := "MirrPane-0.10.15-setup.exe"
+	oldPart := "MirrPane-0.10.14-setup.exe.part"
+	other := "install.log"
+	for _, name := range []string{keep, old, oldPart, other} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneOldUpdateInstallers(dir, keep)
+	for _, gone := range []string{old, oldPart} {
+		if _, err := os.Stat(filepath.Join(dir, gone)); !os.IsNotExist(err) {
+			t.Fatalf("%s was not pruned: %v", gone, err)
+		}
+	}
+	for _, stay := range []string{keep, other} {
+		if _, err := os.Stat(filepath.Join(dir, stay)); err != nil {
+			t.Fatalf("%s should remain: %v", stay, err)
+		}
+	}
 }
 
 func TestParseChecksumAndVerify(t *testing.T) {
@@ -152,6 +214,7 @@ func TestUpdateInstallArgs(t *testing.T) {
 	got := a.updateInstallArgs()
 	want := []string{
 		"/VERYSILENT", "/NORESTART", "/RELAUNCH",
+		`/DIR=C:\Users\ada\AppData\Local\Programs\MirrPane`,
 		`/LOG=C:\Users\ada\AppData\Local\Programs\MirrPane\logs\updates\install.log`,
 	}
 	if !slices.Equal(got, want) {

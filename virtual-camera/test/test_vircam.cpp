@@ -1074,6 +1074,15 @@ public:
 		LeaveCriticalSection(&m_cs);
 		return c;
 	}
+	IMemAllocator* CopyNotifiedAllocator()
+	{
+		EnterCriticalSection(&m_cs);
+		IMemAllocator* a = m_notified;
+		if (a)
+			a->AddRef();
+		LeaveCriticalSection(&m_cs);
+		return a;
+	}
 	bool AllocatorNotified()
 	{
 		EnterCriticalSection(&m_cs);
@@ -3546,11 +3555,112 @@ static void TestDllRegistration()
 	CHECK(!RegKeyExists(HKEY_CURRENT_USER, root));
 }
 
+static void TestPinLifetimeSamplePropsAndAllocator()
+{
+	/* Pin lifetime must keep the owning filter alive after filter->Release(). */
+	IBaseFilter* filter = nullptr;
+	IPin* pin = nullptr;
+	IAMStreamConfig* cfg = nullptr;
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		return;
+	}
+	filter->Release();
+	filter = nullptr;
+	CHECK_EQ_INT(DllCanUnloadNow(), S_FALSE);
+	PIN_INFO pinfo;
+	ZeroMemory(&pinfo, sizeof(pinfo));
+	CHECK_HR(pin->QueryPinInfo(&pinfo));
+	CHECK(pinfo.pFilter != nullptr);
+	if (pinfo.pFilter)
+		pinfo.pFilter->Release();
+	/* Stream caps report bits per second (frame bytes * 8 * fps), not per frame. */
+	AM_MEDIA_TYPE* mt = nullptr;
+	VIDEO_STREAM_CONFIG_CAPS caps;
+	ZeroMemory(&caps, sizeof(caps));
+	CHECK_HR(cfg->GetStreamCaps(0, &mt, (BYTE*)&caps));
+	if (mt) {
+		int64_t expected = (int64_t)vircam_frame_bytes(1920, 1080, VIRCAM_NV12) * 8 * 10000000LL / 333333;
+		CHECK_EQ_INT(caps.MinBitsPerSecond, expected);
+		CHECK_EQ_INT(caps.MaxBitsPerSecond, expected);
+		FreeAmMediaType(mt);
+	}
+	cfg->Release();
+	pin->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+
+	/* Allocator alignment, AM_GBF_* flags, and Sample::SetProperties
+	   immutability/bounds obtained via the filter's notified IMemAllocator. */
+	if (!NewVircamFilter(&filter, &pin, &cfg)) {
+		CHECK(false);
+		return;
+	}
+	AM_MEDIA_TYPE pref = MakeFormat(64, 36, 333333, MEDIASUBTYPE_NV12);
+	CHECK_HR(cfg->SetFormat(&pref));
+	FreeAmMediaTypeFields(&pref);
+	FakeInputPin* fake = new FakeInputPin();
+	CHECK_HR(pin->Connect(fake, nullptr));
+	IMemAllocator* alloc = fake->CopyNotifiedAllocator();
+	CHECK_HR(pin->Disconnect());
+	CHECK(alloc != nullptr);
+	if (alloc) {
+		ALLOCATOR_PROPERTIES req, actual;
+		ZeroMemory(&req, sizeof(req));
+		ZeroMemory(&actual, sizeof(actual));
+		req.cBuffers = 1;
+		req.cbBuffer = 4096;
+		req.cbAlign = 64;
+		CHECK_HR(alloc->SetProperties(&req, &actual));
+		CHECK_EQ_INT(actual.cbAlign, 64);
+		CHECK_HR(alloc->Commit());
+
+		IMediaSample* s = nullptr;
+		CHECK_HR(alloc->GetBuffer(&s, nullptr, nullptr, AM_GBF_PREVFRAMESKIPPED | AM_GBF_NODDSURFACELOCK));
+		CHECK(s != nullptr);
+		if (s) {
+			BYTE* ptr = nullptr;
+			CHECK_HR(s->GetPointer(&ptr));
+			CHECK(ptr != nullptr && (((uintptr_t)ptr) & 63u) == 0);
+			IMediaSample2* s2 = nullptr;
+			CHECK_HR(s->QueryInterface(__uuidof(IMediaSample2), (void**)&s2));
+			if (s2) {
+				AM_SAMPLE2_PROPERTIES props;
+				ZeroMemory(&props, sizeof(props));
+				CHECK_HR(s2->GetProperties(sizeof(props), (BYTE*)&props));
+				BYTE* origBuf = props.pbBuffer;
+				LONG origSize = props.cbBuffer;
+				props.pbBuffer = nullptr;
+				props.cbBuffer = 999999;
+				props.lActual = 128;
+				CHECK_HR(s2->SetProperties(sizeof(props), (const BYTE*)&props));
+				AM_SAMPLE2_PROPERTIES after;
+				ZeroMemory(&after, sizeof(after));
+				CHECK_HR(s2->GetProperties(sizeof(after), (BYTE*)&after));
+				CHECK(after.pbBuffer == origBuf);
+				CHECK_EQ_INT(after.cbBuffer, origSize);
+				CHECK_EQ_INT(after.lActual, 128);
+				after.lActual = origSize + 1;
+				CHECK_EQ_INT(s2->SetProperties(sizeof(after), (const BYTE*)&after), E_INVALIDARG);
+				s2->Release();
+			}
+			s->Release();
+		}
+		CHECK_HR(alloc->Decommit());
+		alloc->Release();
+	}
+	cfg->Release();
+	pin->Release();
+	filter->Release();
+	fake->Release();
+	CHECK_EQ_INT(DllCanUnloadNow(), S_OK);
+}
+
 int main()
 {
 	TestFormatMath();
 	TestDllRegistration();
 	TestFilterGraphLifetime();
+	TestPinLifetimeSamplePropsAndAllocator();
 
 	HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 	FakeSection section;

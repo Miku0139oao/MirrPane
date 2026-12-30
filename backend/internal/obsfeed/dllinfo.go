@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 )
 
@@ -36,6 +37,12 @@ func InspectDLL(path string) (DLLInfo, error) {
 	return inspectDLLBytes(data)
 }
 
+// InspectDLLBytes reads the protocol identity exported by a MirrPane native DLL
+// from an already-read image buffer, avoiding a second read or TOCTOU window.
+func InspectDLLBytes(data []byte) (DLLInfo, error) {
+	return inspectDLLBytes(data)
+}
+
 func inspectDLLBytes(data []byte) (DLLInfo, error) {
 	f, err := pe.NewFile(bytes.NewReader(data))
 	if err != nil {
@@ -57,6 +64,7 @@ func inspectDLLBytes(data []byte) (DLLInfo, error) {
 	if !ok {
 		return DLLInfo{}, errors.New("obsfeed: DLL export directory is outside the file")
 	}
+	numFuncs := binary.LittleEndian.Uint32(dir[20:])
 	numNames := binary.LittleEndian.Uint32(dir[24:])
 	addrFuncs := binary.LittleEndian.Uint32(dir[28:])
 	addrNames := binary.LittleEndian.Uint32(dir[32:])
@@ -64,7 +72,7 @@ func inspectDLLBytes(data []byte) (DLLInfo, error) {
 	if numNames == 0 || numNames > 1<<20 {
 		return DLLInfo{}, fmt.Errorf("obsfeed: DLL exports %d names", numNames)
 	}
-	rva, err := findExport(data, f.Sections, export, numNames, addrFuncs, addrNames, addrOrds, dllProtocolSymbol)
+	rva, err := findExport(data, f.Sections, export, numFuncs, numNames, addrFuncs, addrNames, addrOrds, dllProtocolSymbol)
 	if err != nil {
 		return DLLInfo{}, err
 	}
@@ -72,7 +80,7 @@ func inspectDLLBytes(data []byte) (DLLInfo, error) {
 	if !ok {
 		return DLLInfo{}, errors.New("obsfeed: protocol symbol is outside the file")
 	}
-	magicRVA, err := findExport(data, f.Sections, export, numNames, addrFuncs, addrNames, addrOrds, dllMagicSymbol)
+	magicRVA, err := findExport(data, f.Sections, export, numFuncs, numNames, addrFuncs, addrNames, addrOrds, dllMagicSymbol)
 	if err != nil {
 		return DLLInfo{}, err
 	}
@@ -89,7 +97,7 @@ func inspectDLLBytes(data []byte) (DLLInfo, error) {
 // findExport locates the data exported under name and returns its RVA. A
 // forwarder (a name exported as a string "other.dll.symbol") is rejected:
 // the protocol symbols are data defined by the DLL itself.
-func findExport(data []byte, sections []*pe.Section, dir pe.DataDirectory, numNames, addrFuncs, addrNames, addrOrds uint32, name string) (uint32, error) {
+func findExport(data []byte, sections []*pe.Section, dir pe.DataDirectory, numFuncs, numNames, addrFuncs, addrNames, addrOrds uint32, name string) (uint32, error) {
 	names, ok := rvaToData(data, sections, addrNames, int(numNames)*4)
 	if !ok {
 		return 0, errors.New("obsfeed: DLL export name table is outside the file")
@@ -104,8 +112,15 @@ func findExport(data []byte, sections []*pe.Section, dir pe.DataDirectory, numNa
 		if !ok || sym != name {
 			continue
 		}
-		ordinal := int(binary.LittleEndian.Uint16(ords[i*2:]))
-		funcRVA, ok := readU32At(data, sections, addrFuncs+uint32(ordinal)*4)
+		ordinal := binary.LittleEndian.Uint16(ords[i*2:])
+		if uint32(ordinal) >= numFuncs {
+			return 0, fmt.Errorf("obsfeed: export %s ordinal %d out of range", name, ordinal)
+		}
+		entryRVA := uint64(addrFuncs) + uint64(ordinal)*4
+		if entryRVA > math.MaxUint32 {
+			return 0, fmt.Errorf("obsfeed: export %s entry RVA overflows", name)
+		}
+		funcRVA, ok := readU32At(data, sections, uint32(entryRVA))
 		if !ok {
 			return 0, fmt.Errorf("obsfeed: export %s has no function entry", name)
 		}

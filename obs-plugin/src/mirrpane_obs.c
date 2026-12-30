@@ -79,8 +79,8 @@ struct mirrpane_source {
 	uint64_t tex_clock; /* cache LRU stamps */
 	struct mp_tex_entry tex_cache[MP_TEX_CACHE_SIZE];
 	uint64_t generation;
-	bool want_gpu;
-	uint64_t gpu_failed_luid;
+	volatile LONG want_gpu;
+	volatile LONG64 gpu_failed_luid;
 	LONG width;
 	LONG height;
 
@@ -102,22 +102,21 @@ static bool ensure_open(struct mirrpane_source *s, uint64_t now_ns)
 {
 	AcquireSRWLockShared(&s->lock);
 	bool ok = s->reader.hdr != NULL;
+	uint64_t next_try = s->next_open_attempt_ns;
 	ReleaseSRWLockShared(&s->lock);
 	if (ok)
 		return true;
-	if (now_ns < s->next_open_attempt_ns)
+	if (now_ns < next_try)
 		return false;
-	s->next_open_attempt_ns = now_ns + MP_OPEN_RETRY_NS;
 
 	AcquireSRWLockExclusive(&s->lock);
 	ok = s->reader.hdr != NULL;
-	if (!ok) {
+	if (!ok && now_ns >= s->next_open_attempt_ns) {
+		s->next_open_attempt_ns = now_ns + MP_OPEN_RETRY_NS;
 		ok = mirrpane_open(&s->reader);
 		if (ok) {
-			s->want_gpu = true;
+			InterlockedExchange(&s->want_gpu, 1);
 			mirrpane_attach(&s->reader, MIRRPANE_CONSUMER_ATTACHED | MIRRPANE_CONSUMER_WANT_GPU, now_ns);
-			s->producer_pid = 0;
-			s->next_proc_check_ns = 0;
 			blog(LOG_INFO, "[MirrPane] attached to shared memory (producer pid %u)",
 			     mirrpane_producer_pid(&s->reader));
 		}
@@ -133,7 +132,7 @@ static bool producer_alive(struct mirrpane_source *s, uint64_t now_ns, bool forc
 	uint32_t pid = mirrpane_producer_pid(&s->reader);
 	if (pid == 0)
 		return false;
-	if (!force && s->producer_proc && s->producer_pid == pid && now_ns < s->next_proc_check_ns)
+	if (!force && s->producer_pid == pid && now_ns < s->next_proc_check_ns)
 		return s->producer_alive;
 	s->next_proc_check_ns = now_ns + MP_PROC_CHECK_NS;
 	if (s->producer_proc && s->producer_pid != pid) {
@@ -240,7 +239,7 @@ static struct mp_tex_entry *cache_insert(struct mirrpane_source *s, gs_texture_t
 
 static bool adopt_gpu(struct mirrpane_source *s, const struct mirrpane_picture *pic)
 {
-	if (!s->want_gpu || pic->shared_handle > 0xFFFFFFFFull)
+	if (!InterlockedCompareExchange(&s->want_gpu, 0, 0) || pic->shared_handle > 0xFFFFFFFFull)
 		return false;
 	uint64_t handle = pic->shared_handle;
 	uint32_t width = pic->width;
@@ -263,8 +262,8 @@ static bool adopt_gpu(struct mirrpane_source *s, const struct mirrpane_picture *
 			   typically because it runs on a different adapter. Use CPU
 			   pictures until the producer's adapter changes or the source
 			   is activated again. */
-			s->want_gpu = false;
-			s->gpu_failed_luid = mirrpane_adapter_luid(&s->reader);
+			InterlockedExchange(&s->want_gpu, 0);
+			mirrpane_store64(&s->gpu_failed_luid, mirrpane_adapter_luid(&s->reader));
 			blog(LOG_WARNING, "[MirrPane] cannot open the shared GPU texture; using CPU pictures");
 			return false;
 		}
@@ -337,7 +336,8 @@ static void mirrpane_render(void *data, gs_effect_t *effect)
 		   picture and retry the GPU path. */
 		s->generation = gen;
 		drop_picture(s);
-		s->want_gpu = true;
+		InterlockedExchange(&s->want_gpu, 1);
+		s->producer_pid = 0;
 		s->next_proc_check_ns = 0;
 	}
 	if (!producer_alive(s, now, false)) {
@@ -349,13 +349,15 @@ static void mirrpane_render(void *data, gs_effect_t *effect)
 	   clears the header's adapter LUID, so zero means "unknown", not a
 	   different adapter: retrying on it would undo a failed GPU open on every
 	   CPU picture. */
-	if (!s->want_gpu && mirrpane_gpu_retry_due(mirrpane_adapter_luid(r), s->gpu_failed_luid))
-		s->want_gpu = true;
+	if (!InterlockedCompareExchange(&s->want_gpu, 0, 0) &&
+	    mirrpane_gpu_retry_due(mirrpane_adapter_luid(r), mirrpane_load64(&s->gpu_failed_luid)))
+		InterlockedExchange(&s->want_gpu, 1);
 
 	/* Compare against the header rather than a cached copy: another source
 	   instance in this OBS process detaching clears the shared flags word,
 	   and this instance must stamp them again. */
-	uint32_t flags = MIRRPANE_CONSUMER_ATTACHED | (s->want_gpu ? MIRRPANE_CONSUMER_WANT_GPU : 0);
+	uint32_t flags =
+		MIRRPANE_CONSUMER_ATTACHED | (InterlockedCompareExchange(&s->want_gpu, 0, 0) ? MIRRPANE_CONSUMER_WANT_GPU : 0);
 	if (mirrpane_consumer_flags(r) != flags)
 		mirrpane_set_flags(r, flags);
 	/* The producer publishes only while this heartbeat is fresh. */
@@ -447,10 +449,8 @@ static obs_properties_t *mirrpane_properties(void *data)
 static void mirrpane_activate(void *data)
 {
 	struct mirrpane_source *s = data;
-	if (!s->want_gpu) {
-		s->want_gpu = true;
-		s->gpu_failed_luid = 0;
-	}
+	if (InterlockedExchange(&s->want_gpu, 1) == 0)
+		mirrpane_store64(&s->gpu_failed_luid, 0);
 }
 
 /* Called when the source is hidden or deactivated: drop the opened shared
@@ -522,6 +522,7 @@ static void *mirrpane_create(obs_data_t *settings, obs_source_t *source)
 		bfree(s);
 		return NULL;
 	}
+	InterlockedExchange(&s->want_gpu, 1);
 	InterlockedExchange(&s->audio_enabled, obs_data_get_bool(settings, "audio") ? 1 : 0);
 	s->thread = (HANDLE)_beginthreadex(NULL, 0, mirrpane_audio_thread, s, 0, NULL);
 	if (!s->thread) {

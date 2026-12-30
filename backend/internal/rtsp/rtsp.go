@@ -26,6 +26,7 @@ type Request struct {
 	Protocol string // "RTSP/1.0" or "HTTP/1.1"
 	Headers  map[string]string
 	Body     []byte
+	Origins  []string
 
 	// Close is set when the sender asked to end the connection.
 	Close bool
@@ -124,6 +125,9 @@ func readRequest(r *bufio.Reader) (*Request, error) {
 	if len(parts) != 3 {
 		return nil, fmt.Errorf("%w: request line %q", errBadRequest, line)
 	}
+	if !isAllowedProtocol(parts[2]) {
+		return nil, fmt.Errorf("%w: unsupported protocol %q", errBadRequest, parts[2])
+	}
 	req := &Request{
 		Method:   parts[0],
 		Target:   parts[1],
@@ -140,12 +144,20 @@ func readRequest(r *bufio.Reader) (*Request, error) {
 		if hdr == "" {
 			break
 		}
+		if strings.IndexByte(hdr, '\r') >= 0 {
+			return nil, fmt.Errorf("%w: bare CR in header", errBadRequest)
+		}
 		total += len(hdr)
 		name, value, ok := strings.Cut(hdr, ":")
 		if !ok {
 			return nil, fmt.Errorf("%w: header %q", errBadRequest, hdr)
 		}
-		req.Headers[strings.ToLower(strings.TrimSpace(name))] = strings.TrimSpace(value)
+		lower := strings.ToLower(strings.TrimSpace(name))
+		trimmed := strings.TrimSpace(value)
+		req.Headers[lower] = trimmed
+		if lower == "origin" {
+			req.Origins = append(req.Origins, trimmed)
+		}
 	}
 
 	if strings.EqualFold(req.Header("Connection"), "close") {
@@ -266,9 +278,25 @@ func statusText(code int) string {
 // UxPlay echoes the sender's CSeq on every RTSP reply and identifies itself as
 // iTunes/AirTunes; iOS treats a reply without the echoed CSeq as a protocol
 // error and abandons the connection.
+func isAllowedProtocol(proto string) bool {
+	return proto == "RTSP/1.0" || proto == "HTTP/1.1"
+}
+
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *Response) write(w *bufio.Writer, req *Request) error {
 	protocol := req.Protocol
-	if protocol == "" {
+	if !isAllowedProtocol(protocol) {
 		protocol = "RTSP/1.0"
 	}
 	if r.Status == 0 {
@@ -287,7 +315,7 @@ func (r *Response) write(w *bufio.Writer, req *Request) error {
 			return err
 		}
 	}
-	if cseq := req.Header("CSeq"); cseq != "" {
+	if cseq := req.Header("CSeq"); isDigits(cseq) {
 		if _, err := fmt.Fprintf(w, "CSeq: %s\r\n", cseq); err != nil {
 			return err
 		}
@@ -449,22 +477,15 @@ func (s *Server) serveConn(conn net.Conn) {
 }
 
 // authenticatesConnection reports whether a successful reply proves the peer
-// paired or committed a stream setup. Everything before that is a probe and
-// keeps the short unauthenticated idle timeout.
+// committed a stream setup. Everything before that — including /pair-verify
+// step 1 (which replies with 96 bytes before verifying the peer's signature)
+// and step 2 (whose empty 200 reply does not distinguish success from failure
+// on the wire) — keeps the short unauthenticated idle timeout.
 func authenticatesConnection(req *Request, resp *Response) bool {
 	if resp == nil || resp.status() != 200 {
 		return false
 	}
-	switch req.Method {
-	case "SETUP":
-		return true
-	case "POST":
-		// pair-verify answers an empty 200 on failure and a signed reply on
-		// success, so a non-empty body is the proof.
-		return req.Path() == "/pair-verify" && len(resp.Body) > 0
-	default:
-		return false
-	}
+	return req.Method == "SETUP"
 }
 
 // ipOf strips any synthetic "#N" connection suffix and port from an address.

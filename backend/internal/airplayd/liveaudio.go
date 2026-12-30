@@ -57,12 +57,14 @@ type liveAudioItem struct {
 type liveAudioWorker struct {
 	o *liveOutput
 
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []liveAudioItem
-	busy   bool
-	closed bool
-	done   chan struct{}
+	mu          sync.Mutex
+	cond        *sync.Cond
+	queue       []liveAudioItem
+	queuedBytes int
+	dropped     uint64
+	busy        bool
+	closed      bool
+	done        chan struct{}
 
 	// Encoder and timeline state, owned by the worker goroutine.
 	enc         liveAACEncoder
@@ -79,11 +81,36 @@ func newLiveAudioWorker(o *liveOutput) *liveAudioWorker {
 	return w
 }
 
+const (
+	// liveAudioQueueMaxItems and liveAudioQueueMaxBytes bound the audio
+	// worker's pending media queue so a stalled AAC encoder cannot accumulate
+	// PCM indefinitely. Control operations (open, reset, prepare, close) are
+	// never dropped so waiters cannot deadlock.
+	liveAudioQueueMaxItems = 512
+	liveAudioQueueMaxBytes = 16 << 20
+)
+
+func liveAudioItemBytes(item liveAudioItem) int {
+	return len(item.pcm)*2 + len(item.sample)
+}
+
+func isDroppableAudioOp(op liveAudioOp) bool {
+	return op == liveAudioPCM || op == liveAudioTick
+}
+
 // enqueue appends one item; it never blocks on the encoder.
 func (w *liveAudioWorker) enqueue(item liveAudioItem) {
+	itemBytes := liveAudioItemBytes(item)
 	w.mu.Lock()
 	if !w.closed {
+		if isDroppableAudioOp(item.op) &&
+			(len(w.queue) >= liveAudioQueueMaxItems || (w.queuedBytes > 0 && w.queuedBytes+itemBytes > liveAudioQueueMaxBytes)) {
+			w.dropped++
+			w.mu.Unlock()
+			return
+		}
 		w.queue = append(w.queue, item)
+		w.queuedBytes += itemBytes
 		w.cond.Broadcast()
 	}
 	w.mu.Unlock()
@@ -125,6 +152,7 @@ func (w *liveAudioWorker) run() {
 		}
 		item := w.queue[0]
 		w.queue = w.queue[1:]
+		w.queuedBytes -= liveAudioItemBytes(item)
 		w.busy = true
 		w.mu.Unlock()
 

@@ -728,3 +728,16 @@ func TestAdoptsNV12Frame(t *testing.T) {
 		t.Fatalf("RGBA frame after NV12 = ok %v format %d uv %d", ok, next.Format, len(next.UV))
 	}
 }
+
+func TestIsValidFrameRejectsNV12Overflow(t *testing.T) {
+	r := &Reader{slotStride: 0x100000}
+	slot := &slotEntry{
+		Format: formatNV12,
+		Width:  2,
+		Height: 0xfffffffc,
+		Stride: 0xfffffffe,
+	}
+	if r.isValidFrame(slot) {
+		t.Fatal("isValidFrame accepted overflowing NV12 dimensions")
+	}
+}

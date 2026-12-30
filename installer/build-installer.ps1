@@ -1,4 +1,4 @@
-# Builds the per-user Windows installer (MirrPane-<version>-setup.exe).
+﻿# Builds the per-user Windows installer (MirrPane-<version>-setup.exe).
 #
 # The installer and its uninstaller (unins000.exe) are pure-Go MyGo programs
 # in backend/cmd/mirrpane-setup and backend/cmd/mirrpane-unsetup. No external
@@ -41,9 +41,21 @@ $backend = Join-Path $root 'backend'
 if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') { throw "invalid release version: $Version" }
 if ([string]::IsNullOrWhiteSpace($SourceDir)) { $SourceDir = Join-Path $root "dist\鏡屏-$Version" }
 $SourceDir = [IO.Path]::GetFullPath($SourceDir)
-foreach ($required in 'MirrPane.exe', 'ffmpeg\avcodec-63.dll') {
+$requiredPayload = @(
+    'MirrPane.exe',
+    'obs-plugin\MirrPaneOBS.dll',
+    'virtual-camera\MirrPaneVirtualCamera.dll',
+    'ffmpeg\avutil-61.dll',
+    'ffmpeg\swresample-7.dll',
+    'ffmpeg\swscale-10.dll',
+    'ffmpeg\avcodec-63.dll',
+    'ffmpeg\SHA256SUMS',
+    'LICENSE',
+    'COPYING'
+)
+foreach ($required in $requiredPayload) {
     if (-not (Test-Path -LiteralPath (Join-Path $SourceDir $required) -PathType Leaf)) {
-        throw "packaged build missing at ${SourceDir}: run package.ps1 -Version $Version first"
+        throw "packaged build missing at ${SourceDir} ($required): run package.ps1 -Version $Version first"
     }
 }
 if ([string]::IsNullOrWhiteSpace($OutputDir)) { $OutputDir = Join-Path $root 'dist' }
@@ -104,6 +116,7 @@ function New-PayloadZip {
     $entries[$ExtraName] = $ExtraFile
     $fixedTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
     $stream = [IO.File]::Open($Destination, [IO.FileMode]::CreateNew)
+    $script:ownsPayloadZip = $true
     try {
         $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create, $false)
         try {
@@ -125,6 +138,7 @@ function New-PayloadZip {
 }
 
 $payloadZip = Join-Path $backend 'cmd\mirrpane-setup\payload.zip'
+$script:ownsPayloadZip = $false
 $tempRoot = Join-Path ([IO.Path]::GetTempPath()) ("mirrpane-installer-build-{0}" -f [guid]::NewGuid().ToString('N'))
 $setupOut = Join-Path $OutputDir "$OutputBaseFilename.exe"
 $previousCGO = $env:CGO_ENABLED
@@ -160,7 +174,7 @@ try {
 finally {
     $env:CGO_ENABLED = $previousCGO
     $env:GOFLAGS = $previousGOFLAGS
-    if (Test-Path -LiteralPath $payloadZip) { Remove-Item -LiteralPath $payloadZip -Force -ErrorAction SilentlyContinue }
+    if ($script:ownsPayloadZip -and (Test-Path -LiteralPath $payloadZip)) { Remove-Item -LiteralPath $payloadZip -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue }
 }
 

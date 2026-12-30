@@ -117,9 +117,13 @@ func TestInstallUpgradeUninstallEngine(t *testing.T) {
 	} else {
 		name, _, _ := key.GetStringValue("DisplayName")
 		ver, _, _ := key.GetStringValue("DisplayVersion")
+		quiet, _, _ := key.GetStringValue("QuietUninstallString")
 		key.Close()
 		if name != AppName || ver != "0.0.0-test" {
 			t.Fatalf("ARP DisplayName=%q DisplayVersion=%q", name, ver)
+		}
+		if !strings.HasSuffix(quiet, "/VERYSILENT /SUPPRESSMSGBOXES") {
+			t.Fatalf("ARP QuietUninstallString=%q, want /VERYSILENT /SUPPRESSMSGBOXES", quiet)
 		}
 	}
 	startMenu := filepath.Join(UserProgramsDir(), AppName+".lnk")
@@ -382,6 +386,12 @@ func TestUninstallKeepsEntryWhenFileLocked(t *testing.T) {
 	if err := Install(installOpts, "0.10.14-test", "english", syntheticPayload(t, "vcam-v1"), nil, nil); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
+	if err := os.MkdirAll(filepath.Join(appDir, "config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "config", "config.json"), []byte(`{"keep":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	exePath := filepath.Join(appDir, AppExe)
 	p, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
@@ -399,10 +409,13 @@ func TestUninstallKeepsEntryWhenFileLocked(t *testing.T) {
 	}
 	defer windows.CloseHandle(locked)
 
-	err = Uninstall(appDir, "0.10.14-test", opts, false, nil, nil)
+	err = Uninstall(appDir, "0.10.14-test", opts, true, nil, nil)
 	var userErr *UserError
 	if !errors.As(err, &userErr) || userErr.Key != ErrKeyDeleteFailed || !strings.Contains(userErr.Arg, AppExe) {
 		t.Fatalf("Uninstall with locked exe = %v, want deleteFailed naming %s", err, AppExe)
+	}
+	if _, err := os.Stat(filepath.Join(appDir, "config")); err != nil {
+		t.Fatalf("user data deleted despite failed uninstall: %v", err)
 	}
 	if _, err := registry.OpenKey(registry.CURRENT_USER, UninstallKeyPath(), registry.QUERY_VALUE); err != nil {
 		t.Fatalf("uninstall entry removed despite leftover files: %v", err)

@@ -8,6 +8,7 @@ func (a *mirrpaneApp) openShortcuts() {
 	a.showSettings = false
 	a.showLogs = false
 	a.showAndroid = false
+	a.showAndroidText = false
 	a.settingsConfirm = ""
 	a.settingsDiscardConfirm = false
 	a.showShortcuts = true

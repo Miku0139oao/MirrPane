@@ -248,15 +248,31 @@ func deadPID(t *testing.T) uint32 {
 }
 
 // A reader that died while holding a slot (a force-killed OBS) leaves the
-// claim behind. The producer takes such a slot back once the owner is gone,
-// so two crashes cannot stop picture publishing for good.
+// claim behind. The producer takes such a slot back once the owner stays dead
+// past deadReaderReclaimGrace, so two crashes cannot stop picture publishing
+// for good and a transient swap-and-restore race cannot steal a live slot.
 func TestPublisherReclaimsDeadReaderClaims(t *testing.T) {
-	p, _ := newTestPublisher(t)
+	p, clock := newTestPublisher(t)
 	dead := deadPID(t)
 	for i := 0; i < 2; i++ {
 		atomic.StoreUint32(&p.hdr.Slots[i].ReaderPID, dead)
 		atomic.StoreUint32(&p.hdr.Slots[i].Claim, claimReader)
 	}
+	// First observation records the dead PID without reclaiming immediately.
+	if c, err := p.Acquire(4, 4); err != nil {
+		t.Fatalf("Acquire with one free slot: %v", err)
+	} else {
+		c.Cancel()
+	}
+	// Before the grace window expires, all three slots being held yields ErrNoSlot.
+	atomic.StoreUint32(&p.hdr.Slots[2].ReaderPID, dead)
+	atomic.StoreUint32(&p.hdr.Slots[2].Claim, claimReader)
+	if _, err := p.Acquire(4, 4); !errors.Is(err, ErrNoSlot) {
+		t.Fatalf("Acquire before reclaim grace = %v, want ErrNoSlot", err)
+	}
+	// Once the grace window elapses, dead claims are reclaimed.
+	clock.ns += int64(deadReaderReclaimGrace)
+	atomic.StoreUint32(&p.hdr.Slots[2].Claim, claimFree)
 	for round := 0; round < 6; round++ {
 		c, err := p.Acquire(4, 4)
 		if err != nil {
@@ -269,14 +285,22 @@ func TestPublisherReclaimsDeadReaderClaims(t *testing.T) {
 			t.Fatalf("slot %d still holds a dead reader claim after six rounds", i)
 		}
 	}
-	// A single dead claim is taken back in steady state, even though another
-	// slot is free: reclaim does not wait for the ring to run dry.
+	// A single dead claim is taken back in steady state after the grace window,
+	// even though another slot is free: reclaim does not wait for the ring to
+	// run dry.
 	for i := range p.hdr.Slots {
 		atomic.StoreUint32(&p.hdr.Slots[i].Claim, claimFree)
 	}
 	p.ClearPicture()
 	atomic.StoreUint32(&p.hdr.Slots[0].ReaderPID, dead)
 	atomic.StoreUint32(&p.hdr.Slots[0].Claim, claimReader)
+	// First pass starts the grace timer; second pass after grace reclaims slot 0.
+	if c, err := p.Acquire(4, 4); err != nil {
+		t.Fatalf("Acquire seeding dead-reader timer: %v", err)
+	} else {
+		c.Cancel()
+	}
+	clock.ns += int64(deadReaderReclaimGrace)
 	c, err := p.Acquire(4, 4)
 	if err != nil {
 		t.Fatalf("Acquire with one dead reader claim and two free slots: %v", err)
@@ -321,8 +345,14 @@ func TestLatestFailedClaimRestoresReaderPID(t *testing.T) {
 	if got := atomic.LoadUint32(&slot.Claim); got != claimReader {
 		t.Fatalf("failed Latest changed Claim to %d", got)
 	}
-	// With the dead owner intact, the producer takes the slot back.
+	// With the dead owner intact, the producer takes the slot back after grace.
 	p.ClearPicture()
+	if claim, err := p.Acquire(4, 4); err != nil {
+		t.Fatalf("Acquire seeding dead-reader timer: %v", err)
+	} else {
+		claim.Cancel()
+	}
+	clock.ns += int64(deadReaderReclaimGrace)
 	claim, err := p.Acquire(4, 4)
 	if err != nil {
 		t.Fatalf("Acquire after failed Latest: %v", err)
@@ -331,6 +361,85 @@ func TestLatestFailedClaimRestoresReaderPID(t *testing.T) {
 		t.Fatalf("Acquire picked slot %d, want the dead slot 0 taken back", claim.Index())
 	}
 	claim.Cancel()
+}
+
+// OpenConsumer rejects sections smaller than the header or smaller than the
+// declared slot area instead of crashing on out-of-bounds reads.
+func TestOpenConsumerRejectsUndersizedSection(t *testing.T) {
+	tinyName := testSectionName(t)
+	tinyPtr, err := windows.UTF16PtrFromString(tinyName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tiny, err := windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, 0, 16, tinyPtr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(tiny)
+	if c, err := OpenConsumer(tinyName); err == nil {
+		c.Close()
+		t.Fatal("OpenConsumer accepted a 16-byte section")
+	}
+
+	truncName := testSectionName(t)
+	truncPtr, err := windows.UTF16PtrFromString(truncName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trunc, err := windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, 0, HeaderBytes, truncPtr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(trunc)
+	base, err := windows.MapViewOfFile(trunc, windows.FILE_MAP_READ|windows.FILE_MAP_WRITE, 0, 0, uintptr(HeaderBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.UnmapViewOfFile(base)
+	h := (*header)(unsafe.Add(unsafe.Pointer(nil), base))
+	h.Magic = Magic
+	h.Version = Version
+	h.HeaderBytes = HeaderBytes
+	h.SlotCount = SlotCount
+	h.SlotAlign = SlotAlign
+	h.SlotDataOffset = SlotDataOffset
+	h.SlotStride = uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight))
+	h.AudioOffset = AudioOffset
+	h.AudioRingBytes = AudioRingBytes
+	h.AudioRate = AudioRate
+	h.AudioChannels = AudioChannels
+	h.AudioFormat = AudioFormatS16LE
+	if c, err := OpenConsumer(truncName); err == nil {
+		c.Close()
+		t.Fatal("OpenConsumer accepted a header-only section")
+	}
+}
+
+// Corrupt skip records and a read cursor near the end of the ring resync
+// cleanly without underflowing or reading past the audio ring.
+func TestReadAudioCorruptSkipAndTailCursor(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	c := openTestConsumer(t, p, clock)
+	ring := unsafe.Slice((*byte)(unsafe.Add(unsafe.Pointer(p.hdr), AudioOffset)), int(AudioRingBytes))
+	skip := (*audioRecord)(unsafe.Pointer(&ring[0]))
+	*skip = audioRecord{Magic: AudioRecordMagic, Flags: audioRecordFlagSkip}
+	atomic.StoreUint64(&p.hdr.AudioWrite, AudioRecordHeader)
+	if chunks := c.ReadAudio(); len(chunks) != 0 {
+		t.Fatalf("ReadAudio on corrupt skip returned %d chunks, want 0", len(chunks))
+	}
+	if c.audioReadTotal != AudioRecordHeader {
+		t.Fatalf("audioReadTotal = %d, want %d", c.audioReadTotal, AudioRecordHeader)
+	}
+
+	c.audioReadPos = uint64(AudioRingBytes) - 16
+	c.audioReadTotal = uint64(AudioRingBytes) - 64
+	atomic.StoreUint64(&p.hdr.AudioWrite, uint64(AudioRingBytes))
+	if chunks := c.ReadAudio(); len(chunks) != 0 {
+		t.Fatalf("ReadAudio on tail cursor returned %d chunks, want 0", len(chunks))
+	}
+	if c.audioReadTotal != uint64(AudioRingBytes) {
+		t.Fatalf("tail cursor audioReadTotal = %d, want %d", c.audioReadTotal, AudioRingBytes)
+	}
 }
 
 // A second receiver must not adopt a section whose recorded producer is still
@@ -1147,8 +1256,28 @@ func TestOpenConsumerSlotStrideValidation(t *testing.T) {
 		t.Fatal("OpenConsumer accepted a section with an unknown slot stride")
 	}
 	for _, s := range []uint64{uint64(SlotStrideFor(SlotCapacityWidth, SlotCapacityHeight)), VCamSlotStride} {
-		h.SlotStride = s
-		c, err := OpenConsumer(name)
+		validName := fmt.Sprintf(`Local\MirrPaneOBS-goodstride-%d-%d`, os.Getpid(), testSectionCounter.Add(1))
+		validNamePtr, err := windows.UTF16PtrFromString(validName)
+		if err != nil {
+			t.Fatalf("UTF16PtrFromString: %v", err)
+		}
+		validSize := uint64(SlotDataOffset) + uint64(SlotCount)*s
+		vm, err := windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE,
+			uint32(validSize>>32), uint32(validSize), validNamePtr)
+		if err != nil {
+			t.Skipf("shared memory unavailable for stride %#x: %v", s, err)
+		}
+		vb, err := windows.MapViewOfFile(vm, windows.FILE_MAP_READ|windows.FILE_MAP_WRITE, 0, 0, 0)
+		if err != nil {
+			_ = windows.CloseHandle(vm)
+			t.Fatalf("MapViewOfFile stride %#x: %v", s, err)
+		}
+		vh := (*header)(unsafe.Add(unsafe.Pointer(nil), vb))
+		*vh = *h
+		vh.SlotStride = s
+		c, err := OpenConsumer(validName)
+		_ = windows.UnmapViewOfFile(vb)
+		_ = windows.CloseHandle(vm)
 		if err != nil {
 			t.Fatalf("OpenConsumer with stride %#x: %v", s, err)
 		}

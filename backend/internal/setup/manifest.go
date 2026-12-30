@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -41,14 +42,45 @@ func LoadManifest(file string) (*Manifest, error) {
 	return &m, nil
 }
 
-// Write stores the manifest as compact JSON.
+// Write stores the manifest atomically via a temporary file and rename so a
+// mid-write failure never truncates an existing unins000.dat.
 func (m *Manifest) Write(file string) error {
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	return os.WriteFile(file, data, 0o644)
+	dir := filepath.Dir(file)
+	tmp, err := os.CreateTemp(dir, filepath.Base(file)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, file); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // HasTask reports whether the recorded tasks include name (for the

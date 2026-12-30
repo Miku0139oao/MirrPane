@@ -5,6 +5,7 @@ package main
 import (
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -32,10 +33,23 @@ const (
 // and text are 0x00BBGGRR words; dark flips the system's own dark-caption
 // handling (close-button glyphs, hover fills). The window appears on the main
 // loop's next turn, so it retries briefly.
+var (
+	titleBarColorGen atomic.Uint64
+	titleBarColorMu  sync.Mutex
+)
+
 func applyTitleBarColors(caption, text uint32, dark bool) {
+	gen := titleBarColorGen.Add(1)
 	go func() {
 		for range 40 {
-			if setTitleBarColorsOnce(caption, text, dark) {
+			titleBarColorMu.Lock()
+			if titleBarColorGen.Load() != gen {
+				titleBarColorMu.Unlock()
+				return
+			}
+			done := setTitleBarColorsOnce(caption, text, dark)
+			titleBarColorMu.Unlock()
+			if done {
 				return
 			}
 			time.Sleep(100 * time.Millisecond)

@@ -261,6 +261,15 @@ func TestManifestRoundTrip(t *testing.T) {
 	if _, err := LoadManifest(filepath.Join(dir, "missing.dat")); err == nil {
 		t.Fatal("missing manifest loaded without error")
 	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp-") {
+			t.Errorf("atomic manifest write left temp file behind: %s", e.Name())
+		}
+	}
 }
 
 func TestValidRelativePath(t *testing.T) {
@@ -443,5 +452,23 @@ func TestCloseToTrayPreferenceScan(t *testing.T) {
 	}
 	if closeToTrayEnabled(appDir) {
 		t.Fatal("closeToTray false reported true")
+	}
+	if err := os.WriteFile(filepath.Join(cfg, "ui_prefs.json"), []byte(`{"closeToTray":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !closeToTrayEnabled(appDir) {
+		t.Fatal("compact closeToTray true not detected")
+	}
+	if err := os.WriteFile(filepath.Join(cfg, "ui_prefs.json"), []byte(`{"closeToTray":false,"other": true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if closeToTrayEnabled(appDir) {
+		t.Fatal("closeToTray false with neighboring ': true' reported true")
+	}
+	if err := os.WriteFile(filepath.Join(cfg, "ui_prefs.json"), []byte(`{invalid`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if closeToTrayEnabled(appDir) {
+		t.Fatal("invalid JSON reported close-to-tray")
 	}
 }

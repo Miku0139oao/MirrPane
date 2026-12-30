@@ -330,25 +330,48 @@ func TestSRTPassphraseRoundTripProtectedAtRest(t *testing.T) {
 	}
 }
 
-// Invalid SRT options normalize safely instead of breaking Load.
+// Invalid SRT security options fail closed without overwriting config.json,
+// while an over-limit maxClients clamps safely to the tighter cap.
 func TestSRTOptionsNormalization(t *testing.T) {
-	bad := `{"name":"Srt","srtPassphrase":"short","srtMaxClients":9999,"srtBindAddress":"not an ip"}`
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(bad), 0o600); err != nil {
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"too-short passphrase", `{"name":"Srt","srtPassphrase":"short"}`},
+		{"too-long passphrase", `{"name":"Srt","srtPassphrase":"` + strings.Repeat("x", srtPassphraseMaxBytes+1) + `"}`},
+		{"invalid bind address", `{"name":"Srt","srtBindAddress":"not an ip"}`},
+		{"zone-scoped bind address", `{"name":"Srt","srtBindAddress":"fe80::1%eth0"}`},
+		{"negative max clients", `{"name":"Srt","srtMaxClients":-3}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, FileName)
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(dir, "鏡屏"); err == nil {
+				t.Fatalf("Load(%s) succeeded, want error", tc.name)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != tc.raw {
+				t.Fatalf("Load(%s) overwrote config.json:\n got: %s\nwant: %s", tc.name, after, tc.raw)
+			}
+		})
+	}
+
+	clampDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(clampDir, FileName), []byte(`{"name":"Srt","srtMaxClients":9999}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := Load(dir, "鏡屏")
+	clamped, err := Load(clampDir, "鏡屏")
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("Load high maxClients: %v", err)
 	}
-	if cfg.SRTPassphrase != "" {
-		t.Fatalf("too-short passphrase kept: %q", cfg.SRTPassphrase)
-	}
-	if cfg.SRTMaxClients != maxSRTClients {
-		t.Fatalf("SRTMaxClients = %d, want clamp to %d", cfg.SRTMaxClients, maxSRTClients)
-	}
-	if cfg.SRTBindAddress != "" {
-		t.Fatalf("invalid bind address kept: %q", cfg.SRTBindAddress)
+	if clamped.SRTMaxClients != maxSRTClients {
+		t.Fatalf("SRTMaxClients = %d, want clamp to %d", clamped.SRTMaxClients, maxSRTClients)
 	}
 
 	for _, tc := range []struct {
@@ -356,7 +379,6 @@ func TestSRTOptionsNormalization(t *testing.T) {
 	}{
 		{"  192.168.1.20  ", "192.168.1.20"},
 		{"::1", "::1"},
-		{"fe80::1%eth0", ""}, // zone-scoped addresses are rejected
 		{"2001:0db8::0001", "2001:db8::1"},
 		{"", ""},
 	} {
@@ -368,16 +390,17 @@ func TestSRTOptionsNormalization(t *testing.T) {
 			t.Fatalf("bind address %q normalized to %q, want %q", tc.in, c.SRTBindAddress, tc.want)
 		}
 	}
-	neg := &Config{SRTMaxClients: -3}
-	if err := neg.fill("鏡屏"); err != nil {
-		t.Fatalf("fill negative max clients: %v", err)
+	for _, badBind := range []string{"fe80::1%eth0", "not an ip"} {
+		if err := (&Config{SRTBindAddress: badBind}).fill("鏡屏"); err == nil {
+			t.Fatalf("fill(%q) succeeded, want error", badBind)
+		}
 	}
-	if neg.SRTMaxClients != 0 {
-		t.Fatalf("negative SRTMaxClients = %d, want 0", neg.SRTMaxClients)
+	if err := (&Config{SRTMaxClients: -3}).fill("鏡屏"); err == nil {
+		t.Fatal("fill negative max clients succeeded, want error")
 	}
 
 	// A hand-written plaintext passphrase is accepted and re-saved protected.
-	dir = t.TempDir()
+	dir := t.TempDir()
 	plain := `{"name":"Srt","srtPassphrase":"plaintext-passphrase"}`
 	if err := os.WriteFile(filepath.Join(dir, FileName), []byte(plain), 0o600); err != nil {
 		t.Fatal(err)

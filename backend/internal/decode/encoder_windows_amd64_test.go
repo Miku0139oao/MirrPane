@@ -313,3 +313,25 @@ func TestEncoderConcurrentOpenClose(t *testing.T) {
 		t.Fatalf("concurrent encoder: %v", err)
 	}
 }
+
+func TestH264EncoderRejectsNegativeStride(t *testing.T) {
+	e := &H264Encoder{
+		ctx:    &codecContext{},
+		frame:  &avFrame{},
+		srcW:   16,
+		srcH:   16,
+		width:  16,
+		height: 16,
+		format: pixelNV12,
+	}
+	frame := SystemFrame{
+		Width:    16,
+		Height:   16,
+		Format:   pixelNV12,
+		Data:     [3][]byte{make([]byte, 16*16), make([]byte, 16*8)},
+		LineSize: [3]int{-16, 16},
+	}
+	if _, err := e.Encode(frame, 0); err == nil {
+		t.Fatal("Encode accepted negative LineSize")
+	}
+}

@@ -189,7 +189,10 @@ type Server struct {
 	maxLine int
 	handler Handler
 
-	writeMu sync.Mutex
+	writeMu  sync.Mutex
+	activeMu sync.Mutex
+	closed   bool
+	wg       sync.WaitGroup
 }
 
 // NewServer creates a server answering requests with handler. handler must
@@ -242,7 +245,36 @@ func (s *Server) Serve(ctx context.Context) error {
 			_ = s.writeFrame(frame{Error: Errorf(CodeInvalidRequest, "missing request id")})
 			continue
 		}
-		go s.handle(ctx, req)
+		s.activeMu.Lock()
+		if s.closed || ctx.Err() != nil {
+			s.activeMu.Unlock()
+			return ctx.Err()
+		}
+		s.wg.Add(1)
+		s.activeMu.Unlock()
+		go func(req frame) {
+			defer s.wg.Done()
+			s.handle(ctx, req)
+		}(req)
+	}
+}
+
+// Wait prevents new request handlers from starting and waits for in-flight
+// handlers to return, stopping early if ctx expires.
+func (s *Server) Wait(ctx context.Context) error {
+	s.activeMu.Lock()
+	s.closed = true
+	s.activeMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 

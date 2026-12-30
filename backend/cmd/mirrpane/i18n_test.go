@@ -60,7 +60,10 @@ func i18nAssertNoChinese(t *testing.T, label string, view *ui.Tester, allowed ma
 	var bad []string
 	seen := map[string]bool{}
 	for _, s := range i18nViewStrings(view) {
-		if s == "" || seen[s] || allowed[s] || !cjkTextRE.MatchString(s) {
+		if s == "" || seen[s] || allowed[s] {
+			continue
+		}
+		if !cjkTextRE.MatchString(strings.ReplaceAll(s, cleanWindowTitle, "")) {
 			continue
 		}
 		seen[s] = true
@@ -189,7 +192,7 @@ func TestEnglishDictionaryCompleteAndUnchangedInZh(t *testing.T) {
 		if strings.TrimSpace(en) == "" {
 			t.Errorf("englishUI[%q] is empty", zh)
 		}
-		if cjkTextRE.MatchString(en) {
+		if cjkTextRE.MatchString(strings.ReplaceAll(en, cleanWindowTitle, "")) {
 			t.Errorf("englishUI[%q] = %q still contains Chinese", zh, en)
 		}
 	}
@@ -237,7 +240,6 @@ var displayTranslationSlices = map[string]bool{
 
 // displayTranslationConsts are window-title constants translated at use.
 var displayTranslationConsts = map[string]bool{
-	"cleanWindowTitle":     true,
 	"projectorWindowTitle": true,
 	"windowTitle":          true,
 }
@@ -264,6 +266,9 @@ var i18nScanWhitelist = map[string]map[string]bool{
 	},
 	"app_settings_ui.go": {
 		"鏡屏": true, // default receiver name saved to config.json
+	},
+	"cleanwin.go": {
+		"鏡屏 MirrPane 純畫面": true, // fixed window title matched by OBS Window Capture
 	},
 	"vircam_windows.go": {
 		"鏡屏 MirrPane": true, // DirectShow friendly name registered in the registry
@@ -825,7 +830,10 @@ func TestEnglishSettingsTabsAndLanguageSwitch(t *testing.T) {
 
 	// Every settings tab translates its chrome. The native language names
 	// ("繁體中文"/"English") are intentionally identical in every language.
-	allowed := map[string]bool{"繁體中文": true}
+	allowed := map[string]bool{
+		"繁體中文": true,
+		"A frameless, picture-only window you can capture in OBS with Window Capture (title: 鏡屏 MirrPane 純畫面); drag to move, Esc to close.": true,
+	}
 	tabs := map[int][]string{
 		0: {"General", "General settings", "Receiver", "Receiver name", "Connection info", "Updates", "Android mirroring", "Maintenance", "Language", "Interface language"},
 		1: {"Graphics & decoding", "Virtual display", "Resolution", "Decoding & color", "H.264 decoding", "Input color range", "YUV → RGBA conversion", "mDNS broadcast interface"},
@@ -1106,9 +1114,10 @@ func TestEnglishControlMessagesAndMiscHelpers(t *testing.T) {
 	if got := fillLabel(false); got != "Fill: off" {
 		t.Errorf("fillLabel(false) = %q", got)
 	}
-	// Window titles followed the interface language.
-	if got := tr(cleanWindowTitle); got != "MirrPane Picture Only" {
-		t.Errorf("clean window title = %q", got)
+	// Window titles followed the interface language, except the clean window
+	// title which stays fixed so OBS Window Capture keeps matching it.
+	if got := tr(cleanWindowTitle); got != cleanWindowTitle {
+		t.Errorf("clean window title = %q, want fixed %q", got, cleanWindowTitle)
 	}
 	if got := tr(projectorWindowTitle); got != "MirrPane Projector" {
 		t.Errorf("projector window title = %q", got)

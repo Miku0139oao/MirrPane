@@ -534,3 +534,78 @@ func TestStoppedStreamCannotPublishLateCallbacks(t *testing.T) {
 		t.Fatalf("stopped stream callbacks = connect %d frame %d disconnect %d", connected, frames, disconnected)
 	}
 }
+
+func TestChooseKeyReservesAndReleasesPendingMemory(t *testing.T) {
+	s := bindingServer()
+	s.pendingBytes.Store(maxPendingBufferedBytes - 4)
+	if _, ok := s.Prepare("192.168.1.20", 42,
+		KeyCandidate{Name: "cand0", Key: []byte("0000000000000000")},
+		KeyCandidate{Name: "cand1", Key: []byte("1111111111111111")},
+	); !ok {
+		t.Fatal("prepare failed")
+	}
+	conn := &memoryStreamConn{remote: "192.168.1.20:5000"}
+	pending := s.admit(conn)
+	if pending == nil {
+		t.Fatal("admit failed")
+	}
+	var cands []cipher.Stream
+	for _, c := range pending.candidates {
+		b, _ := aes.NewCipher(c.Key)
+		cands = append(cands, cipher.NewCTR(b, c.IV))
+	}
+	payload := make([]byte, 16)
+	dst := make([]byte, len(payload))
+	st := &streamState{srv: s, conn: conn, pending: pending, active: -1, cands: cands, names: []string{"cand0", "cand1"}}
+	if st.chooseKey(dst, payload) {
+		t.Fatal("chooseKey unexpectedly succeeded with wrong keys")
+	}
+	if !st.drop {
+		t.Fatal("chooseKey bypassed maxPendingBufferedBytes instead of dropping")
+	}
+	if got := s.pendingBytes.Load(); got != maxPendingBufferedBytes-4 {
+		t.Fatalf("pendingBytes = %d, want %d", got, maxPendingBufferedBytes-4)
+	}
+
+	// With enough headroom, the temporary scratch reservation is released on return.
+	s.pendingBytes.Store(0)
+	st2 := &streamState{srv: s, conn: conn, pending: pending, active: -1, cands: cands, names: []string{"cand0", "cand1"}}
+	_ = st2.chooseKey(dst, payload)
+	if st2.drop || st2.pendingReserved != 0 || s.pendingBytes.Load() != 0 {
+		t.Fatalf("chooseKey leaked reservation: drop=%v stReserved=%d srvBytes=%d", st2.drop, st2.pendingReserved, s.pendingBytes.Load())
+	}
+}
+
+func TestPrefixAwareForeignEvictionPrefersCrowdedIPv6Prefix(t *testing.T) {
+	s := bindingServer()
+	prepareBinding(t, s, "192.0.2.10", 42)
+	solo := &memoryStreamConn{remote: "198.51.100.1:5000"}
+	if s.admit(solo) == nil {
+		t.Fatal("solo alternate peer rejected")
+	}
+	soloAttempt := s.attempts[solo]
+	soloAttempt.at = time.Now().Add(-time.Minute) // Older than the /64 flood.
+	s.attempts[solo] = soloAttempt
+
+	var floodOldest *memoryStreamConn
+	baseTime := time.Now().Add(-30 * time.Second)
+	for i := range maxPendingPeers - 1 {
+		p := &memoryStreamConn{remote: fmt.Sprintf("[2001:db8:dead::%x]:5000", i+1)}
+		if s.admit(p) == nil {
+			t.Fatal("flood peer rejected below cap")
+		}
+		a := s.attempts[p]
+		a.at = baseTime.Add(time.Duration(i) * time.Second)
+		s.attempts[p] = a
+		if i == 0 {
+			floodOldest = p
+		}
+	}
+	legit := &memoryStreamConn{remote: "192.0.2.10:5001"}
+	if s.admit(legit) == nil {
+		t.Fatal("legitimate peer rejected")
+	}
+	if solo.closed || !floodOldest.closed {
+		t.Fatalf("expected crowded /64 peer evicted before solo peer (solo.closed=%v, floodOldest.closed=%v)", solo.closed, floodOldest.closed)
+	}
+}

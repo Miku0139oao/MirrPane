@@ -91,3 +91,31 @@ func TestReadRequestEmptyInputIsEOF(t *testing.T) {
 		t.Fatalf("error = %v, want io.EOF", err)
 	}
 }
+
+func TestReadRequestAndResponseSanitizeProtocolAndCSeq(t *testing.T) {
+	for _, raw := range []string{
+		"GET /info FAKE/1.0\r\nCSeq: 1\r\n\r\n",
+		"GET /info RTSP/1.0\r\nCSeq: 1\rX-Evil: 2\r\n\r\n",
+	} {
+		if _, err := parse(t, raw); !errors.Is(err, errBadRequest) {
+			t.Fatalf("parse(%q) err = %v, want errBadRequest", raw, err)
+		}
+	}
+	var out bytes.Buffer
+	w := bufio.NewWriter(&out)
+	resp := &Response{Status: 200}
+	req := &Request{
+		Protocol: "EVIL/9.9\rX-Injected: 1",
+		Headers:  map[string]string{"cseq": "1\rX-Bad: 2"},
+	}
+	if err := resp.write(w, req); err != nil {
+		t.Fatalf("Response.write: %v", err)
+	}
+	wire := out.String()
+	if !strings.HasPrefix(wire, "RTSP/1.0 200 OK\r\n") {
+		t.Fatalf("unexpected status line in %q", wire)
+	}
+	if strings.Contains(wire, "EVIL") || strings.Contains(wire, "X-Injected") || strings.Contains(wire, "X-Bad") || strings.Contains(wire, "CSeq:") {
+		t.Fatalf("response echoed unsanitized protocol/CSeq: %q", wire)
+	}
+}

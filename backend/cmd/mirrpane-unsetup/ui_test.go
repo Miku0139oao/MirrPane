@@ -880,26 +880,66 @@ func TestSelfDeleteCommand(t *testing.T) {
 	if attr.CreationFlags != createNoWindow {
 		t.Errorf("CreationFlags = %#x, want %#x", attr.CreationFlags, createNoWindow)
 	}
-	script := fmt.Sprintf(`ping -n 3 127.0.0.1 >nul & del /f /q "%s"`, path)
-	if !strings.Contains(attr.CmdLine, script) {
-		t.Errorf("CmdLine = %q, want it to contain %q", attr.CmdLine, script)
+	script := `ping -n 3 127.0.0.1 >nul & del /f /q "!MP_TARGET!"`
+	if !strings.Contains(attr.CmdLine, ` /d /v:on /s /c "`+script+`"`) {
+		t.Errorf("CmdLine = %q is not in the delayed-expansion /s /c form", attr.CmdLine)
 	}
-	// /s /c with the script in one outer pair of quotes is what keeps cmd's
-	// own parser from mangling the quoted path.
-	if !strings.Contains(attr.CmdLine, ` /d /s /c "`+script+`"`) {
-		t.Errorf("CmdLine = %q is not in the /s /c form", attr.CmdLine)
+	if strings.Contains(attr.CmdLine, path) {
+		t.Errorf("CmdLine = %q should not interpolate raw path directly", attr.CmdLine)
+	}
+	foundEnv := false
+	for _, e := range cmd.Env {
+		if e == "MP_TARGET="+path {
+			foundEnv = true
+		}
+	}
+	if !foundEnv {
+		t.Errorf("MP_TARGET=%s missing from cmd.Env", path)
 	}
 
-	// Paths outside the temp folder are never scheduled: the installed
-	// unins000.exe is removed by the engine, never by this helper.
+	// Literal %VAR% in a path must stay in the environment variable, never
+	// interpolated into the cmd script text.
+	evilPath := filepath.Join(temp, "MirrPane-uninstall-%COMSPEC%-1.exe")
+	evilCmd, ok := selfDeleteCommand(evilPath)
+	if !ok || evilCmd == nil {
+		t.Fatalf("expected temp copy path %q to be accepted", evilPath)
+	}
+	if strings.Contains(evilCmd.SysProcAttr.CmdLine, "%COMSPEC%") {
+		t.Errorf("CmdLine interpolated raw %%VAR%% path: %q", evilCmd.SysProcAttr.CmdLine)
+	}
+
+	// Paths outside direct MirrPane-uninstall-*.exe copies in %TEMP% are never
+	// scheduled: an installed unins000.exe (even inside %TEMP%) must not be
+	// deleted by this helper.
 	for _, outside := range []string{
 		`C:\Program Files\MirrPane\unins000.exe`,
+		filepath.Join(temp, "app", "unins000.exe"),
+		filepath.Join(temp, "sub", "MirrPane-uninstall-1-2.exe"),
+		filepath.Join(temp, "unins000.exe"),
 		temp,
 		filepath.Join(filepath.Dir(temp), "MirrPane-uninstall-1-2.exe"),
 		"",
 	} {
 		if cmd, ok := selfDeleteCommand(outside); ok || cmd != nil {
 			t.Errorf("selfDeleteCommand(%q) = (%v, %v), want refused", outside, cmd, ok)
+		}
+	}
+}
+
+func TestIsHandoffTempCopy(t *testing.T) {
+	temp := os.TempDir()
+	if !isHandoffTempCopy(filepath.Join(temp, "MirrPane-uninstall-123-456.exe")) {
+		t.Fatal("direct MirrPane-uninstall-*.exe in TEMP should be accepted")
+	}
+	for _, reject := range []string{
+		filepath.Join(temp, "MirrPane-installer-test-abc", "app", "unins000.exe"),
+		filepath.Join(temp, "sub", "MirrPane-uninstall-123-456.exe"),
+		filepath.Join(temp, "unins000.exe"),
+		`C:\Program Files\MirrPane\MirrPane-uninstall-123-456.exe`,
+		"",
+	} {
+		if isHandoffTempCopy(reject) {
+			t.Errorf("isHandoffTempCopy(%q) = true, want false", reject)
 		}
 	}
 }
@@ -970,14 +1010,15 @@ func TestRootDir(t *testing.T) {
 	}
 }
 
-// hiddenScriptCommand puts the script in cmd's /s /c form with no window.
+// hiddenScriptCommand puts the script in cmd's delayed-expansion /s /c form
+// with no window and passes paths via env vars.
 func TestHiddenScriptCommand(t *testing.T) {
-	script := `ping -n 2 127.0.0.1 >nul & del /f /q "C:\x\y.exe"`
-	cmd := hiddenScriptCommand(script)
+	script := `ping -n 4 127.0.0.1 >nul & del /f /q "!MP_TARGET!"`
+	cmd := hiddenScriptCommand(script, `MP_TARGET=C:\x\y.exe`)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow || cmd.SysProcAttr.CreationFlags != createNoWindow {
 		t.Fatalf("SysProcAttr = %+v", cmd.SysProcAttr)
 	}
-	if !strings.Contains(cmd.SysProcAttr.CmdLine, ` /d /s /c "`+script+`"`) {
-		t.Errorf("CmdLine = %q is not in the /s /c form", cmd.SysProcAttr.CmdLine)
+	if !strings.Contains(cmd.SysProcAttr.CmdLine, ` /d /v:on /s /c "`+script+`"`) {
+		t.Errorf("CmdLine = %q is not in the delayed-expansion /s /c form", cmd.SysProcAttr.CmdLine)
 	}
 }

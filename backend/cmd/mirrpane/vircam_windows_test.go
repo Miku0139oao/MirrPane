@@ -1239,3 +1239,12 @@ func TestVirtualCameraRejectsIncompatibleDLL(t *testing.T) {
 	}
 	drain()
 }
+
+func TestVircamMachineHelperRejectsDLLFlag(t *testing.T) {
+	if code := vircamMachineHelperMain(vircamHelperInstallArg, []string{"-dll", `C:\tmp\MirrPaneVirtualCamera.dll`}); code != vircamHelperBadArgs {
+		t.Fatalf("helper with -dll exited %d, want %d (bad args)", code, vircamHelperBadArgs)
+	}
+	if code := vircamMachineHelperMain(vircamHelperInstallArg, []string{`C:\tmp\MirrPaneVirtualCamera.dll`}); code != vircamHelperBadArgs {
+		t.Fatalf("helper with positional arg exited %d, want %d (bad args)", code, vircamHelperBadArgs)
+	}
+}

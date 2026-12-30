@@ -2,6 +2,7 @@ package scrcpy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	_ "embed"
@@ -1074,6 +1075,8 @@ func (r *logRing) Tail() string {
 	return strings.Join(r.lines, "\n")
 }
 
+const maxServerLogLineBytes = 16 << 10
+
 type serverLogWriter struct {
 	mu   sync.Mutex
 	ring *logRing
@@ -1081,39 +1084,62 @@ type serverLogWriter struct {
 	buf  string
 }
 
+func (w *serverLogWriter) emitLineLocked(line string) {
+	line = strings.TrimRight(line, "\r\n")
+	if line == "" {
+		return
+	}
+	w.ring.Add(line)
+	if w.logf != nil {
+		w.logf("scrcpy-server: %s", line)
+	}
+}
+
 func (w *serverLogWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.buf += string(p)
-	for {
-		idx := strings.IndexByte(w.buf, '\n')
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimRight(w.buf[:idx], "\r")
-		w.buf = w.buf[idx+1:]
-		if line != "" {
-			w.ring.Add(line)
-			if w.logf != nil {
-				w.logf("scrcpy-server: %s", line)
+	total := len(p)
+	for len(p) > 0 {
+		idx := bytes.IndexByte(p, '\n')
+		if idx >= 0 {
+			chunk := p[:idx]
+			room := maxServerLogLineBytes - len(w.buf)
+			if room > 0 {
+				if len(chunk) > room {
+					chunk = chunk[:room]
+				}
+				w.buf += string(chunk)
 			}
+			w.emitLineLocked(w.buf)
+			w.buf = ""
+			p = p[idx+1:]
+			continue
 		}
+		room := maxServerLogLineBytes - len(w.buf)
+		if room <= 0 {
+			w.emitLineLocked(w.buf)
+			w.buf = ""
+			continue
+		}
+		if len(p) > room {
+			w.buf += string(p[:room])
+			w.emitLineLocked(w.buf)
+			w.buf = ""
+			p = p[room:]
+			continue
+		}
+		w.buf += string(p)
+		break
 	}
-	return len(p), nil
+	return total, nil
 }
 
 func (w *serverLogWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	line := strings.TrimRight(w.buf, "\r\n")
+	w.emitLineLocked(w.buf)
 	w.buf = ""
-	if line != "" {
-		w.ring.Add(line)
-		if w.logf != nil {
-			w.logf("scrcpy-server: %s", line)
-		}
-	}
 }
 
 // Ensure exec.Cmd is only referenced cleanly; unused import guard if needed.

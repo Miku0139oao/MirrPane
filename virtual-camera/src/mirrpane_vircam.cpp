@@ -32,7 +32,10 @@
 #include <dshow.h>
 #include <dvdmedia.h>
 #include <mmsystem.h>
+#include <limits.h>
+#include <malloc.h>
 #include <process.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -446,7 +449,7 @@ VircamSample::~VircamSample()
 	FreeOwnedMediaType(m_props.pMediaType);
 	m_props.pMediaType = nullptr;
 	if (m_buffer) {
-		free(m_buffer);
+		_aligned_free(m_buffer);
 		m_buffer = nullptr;
 	}
 	if (m_alloc) {
@@ -649,9 +652,25 @@ HRESULT STDMETHODCALLTYPE VircamSample::SetProperties(DWORD cbProperties, const 
 {
 	if (!pbProperties && cbProperties > 0)
 		return E_POINTER;
-	DWORD n = cbProperties > sizeof(m_props) ? (DWORD)sizeof(m_props) : cbProperties;
-	if (n > 0)
-		memcpy(&m_props, pbProperties, n);
+	if (cbProperties == 0)
+		return S_OK;
+	AM_SAMPLE2_PROPERTIES props = m_props;
+	DWORD n = cbProperties > sizeof(props) ? (DWORD)sizeof(props) : cbProperties;
+	memcpy(&props, pbProperties, n);
+	if (props.lActual < 0 || props.lActual > m_props.cbBuffer)
+		return E_INVALIDARG;
+	if (cbProperties >= offsetof(AM_SAMPLE2_PROPERTIES, pMediaType) + sizeof(AM_MEDIA_TYPE*) &&
+	    (props.dwSampleFlags & AM_SAMPLE_TYPECHANGED)) {
+		HRESULT hr = SetMediaType(props.pMediaType);
+		if (FAILED(hr))
+			return hr;
+	}
+	m_props.dwTypeSpecificFlags = props.dwTypeSpecificFlags;
+	m_props.dwSampleFlags = props.dwSampleFlags;
+	m_props.lActual = props.lActual;
+	m_props.tStart = props.tStart;
+	m_props.tStop = props.tStop;
+	m_props.dwStreamId = props.dwStreamId;
 	m_props.cbData = sizeof(AM_SAMPLE2_PROPERTIES);
 	return S_OK;
 }
@@ -713,7 +732,10 @@ HRESULT STDMETHODCALLTYPE VircamAllocator::SetProperties(ALLOCATOR_PROPERTIES* p
 	}
 	m_props.cBuffers = pRequest->cBuffers;
 	m_props.cbBuffer = pRequest->cbBuffer;
-	m_props.cbAlign = pRequest->cbAlign > 0 ? pRequest->cbAlign : 1;
+	LONG align = pRequest->cbAlign > 0 ? pRequest->cbAlign : 1;
+	if (align > 16 && (align & (align - 1)) != 0)
+		align = 16;
+	m_props.cbAlign = align;
 	m_props.cbPrefix = 0;
 	if (pActual)
 		*pActual = m_props;
@@ -745,13 +767,14 @@ HRESULT STDMETHODCALLTYPE VircamAllocator::Commit()
 
 	AddRef();
 	std::vector<VircamSample*> made;
+	size_t align = props.cbAlign > 16 ? (size_t)props.cbAlign : 16;
 	for (LONG i = 0; i < props.cBuffers; i++) {
-		BYTE* buf = (BYTE*)malloc((size_t)props.cbBuffer);
+		BYTE* buf = (BYTE*)_aligned_malloc((size_t)props.cbBuffer, align);
 		if (!buf)
 			break;
 		VircamSample* s = new (std::nothrow) VircamSample(this, buf, props.cbBuffer);
 		if (!s) {
-			free(buf);
+			_aligned_free(buf);
 			break;
 		}
 		made.push_back(s);
@@ -797,7 +820,6 @@ HRESULT STDMETHODCALLTYPE VircamAllocator::GetBuffer(IMediaSample** ppBuffer, RE
 		return E_POINTER;
 	*ppBuffer = nullptr;
 	AddRef();
-	ULONGLONG startTick = GetTickCount64();
 	AcquireSRWLockExclusive(&m_lock);
 	for (;;) {
 		if (!m_committed) {
@@ -814,36 +836,15 @@ HRESULT STDMETHODCALLTYPE VircamAllocator::GetBuffer(IMediaSample** ppBuffer, RE
 			Release();
 			return S_OK;
 		}
-		/* dwFlags follows the IMemAllocator contract: zero (and flag-only
-		   values such as AM_GBF_NOTASYNCPOINT) wait until a sample is returned
-		   or the allocator is decommitted, AM_GBF_NOWAIT returns at once, and
-		   any other value is treated as a timeout in milliseconds. */
+		/* dwFlags is a bitmask of standard AM_GBF_* flags: return at once
+		   only when AM_GBF_NOWAIT is set; otherwise wait until a sample is
+		   returned or the allocator is decommitted. */
 		if (dwFlags & AM_GBF_NOWAIT) {
 			ReleaseSRWLockExclusive(&m_lock);
 			Release();
 			return VFW_E_TIMEOUT;
 		}
-		DWORD timeout = dwFlags & ~(DWORD)(AM_GBF_NOWAIT | AM_GBF_NOTASYNCPOINT);
-		DWORD wait;
-		if (timeout == 0) {
-			wait = INFINITE;
-		} else {
-			ULONGLONG elapsed = GetTickCount64() - startTick;
-			if (elapsed >= timeout) {
-				ReleaseSRWLockExclusive(&m_lock);
-				Release();
-				return VFW_E_TIMEOUT;
-			}
-			wait = (DWORD)(timeout - elapsed);
-		}
-		BOOL woken = SleepConditionVariableSRW(&m_cv, &m_lock, wait, 0);
-		if (!woken) {
-			if (GetLastError() == ERROR_TIMEOUT && timeout != 0) {
-				ReleaseSRWLockExclusive(&m_lock);
-				Release();
-				return VFW_E_TIMEOUT;
-			}
-		}
+		SleepConditionVariableSRW(&m_cv, &m_lock, INFINITE, 0);
 	}
 }
 
@@ -969,13 +970,19 @@ public:
 	HRESULT STDMETHODCALLTYPE QuerySupported(REFGUID guidPropSet, DWORD dwPropID,
 	                                         DWORD* pTypeSupport) override;
 
-	bool IsConnected() const { return m_connected; }
+	bool IsConnected() const
+	{
+		EnterCriticalSection(&m_cs);
+		bool connected = m_connected;
+		LeaveCriticalSection(&m_cs);
+		return connected;
+	}
 
 private:
 	HRESULT TryConnect(IPin* pReceivePin, const VircamFormat& f);
 
-	LONG m_ref;
-	VircamFilter* m_filter; /* not referenced: the filter owns this pin */
+	mutable CRITICAL_SECTION m_cs;
+	VircamFilter* m_filter; /* owns this pin; AddRef/Release delegate to m_filter */
 	bool m_connected;
 	IPin* m_peer;
 	AM_MEDIA_TYPE m_mt;
@@ -1033,6 +1040,7 @@ private:
 
 	LONG m_ref;
 	CRITICAL_SECTION m_cs;
+	CRITICAL_SECTION m_stateCs;
 	FILTER_STATE m_state;
 	LONG m_stopRequested;
 	LONG m_runEpoch;
@@ -1267,8 +1275,9 @@ HRESULT STDMETHODCALLTYPE VircamEnumMediaTypes::Clone(IEnumMediaTypes** ppEnum)
 /* VircamPin                                                               */
 
 VircamPin::VircamPin(VircamFilter* filter)
-	: m_ref(1), m_filter(filter), m_connected(false), m_peer(nullptr), m_hasPreferred(false)
+	: m_filter(filter), m_connected(false), m_peer(nullptr), m_hasPreferred(false)
 {
+	InitializeCriticalSection(&m_cs);
 	ZeroMemory(&m_mt, sizeof(m_mt));
 	ZeroMemory(&m_format, sizeof(m_format));
 	ZeroMemory(&m_preferred, sizeof(m_preferred));
@@ -1281,6 +1290,7 @@ VircamPin::~VircamPin()
 		m_peer->Release();
 		m_peer = nullptr;
 	}
+	DeleteCriticalSection(&m_cs);
 }
 
 HRESULT STDMETHODCALLTYPE VircamPin::QueryInterface(REFIID riid, void** ppv)
@@ -1306,17 +1316,9 @@ HRESULT STDMETHODCALLTYPE VircamPin::QueryInterface(REFIID riid, void** ppv)
 	return E_NOINTERFACE;
 }
 
-ULONG STDMETHODCALLTYPE VircamPin::AddRef() { return (ULONG)InterlockedIncrement(&m_ref); }
+ULONG STDMETHODCALLTYPE VircamPin::AddRef() { return m_filter->AddRef(); }
 
-ULONG STDMETHODCALLTYPE VircamPin::Release()
-{
-	LONG n = InterlockedDecrement(&m_ref);
-	if (n == 0) {
-		delete this;
-		return 0;
-	}
-	return (ULONG)n;
-}
+ULONG STDMETHODCALLTYPE VircamPin::Release() { return m_filter->Release(); }
 
 HRESULT VircamPin::TryConnect(IPin* pReceivePin, const VircamFormat& f)
 {
@@ -1349,29 +1351,43 @@ HRESULT STDMETHODCALLTYPE VircamPin::Connect(IPin* pReceivePin, const AM_MEDIA_T
 {
 	if (!pReceivePin)
 		return E_POINTER;
-	if (m_connected)
+	EnterCriticalSection(&m_cs);
+	if (m_connected) {
+		LeaveCriticalSection(&m_cs);
 		return VFW_E_ALREADY_CONNECTED;
-	if (m_filter->State() != State_Stopped)
+	}
+	if (m_filter->State() != State_Stopped) {
+		LeaveCriticalSection(&m_cs);
 		return VFW_E_NOT_STOPPED;
+	}
 	if (pmt) {
 		VircamFormat f;
-		if (!ParseMediaType(pmt, &f))
+		if (!ParseMediaType(pmt, &f)) {
+			LeaveCriticalSection(&m_cs);
 			return VFW_E_TYPE_NOT_ACCEPTED;
-		return TryConnect(pReceivePin, f);
+		}
+		HRESULT hr = TryConnect(pReceivePin, f);
+		LeaveCriticalSection(&m_cs);
+		return hr;
 	}
 	if (m_hasPreferred) {
 		HRESULT hr = TryConnect(pReceivePin, m_preferred);
-		if (SUCCEEDED(hr))
+		if (SUCCEEDED(hr)) {
+			LeaveCriticalSection(&m_cs);
 			return hr;
+		}
 	}
 	for (int i = 0; i < kCapCount; i++) {
 		VircamFormat f = CapsFormat(i);
 		if (m_hasPreferred && SameFormat(f, m_preferred))
 			continue;
 		HRESULT hr = TryConnect(pReceivePin, f);
-		if (SUCCEEDED(hr))
+		if (SUCCEEDED(hr)) {
+			LeaveCriticalSection(&m_cs);
 			return hr;
+		}
 	}
+	LeaveCriticalSection(&m_cs);
 	return VFW_E_NO_ACCEPTABLE_TYPES;
 }
 
@@ -1384,18 +1400,30 @@ HRESULT STDMETHODCALLTYPE VircamPin::ReceiveConnection(IPin* pConnector, const A
 
 HRESULT STDMETHODCALLTYPE VircamPin::Disconnect()
 {
-	if (!m_connected)
+	EnterCriticalSection(&m_cs);
+	if (!m_connected) {
+		LeaveCriticalSection(&m_cs);
 		return S_FALSE;
+	}
+	LeaveCriticalSection(&m_cs);
 	m_filter->Stop();
+	EnterCriticalSection(&m_cs);
+	if (!m_connected) {
+		LeaveCriticalSection(&m_cs);
+		return S_FALSE;
+	}
 	m_connected = false;
 	IPin* peer = m_peer;
 	m_peer = nullptr;
+	AM_MEDIA_TYPE mt = m_mt;
+	ZeroMemory(&m_mt, sizeof(m_mt));
+	LeaveCriticalSection(&m_cs);
 	m_filter->BreakConnect();
 	if (peer) {
 		peer->Disconnect();
 		peer->Release();
 	}
-	FreeMediaTypeFields(&m_mt);
+	FreeMediaTypeFields(&mt);
 	return S_OK;
 }
 
@@ -1403,12 +1431,15 @@ HRESULT STDMETHODCALLTYPE VircamPin::ConnectedTo(IPin** pPin)
 {
 	if (!pPin)
 		return E_POINTER;
+	EnterCriticalSection(&m_cs);
 	if (!m_connected || !m_peer) {
 		*pPin = nullptr;
+		LeaveCriticalSection(&m_cs);
 		return VFW_E_NOT_CONNECTED;
 	}
 	*pPin = m_peer;
 	m_peer->AddRef();
+	LeaveCriticalSection(&m_cs);
 	return S_OK;
 }
 
@@ -1416,9 +1447,14 @@ HRESULT STDMETHODCALLTYPE VircamPin::ConnectionMediaType(AM_MEDIA_TYPE* pmt)
 {
 	if (!pmt)
 		return E_POINTER;
-	if (!m_connected)
+	EnterCriticalSection(&m_cs);
+	if (!m_connected) {
+		LeaveCriticalSection(&m_cs);
 		return VFW_E_NOT_CONNECTED;
-	if (!CopyIntoMediaType(pmt, &m_mt))
+	}
+	bool ok = CopyIntoMediaType(pmt, &m_mt);
+	LeaveCriticalSection(&m_cs);
+	if (!ok)
 		return E_OUTOFMEMORY;
 	return S_OK;
 }
@@ -1504,15 +1540,23 @@ HRESULT STDMETHODCALLTYPE VircamPin::SetFormat(AM_MEDIA_TYPE* pmt)
 {
 	if (!pmt)
 		return E_POINTER;
-	if (m_connected)
-		return VFW_E_ALREADY_CONNECTED;
-	if (m_filter->State() != State_Stopped)
-		return VFW_E_NOT_STOPPED;
 	VircamFormat f;
-	if (!ParseMediaType(pmt, &f))
+	EnterCriticalSection(&m_cs);
+	if (m_connected) {
+		LeaveCriticalSection(&m_cs);
+		return VFW_E_ALREADY_CONNECTED;
+	}
+	if (m_filter->State() != State_Stopped) {
+		LeaveCriticalSection(&m_cs);
+		return VFW_E_NOT_STOPPED;
+	}
+	if (!ParseMediaType(pmt, &f)) {
+		LeaveCriticalSection(&m_cs);
 		return VFW_E_TYPE_NOT_ACCEPTED;
+	}
 	m_preferred = f;
 	m_hasPreferred = true;
+	LeaveCriticalSection(&m_cs);
 	return S_OK;
 }
 
@@ -1521,12 +1565,14 @@ HRESULT STDMETHODCALLTYPE VircamPin::GetFormat(AM_MEDIA_TYPE** ppmt)
 	if (!ppmt)
 		return E_POINTER;
 	VircamFormat f;
+	EnterCriticalSection(&m_cs);
 	if (m_connected)
 		f = m_format;
 	else if (m_hasPreferred)
 		f = m_preferred;
 	else
 		f = CapsFormat(0);
+	LeaveCriticalSection(&m_cs);
 	AM_MEDIA_TYPE mt;
 	if (!BuildMediaType(&mt, f))
 		return E_OUTOFMEMORY;
@@ -1585,7 +1631,11 @@ HRESULT STDMETHODCALLTYPE VircamPin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE** p
 	caps.OutputGranularityY = 1;
 	caps.MinFrameInterval = f.avg;
 	caps.MaxFrameInterval = f.avg;
-	long bps = (long)vircam_frame_bytes(f.width, f.height, f.format) * 8;
+	int64_t frameBits = (int64_t)vircam_frame_bytes(f.width, f.height, f.format) * 8;
+	int64_t bps64 = f.avg > 0 ? (frameBits * 10000000LL) / f.avg : frameBits;
+	if (bps64 > LONG_MAX)
+		bps64 = LONG_MAX;
+	long bps = (long)bps64;
 	caps.MinBitsPerSecond = bps;
 	caps.MaxBitsPerSecond = bps;
 	memcpy(pSCC, &caps, sizeof(caps));
@@ -1674,6 +1724,7 @@ VircamFilter::VircamFilter()
 	ZeroMemory(&m_reader, sizeof(m_reader));
 	wcsncpy_s(m_name, kFriendlyName, _TRUNCATE);
 	InitializeCriticalSection(&m_cs);
+	InitializeCriticalSection(&m_stateCs);
 	m_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	LARGE_INTEGER f;
 	if (QueryPerformanceFrequency(&f) && f.QuadPart > 0)
@@ -1687,7 +1738,7 @@ VircamFilter::~VircamFilter()
 	Stop();
 	BreakConnect();
 	if (m_pin) {
-		m_pin->Release();
+		delete m_pin;
 		m_pin = nullptr;
 	}
 	if (m_wake) {
@@ -1700,6 +1751,7 @@ VircamFilter::~VircamFilter()
 	}
 	/* m_graph is stored without a reference (see JoinFilterGraph). */
 	m_graph = nullptr;
+	DeleteCriticalSection(&m_stateCs);
 	DeleteCriticalSection(&m_cs);
 	InterlockedDecrement(&g_cServerLocks);
 }
@@ -1773,6 +1825,7 @@ unsigned __stdcall VircamFilter::ThreadEntry(void* arg)
 
 HRESULT STDMETHODCALLTYPE VircamFilter::Stop()
 {
+	EnterCriticalSection(&m_stateCs);
 	EnterCriticalSection(&m_cs);
 	FILTER_STATE prev = m_state;
 	m_stopRequested = 1;
@@ -1797,21 +1850,27 @@ HRESULT STDMETHODCALLTYPE VircamFilter::Stop()
 	}
 	if (prev != State_Stopped && m_peerPin)
 		m_peerPin->EndFlush();
+	LeaveCriticalSection(&m_stateCs);
 	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE VircamFilter::Pause()
 {
+	EnterCriticalSection(&m_stateCs);
 	EnterCriticalSection(&m_cs);
 	bool connected = m_input != nullptr;
 	bool haveThread = m_thread != nullptr;
 	LeaveCriticalSection(&m_cs);
-	if (!connected)
+	if (!connected) {
+		LeaveCriticalSection(&m_stateCs);
 		return VFW_E_NOT_CONNECTED;
+	}
 	if (!haveThread) {
 		HRESULT hr = EnsureWorker();
-		if (FAILED(hr))
+		if (FAILED(hr)) {
+			LeaveCriticalSection(&m_stateCs);
 			return hr;
+		}
 		m_peerPin->NewSegment(0, 0x7FFFFFFFFFFFFFFFLL, 1.0);
 	}
 	EnterCriticalSection(&m_cs);
@@ -1819,26 +1878,33 @@ HRESULT STDMETHODCALLTYPE VircamFilter::Pause()
 	LeaveCriticalSection(&m_cs);
 	if (m_wake)
 		SetEvent(m_wake);
+	LeaveCriticalSection(&m_stateCs);
 	return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE VircamFilter::Run(REFERENCE_TIME tStart)
 {
+	EnterCriticalSection(&m_stateCs);
 	EnterCriticalSection(&m_cs);
 	bool connected = m_input != nullptr;
 	bool haveThread = m_thread != nullptr;
 	LeaveCriticalSection(&m_cs);
-	if (!connected)
+	if (!connected) {
+		LeaveCriticalSection(&m_stateCs);
 		return VFW_E_NOT_CONNECTED;
+	}
 	if (!haveThread) {
 		HRESULT hr = EnsureWorker();
-		if (FAILED(hr))
+		if (FAILED(hr)) {
+			LeaveCriticalSection(&m_stateCs);
 			return hr;
+		}
 	}
 	HRESULT hr = m_peerPin->NewSegment(tStart, 0x7FFFFFFFFFFFFFFFLL, 1.0);
 	if (FAILED(hr)) {
 		if (!haveThread)
 			Stop();
+		LeaveCriticalSection(&m_stateCs);
 		return hr;
 	}
 	REFERENCE_TIME real = NowRef();
@@ -1850,6 +1916,7 @@ HRESULT STDMETHODCALLTYPE VircamFilter::Run(REFERENCE_TIME tStart)
 	LeaveCriticalSection(&m_cs);
 	if (m_wake)
 		SetEvent(m_wake);
+	LeaveCriticalSection(&m_stateCs);
 	return S_OK;
 }
 
@@ -1914,8 +1981,8 @@ HRESULT STDMETHODCALLTYPE VircamFilter::QueryFilterInfo(FILTER_INFO* pInfo)
 {
 	if (!pInfo)
 		return E_POINTER;
-	wcsncpy_s(pInfo->achName, m_name, _TRUNCATE);
 	EnterCriticalSection(&m_cs);
+	wcsncpy_s(pInfo->achName, m_name, _TRUNCATE);
 	pInfo->pGraph = m_graph;
 	if (pInfo->pGraph)
 		pInfo->pGraph->AddRef();
@@ -2084,12 +2151,17 @@ static bool ProcessAlive(uint32_t pid)
    touches a running receiver's sections. */
 static void reader_section_names(wchar_t *dedicated, size_t dedicated_cap, wchar_t *legacy, size_t legacy_cap)
 {
+#ifdef MIRRPANE_ENABLE_TEST_HOOKS
 	DWORD n = GetEnvironmentVariableW(L"MIRRPANE_VCAM_SECTION", dedicated, (DWORD)dedicated_cap);
 	if (n == 0 || n >= dedicated_cap)
 		wcscpy_s(dedicated, dedicated_cap, MIRRPANE_VCAM_SECTION);
 	n = GetEnvironmentVariableW(L"MIRRPANE_VIRCAM_SECTION", legacy, (DWORD)legacy_cap);
 	if (n == 0 || n >= legacy_cap)
 		wcscpy_s(legacy, legacy_cap, MIRRPANE_OBS_SECTION);
+#else
+	wcscpy_s(dedicated, dedicated_cap, MIRRPANE_VCAM_SECTION);
+	wcscpy_s(legacy, legacy_cap, MIRRPANE_OBS_SECTION);
+#endif
 }
 
 bool VircamFilter::EnsureReaderOpen()
@@ -2391,9 +2463,13 @@ void VircamFilter::Worker()
 	while (InterlockedCompareExchange(&m_stopRequested, 0, 0) == 0) {
 		FILTER_STATE state;
 		LONG epoch;
+		REFERENCE_TIME runStart;
+		REFERENCE_TIME realStart;
 		EnterCriticalSection(&m_cs);
 		state = m_state;
 		epoch = m_runEpoch;
+		runStart = m_runStart;
+		realStart = m_realStart;
 		LeaveCriticalSection(&m_cs);
 
 		if (state == State_Stopped) {
@@ -2430,7 +2506,7 @@ void VircamFilter::Worker()
 		}
 
 		REFERENCE_TIME now = NowRef();
-		REFERENCE_TIME elapsed = now - m_realStart;
+		REFERENCE_TIME elapsed = now - realStart;
 		if (elapsed < 0)
 			elapsed = 0;
 		REFERENCE_TIME target = (REFERENCE_TIME)(frameIndex * (UINT64)dur);
@@ -2450,7 +2526,7 @@ void VircamFilter::Worker()
 				frameIndex = skip;
 			target = (REFERENCE_TIME)(frameIndex * (UINT64)dur);
 		}
-		REFERENCE_TIME start = m_runStart + target;
+		REFERENCE_TIME start = runStart + target;
 		REFERENCE_TIME end = start + dur;
 		EnsureReaderOpen();
 		UpdateFrame();
@@ -2604,6 +2680,7 @@ static const BYTE kFilterData[] = {
    DllRegisterServer never touches the real registration. */
 static void VircamClassesRoot(wchar_t* out, size_t count)
 {
+#ifdef MIRRPANE_ENABLE_TEST_HOOKS
 	wchar_t value[256];
 	DWORD n = GetEnvironmentVariableW(L"MIRRPANE_VIRCAM_CLASSES_ROOT", value, 256);
 	if (n == 0 || n >= 256) {
@@ -2618,6 +2695,9 @@ static void VircamClassesRoot(wchar_t* out, size_t count)
 		return;
 	}
 	wcsncpy_s(out, count, value, _TRUNCATE);
+#else
+	wcsncpy_s(out, count, L"Software\\Classes", _TRUNCATE);
+#endif
 }
 
 STDAPI DllRegisterServer(void)

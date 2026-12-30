@@ -20,6 +20,7 @@ func (a *mirrpaneApp) syncAndroidAutoReconnect() {
 	if want && a.androidReconnectStop == nil {
 		stop := make(chan struct{})
 		a.androidReconnectStop = stop
+		a.workers.Add(1)
 		go a.androidAutoReconnectLoop(stop)
 	} else if !want && a.androidReconnectStop != nil {
 		close(a.androidReconnectStop)
@@ -39,7 +40,47 @@ func (a *mirrpaneApp) stopAndroidAutoReconnect() {
 // again over USB or wireless debugging. It only probes adb while enabled, idle
 // (no active session or AirPlay stream), and not suppressed by a manual
 // disconnect.
+func (a *mirrpaneApp) reconnectStopped(stop <-chan struct{}) bool {
+	if a.closed.Load() {
+		return true
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *mirrpaneApp) reconnectProbeAllowed(stop <-chan struct{}) (serial, addr string, ready, stopped bool) {
+	if a.reconnectStopped(stop) {
+		return "", "", false, true
+	}
+	done := make(chan struct{})
+	a.dispatchUI(func() {
+		defer close(done)
+		if a.closed.Load() || a.demo || !a.prefs.AndroidAutoReconnect || a.androidSuppressAuto ||
+			a.androidActive() || a.androidActionBusy != "" {
+			return
+		}
+		if p := a.snap.Phase; p == PhaseLive || p == PhaseConnecting || p == PhaseInterrupted {
+			return
+		}
+		serial, addr = a.prefs.AndroidLastSerial, a.prefs.AndroidLastAddress
+		ready = serial != "" || addr != ""
+	})
+	select {
+	case <-done:
+		return serial, addr, ready, false
+	case <-stop:
+		return "", "", false, true
+	case <-time.After(time.Second):
+		return "", "", false, false
+	}
+}
+
 func (a *mirrpaneApp) androidAutoReconnectLoop(stop <-chan struct{}) {
+	defer a.workers.Done()
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -48,38 +89,17 @@ func (a *mirrpaneApp) androidAutoReconnectLoop(stop <-chan struct{}) {
 			return
 		case <-ticker.C:
 		}
-		if a.closed.Load() {
+		serial, addr, ready, stopped := a.reconnectProbeAllowed(stop)
+		if stopped {
 			return
-		}
-		var (
-			serial string
-			addr   string
-			ready  bool
-		)
-		done := make(chan struct{})
-		a.dispatchUI(func() {
-			defer close(done)
-			if a.closed.Load() || a.demo || !a.prefs.AndroidAutoReconnect || a.androidSuppressAuto ||
-				a.androidActive() || a.androidActionBusy != "" {
-				return
-			}
-			if p := a.snap.Phase; p == PhaseLive || p == PhaseConnecting || p == PhaseInterrupted {
-				return
-			}
-			serial, addr = a.prefs.AndroidLastSerial, a.prefs.AndroidLastAddress
-			ready = serial != "" || addr != ""
-		})
-		select {
-		case <-done:
-		case <-stop:
-			return
-		case <-time.After(time.Second):
-			continue
 		}
 		if !ready {
 			continue
 		}
 		devices, err := a.sidecar.AndroidDevices()
+		if a.reconnectStopped(stop) {
+			return
+		}
 		if err != nil {
 			continue
 		}
@@ -103,6 +123,9 @@ func (a *mirrpaneApp) androidAutoReconnectLoop(stop <-chan struct{}) {
 		wireless := false
 		if target == "" && addr != "" {
 			services, err := a.sidecar.AndroidMdns()
+			if a.reconnectStopped(stop) {
+				return
+			}
 			if err == nil {
 				var matches []string
 				for _, svc := range services {
@@ -118,9 +141,19 @@ func (a *mirrpaneApp) androidAutoReconnectLoop(stop <-chan struct{}) {
 					}
 				}
 				if len(matches) == 1 {
+					_, _, stillReady, stopped := a.reconnectProbeAllowed(stop)
+					if stopped {
+						return
+					}
+					if !stillReady {
+						continue
+					}
 					if err := a.sidecar.AndroidWireless(matches[0]); err == nil {
 						target = matches[0]
 						wireless = true
+					}
+					if a.reconnectStopped(stop) {
+						return
 					}
 				}
 			}
