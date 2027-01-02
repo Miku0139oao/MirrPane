@@ -135,6 +135,22 @@ type localIPCache struct {
 	expires  time.Time
 }
 
+// lanIPLookup returns the address the UI and the SRT URL show: the one on the
+// pinned broadcast interface when it has one (the address senders are told),
+// otherwise the automatically selected LAN address.
+func lanIPLookup(cfg *config.Config) func() string {
+	if cfg == nil || cfg.BroadcastInterface == "" {
+		return protocol.LocalIPv4
+	}
+	pinned := cfg.BroadcastInterface // changing it restarts the receiver
+	return func() string {
+		if ip, err := protocol.LocalIPv4For(pinned); err == nil {
+			return ip
+		}
+		return protocol.LocalIPv4()
+	}
+}
+
 func newLocalIPCache(ttl time.Duration, lookup func() string) *localIPCache {
 	emptyTTL := ttl
 	if emptyTTL > 5*time.Second {
@@ -372,7 +388,7 @@ func newControlAPI(
 			opt(&options)
 		}
 	}
-	ipCache := newLocalIPCache(30*time.Second, protocol.LocalIPv4)
+	ipCache := newLocalIPCache(30*time.Second, lanIPLookup(cfg))
 	a := &controlAPI{
 		info:       info,
 		port:       port,

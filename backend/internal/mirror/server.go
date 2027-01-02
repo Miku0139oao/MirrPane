@@ -618,7 +618,6 @@ type streamState struct {
 
 	codec     Codec
 	codecSet  bool
-	h265      bool
 	spsPPS    []byte
 	spsNTP    uint64
 	haveSPS   bool
@@ -1071,16 +1070,14 @@ func (st *streamState) publishParams() {
 }
 
 func (st *streamState) setCodec(c Codec) {
-	if st.codecSet && st.codec != c {
-		st.srv.logf("mirror: sender switched codec %v -> %v; dropping", st.codec, c)
-	}
-	if st.codecSet {
-		return
+	switch {
+	case !st.codecSet:
+		st.srv.logf("mirror: sender uses %s", c)
+	case st.codec != c:
+		st.srv.logf("mirror: sender switched codec %v -> %v", st.codec, c)
 	}
 	st.codec = c
 	st.codecSet = true
-	st.h265 = c == CodecH265
-	st.srv.logf("mirror: sender uses %s", c)
 }
 
 // splitAVC extracts SPS and PPS from an unencrypted parameter-set payload.

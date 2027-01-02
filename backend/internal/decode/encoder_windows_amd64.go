@@ -361,12 +361,8 @@ func (e *H264Encoder) Encode(frame SystemFrame, ptsMs int64) ([]EncodedPacket, e
 				srcRowBytes = (e.srcW + 1) / 2
 			}
 		}
-		dstRowBytes := int(e.frame.LineSize[i])
-		if i == 0 {
-			dstRowBytes = e.width
-		} else if e.format == pixelNV12 {
-			dstRowBytes = e.width
-		} else {
+		dstRowBytes := e.width
+		if i > 0 && e.format != pixelNV12 {
 			dstRowBytes = e.width / 2
 		}
 		if frame.LineSize[i] < srcRowBytes {

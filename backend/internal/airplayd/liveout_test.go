@@ -363,6 +363,8 @@ func TestLiveOutputPassthroughVideoAndAudio(t *testing.T) {
 	if live.Clients() != 0 {
 		t.Fatalf("Clients after remove = %d, want 0", live.Clients())
 	}
+	live.mu.Lock()
+	defer live.mu.Unlock()
 	if !live.base.IsZero() || live.encode || live.aac != nil {
 		t.Fatalf("tap state survived the last subscriber: base=%v encode=%v aac=%v", live.base, live.encode, live.aac)
 	}
@@ -993,6 +995,8 @@ func TestLiveOutputDropsSlowConsumer(t *testing.T) {
 	}
 	// The tap ends once the surviving consumer leaves.
 	live.removeSub(fast)
+	live.mu.Lock()
+	defer live.mu.Unlock()
 	if !live.base.IsZero() || live.encode || live.aac != nil {
 		t.Fatalf("tap state survived the last subscriber: base=%v encode=%v aac=%v", live.base, live.encode, live.aac)
 	}
@@ -1869,6 +1873,8 @@ type fakeLiveVideo struct {
 	// software makes Hardware report false, as the Media Foundation software
 	// encoder does.
 	software bool
+	// err, when set, fails every Encode call, as a lost GPU device does.
+	err error
 	// gate, when set, makes the next Encode call signal entered and wait for
 	// the channel to close before returning; tests use it to keep a picture
 	// in flight while they submit another.
@@ -1900,6 +1906,9 @@ func (f *fakeLiveVideo) Encode(frame decode.SystemFrame, ptsMs int64) ([]decode.
 	defer f.mu.Unlock()
 	if f.closed {
 		return nil, errors.New("fake encoder is closed")
+	}
+	if f.err != nil {
+		return nil, f.err
 	}
 	key := f.force || len(f.pts) == 0
 	f.force = false
@@ -2087,6 +2096,72 @@ func TestLiveOutputSoftwareEncoderKeyframeInterval(t *testing.T) {
 	want = append(want, 1914)
 	if !slices.Equal(keyTimes, want) {
 		t.Fatalf("software encoder keyframe timestamps = %v, want %v", keyTimes, want)
+	}
+}
+
+// An encoder that fails a picture (a lost GPU device) is replaced by a fresh
+// one, and the consumer's stream continues from its opening IDR.
+func TestLiveOutputReopensFailedEncoder(t *testing.T) {
+	live, clock, fake := newTestLiveOutputWithFakeEncoder(t)
+	fx := loadRecordFixture(t)
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[1], true) // past the opening keyframe
+	sub, _ := live.addSub()
+	write := func() {
+		clock.advance(29 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+		live.waitEncoder()
+	}
+	write() // opens the encoder
+	write()
+	first := fake()
+	first.mu.Lock()
+	first.err = errors.New("device lost")
+	first.mu.Unlock()
+	drainKeyframes(t, sub)
+	write() // fails
+	write() // opens the replacement
+	write()
+	if fake() == first {
+		t.Fatal("the failed encoder was kept")
+	}
+	if keys := drainKeyframes(t, sub); len(keys) == 0 {
+		t.Fatal("the replacement encoder sent no keyframe")
+	}
+	if live.encErrors != 0 || live.encFailed {
+		t.Fatalf("after recovery: errors=%d failed=%v, want cleared", live.encErrors, live.encFailed)
+	}
+}
+
+// An encoder that fails again after every reopen is given up instead of being
+// reopened (and logged) for every picture.
+func TestLiveOutputGivesUpOnPersistentEncodeErrors(t *testing.T) {
+	live, clock, _ := newTestLiveOutputWithFakeEncoder(t)
+	fx := loadRecordFixture(t)
+	opens := 0
+	open := live.openEncoder
+	live.openEncoder = func(width, height int, format int32, quality, gop int) (liveVideoEncoder, *record.VideoConfig, error) {
+		opens++
+		enc, cfg, err := open(width, height, format, quality, gop)
+		enc.(*fakeLiveVideo).err = errors.New("device lost")
+		return enc, cfg, err
+	}
+	live.SetSource(recordSourceAirPlay, false, true)
+	live.WriteVideo(fx.aus[1], true) // past the opening keyframe
+	sub, _ := live.addSub()
+	for range 20 {
+		clock.advance(29 * time.Millisecond)
+		live.WritePicture(testSystemFrame(decode.PixelNV12, 160, 90, 0))
+		live.waitEncoder()
+	}
+	if opens != liveEncodeErrorLimit {
+		t.Fatalf("encoder opened %d times, want %d", opens, liveEncodeErrorLimit)
+	}
+	if !live.encFailed || live.encode || live.enc != nil || live.WantsPictures() {
+		t.Fatalf("failed=%v encode=%v enc=%v wants=%v, want re-encoding given up", live.encFailed, live.encode, live.enc != nil, live.WantsPictures())
+	}
+	if sub.encoded {
+		t.Fatal("the consumer still waits for the re-encoded stream")
 	}
 }
 

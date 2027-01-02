@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Device describes a device line reported by `adb devices -l`.
@@ -156,12 +157,23 @@ func (c *Client) Command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// runWaitDelay bounds how long run waits for the output pipes to close after
+// adb exited or its context ended.
+const runWaitDelay = 2 * time.Second
+
 func (c *Client) run(ctx context.Context, args ...string) (stdout, stderr string, err error) {
 	cmd := c.Command(ctx, args...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
+	// A command that starts the adb server can leave the daemon holding these
+	// pipes. Without a limit Run would wait for it, past the context's timeout.
+	cmd.WaitDelay = runWaitDelay
 	err = cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		// adb itself exited successfully; only an inherited pipe stayed open.
+		err = nil
+	}
 	return outBuf.String(), errBuf.String(), err
 }
 

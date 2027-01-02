@@ -375,6 +375,9 @@ func TestMP4WriterStructure(t *testing.T) {
 	// Audio track: 5 AAC frames, the last one 352 samples long; the edit list
 	// skips the 1024 priming samples, presenting 3424 samples = 71 ms.
 	at := mp4FindTrak(t, moov, "soun")
+	if kids := mp4Children(t, at); len(kids) != 3 || kids[0].typ != "tkhd" || kids[1].typ != "edts" || kids[2].typ != "mdia" {
+		t.Fatalf("audio trak boxes = %v, want tkhd, edts, mdia", kids)
+	}
 	edts := mp4Child(t, at, "edts")
 	elst := mp4Child(t, edts, "elst")
 	version, _, elstBody := fullBody(t, elst)

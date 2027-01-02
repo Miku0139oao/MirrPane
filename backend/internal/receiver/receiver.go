@@ -107,7 +107,6 @@ type Receiver struct {
 	mirror  mirrorServer
 	timing  *udpStub
 	audioRx audioReceiver
-	display struct{ width, height int }
 
 	// mu serializes control requests, session state and shared-media ownership.
 	mu                sync.Mutex

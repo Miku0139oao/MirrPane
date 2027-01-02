@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -1407,5 +1408,37 @@ func TestVCamSection(t *testing.T) {
 	}
 	if _, ok := obs.VCamRequest(); ok {
 		t.Fatal("OBS publisher reports the dedicated camera's request")
+	}
+}
+
+// TestAudioRingTailTooShortForSkipRecord writes blocks of uneven length, down
+// to a few frames. Records then end at any multiple of eight bytes, including
+// closer to the end of the ring than a skip record is long, and no frame may
+// be lost there.
+func TestAudioRingTailTooShortForSkipRecord(t *testing.T) {
+	p, clock := newTestPublisher(t)
+	c := openTestConsumer(t, p, clock)
+	rng := rand.New(rand.NewPCG(1, 2))
+	var seq int16
+	for i := 0; p.audioTotal < 200*uint64(AudioRingBytes); i++ {
+		n := 1 + rng.IntN(600)
+		if i%2 == 0 {
+			n = 1 + rng.IntN(12)
+		}
+		samples := make([]int16, n*AudioChannels)
+		for j := range samples {
+			samples[j] = seq
+			seq++
+		}
+		p.WriteAudio(samples, AudioRate, AudioChannels)
+		clock.ns += int64(n) * 1_000_000_000 / AudioRate
+		c.Heartbeat()
+		var got []int16
+		for _, chunk := range c.ReadAudio() {
+			got = append(got, pcmOf(t, chunk)...)
+		}
+		if !bytes.Equal(int16Bytes(got), int16Bytes(samples)) {
+			t.Fatalf("write %d: read %d of %d frames back", i, len(got)/AudioChannels, n)
+		}
 	}
 }

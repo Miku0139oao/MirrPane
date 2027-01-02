@@ -143,8 +143,10 @@ type liveOutput struct {
 	// encOpening is true while the background open runs. encFailed records
 	// that the open failed for this tap, so a passthrough stream does not try
 	// again on every picture; a new tap clears it.
+	// encErrors counts encode errors in a row; see noteEncodeErrorLocked.
 	encOpening bool
 	encFailed  bool
+	encErrors  int
 	encGen     uint64
 	openW      int
 	openH      int
@@ -492,6 +494,7 @@ func (o *liveOutput) resetStreamLocked() {
 	o.videoStarted = false
 	o.lastKeyTS = 0
 	o.encFailed = false
+	o.encErrors = 0
 	o.streamSPS, o.streamPPS, o.streamCfg = nil, nil, nil
 	o.streamPictures = 0
 	o.openingSample = nil
@@ -574,6 +577,7 @@ func (o *liveOutput) startTapLocked() {
 	o.audioTrack = true
 	o.aacFailed = false
 	o.encFailed = false
+	o.encErrors = 0
 	o.resetKeyframeRequestsLocked()
 	o.resetAudioLocked(0)
 	if o.warm {
@@ -1165,12 +1169,10 @@ func (o *liveOutput) onEncoded(le *liveEncoder, ts int64, forced bool, packets [
 		return
 	}
 	if err != nil {
-		o.log.Printf("live: encode picture: %v", err)
-		if forced {
-			o.keyPending = false
-		}
+		o.noteEncodeErrorLocked(err)
 		return
 	}
+	o.encErrors = 0
 	if forced {
 		// The forced picture came back. If it carried a keyframe,
 		// broadcastEncodedLocked records it; if the encoder ignored the request
@@ -1178,6 +1180,35 @@ func (o *liveOutput) onEncoded(le *liveEncoder, ts int64, forced bool, packets [
 		o.keyPending = false
 	}
 	o.broadcastEncodedLocked(le.cfg, parsed)
+}
+
+// liveEncodeErrorLimit is how many pictures in a row may fail to encode before
+// this tap gives up on re-encoding.
+const liveEncodeErrorLimit = 3
+
+// noteEncodeErrorLocked replaces an encoder that failed a picture: one whose
+// GPU device was lost fails every later picture too, so the next picture opens
+// a fresh one. An encoder that keeps failing after being reopened is given up
+// for this tap. The caller holds o.mu.
+func (o *liveOutput) noteEncodeErrorLocked(err error) {
+	o.encErrors++
+	o.log.Printf("live: encode picture (%d of %d): %v", o.encErrors, liveEncodeErrorLimit, err)
+	o.retireEncoderLocked()
+	if o.encErrors >= liveEncodeErrorLimit {
+		o.abandonEncoderLocked()
+	}
+}
+
+// abandonEncoderLocked stops re-encoding for this tap. Consumers waiting for
+// the re-encoded stream fall back to the source bitstream: the phone's next
+// keyframe (a rotation) starts them. The caller holds o.mu.
+func (o *liveOutput) abandonEncoderLocked() {
+	o.encode = false
+	o.warm = false
+	o.encFailed = true
+	for sub := range o.subs {
+		sub.encoded = false
+	}
 }
 
 // invalidateEncoderOpenLocked makes any in-flight encoder open discard its
@@ -1227,15 +1258,7 @@ func (o *liveOutput) startEncoderOpenLocked(width, height int, format int32, war
 		o.encOpening = false
 		if err != nil {
 			o.log.Printf("live: %v", err)
-			o.encode = false
-			o.warm = false
-			o.encFailed = true
-			// Consumers waiting for the re-encoded stream fall back to the
-			// source bitstream: the phone's next keyframe (a rotation) starts
-			// them.
-			for sub := range o.subs {
-				sub.encoded = false
-			}
+			o.abandonEncoderLocked()
 			return
 		}
 		o.enc = newLiveEncoder(enc, cfg, o.onEncoded)
@@ -1417,7 +1440,7 @@ func (o *liveOutput) prepareAudioLocked(ts int64) {
 // was queued. The caller releases o.mu before waiting so the open never runs
 // under the lock or on the frame path.
 func (o *liveOutput) requestAudioOpenLocked() chan struct{} {
-	if o.audioTrack == false || o.aacFailed || o.aac != nil || o.source == "" || o.audioW == nil {
+	if !o.audioTrack || o.aacFailed || o.aac != nil || o.source == "" || o.audioW == nil {
 		return nil
 	}
 	o.audioSeq++

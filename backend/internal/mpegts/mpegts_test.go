@@ -479,3 +479,43 @@ func BenchmarkMuxerAudio(b *testing.B) {
 		}
 	}
 }
+
+// TestPMTVersionChangesWithItsStreams checks that a receiver tracking the
+// table version notices the video stream joining an audio-only program.
+func TestPMTVersionChangesWithItsStreams(t *testing.T) {
+	m := New()
+	version := func(out []byte, pid uint16) int {
+		t.Helper()
+		for _, p := range splitTS(t, out) {
+			if p.pid == pid {
+				s := section(t, p)
+				if s[5]&0xC1 != 0xC1 {
+					t.Fatalf("PID %#x version byte = %#x, want the reserved and current_next bits set", pid, s[5])
+				}
+				return int(s[5]>>1) & 0x1F
+			}
+		}
+		t.Fatalf("no table on PID %#x", pid)
+		return 0
+	}
+	asc := []byte{0x11, 0x90}
+	avcC := testAVCC([]byte{0x67, 0x42, 0x00, 0x1E}, []byte{0x68, 0xCE})
+	key := avccSample([]byte{0x65, 0x88, 0x84, 0x21})
+
+	if v := version(m.WriteAAC(0, []byte{1, 2, 3}, asc), pidPMT); v != 0 {
+		t.Fatalf("first PMT version = %d, want 0", v)
+	}
+	if v := version(m.WriteAAC(tablesPeriodMs, []byte{1, 2, 3}, asc), pidPMT); v != 0 {
+		t.Fatalf("repeated PMT version = %d, want 0", v)
+	}
+	out := m.WriteAVCC(tablesPeriodMs+10, key, avcC, true)
+	if v := version(out, pidPMT); v != 1 {
+		t.Fatalf("PMT version after video joined = %d, want 1", v)
+	}
+	if v := version(out, pidPAT); v != 0 {
+		t.Fatalf("PAT version = %d, want 0: its content did not change", v)
+	}
+	if v := version(m.WriteAVCC(tablesPeriodMs+50, key, avcC, true), pidPMT); v != 1 {
+		t.Fatalf("repeated PMT version = %d, want 1", v)
+	}
+}

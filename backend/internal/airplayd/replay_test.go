@@ -565,7 +565,7 @@ func TestReplaySaveRealMP4Conversion(t *testing.T) {
 	if len(data) < 64 || string(data[4:8]) != "ftyp" {
 		t.Fatalf("MP4 header = % x", data[:min(16, len(data))])
 	}
-	if bytes.Index(data, []byte("moov")) < 0 || bytes.Index(data, []byte("mdat")) < 0 {
+	if !bytes.Contains(data, []byte("moov")) || !bytes.Contains(data, []byte("mdat")) {
 		t.Fatal("MP4 is missing moov/mdat")
 	}
 	if strings.Index(string(data), "moov") > strings.Index(string(data), "mdat") {

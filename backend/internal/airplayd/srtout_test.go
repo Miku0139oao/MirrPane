@@ -557,3 +557,44 @@ func TestSRTConfigureRollsBackOnBindFailure(t *testing.T) {
 		t.Fatalf("failed rebind did not restore listener on port %d (got %d)", port, p)
 	}
 }
+
+// TestSRTIdleCallerDisconnectIsNoticed covers a live stream with nothing to
+// send: the relay writes nothing then, so only reading the connection shows
+// that the caller left and frees its place under the caller limit.
+func TestSRTIdleCallerDisconnectIsNoticed(t *testing.T) {
+	header := cannedLiveFLV()[:13]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(header)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+
+	o := newSRTOutput(nil, func() string { return srv.URL })
+	port, err := o.Start(0)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer o.Close()
+	waitClients := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			_, clients, _ := o.Status()
+			if clients == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("clients = %d, want %d", clients, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	conn, err := srt.Dial("srt", fmt.Sprintf("127.0.0.1:%d", port), srt.DefaultConfig())
+	if err != nil {
+		t.Fatalf("srt.Dial: %v", err)
+	}
+	waitClients(1)
+	conn.Close()
+	waitClients(0)
+}

@@ -659,7 +659,15 @@ func (r *screenRecorder) startWorkerLocked(video *record.VideoSpec, withAudio bo
 		aac:       withAudio && r.workAAC,
 		openAAC:   r.openAAC,
 	}, r.queueMaxItems, r.queueMaxBytes,
-		r.workerHook, r.closeHook, func(note string) { r.stopFromWorker(wk, note) })
+		r.workerHook, r.closeHook, func(note string) {
+			// The worker can fail before newRecordWorker returns. The caller
+			// holds r.mu until wk is assigned, so reading it under r.mu never
+			// sees a nil worker and loses the one error report.
+			r.mu.Lock()
+			w := wk
+			r.mu.Unlock()
+			r.stopFromWorker(w, note)
+		})
 	r.worker = wk
 	return wk
 }
@@ -818,6 +826,7 @@ func (r *screenRecorder) WritePicture(frame decode.SystemFrame) {
 // newRecordEncoder wraps enc in the worker that encodes this recording's
 // pictures and queues their samples to the recording worker. It never touches
 // the file itself, so neither the encode worker nor a stop waits on the disk.
+// The caller holds r.mu.
 func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, wk *recordWorker) *recordEncoder {
 	var lastTS int64
 	write := func(samples []recordSample) error {
@@ -834,7 +843,11 @@ func (r *screenRecorder) newRecordEncoder(enc recordVideoEncoder, wk *recordWork
 	}
 	var re *recordEncoder
 	re = newRecordEncoder(enc, write, func(err error) {
-		r.stopFromEncoder(re, err)
+		// As in startWorkerLocked: the caller holds r.mu until re is assigned.
+		r.mu.Lock()
+		w := re
+		r.mu.Unlock()
+		r.stopFromEncoder(w, err)
 	})
 	return re
 }

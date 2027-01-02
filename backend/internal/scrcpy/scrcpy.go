@@ -169,7 +169,6 @@ type Session struct {
 
 	procCancel context.CancelFunc
 	procDone   chan struct{}
-	procErr    error
 
 	drainDone chan struct{}
 	// onClipboard receives device clipboard texts from the control reader.

@@ -131,6 +131,27 @@ func TestSRTSnapshotURLUsesLANAddress(t *testing.T) {
 	}
 }
 
+// A listener pinned to one address is only reachable there, so the URL must
+// not show the LAN address.
+func TestSRTSnapshotURLUsesBindAddress(t *testing.T) {
+	out := newSRTOutput(nil, func() string { return "" })
+	t.Cleanup(out.Close)
+	api := newSRTAPI(nil, "", out, func() string { return "192.168.1.20" })
+	for bind, host := range map[string]string{"127.0.0.1": "127.0.0.1", "0.0.0.0": "192.168.1.20"} {
+		out.Stop()
+		if err := out.Configure(srtOptions{BindAddress: bind}); err != nil {
+			t.Fatalf("Configure %s: %v", bind, err)
+		}
+		port, err := out.Start(0)
+		if err != nil {
+			t.Fatalf("Start on %s: %v", bind, err)
+		}
+		if got, want := api.snapshot().URL, "srt://"+host+":"+itoa(port); got != want {
+			t.Errorf("bound to %s: URL = %q, want %q", bind, got, want)
+		}
+	}
+}
+
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)

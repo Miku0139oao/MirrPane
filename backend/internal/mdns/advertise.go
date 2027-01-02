@@ -92,7 +92,6 @@ type Advertiser struct {
 	device   protocol.DeviceInfo
 	selector string
 	pinPW    bool
-	counter  int
 
 	// lastLAN is the adapter the last refresh resolved, kept even when
 	// registration failed so Status can report what was attempted.

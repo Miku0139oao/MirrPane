@@ -1311,3 +1311,26 @@ func TestScreenRecorderCustomDirectory(t *testing.T) {
 	}
 	r.StopAuto("")
 }
+
+// The work file can fail to open before startWorkerLocked has returned. That
+// one error report must still end the recording instead of leaving it active
+// with a dead worker. Run with -race.
+func TestScreenRecorderEndsWhenWorkFileCannotOpen(t *testing.T) {
+	for range 50 {
+		r, _ := newTestRecorder(t)
+		r.active.Store(true)
+		r.mu.Lock()
+		r.workPath = filepath.Join(t.TempDir(), "missing", "work.mkv")
+		wk := r.startWorkerLocked(nil, false)
+		r.mu.Unlock()
+		<-wk.done
+		deadline := time.Now().Add(5 * time.Second)
+		for r.active.Load() {
+			if time.Now().After(deadline) {
+				t.Fatal("recording stayed active after its work file failed to open")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		r.Close()
+	}
+}
