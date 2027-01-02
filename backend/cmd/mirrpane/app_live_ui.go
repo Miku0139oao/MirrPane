@@ -300,18 +300,21 @@ const androidStillFPS = 5
 // from the real content (buildLiveTopBar) and checked by
 // TestAndroidBarFoldsNavFromContent.
 const (
+	// barMetaGap keeps the meta line off the rule that follows it, matching
+	// the space the icon buttons leave on the rule's other side.
+	barMetaGap = float32(6)
 	// barRestWideAndroid is everything in the wide capsule besides the sender,
 	// the "·" separator and the meta line: row padding 25, status lamp 14,
 	// five rules 35, fourteen 30-DIP icon buttons 420 (five navigation
 	// controls, recording, mute, snapshot, pin, full screen, logs, settings,
 	// hide and disconnect), volume slider 70, display caret 46, twenty-four
-	// 1-DIP gaps 24, border 2.
-	barRestWideAndroid = float32(636)
+	// 1-DIP gaps 24, border 2, and barMetaGap after the meta line.
+	barRestWideAndroid = 636 + barMetaGap
 	// barRestNarrowAndroid is the same with the five navigation buttons and
 	// their rule folded into More, the wider 7-DIP icon padding and the
 	// 72-DIP slider: padding 25, lamp 14, four rules 28, nine 32-DIP buttons
-	// 288, slider 76, display caret 48, eighteen gaps 18, border 2.
-	barRestNarrowAndroid = float32(499)
+	// 288, slider 76, display caret 48, eighteen gaps 18, border 2, barMetaGap.
+	barRestNarrowAndroid = 499 + barMetaGap
 )
 
 func (a *mirrpaneApp) buildLiveScreen(c *ui.Context, interrupted bool) {
@@ -792,7 +795,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 				// Shrink(0): the status line keeps its natural width and the
 				// sender yields first (ellipsized) when the capsule is tight.
 				ui.Text(c, meta).Font(fontMono).FontSize(12.5).TextColor(textColor).
-					FontFeatures("tnum").SingleLine().MaxWidth(metaMax).Shrink(0).MarginStart(6)
+					FontFeatures("tnum").SingleLine().MaxWidth(metaMax).Shrink(0).MarginStart(6).MarginEnd(barMetaGap)
 			}
 			vrule(c)
 
@@ -828,8 +831,7 @@ func (a *mirrpaneApp) buildLiveTopBar(c *ui.Context, st *ReceiverState, interrup
 			if a.prefs.Muted {
 				muteIcon, muteTip = icons.mute, tr("恢復聲音 (M)")
 			}
-			var muteBtn ui.Element
-			muteBtn = barBtn("live-mute", muteIcon, muteTip, a.prefs.Muted, false).KeyShortcuts(0, ui.KeyM)
+			muteBtn := barBtn("live-mute", muteIcon, muteTip, a.prefs.Muted, false).KeyShortcuts(0, ui.KeyM)
 			if a.focusLiveBar {
 				a.focusLiveBar = false
 				// Programmatic Focus does not mark the focus keyboard-visible;

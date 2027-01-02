@@ -482,16 +482,9 @@ func (a *mirrpaneApp) buildSettingsModal(c *ui.Context) {
 		})
 		ui.Tabs(c.Key("set-tabs"), &a.settingsTab, trAll(settingsTabNames)...).Label(tr("設定分頁"))
 		ui.Scroll(c).Grow(1).FillWidth().PaddingEnd(4).Children(builder)
+		ui.Box(c).FillWidth().Height(1).Background(colHairline)
 		renderFooter(false)
 	})
-}
-
-// snapStateVersion is the receiver's AirPlay version for the settings rail.
-func (a *mirrpaneApp) snapStateVersion() string {
-	if st := a.snap.State; st != nil {
-		return st.Version
-	}
-	return ""
 }
 
 // settingRow lays out a labelled setting with its control on the right. The

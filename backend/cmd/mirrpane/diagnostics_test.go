@@ -23,7 +23,7 @@ func TestRepairConfigFilesBacksUpCorruptFiles(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cfgDir, "ui_prefs.json"), []byte("{broken"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := repairConfigFiles(dir); err != nil {
+	if err := repairConfigFiles(dir, "config: parse config.json: invalid character"); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"config.json", "trusted_senders.json", "ui_prefs.json"} {

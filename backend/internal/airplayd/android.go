@@ -209,6 +209,7 @@ func (m *androidManager) Connect(serial string, opt scrcpy.Options) error {
 
 	go func() {
 		defer close(done)
+		defer cancel() // a session that ends on its own releases its context too
 		m.run(ctx, gen, serial, opt)
 	}()
 	return nil

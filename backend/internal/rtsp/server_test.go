@@ -1,6 +1,7 @@
 package rtsp
 
 import (
+	"bufio"
 	"bytes"
 	"log"
 	"strings"
@@ -187,6 +188,36 @@ func TestEmptyHandlerResultIsBareOK(t *testing.T) {
 	resp := s.dispatch(&Request{Method: "POST", Target: "/pair-verify", Protocol: "RTSP/1.0"}, "10.0.0.2")
 	if wireStatus(t, resp, nil) != 200 || resp.ContentType != "" || len(resp.Body) != 0 {
 		t.Fatalf("pair-verify -> %d %q %d bytes", wireStatus(t, resp, nil), resp.ContentType, len(resp.Body))
+	}
+}
+
+// An empty HTTP reply must state its zero length, or a client on a kept-alive
+// connection waits for more; RTSP replies keep their bare form.
+func TestEmptyHTTPResponseHasContentLength(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, line string
+		status         int
+		want           bool
+	}{
+		{"HTTP/1.1", "HTTP/1.1 200 OK", 200, true},
+		{"HTTP/1.1", "HTTP/1.1 404 Not Found", 404, true},
+		{"HTTP/1.1", "HTTP/1.1 503 Service Unavailable", 503, true},
+		{"HTTP/1.1", "HTTP/1.1 101 Switching Protocols", 101, false},
+		{"RTSP/1.0", "RTSP/1.0 200 OK", 200, false},
+	} {
+		var out bytes.Buffer
+		w := bufio.NewWriter(&out)
+		if err := (&Response{Status: tc.status}).write(w, &Request{Method: "POST", Protocol: tc.protocol}); err != nil {
+			t.Fatal(err)
+		}
+		w.Flush()
+		got := out.String()
+		if !strings.HasPrefix(got, tc.line+"\r\n") {
+			t.Errorf("%s %d: reply = %q, want %q first", tc.protocol, tc.status, got, tc.line)
+		}
+		if has := strings.Contains(got, "Content-Length: 0\r\n"); has != tc.want {
+			t.Errorf("%s %d: Content-Length: 0 present = %v, want %v", tc.protocol, tc.status, has, tc.want)
+		}
 	}
 }
 

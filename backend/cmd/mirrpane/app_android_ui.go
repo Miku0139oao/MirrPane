@@ -97,6 +97,17 @@ func androidFileList(names []string) string {
 	return strings.Join(names[:3], tr("、")) + fmt.Sprintf(tr(" 等 %d 個檔案"), len(names))
 }
 
+// androidQualityRow is one mirroring-quality choice: its name on the left and
+// the allowed values on the right. name is the control's full accessible name.
+func androidQualityRow(c *ui.Context, key, label, name string, values []int, current int, labels []string, save func(int)) {
+	idx := indexOfInt(values, current)
+	settingRow(c, label, "", func(ui.Element) {
+		if segmentedControl(c, key, &idx, labels...).Label(name).Changed() {
+			save(values[idx])
+		}
+	})
+}
+
 // buildAndroidModal lists adb devices and starts a scrcpy session: USB
 // devices, and wireless debugging split into first-time pairing and an
 // already-paired connection.
@@ -238,55 +249,6 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 				}
 
 				sectionLabel(c, tr("USB 裝置"))
-				well(c).FillWidth().Padding(14).Gap(10).Children(func() {
-					sectionLabel(c, tr("鏡像品質（下次連線生效）"))
-					sizeIdx := 0
-					for i, v := range allowedAndroidMaxSizes {
-						if v == a.prefs.AndroidMaxSize {
-							sizeIdx = i
-						}
-					}
-					if segmentedControl(c, "android-quality-size", &sizeIdx, tr("原生解析度"), "1080p", "720p").
-						Label(tr("Android 鏡像解析度")).Changed() {
-						next := a.prefs
-						next.AndroidMaxSize = allowedAndroidMaxSizes[sizeIdx]
-						a.savePrefs(next)
-					}
-					fpsIdx := 0
-					for i, v := range allowedAndroidMaxFPS {
-						if v == a.prefs.AndroidMaxFPS {
-							fpsIdx = i
-						}
-					}
-					if segmentedControl(c, "android-quality-fps", &fpsIdx, tr("自動 FPS"), tr("最高 60"), tr("最高 30")).
-						Label(tr("Android 鏡像影格率")).Changed() {
-						next := a.prefs
-						next.AndroidMaxFPS = allowedAndroidMaxFPS[fpsIdx]
-						a.savePrefs(next)
-					}
-					bitIdx := 0
-					for i, v := range allowedAndroidBitRates {
-						if v == a.prefs.AndroidBitRate {
-							bitIdx = i
-						}
-					}
-					if segmentedControl(c, "android-quality-bitrate", &bitIdx, tr("預設位元率"), "8 Mbps", "4 Mbps", "2 Mbps").
-						Label(tr("Android 鏡像位元率")).Changed() {
-						next := a.prefs
-						next.AndroidBitRate = allowedAndroidBitRates[bitIdx]
-						a.savePrefs(next)
-					}
-					ui.Text(c, tr("降低解析度、FPS 或位元率可減少無線鏡像的頻寬與延遲；Android 錄影直通時會沿用此品質。")).
-						FontSize(12).TextColor(colMuted)
-					autoReconnect := a.prefs.AndroidAutoReconnect
-					if switchRow(c, "android-auto-reconnect", tr("自動重新連線上次的 Android 裝置"),
-						tr("USB 或無線偵錯裝置重新出現時自動連線（手動中斷後不重試；需先成功連線過一次）"), &autoReconnect) {
-						next := a.prefs
-						next.AndroidAutoReconnect = autoReconnect
-						a.savePrefs(next)
-						a.syncAndroidAutoReconnect()
-					}
-				})
 				ui.Scroll(c).MaxHeight(220).FillWidth().Children(func() {
 					ui.Column(c).FillWidth().Gap(7).Children(func() {
 						if len(a.androidDevices) == 0 {
@@ -344,7 +306,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 							FontSize(12.5).TextColor(colMuted)
 						ui.Row(c).FillWidth().Gap(8).Children(func() {
 							ui.TextInput(c.Key("android-addr"), &a.androidAddress).
-								Placeholder(tr("配對 IP:連接埠（例 192.168.1.50:37235）")).Font(fontMono).FontSize(12.5).Grow(1).Label(tr("Android 配對位址")).
+								Placeholder(tr("配對 IP:連接埠（例 192.168.1.50:37235）")).Font(fontMono).FontSize(12.5).Height(inputHeight).Grow(1).Label(tr("Android 配對位址")).
 								OnSubmit(a.pairAndroidWireless)
 							ui.TextInput(c.Key("android-code"), &a.androidPairCode).
 								Placeholder(tr("6 位配對碼")).Width(124).Label(tr("配對碼")).
@@ -364,7 +326,7 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 							FontSize(12.5).TextColor(colMuted)
 						ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 							ui.TextInput(c.Key("android-addr"), &a.androidAddress).
-								Placeholder(tr("連線 IP:連接埠（例 192.168.1.50:5555）")).Font(fontMono).FontSize(12.5).Grow(1).Label(tr("Android 連線位址")).
+								Placeholder(tr("連線 IP:連接埠（例 192.168.1.50:5555）")).Font(fontMono).FontSize(12.5).Height(inputHeight).Grow(1).Label(tr("Android 連線位址")).
 								OnSubmit(a.connectAndroidWireless)
 							if a.androidActionBusy != "" {
 								ui.Spinner(c)
@@ -413,14 +375,43 @@ func (a *mirrpaneApp) buildAndroidModal(c *ui.Context) {
 						})
 					}
 				})
+
+				well(c).FillWidth().Padding(14).Gap(10).Children(func() {
+					sectionLabel(c, tr("鏡像品質（下次連線生效）"))
+					androidQualityRow(c, "android-quality-size", tr("解析度"), tr("Android 鏡像解析度"),
+						allowedAndroidMaxSizes, a.prefs.AndroidMaxSize, []string{tr("原生"), "1080p", "720p"}, func(v int) {
+							next := a.prefs
+							next.AndroidMaxSize = v
+							a.savePrefs(next)
+						})
+					androidQualityRow(c, "android-quality-fps", tr("影格率"), tr("Android 鏡像影格率"),
+						allowedAndroidMaxFPS, a.prefs.AndroidMaxFPS, []string{tr("自動"), tr("最高 60"), tr("最高 30")}, func(v int) {
+							next := a.prefs
+							next.AndroidMaxFPS = v
+							a.savePrefs(next)
+						})
+					androidQualityRow(c, "android-quality-bitrate", tr("位元率"), tr("Android 鏡像位元率"),
+						allowedAndroidBitRates, a.prefs.AndroidBitRate, []string{tr("預設"), "8 Mbps", "4 Mbps", "2 Mbps"}, func(v int) {
+							next := a.prefs
+							next.AndroidBitRate = v
+							a.savePrefs(next)
+						})
+					ui.Text(c, tr("降低解析度、FPS 或位元率可減少無線鏡像的頻寬與延遲；Android 錄影直通時會沿用此品質。")).
+						FontSize(12).TextColor(colMuted)
+					autoReconnect := a.prefs.AndroidAutoReconnect
+					if switchRow(c, "android-auto-reconnect", tr("自動重新連線上次的 Android 裝置"),
+						tr("USB 或無線偵錯裝置重新出現時自動連線（手動中斷後不重試；需先成功連線過一次）"), &autoReconnect) {
+						next := a.prefs
+						next.AndroidAutoReconnect = autoReconnect
+						a.savePrefs(next)
+						a.syncAndroidAutoReconnect()
+					}
+				})
 			})
 		})
 	})
 }
 
-// modalOverlay draws a centred modal panel above the app and runs fn inside
-// it. Context.Size and element positions both use logical pixels. A height of
-// zero lets the panel size itself to its content, up to the window height.
 // buildAndroidTextModal is the small composer for sending text to the Android
 // device's currently focused field. Short ASCII text is injected as key events;
 // other text is sent through the device clipboard with paste=true.

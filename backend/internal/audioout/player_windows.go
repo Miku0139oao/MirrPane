@@ -495,6 +495,9 @@ func (p *Player) Stats() Stats {
 		DeviceReopens:   p.deviceReopens.Load(),
 	}
 }
+
+// Generation counts Flush calls. The parent can use it to correlate a new media
+// session with the queue that was dropped for it.
 func (p *Player) Generation() uint64 { return p.generation.Load() }
 
 func (p *Player) isClosed() bool {

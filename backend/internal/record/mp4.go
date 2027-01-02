@@ -552,10 +552,10 @@ func (w *MP4Writer) chunkOffsetOverflows(delta int64) bool {
 // its larger size shifts the offsets further, so the final build uses that
 // width's own size.
 func (w *MP4Writer) fastStartMoov() (moov []byte, delta int64, movieMs uint64, err error) {
-	moov, movieMs = w.buildMoov(0, false)
+	moov, _ = w.buildMoov(0, false)
 	delta = int64(len(moov))
 	if w.chunkOffsetOverflows(delta) {
-		moov, movieMs = w.buildMoov(0, true)
+		moov, _ = w.buildMoov(0, true)
 		delta = int64(len(moov))
 		moov, movieMs = w.buildMoov(delta, true)
 	} else {
@@ -638,13 +638,13 @@ func shiftFileRight(f *os.File, start, end, shift int64) error {
 
 func mp4Trak(t *mp4Track, id uint32, timing mp4TrackTiming, offsetDelta int64, forceWide bool) []byte {
 	var body []byte
-	if timing.editList {
-		body = append(body, mp4Edts(timing.presentedMs, timing.editMediaTime)...)
-	}
 	if t.video != nil {
 		body = append(body, mp4Tkhd(id, timing.presentedMs, false, t.video.Width, t.video.Height)...)
 	} else {
 		body = append(body, mp4Tkhd(id, timing.presentedMs, true, 0, 0)...)
+	}
+	if timing.editList {
+		body = append(body, mp4Edts(timing.presentedMs, timing.editMediaTime)...)
 	}
 	var mdia []byte
 	if t.video != nil {

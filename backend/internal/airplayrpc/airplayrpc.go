@@ -421,7 +421,7 @@ func (c *Client) writeLoop() {
 
 func (c *Client) readLoop(r io.Reader) {
 	br := bufio.NewReaderSize(r, 64<<10)
-	terminal := ErrClosed
+	var terminal error
 	for {
 		line, err := readFrameLine(br, c.maxLine)
 		if err != nil {

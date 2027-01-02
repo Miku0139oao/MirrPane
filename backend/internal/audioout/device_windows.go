@@ -26,9 +26,6 @@ func (p *Player) DeviceError() error {
 	return p.lastDevErr
 }
 
-// Generation counts Flush calls. The parent can use it to correlate a new media
-// session with the queue that was dropped for it.
-
 // hasDeviceLocked reports whether a device is available to submit to. Caller
 // must hold devMu. An injected submit path only counts for the pre-supervisor
 // tests that model a device without a handle.

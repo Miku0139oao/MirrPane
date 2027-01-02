@@ -84,7 +84,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					func(d ui.Element) {
 						ui.Column(c).Width(236).Gap(4).Children(func() {
 							describe(ui.TextInput(c.Key("set-rec-name"), &a.recordNameDraft).
-								Font(fontMono).FontSize(12.5).FillWidth().Label(tr("錄影檔名範本")).
+								Font(fontMono).FontSize(12.5).Height(inputHeight).FillWidth().Label(tr("錄影檔名範本")).
 								OnChange(func() {
 									next := a.prefs
 									next.RecordNameTemplate = a.recordNameDraft
@@ -506,7 +506,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Text(c, tr("SRT 密碼（10–80 位元組；留空表示不變）")).FontSize(12.5).TextColor(colInk)
 						ui.TextInput(c.Key("srt-pass"), &a.srtPassDraft).Password().
-							FillWidth().Font(fontMono).FontSize(12.5).
+							FillWidth().Font(fontMono).FontSize(12.5).Height(inputHeight).
 							Placeholder(tr("留空保留目前密碼；按「清除密碼」停用加密")).
 							Label(tr("SRT 密碼"))
 					})
@@ -519,7 +519,7 @@ func (a *mirrpaneApp) buildSettingsRecording(c *ui.Context) {
 					})
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Text(c, tr("綁定介面 IP（留空表示所有介面）")).FontSize(12.5).TextColor(colInk)
-						ui.TextInput(c.Key("srt-bind"), &a.srtBindDraft).Font(fontMono).FontSize(12.5).
+						ui.TextInput(c.Key("srt-bind"), &a.srtBindDraft).Font(fontMono).FontSize(12.5).Height(inputHeight).
 							FillWidth().Placeholder(tr("例如 192.168.1.10")).Label(tr("SRT 綁定介面 IP"))
 					})
 					ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {

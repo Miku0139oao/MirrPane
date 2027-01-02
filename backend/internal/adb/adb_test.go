@@ -256,6 +256,7 @@ func buildFakeADBBinary(t *testing.T) string {
 
 import (
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -269,6 +270,13 @@ func main() {
 		if mode == "devices_fail" {
 			os.Stderr.WriteString("adb: failed to check server version\n")
 			os.Exit(1)
+		}
+		if mode == "devices_daemon_holds_pipe" {
+			daemon := exec.Command(os.Args[0], "sleep")
+			daemon.Stdout, daemon.Stderr = os.Stdout, os.Stderr
+			if err := daemon.Start(); err != nil {
+				os.Exit(3)
+			}
 		}
 		os.Stdout.WriteString("* daemon not running; starting now at tcp:5037\n")
 		os.Stdout.WriteString("* daemon started successfully\n")
@@ -385,6 +393,23 @@ func TestClientWithFakeADB(t *testing.T) {
 		_, err := client.Devices(ctx)
 		if err == nil || !strings.Contains(err.Error(), "failed to check server version") {
 			t.Fatalf("expected stderr in error, got: %v", err)
+		}
+	})
+
+	// A daemon started by the command can inherit its output pipes; the call
+	// must still return with the output instead of waiting for the daemon.
+	t.Run("Devices returns while a daemon holds the pipes", func(t *testing.T) {
+		t.Setenv("FAKE_ADB_MODE", "devices_daemon_holds_pipe")
+		start := time.Now()
+		// The fake daemon lives 5 seconds; let it exit before the temp folder
+		// holding its executable is removed.
+		t.Cleanup(func() { time.Sleep(time.Until(start.Add(5500 * time.Millisecond))) })
+		devs, err := client.Devices(ctx)
+		if err != nil || len(devs) != 1 {
+			t.Fatalf("Devices = %+v, %v", devs, err)
+		}
+		if elapsed := time.Since(start); elapsed > 4*time.Second {
+			t.Fatalf("Devices waited %v for the daemon to release its pipes", elapsed)
 		}
 	})
 

@@ -255,15 +255,13 @@ func Main() {
 	if err != nil {
 		fatalStartup(rpc, err.Error())
 	}
-	ip := protocol.LocalIPv4()
+	ip := lanIPLookup(cfg)()
 	// A pinned broadcast interface replaces the automatically selected LAN
 	// address in the startup facts and the SRT URL. mDNS resolves the same
 	// selector independently (and reports a failure in its Status).
 	if cfg.BroadcastInterface != "" {
-		if pinnedIP, pinErr := protocol.LocalIPv4For(cfg.BroadcastInterface); pinErr != nil {
+		if _, pinErr := protocol.LocalIPv4For(cfg.BroadcastInterface); pinErr != nil {
 			note("broadcast interface: %v", pinErr)
-		} else {
-			ip = pinnedIP
 		}
 	}
 	seed, err := cfg.Seed()

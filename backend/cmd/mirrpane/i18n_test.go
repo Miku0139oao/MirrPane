@@ -883,8 +883,8 @@ func TestEnglishAndroidDialogAndTextComposer(t *testing.T) {
 	view.Frame()
 	i18nAssertNames(t, view, "android dialog",
 		"Android Device", "Refresh devices", "Close (Esc)", "USB devices",
-		"Mirroring quality (applies next connection)", "Native resolution",
-		"Auto FPS", "Default bitrate",
+		"Mirroring quality (applies next connection)", "Native",
+		"Frame rate", "Bitrate",
 		"Android mirroring resolution", "Android mirroring frame rate", "Android mirroring bitrate",
 		"Wireless debugging", "Pair first", "Paired device", "Wireless debugging mode",
 		"Pair and connect", "Android pairing address", "Pairing code")

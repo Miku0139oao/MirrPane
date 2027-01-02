@@ -66,6 +66,9 @@ type Muxer struct {
 	// streams, 1 audio only); their continuity counters are patched per send.
 	psi      []byte
 	psiShape int8
+	// pmtVersion counts changes of the PMT's content, so a receiver that only
+	// rereads new versions picks up a stream joining the program.
+	pmtVersion byte
 	// avcC caches the last parsed AVCDecoderConfigurationRecord: its bytes,
 	// the NAL length size and the parameter sets found in it.
 	avcC    []byte
@@ -237,6 +240,9 @@ func (m *Muxer) appendTables(out []byte, ptsMs int64) []byte {
 		shape = 1
 	}
 	if m.psiShape != shape || len(m.psi) != 2*tsPacketSize {
+		if m.psiShape >= 0 && m.psiShape != shape {
+			m.pmtVersion = (m.pmtVersion + 1) & 0x1F
+		}
 		m.psi = m.buildTables(shape == 1)
 		m.psiShape = shape
 	}
@@ -280,7 +286,7 @@ func (m *Muxer) buildTables(audioOnly bool) []byte {
 	sectionLen := 9 + len(streams) + 4
 	pmt := make([]byte, 0, 3+sectionLen)
 	pmt = append(pmt, 0x02, byte(0xB0|sectionLen>>8), byte(sectionLen),
-		byte(programNumber>>8), byte(programNumber), 0xC1, 0x00, 0x00,
+		byte(programNumber>>8), byte(programNumber), 0xC1|m.pmtVersion<<1, 0x00, 0x00,
 		byte(0xE0|pcrPID>>8), byte(pcrPID&0xFF), 0xF0, 0x00)
 	pmt = append(pmt, streams...)
 	pmt = appendCRC(pmt)

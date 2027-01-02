@@ -82,15 +82,3 @@ func attachFakeReceiver(t *testing.T, s *Sidecar, handler fakeHandler) *airplayr
 	useFakeReceiver(s, client)
 	return client
 }
-
-// newFakeEventReceiver starts an in-process receiver whose events are routed
-// to s.handleEvent for the current generation, as the production client does.
-func newFakeEventReceiver(t *testing.T, s *Sidecar, handler fakeHandler) (*airplayrpc.Client, *airplayrpc.Server) {
-	t.Helper()
-	s.mu.Lock()
-	gen := s.gen
-	s.mu.Unlock()
-	return startFakeRPC(t, handler, func(event string, data json.RawMessage) {
-		s.handleEvent(gen, event, data)
-	})
-}

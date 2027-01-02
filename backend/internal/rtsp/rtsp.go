@@ -252,6 +252,8 @@ func statusText(code int) string {
 		return "Unauthorized"
 	case 403:
 		return "Forbidden"
+	case 404:
+		return "Not Found"
 	case 413:
 		return "Payload Too Large"
 	case 429:
@@ -268,6 +270,8 @@ func statusText(code int) string {
 		return "Internal Server Error"
 	case 501:
 		return "Not Implemented"
+	case 503:
+		return "Service Unavailable"
 	default:
 		return "OK"
 	}
@@ -331,7 +335,11 @@ func (r *Response) write(w *bufio.Writer, req *Request) error {
 	if _, err := fmt.Fprintf(w, "Server: AirTunes/%s\r\n", serverVersion); err != nil {
 		return err
 	}
-	if len(r.Body) > 0 || r.ContentType != "" {
+	// An HTTP/1.1 client on a kept-alive connection waits for the connection to
+	// close when a reply has no length, so an empty one says so. RTSP replies
+	// keep their bare form, and a 101 must not carry a length.
+	emptyHTTP := strings.HasPrefix(protocol, "HTTP/") && r.Status >= 200
+	if len(r.Body) > 0 || r.ContentType != "" || emptyHTTP {
 		if _, err := fmt.Fprintf(w, "Content-Length: %d\r\n", len(r.Body)); err != nil {
 			return err
 		}

@@ -27,6 +27,13 @@ type mirrpaneApp struct {
 	// videoYUV is the NV12 picture the surface currently shows through
 	// ui.Bitmap.UpdateYUV (nil while videoPicture is an RGBA frame).
 	videoYUV *ui.YUVImage
+	// rawRGBA or rawNV12 is the source picture behind the one on screen, before
+	// brightness, contrast and saturation, and shownColor the values applied
+	// to it. They let a slider change repaint a picture that is not followed
+	// by another frame. The pixels belong to the frame source, as above.
+	rawRGBA    *image.RGBA
+	rawNV12    *NV12Frame
+	shownColor colorSettings
 	// nv12Conv caches the NV12 converter (coefficients and per-column chroma
 	// weights) of the last presented frame layout, so a steady stream of one
 	// size and colour does not rebuild its tables for every frame.
@@ -334,6 +341,8 @@ type mirrpaneApp struct {
 	// updateCheckOn mirrors prefs.CheckUpdates for the background checker,
 	// which cannot read the UI thread's copy.
 	updateCheckOn atomic.Bool
+	// updateBeta mirrors prefs.BetaUpdates for the same reason.
+	updateBeta atomic.Bool
 	// updateSeq orders overlapping checks: only the most recently started
 	// check may apply its result, so a slow failure cannot clobber a newer
 	// success (and vice versa).
@@ -404,6 +413,7 @@ func newMirrPaneApp(installDir string, frameSrc FrameSource, demo bool) *mirrpan
 	a.androidAddressAuto = prefs.AndroidLastAddress
 	a.hudVisible.Store(prefs.ShowHud)
 	a.updateCheckOn.Store(prefs.CheckUpdates)
+	a.updateBeta.Store(prefs.BetaUpdates)
 	a.inputWake = make(chan struct{}, 1)
 	a.workers.Add(2)
 	go a.writePreferences()
@@ -674,6 +684,14 @@ func snapshotUIChanged(prev, next Snapshot, hudVisible bool) bool {
 		a.SRTPort != b.SRTPort ||
 		a.SRTClients != b.SRTClients ||
 		a.SRTError != b.SRTError ||
+		a.SRTEncrypted != b.SRTEncrypted ||
+		a.SRTMaxClients != b.SRTMaxClients ||
+		a.SRTBindAddress != b.SRTBindAddress ||
+		a.ReplayEnabled != b.ReplayEnabled ||
+		a.ReplayAvailable != b.ReplayAvailable ||
+		// The settings show an approximate length; five-second steps keep it
+		// current without rebuilding on every poll while the buffer fills.
+		int(a.ReplayBufferedSeconds)/5 != int(b.ReplayBufferedSeconds)/5 ||
 		a.MDNSAdvertising != b.MDNSAdvertising ||
 		a.MDNSRetrying != b.MDNSRetrying ||
 		a.MDNSInterface != b.MDNSInterface ||
@@ -750,7 +768,7 @@ func equalRecordingState(a, b *RecordingState) bool {
 	return a.Active == b.Active &&
 		a.Converting == b.Converting &&
 		a.Path == b.Path &&
-		a.Bytes == b.Bytes &&
+		formatRecordBytes(a.Bytes) == formatRecordBytes(b.Bytes) &&
 		a.Note == b.Note &&
 		a.Seq == b.Seq &&
 		a.ElapsedMs/1000 == b.ElapsedMs/1000

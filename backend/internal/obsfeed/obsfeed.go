@@ -1042,6 +1042,19 @@ func (p *Publisher) WriteAudio(samples []int16, sampleRate, channels int) {
 	frames := len(samples) / AudioChannels
 	for frames > 0 {
 		n := min(frames, audioMaxFrames)
+		recLen := audioRecordLen(n)
+		skip := p.audioWritePos+recLen > ringSize
+		if left := ringSize - p.audioWritePos - recLen; !skip && left > 0 && left < AudioRecordHeader {
+			// The rest of the ring would be too short for a skip record, and a
+			// reader there loses the record that follows. Leave room for one by
+			// holding back a few frames, or start a tiny block at offset zero.
+			if n > audioTailFrames {
+				n -= audioTailFrames
+				recLen = audioRecordLen(n)
+			} else {
+				skip = true
+			}
+		}
 		dur := int64(n) * 1_000_000_000 / AudioRate
 		start := p.audioNextNS
 		if start == 0 || now > start+audioGapNS || now+audioGapNS < start {
@@ -1050,14 +1063,12 @@ func (p *Publisher) WriteAudio(samples []int16, sampleRate, channels int) {
 		p.audioNextNS = start + dur
 
 		dataLen := uint64(n) * AudioChannels * 2
-		recLen := (uint64(AudioRecordHeader) + dataLen + 7) &^ 7
-		if p.audioWritePos+recLen > ringSize {
+		if skip {
 			// Pad the rest of the ring with a skip record so the next record
 			// starts at offset zero.
-			skip := (*audioRecord)(unsafe.Pointer(&ring[p.audioWritePos]))
-			*skip = audioRecord{Magic: AudioRecordMagic, Flags: audioRecordFlagSkip}
-			pad := ringSize - p.audioWritePos
-			p.audioTotal += pad
+			pad := (*audioRecord)(unsafe.Pointer(&ring[p.audioWritePos]))
+			*pad = audioRecord{Magic: AudioRecordMagic, Flags: audioRecordFlagSkip}
+			p.audioTotal += ringSize - p.audioWritePos
 			p.audioWritePos = 0
 			atomic.StoreUint64(&p.hdr.AudioWrite, p.audioTotal)
 		}
@@ -1088,6 +1099,16 @@ func (p *Publisher) WriteAudio(samples []int16, sampleRate, channels int) {
 	if p.event != 0 {
 		_ = windows.SetEvent(p.event)
 	}
+}
+
+// audioTailFrames is the frame count whose samples take as much room as a
+// record header.
+const audioTailFrames = AudioRecordHeader / (AudioChannels * 2)
+
+// audioRecordLen is the ring space a record of n frames takes, padded to eight
+// bytes.
+func audioRecordLen(n int) uint64 {
+	return (uint64(AudioRecordHeader) + uint64(n)*AudioChannels*2 + 7) &^ 7
 }
 
 // Close unmaps the section. The name disappears with the last handle. It

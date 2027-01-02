@@ -103,6 +103,7 @@ func (a *mirrpaneApp) savePrefs(next UIPrefs) {
 	a.prefs = next
 	a.hudVisible.Store(next.ShowHud)
 	a.updateCheckOn.Store(next.CheckUpdates)
+	a.updateBeta.Store(next.BetaUpdates)
 	if !prevHud && next.ShowHud && !a.demo {
 		a.sidecar.triggerPoll()
 	}

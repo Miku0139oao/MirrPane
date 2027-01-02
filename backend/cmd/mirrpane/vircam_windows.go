@@ -398,12 +398,26 @@ func vircamInstallMachineCopy(bundled, target string) error {
 	if err != nil {
 		return fmt.Errorf(tr("讀取虛擬攝影機元件失敗：%w"), err)
 	}
+	// %ProgramData% lets every user create folders, so MirrPane may already
+	// exist and belong to a standard user, who could then replace what other
+	// accounts load. Secure the parent first: from then on nobody else can
+	// swap the folder inside it.
 	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf(tr("建立 %s 失敗：%w"), dir, err)
-	}
-	if err := vircamSetMachineReadACL(dir, true); err != nil {
-		return fmt.Errorf(tr("設定 %s 讀取權限失敗：%w"), dir, err)
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if err := os.Mkdir(d, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf(tr("建立 %s 失敗：%w"), d, err)
+		}
+		if err := vircamRequirePlainDir(d); err != nil {
+			return fmt.Errorf(tr("建立 %s 失敗：%w"), d, err)
+		}
+		if err := vircamSetMachineReadACL(d, true); err != nil {
+			return fmt.Errorf(tr("設定 %s 讀取權限失敗：%w"), d, err)
+		}
+		// Check again: until its access list changed, the folder could still
+		// have been replaced with a link.
+		if err := vircamRequirePlainDir(d); err != nil {
+			return fmt.Errorf(tr("建立 %s 失敗：%w"), d, err)
+		}
 	}
 	vircamCleanupOldCopies(dir)
 	tmp, err := os.CreateTemp(dir, vircamModule+".*.tmp")
@@ -432,16 +446,31 @@ func vircamInstallMachineCopy(bundled, target string) error {
 	return nil
 }
 
-// vircamSetMachineReadACL sets a protected DACL on path: SYSTEM,
-// Administrators and the installing account keep full control, and
-// BUILTIN\Users gets read + execute (0x1200A9) so every account can map the
-// filter DLL. Directories get an inheritable (OICI) DACL. Filesystems without
-// ACL support are tolerated.
-func vircamSetMachineReadACL(path string, directory bool) error {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+// vircamRequirePlainDir refuses anything but a real folder: a junction or
+// symbolic link would send the elevated copy somewhere else.
+func vircamRequirePlainDir(path string) error {
+	p, err := windows.UTF16PtrFromString(path)
 	if err != nil {
-		return fmt.Errorf("token user: %w", err)
+		return err
 	}
+	attrs, err := windows.GetFileAttributes(p)
+	if err != nil {
+		return err
+	}
+	if attrs&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New(tr("這個位置不是一般資料夾"))
+	}
+	return nil
+}
+
+// vircamMachineSDDL is the security descriptor of the machine-wide copy and
+// its folders: SYSTEM and Administrators get full control, and BUILTIN\Users
+// gets read + execute (0x1200A9) so every account can map the filter DLL.
+// Directories get an inheritable (OICI) DACL. An elevated install also makes
+// Administrators the owner, because an owner can always rewrite the DACL. Only
+// an unelevated one, which could not clean up otherwise, keeps full control
+// for its own account.
+func vircamMachineSDDL(directory, elevated bool, userSID string) string {
 	flags := ""
 	if directory {
 		flags = "OICI"
@@ -449,14 +478,25 @@ func vircamSetMachineReadACL(path string, directory bool) error {
 	ace := func(rights, sid string) string {
 		return fmt.Sprintf("(A;%s;%s;;;%s)", flags, rights, sid)
 	}
-	// SYSTEM is always the owner of a service-run helper; avoid duplicate ACEs.
-	extra := ""
-	switch sid := user.User.Sid.String(); sid {
-	case "S-1-5-18", "S-1-5-32-544":
-	default:
-		extra = ace("FA", sid)
+	owner, extra := "", ""
+	if elevated {
+		owner = "O:BA"
+	} else if userSID != "S-1-5-18" && userSID != "S-1-5-32-544" {
+		// SYSTEM and Administrators already have their entries.
+		extra = ace("FA", userSID)
 	}
-	sddl := "D:P" + ace("FA", "SY") + ace("FA", "BA") + extra + ace("0x1200A9", "BU")
+	return owner + "D:P" + ace("FA", "SY") + ace("FA", "BA") + extra + ace("0x1200A9", "BU")
+}
+
+// vircamSetMachineReadACL applies vircamMachineSDDL to path. Filesystems
+// without ACL support are tolerated.
+func vircamSetMachineReadACL(path string, directory bool) error {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("token user: %w", err)
+	}
+	sddl := vircamMachineSDDL(directory, token.IsElevated(), user.User.Sid.String())
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return err
@@ -465,9 +505,15 @@ func vircamSetMachineReadACL(path string, directory bool) error {
 	if err != nil {
 		return err
 	}
-	err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil, nil, dacl, nil)
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	owner, _, err := sd.Owner()
+	if err != nil {
+		return err
+	}
+	if owner != nil {
+		info |= windows.OWNER_SECURITY_INFORMATION
+	}
+	err = windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil)
 	if err == nil {
 		return nil
 	}

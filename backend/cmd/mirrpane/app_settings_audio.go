@@ -108,8 +108,8 @@ func (a *mirrpaneApp) selectAudioDevice(name string) {
 	}()
 }
 
-// setSRT turns the receiver's LAN SRT output on or off and reports the
-// result on the toast; the settings card follows the polled state.
+// srtClientChoices are the client limits the SRT card offers; 0 means
+// unlimited.
 var srtClientChoices = []int{0, 4, 8, 16}
 
 func indexOfInt(list []int, v int) int {

@@ -37,11 +37,13 @@ func TestRefreshAndroidDevicesRunsBothQueriesConcurrently(t *testing.T) {
 
 	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, false)
 	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
 	useFakeReceiver(a.sidecar, newFakeReceiver(t, handler))
 
 	start := time.Now()
 	a.refreshAndroidDevices()
 	waitFor(t, "the device list to load", func() bool {
+		drain()
 		return len(a.androidDevices) == 1 && len(a.androidMdns) == 1 && !a.androidLoading
 	})
 	if elapsed := time.Since(start); elapsed > 260*time.Millisecond {

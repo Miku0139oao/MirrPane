@@ -449,3 +449,15 @@ func TestPendingBufferBudgetBoundsUncommittedMemory(t *testing.T) {
 		t.Fatalf("exhausted budget: drop=%v frames=%d videoBuf=%d", st2.drop, frames, len(st2.videoBuf))
 	}
 }
+
+// TestCodecFollowsTheSender checks that a sender switching codec mid-stream is
+// labelled with the codec it sends now, not the one it started with.
+func TestCodecFollowsTheSender(t *testing.T) {
+	st := &streamState{srv: &Server{}}
+	for _, c := range []Codec{CodecH265, CodecH264, CodecH264, CodecH265} {
+		st.setCodec(c)
+		if st.codec != c {
+			t.Fatalf("codec = %v after the sender switched to %v", st.codec, c)
+		}
+	}
+}

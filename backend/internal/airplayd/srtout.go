@@ -403,6 +403,18 @@ func (o *srtOutput) serve(ctx context.Context, cancel context.CancelFunc, conn s
 		o.mu.Unlock()
 		o.log.Printf("srt: caller disconnected (%d left)", n)
 	}()
+	// Callers only receive, but a read is what reports that one has gone: an
+	// idle live stream writes nothing, and the caller would keep its place
+	// under the caller limit. Closing conn above ends this goroutine.
+	go func() {
+		defer cancel()
+		buf := make([]byte, 2048)
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
 	url := o.liveURL()
 	if url == "" {
 		o.log.Printf("srt: live output is not available")

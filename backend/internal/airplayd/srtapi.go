@@ -80,8 +80,16 @@ func (a *srtAPI) snapshot() srtState {
 		BindAddress: opts.BindAddress,
 		Error:       errMsg,
 	}
-	if port > 0 && a.ip != nil {
-		if ip := a.ip(); ip != "" {
+	if port > 0 {
+		// A listener pinned to one address answers on that address only.
+		ip := opts.BindAddress
+		if bind := net.ParseIP(ip); bind == nil || bind.IsUnspecified() {
+			ip = ""
+			if a.ip != nil {
+				ip = a.ip()
+			}
+		}
+		if ip != "" {
 			st.URL = "srt://" + net.JoinHostPort(ip, strconv.Itoa(port))
 		}
 	}
