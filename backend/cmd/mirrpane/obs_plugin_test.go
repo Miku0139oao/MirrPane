@@ -108,6 +108,7 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
 	a.settingsTab = 4
 	a.openSettings()
 	// Keep the virtual camera card out of this machine's real per-user and
@@ -136,7 +137,7 @@ func TestSettingsOBSPluginInstallAndStatus(t *testing.T) {
 	if err := view.Click("安裝 OBS 外掛"); err != nil {
 		t.Fatalf("clicking 安裝 OBS 外掛: %v", err)
 	}
-	waitFor(t, "OBS plugin install to finish", func() bool { return !a.obsPluginBusy })
+	waitFor(t, "OBS plugin install to finish", func() bool { drain(); return !a.obsPluginBusy })
 	target, err := obsPluginInstallPath()
 	if err != nil {
 		t.Fatal(err)

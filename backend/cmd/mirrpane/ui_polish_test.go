@@ -610,3 +610,50 @@ func TestPictureTabFitsAboveFoldAndConnectingRailNoTrunc(t *testing.T) {
 		}
 	}
 }
+
+// The Android dialog opens on what it is for: the devices come before the
+// quality choices, and each choice sits on its own labelled row.
+func TestAndroidDialogPutsDevicesFirst(t *testing.T) {
+	a := newMirrPaneApp(t.TempDir(), &stillPicture{}, true)
+	t.Cleanup(a.shutdown)
+	a.showAndroid = true
+	a.androidDevices = []AndroidDevice{{Serial: "R58M12345", State: "device", Model: "Pixel 9"}}
+	view := ui.NewTester(a.view, 1280, 1000)
+	view.Frame()
+	top := func(text string) float32 {
+		t.Helper()
+		r, ok := view.Find(text)
+		if !ok {
+			t.Fatalf("%q is missing: %v", text, view.Texts())
+		}
+		return r.Y
+	}
+	if !(top("Pixel 9") < top("無線偵錯") && top("無線偵錯") < top("鏡像品質（下次連線生效）")) {
+		t.Fatal("the dialog order is not devices, wireless debugging, quality")
+	}
+	for label, option := range map[string]string{"解析度": "1080p", "影格率": "最高 60", "位元率": "8 Mbps"} {
+		l, _ := view.Find(label)
+		o, ok := view.Find(option)
+		if !ok || o.X <= l.X || o.Y+o.H/2 < l.Y || o.Y+o.H/2 > l.Y+l.H {
+			t.Errorf("%s (%v) and %s (%v) are not on one row", label, l, option, o)
+		}
+	}
+}
+
+// The replay length shown in the settings follows the receiver, in steps.
+func TestSnapshotUIChangedTracksReplay(t *testing.T) {
+	at := func(seconds float64, available bool) Snapshot {
+		st := defaultReceiverState()
+		st.ReplayEnabled, st.ReplayAvailable, st.ReplayBufferedSeconds = true, available, seconds
+		return Snapshot{Phase: PhaseLive, State: &st}
+	}
+	if !snapshotUIChanged(at(0, false), at(0, true), false) {
+		t.Error("the replay becoming available was ignored")
+	}
+	if !snapshotUIChanged(at(4, true), at(12, true), false) {
+		t.Error("a longer replay buffer was ignored")
+	}
+	if snapshotUIChanged(at(11, true), at(11.35, true), false) {
+		t.Error("one poll of a filling buffer rebuilt the window")
+	}
+}

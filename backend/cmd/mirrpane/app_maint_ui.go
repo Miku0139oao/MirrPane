@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -98,12 +100,27 @@ func failNeedsConfigRepair(msg string) bool {
 
 // repairConfigFiles renames damaged config files aside with a timestamp so no
 // data is destroyed, allowing the next receiver start to create fresh files.
-func repairConfigFiles(installDir string) error {
+// A file counts as damaged when it is not valid JSON or when failure, the
+// receiver's startup error, names it: valid JSON can still hold a value of the
+// wrong type. Healthy files keep their settings and pairings.
+func repairConfigFiles(installDir, failure string) error {
 	stamp := time.Now().Format("20060102-150405")
 	dir := filepath.Join(installDir, "config")
-	for _, name := range []string{"config.json", "trusted_senders.json", "ui_prefs.json"} {
-		path := filepath.Join(dir, name)
-		if _, err := os.Stat(path); err != nil {
+	for _, file := range []struct{ name, marker string }{
+		{"config.json", "config: parse"},
+		{"trusted_senders.json", "trust: parse"},
+		{"ui_prefs.json", ""},
+	} {
+		path := filepath.Join(dir, file.name)
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		named := file.marker != "" && strings.Contains(failure, file.marker)
+		if !named && json.Valid(data) {
 			continue
 		}
 		backup := path + ".corrupt-" + stamp

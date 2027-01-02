@@ -52,7 +52,7 @@ func (a *mirrpaneApp) buildSettingsGraphics(c *ui.Context) {
 		settingRow(c, tr("mDNS 廣播介面"), tr("介面索引（例如 12）或 IPv4（例如 192.168.1.10）；留空自動選擇"),
 			func(d ui.Element) {
 				describe(ui.TextInput(c.Key("set-broadcast-if"), &a.configDraft.broadcastInterface).
-					Width(236).Font(fontMono).FontSize(12.5).Label(tr("mDNS 廣播介面")).
+					Width(236).Font(fontMono).FontSize(12.5).Height(inputHeight).Label(tr("mDNS 廣播介面")).
 					Placeholder(tr("自動")), d)
 			})
 	})

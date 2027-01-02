@@ -25,6 +25,10 @@ func (a *mirrpaneApp) modalOverlay(c *ui.Context, title string, open *bool, widt
 	})
 }
 
+// inputHeight is a text field's natural height at the theme's font size. The
+// monospace fields use a smaller size and set it to line up with the others.
+const inputHeight = 33
+
 func primaryActionButton(c *ui.Context, key string, ic *ui.SVG, label string, disabled bool) bool {
 	b := pressable(ui.ButtonBase(c.Key(key)).Padding(8, 16).Radius(radiusControl), 0.96)
 	if disabled {

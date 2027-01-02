@@ -70,6 +70,7 @@ func (a *mirrpaneApp) presentVideoFrame(img *image.RGBA) {
 	if img == nil || a.bitmap == nil {
 		return
 	}
+	a.rawRGBA, a.rawNV12, a.shownColor = img, nil, colorSettingsOf(a.prefs)
 	if !a.prefs.IsColorDefault() {
 		img = a.adjustVideoColor(img)
 	} else {
@@ -125,6 +126,7 @@ func (a *mirrpaneApp) presentVideoNV12(f *NV12Frame) {
 	if f == nil || a.bitmap == nil || f.Width <= 0 || f.Height <= 0 {
 		return
 	}
+	a.rawRGBA, a.rawNV12, a.shownColor = nil, f, colorSettingsOf(a.prefs)
 	if !a.prefs.IsColorDefault() {
 		need := f.Width * 4 * f.Height
 		if cap(a.colorBuf) < need || (cap(a.colorBuf) > need*2 && cap(a.colorBuf) > 1<<20) {
@@ -156,6 +158,28 @@ func (a *mirrpaneApp) presentVideoNV12(f *NV12Frame) {
 		return
 	}
 	a.bitmap.UpdateYUV(img)
+}
+
+// colorSettings are the brightness, contrast and saturation of a picture.
+type colorSettings struct{ brightness, contrast, saturation float64 }
+
+func colorSettingsOf(p UIPrefs) colorSettings {
+	return colorSettings{p.Brightness, p.Contrast, p.Saturation}
+}
+
+// refreshVideoColor presents the picture on screen again when the colour
+// settings changed since it was presented. New frames pick the settings up by
+// themselves; a paused sender or a static Android screen sends none.
+func (a *mirrpaneApp) refreshVideoColor() {
+	if a.shownColor == colorSettingsOf(a.prefs) {
+		return
+	}
+	switch {
+	case a.rawNV12 != nil:
+		a.presentVideoNV12(a.rawNV12)
+	case a.rawRGBA != nil:
+		a.presentVideoFrame(a.rawRGBA)
+	}
 }
 
 // yuvMatrixOf maps the shared-memory slot's colour metadata to the matrix
@@ -218,6 +242,7 @@ func (a *mirrpaneApp) applySamplingMode() bool {
 func (a *mirrpaneApp) clearVideoPicture() {
 	a.videoPicture = nil
 	a.videoYUV = nil
+	a.rawRGBA, a.rawNV12 = nil, nil
 	a.colorBuf = nil
 	a.bitmap = ui.NewBitmap(opaqueBlank())
 	a.videoSharp = false
@@ -257,6 +282,7 @@ func (a *mirrpaneApp) buildVideoSurface(c *ui.Context, live bool) ui.Element {
 				p.After(100 * time.Millisecond)
 			}
 		}
+		a.refreshVideoColor()
 		a.applySamplingMode()
 		a.paintVideoBitmap(p, r)
 	})

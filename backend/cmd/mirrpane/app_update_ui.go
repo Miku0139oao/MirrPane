@@ -112,22 +112,17 @@ func (a *mirrpaneApp) checkUpdatesNow() {
 // on success, or when automatic checks are off and nothing was fetched).
 func (a *mirrpaneApp) runUpdateCheck(manual bool) <-chan error {
 	done := make(chan error, 1)
-	if a.closed.Load() || a.demo {
+	// Decide this before taking a sequence number: an automatic check that
+	// fetches nothing must not discard the result of a running manual one.
+	if a.closed.Load() || a.demo || (!manual && !a.updateCheckOn.Load()) {
 		done <- nil
 		return done
 	}
 	seq := a.updateSeq.Add(1)
-	beta := a.prefs.BetaUpdates
+	// Automatic checks start on a background goroutine, so this reads the
+	// mirror and not a.prefs.
+	beta := a.updateBeta.Load()
 	go func() {
-		if !manual && !a.updateCheckOn.Load() {
-			a.dispatchUI(func() {
-				if a.updateSeq.Load() == seq {
-					a.updateChecking = false
-				}
-			})
-			done <- nil
-			return
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		var (

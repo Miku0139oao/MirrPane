@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -434,11 +435,6 @@ func TestVirtualCameraMachineCopyLifecycle(t *testing.T) {
 	installDir := t.TempDir()
 	bundled := filepath.Join(installDir, "virtual-camera", "MirrPaneVirtualCamera.dll")
 	writeTestDLL(t, bundled, "vcam bytes")
-	programDataDLL, err := vircamMachineInstallPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	programDataDir := filepath.Dir(programDataDLL)
 
 	// Without ProgramData the helper cannot choose a machine target.
 	t.Setenv("ProgramData", "")
@@ -449,11 +445,11 @@ func TestVirtualCameraMachineCopyLifecycle(t *testing.T) {
 		t.Fatal("machine registration written without ProgramData")
 	}
 	t.Setenv("ProgramData", t.TempDir())
-	programDataDLL, err = vircamMachineInstallPath()
+	programDataDLL, err := vircamMachineInstallPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	programDataDir = filepath.Dir(programDataDLL)
+	programDataDir := filepath.Dir(programDataDLL)
 
 	// A stale image from a previous loaded-DLL update is cleaned on install.
 	if err := os.MkdirAll(programDataDir, 0o755); err != nil {
@@ -730,6 +726,7 @@ func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
 
 	a := newMirrPaneApp(installDir, &stillPicture{}, true)
 	t.Cleanup(a.shutdown)
+	drain := queueTestUI(a)
 	a.vircamClassesPath = user.path
 	a.vircamMachineClassesPath = machine.path
 	a.settingsTab = 4
@@ -752,7 +749,7 @@ func TestVirtualCameraRemoveWithoutBundledDLL(t *testing.T) {
 	if err := view.Click("移除"); err != nil {
 		t.Fatalf("clicking 移除: %v", err)
 	}
-	waitFor(t, "virtual camera removal to finish", func() bool { return !a.vircamBusy })
+	vircamWaitIdle(t, a, drain)
 	if vircamInstancePresent(user) {
 		t.Fatal("device Instance key survived remove")
 	}
@@ -1246,5 +1243,65 @@ func TestVircamMachineHelperRejectsDLLFlag(t *testing.T) {
 	}
 	if code := vircamMachineHelperMain(vircamHelperInstallArg, []string{`C:\tmp\MirrPaneVirtualCamera.dll`}); code != vircamHelperBadArgs {
 		t.Fatalf("helper with positional arg exited %d, want %d (bad args)", code, vircamHelperBadArgs)
+	}
+}
+
+// An elevated install leaves the shared folders to Administrators alone: no
+// entry and no ownership for the account that happened to run it.
+func TestVircamMachineSDDL(t *testing.T) {
+	const user = "S-1-5-21-1-2-3-1001"
+	for _, tc := range []struct {
+		name                string
+		directory, elevated bool
+		sid, want           string
+	}{
+		{"elevated folder", true, true, user, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200A9;;;BU)"},
+		{"elevated file", false, true, user, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200A9;;;BU)"},
+		{"unelevated folder", true, false, user, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + user + ")(A;OICI;0x1200A9;;;BU)"},
+		{"system", false, false, "S-1-5-18", "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200A9;;;BU)"},
+	} {
+		got := vircamMachineSDDL(tc.directory, tc.elevated, tc.sid)
+		if got != tc.want {
+			t.Errorf("%s: SDDL = %s, want %s", tc.name, got, tc.want)
+		}
+		if _, err := windows.SecurityDescriptorFromString(got); err != nil {
+			t.Errorf("%s: Windows rejects %s: %v", tc.name, got, err)
+		}
+	}
+}
+
+// The machine-wide copy never goes through a MirrPane folder that is really a
+// junction to another place.
+func TestVircamMachineCopyRefusesJunction(t *testing.T) {
+	for _, link := range []string{"MirrPane", filepath.Join("MirrPane", "virtual-camera")} {
+		programData, elsewhere := t.TempDir(), t.TempDir()
+		t.Setenv("ProgramData", programData)
+		bundled := filepath.Join(t.TempDir(), vircamModule+".dll")
+		writeTestFile(t, bundled, "filter")
+		path := filepath.Join(programData, link)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("cmd", "/c", "mklink", "/J", path, elsewhere).CombinedOutput(); err != nil {
+			t.Skipf("cannot create a junction: %v %s", err, out)
+		}
+		target, err := vircamMachineInstallPath()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := vircamInstallMachineCopy(bundled, target); err == nil {
+			t.Errorf("%s: installed through a junction", link)
+		}
+		if entries, _ := os.ReadDir(elsewhere); len(entries) != 0 {
+			t.Errorf("%s: wrote %v behind the junction", link, entries)
+		}
+	}
+}
+
+// Explorer reads an unquoted comma as the end of the folder.
+func TestExplorerCommandQuotesFolder(t *testing.T) {
+	cmd := explorerCommand(`D:\Apps,2\MirrPane`)
+	if got, want := cmd.SysProcAttr.CmdLine, `explorer.exe "D:\Apps,2\MirrPane"`; got != want {
+		t.Fatalf("command line = %s, want %s", got, want)
 	}
 }

@@ -36,10 +36,8 @@ func (a *mirrpaneApp) stopAndroidAutoReconnect() {
 	}
 }
 
-// androidAutoReconnectLoop reconnects the last Android device when it appears
-// again over USB or wireless debugging. It only probes adb while enabled, idle
-// (no active session or AirPlay stream), and not suppressed by a manual
-// disconnect.
+// reconnectStopped reports whether the loop must end: the app is shutting down
+// or the preference was turned off.
 func (a *mirrpaneApp) reconnectStopped(stop <-chan struct{}) bool {
 	if a.closed.Load() {
 		return true
@@ -52,13 +50,18 @@ func (a *mirrpaneApp) reconnectStopped(stop <-chan struct{}) bool {
 	}
 }
 
+// reconnectProbeAllowed asks the UI thread whether the loop may probe now and
+// for which device. The answer travels through a buffered channel: one that
+// comes after the timeout is dropped and never touches the returned values.
 func (a *mirrpaneApp) reconnectProbeAllowed(stop <-chan struct{}) (serial, addr string, ready, stopped bool) {
 	if a.reconnectStopped(stop) {
 		return "", "", false, true
 	}
-	done := make(chan struct{})
+	type target struct{ serial, addr string }
+	answer := make(chan target, 1)
 	a.dispatchUI(func() {
-		defer close(done)
+		var t target
+		defer func() { answer <- t }()
 		if a.closed.Load() || a.demo || !a.prefs.AndroidAutoReconnect || a.androidSuppressAuto ||
 			a.androidActive() || a.androidActionBusy != "" {
 			return
@@ -66,12 +69,11 @@ func (a *mirrpaneApp) reconnectProbeAllowed(stop <-chan struct{}) (serial, addr 
 		if p := a.snap.Phase; p == PhaseLive || p == PhaseConnecting || p == PhaseInterrupted {
 			return
 		}
-		serial, addr = a.prefs.AndroidLastSerial, a.prefs.AndroidLastAddress
-		ready = serial != "" || addr != ""
+		t = target{a.prefs.AndroidLastSerial, a.prefs.AndroidLastAddress}
 	})
 	select {
-	case <-done:
-		return serial, addr, ready, false
+	case t := <-answer:
+		return t.serial, t.addr, t != target{}, false
 	case <-stop:
 		return "", "", false, true
 	case <-time.After(time.Second):
@@ -79,6 +81,10 @@ func (a *mirrpaneApp) reconnectProbeAllowed(stop <-chan struct{}) (serial, addr 
 	}
 }
 
+// androidAutoReconnectLoop reconnects the last Android device when it appears
+// again over USB or wireless debugging. It only probes adb while enabled, idle
+// (no active session or AirPlay stream), and not suppressed by a manual
+// disconnect.
 func (a *mirrpaneApp) androidAutoReconnectLoop(stop <-chan struct{}) {
 	defer a.workers.Done()
 	ticker := time.NewTicker(5 * time.Second)

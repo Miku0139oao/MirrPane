@@ -29,7 +29,7 @@ var (
 	colAccentInk                              ui.Color
 	colOK, colDanger, colWarn                 ui.Color
 	colGlass, colHudBg, colOverlayBg          ui.Color
-	colStageWell, colCardBg, colMenuBg        ui.Color
+	colCardBg, colMenuBg                      ui.Color
 	colHoverA                                 float32
 	colInkHover, colInkPressed, colInkInverse ui.Color
 	colToastAction, colToastBorder            ui.Color
@@ -126,7 +126,7 @@ func usePalette(p palette) {
 	colAccentInk = p.accentInk
 	colOK, colDanger, colWarn = p.ok, p.danger, p.warn
 	colGlass, colHudBg, colOverlayBg = p.glass, p.hudBg, p.overlayBg
-	colStageWell, colCardBg = p.stageWell, p.cardBg
+	colCardBg = p.cardBg
 	colMenuBg = p.menuBg
 	colHoverA = p.hoverA
 	colInkHover, colInkPressed, colInkInverse = p.inkHover, p.inkPressed, p.inkInverse
@@ -421,6 +421,10 @@ func sliderControlAnchored(c *ui.Context, key any, v *float64, lo, hi, anchor fl
 			p.Shadow(knob, rad, 0, 0.5, 1, 0, ui.RGBA(0, 0, 0, 0.08*(1-held)))
 			p.Shadow(knob, rad, 0, 1.5, 7, 0, ui.RGBA(0, 0, 0, 0.1*(1-held)))
 			p.Fill(knob, face.Alpha(1-held), rad)
+			if !t.Dark {
+				// The shadows alone leave a near-white knob invisible on white.
+				p.Stroke(knob, colFaint.Alpha(0.75*(1-held)), rad, 1)
+			}
 		}
 		if held > 0 {
 			// The lens's rim, lit on the inside.

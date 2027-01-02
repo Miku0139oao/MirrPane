@@ -23,6 +23,15 @@ func configureSidecarProcess(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 }
 
+// explorerCommand opens dir in Explorer. Explorer splits its command line at
+// commas, and Go quotes an argument only when it holds a space, so a folder
+// such as D:\Apps,2 needs explicit quotes. A Windows path cannot contain one.
+func explorerCommand(dir string) *exec.Cmd {
+	cmd := exec.Command("explorer.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `explorer.exe "` + dir + `"`}
+	return cmd
+}
+
 // assignSidecarJob binds the started receiver child to a Job Object configured
 // with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so a hard parent crash terminates
 // the receiver and any descendant processes it spawned. The returned function

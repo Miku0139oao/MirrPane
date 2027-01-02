@@ -647,6 +647,9 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 			})
 
 			ui.Row(c).Gap(10).Wrap().Children(func() {
+				primaryButton(c, "fail-retry", icons.refresh, tr("重試"), func() {
+					a.restartReceiver(nil, "")
+				})
 				softButton(c, "fail-open-dir", icons.folder, tr("開啟程式資料夾"), false, a.openInstallDir)
 				softButton(c, "fail-diag", icons.logs, tr("匯出診斷包"), false, a.exportDiagnostics)
 				softButton(c, "fail-logs", icons.logs, tr("完整日誌"), false, a.openLogs)
@@ -655,9 +658,6 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 						a.failRepairConfirm = true
 					})
 				}
-				primaryButton(c, "fail-retry", icons.refresh, tr("重試"), func() {
-					a.restartReceiver(nil, "")
-				})
 			})
 			if a.failRepairConfirm && failNeedsConfigRepair(a.snap.Error) {
 				well(c).FillWidth().Padding(12, 14).Gap(10).Children(func() {
@@ -667,7 +667,7 @@ func (a *mirrpaneApp) buildFailedScreen(c *ui.Context) {
 						softButton(c, "fail-repair-cancel", nil, tr("取消"), false, func() { a.failRepairConfirm = false })
 						softButton(c, "fail-repair-confirm", icons.refresh, tr("確認備份並重建"), true, func() {
 							a.failRepairConfirm = false
-							if err := repairConfigFiles(a.installDir); err != nil {
+							if err := repairConfigFiles(a.installDir, a.snap.Error); err != nil {
 								a.pendingToast = tr("備份設定檔失敗：") + err.Error()
 								return
 							}
